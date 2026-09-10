@@ -26,7 +26,23 @@ def create_prefetcher(cpu, cache_level, options):
     if cpu != NULL:
         prefetcher.registerTLB(cpu.mmu.dtb, cpu.mmu.functional)
 
+    if prefetcher_name == 'LLDPrefetcher':
+        if cache_level == 'l1d':
+            prefetcher.training_cpu = cpu
+        return prefetcher
+
+    if prefetcher_name == 'MultiPrefetcher':
+        for child in prefetcher.prefetchers:
+            if hasattr(child, 'training_cpu'):
+                child.training_cpu = cpu if cache_level == 'l1d' else NULL
+            if hasattr(child, 'enable_lldp'):
+                child.enable_lldp = (options.l1d_enable_lldp
+                    if cache_level == 'l1d' else options.l2_enable_lldp)
+
     if prefetcher_name == 'XSCompositePrefetcher':
+        prefetcher.enable_lldp = options.l1d_enable_lldp
+        if prefetcher.enable_lldp:
+            prefetcher.lldp.training_cpu = cpu
         if options.l1d_enable_spp:
             prefetcher.enable_spp = True
         if options.l1d_enable_cplx:
@@ -59,6 +75,9 @@ def create_prefetcher(cpu, cache_level, options):
             prefetcher.enable_activepage = False
             prefetcher.enable_pht = True
             prefetcher.enable_xsstream = True
+
+    if hasattr(prefetcher, 'enable_lldp') and cache_level in ('l2', 'l2_wrapper'):
+        prefetcher.enable_lldp = options.l2_enable_lldp
 
     if cache_level == 'l2':
         if options.classic_l2:

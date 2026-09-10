@@ -50,6 +50,8 @@
 
 #include "base/refcnt.hh"
 #include "base/types.hh"
+#include "cpu/inst_seq.hh"
+#include "mem/lldp.hh"
 
 namespace gem5
 {
@@ -59,12 +61,22 @@ namespace o3
 
 class XsDynInstMeta : public RefCounted
 {
-public:
-        bool squashed;
-        Addr instAddr;
+  public:
+    bool squashed;
+    Addr instAddr;
 
-public:
-    XsDynInstMeta(): squashed(false),instAddr(0) {}
+    InstSeqNum seqNum;
+
+    lldp::Chain lldpChain;
+    int64_t lldpLoadImm{0};
+    ContextID lldpContext{InvalidContextID};
+    bool lldpLoad{false};
+    bool lldpSigned{false};
+    uint8_t lldpSize{0};
+
+  public:
+    XsDynInstMeta(): squashed(false), instAddr(0), seqNum(0) {}
+    XsDynInstMeta(InstSeqNum seq): squashed(false), instAddr(0), seqNum(seq) {}
 };
 
 using XsDynInstMetaPtr = RefCountingPtr<XsDynInstMeta>;

@@ -273,6 +273,12 @@ class Scheduler : public SimObject
         statistics::Scalar memstall_l1miss;
         statistics::Scalar memstall_l2miss;
         statistics::Scalar memstall_l3miss;
+        statistics::Scalar lldpWakeups;
+        statistics::Scalar lldpChains;
+        statistics::Scalar lldpSingleSrcImmediateArithmetic;
+        statistics::Scalar lldpDualSrcRegisterArithmetic;
+        statistics::Distribution lldpChainLengths;
+        statistics::Vector lldpArithmeticTypes;
     } stats;
 
     struct disp_policy

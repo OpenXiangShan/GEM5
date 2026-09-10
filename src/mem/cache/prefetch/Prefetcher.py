@@ -188,6 +188,26 @@ class QueuedPrefetcher(BasePrefetcher):
     max_pfahead_recv = Param.Int(1,"Maximum number of pfahead received")
 
 
+class LLDPrefetcher(QueuedPrefetcher):
+    type = 'LLDPrefetcher'
+    cxx_class = 'gem5::prefetch::LLDPrefetcher'
+    cxx_header = "mem/cache/prefetch/lldp.hh"
+
+    use_virtual_addresses = True
+    on_read = True
+    on_write = False
+    on_data = True
+    on_inst = False
+    training_cpu = Param.BaseCPU(NULL, "L1 IQ dependenceTrain source; NULL learns L2 loads")
+    training_queue_size = Param.Unsigned(64, "Dependency training FIFO entries")
+    confidence_bits = Param.Unsigned(3, "Width of saturating LLDT confidence counters")
+    initial_confidence = Param.Unsigned(1, "Initial consumer and immediate confidence")
+    producer_initial_confidence = Param.Unsigned(2, "Initial producer confidence")
+    producer_threshold = Param.Unsigned(2, "Producer hint confidence threshold")
+    consumer_threshold = Param.Unsigned(3, "Consumer replay confidence threshold")
+    immediate_threshold = Param.Unsigned(3, "Load immediate stability threshold")
+
+
 class XSStridePrefetcher(QueuedPrefetcher):
     type = 'XSStridePrefetcher'
     cxx_class = 'gem5::prefetch::XSStridePrefetcher'
@@ -1159,6 +1179,9 @@ class XSCompositePrefetcher(QueuedPrefetcher):
     pht_early_update = Param.Bool(True, "Enable update pht earlier")
     neighbor_pht_update = Param.Bool(True, "Enable use nearby act entry to update pht")
 
+    lldp = Param.LLDPrefetcher(LLDPrefetcher(is_sub_prefetcher=True),
+                               "LLDP component")
+    enable_lldp = Param.Bool(False, "Enable LLDP component")
 
 class MultiPrefetcher(BasePrefetcher):
     type = 'MultiPrefetcher'
@@ -1172,7 +1195,9 @@ class MultiPrefetcher(BasePrefetcher):
     on_data  = True
     on_inst  = False
 
-    prefetchers = VectorParam.BasePrefetcher([XSCompositePrefetcher(), BOPPrefetcher()],
+    prefetchers = VectorParam.BasePrefetcher(
+        [XSCompositePrefetcher(), BOPPrefetcher(),
+         LLDPrefetcher(is_sub_prefetcher=True)],
         "Array of prefetchers")
 
 class L2CompositeWithWorkerPrefetcher(CompositeWithWorkerPrefetcher):
@@ -1192,6 +1217,9 @@ class L2CompositeWithWorkerPrefetcher(CompositeWithWorkerPrefetcher):
     enable_cdp = Param.Bool(True, "Enable CDP")
     enable_cmc = Param.Bool(False, "Enable CMC")
     enable_despacito_stream = Param.Bool(True, "Enable despacito stream")
+    lldp = Param.LLDPrefetcher(LLDPrefetcher(is_sub_prefetcher=True),
+                               "LLDP component")
+    enable_lldp = Param.Bool(False, "Enable LLDP component")
 
 class L3CompositeWithWorkerPrefetcher(CompositeWithWorkerPrefetcher):
     type = 'L3CompositeWithWorkerPrefetcher'

@@ -47,6 +47,8 @@
 #define __MEM_CACHE_PREFETCH_BASE_HH__
 
 #include <cstdint>
+#include <functional>
+#include <utility>
 
 #include "arch/generic/tlb.hh"
 #include "base/compiler.hh"
@@ -485,6 +487,17 @@ class Base : public ClockedObject
     /** Notify prefetcher of cache fill */
     virtual void notifyFill(const PacketPtr &pkt)
     {}
+
+    // LLDP sideband ports are synchronous at the cache tag/data boundary.
+    virtual lldp::Hint loadTrain(const PacketPtr &pkt, bool miss) { return {}; }
+    virtual void hintData(const lldp::Hint &hint, const PacketPtr &demand,
+                          const uint8_t *data, unsigned size) {}
+    std::function<void(Tick)> packetReady;
+
+    virtual void setPacketReadyCallback(std::function<void(Tick)> callback)
+    {
+        packetReady = std::move(callback);
+    }
 
     virtual PacketPtr getPacket() = 0;
 

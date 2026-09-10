@@ -85,6 +85,7 @@ enum PrefetchSourceType
     CDP,
     SOpt,
     DespacitoStream,
+    LLDP,
     NUM_PF_SOURCES
 };
 
