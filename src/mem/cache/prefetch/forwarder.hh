@@ -61,10 +61,24 @@ class PrefetcherForwarder : public Base
 
     // stats
     void incrDemandMhsrMisses() override;
+    void notifyPrefetchUseful(PrefetchSourceType source) override;
+    void notifyPrefetchUseful(PrefetchSourceType source,
+                              uint64_t candidate_id) override;
+    void notifyPrefetchMerged(uint64_t candidate_id) override;
+    void notifyCandidateDemand(uint64_t candidate_id,
+                               const PacketPtr &demand) override;
     void prefetchUnused(PrefetchSourceType pf_type) override;
+    void prefetchUnused(Addr paddr, PrefetchSourceType pf_type,
+                        uint64_t candidate_id) override;
     void pfHitInMSHR(PrefetchSourceType pf_type) override;
     void pfHitInCache(PrefetchSourceType pf_type) override;
+    void pfHitInCache(PrefetchSourceType pf_type,
+                      uint64_t candidate_id) override;
     void pfHitInWB(PrefetchSourceType pf_type) override;
+    void pfHitInWB(PrefetchSourceType pf_type,
+                   uint64_t candidate_id) override;
+    void pfHitInMSHR(PrefetchSourceType pf_type,
+                     uint64_t candidate_id) override;
 
     void recvPrefetchFromCache(const PacketPtr &pkt) override;
 };

@@ -108,7 +108,7 @@ Base::PrefetchInfo::PrefetchInfo(PrefetchInfo const &pfi, Addr addr)
   : address(addr), pc(pfi.pc), requestorId(pfi.requestorId),
     validPC(pfi.validPC), secure(pfi.secure), size(pfi.size),
     write(pfi.write), paddress(pfi.paddress), cacheMiss(pfi.cacheMiss),
-    data(nullptr),data_ptr(nullptr)
+    data(nullptr), xsMetadata(pfi.xsMetadata), data_ptr(nullptr)
 {
 }
 
@@ -365,6 +365,9 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
         prefetchStats.pfUseful++;
         PrefetchSourceType pf_source = cache->getHitBlkXsMetadata(pkt).prefetchSource;
         prefetchStats.pfUseful_srcs[pf_source]++;
+        const auto hit_meta = cache->getHitBlkXsMetadata(pkt);
+        notifyCandidateDemand(hit_meta.prefetchCandidateId, pkt);
+        notifyPrefetchUseful(pf_source, hit_meta.prefetchCandidateId);
         if (miss)
             // This case happens when a demand hits on a prefetched line
             // that's not in the requested coherency state.
