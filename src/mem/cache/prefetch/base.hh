@@ -114,6 +114,7 @@ class Base : public ClockedObject
         Addr pc;
         /** The requestor ID that generated this address. */
         RequestorID requestorId;
+        ContextID context;
         /** Validity bit for the PC of this address. */
         bool validPC;
         /** Whether this address targets the secure memory space. */
@@ -179,6 +180,8 @@ class Base : public ClockedObject
          * Returns true if the associated program counter is valid
          * @return true if the program counter has a valid value
          */
+        ContextID contextId() const { return context; }
+
         bool hasPC() const
         {
             return validPC;
@@ -441,6 +444,8 @@ class Base : public ClockedObject
         statistics::Vector pfHitInMSHR_srcs;
         statistics::Vector pfHitInWB_srcs;
         statistics::Vector late_srcs;
+        /** Demand accesses whose hit block was previously prefetched. */
+        statistics::Vector demandHitPrefetch_srcs;
         /** The number of times there is a hit on prefetch but cache block
          * is not in an usable state */
         statistics::Scalar pfUsefulButMiss;
@@ -535,6 +540,9 @@ class Base : public ClockedObject
     virtual void notifyPrefetchMerged(uint64_t candidate_id) {}
     virtual void notifyCandidateDemand(uint64_t candidate_id,
                                        const PacketPtr &demand) {}
+    // Diagnostic lifecycle events: 0=refill, 1=eviction/invalidation.
+    virtual void notifyCandidateEvent(const Request::XsMetadata &metadata,
+                                      Addr address, unsigned event) {}
 
     virtual void
     pfHitInCache(PrefetchSourceType pf_type)
@@ -553,7 +561,8 @@ class Base : public ClockedObject
         prefetchStats.pfHitInMSHR_srcs[pf_type]++;
         prefetchStats.late_srcs[pf_type]++;
     }
-    virtual void pfHitInMSHR(PrefetchSourceType pf_type, uint64_t candidate_id)
+    virtual void pfHitInMSHR(PrefetchSourceType pf_type, uint64_t candidate_id,
+                             bool has_demand = false)
     { pfHitInMSHR(pf_type); }
 
     virtual void

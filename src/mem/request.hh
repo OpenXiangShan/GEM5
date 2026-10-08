@@ -92,6 +92,18 @@ enum PrefetchSourceType
     NUM_PF_SOURCES
 };
 
+inline const char *
+prefetchSourceTypeName(unsigned source)
+{
+    static constexpr const char *names[] = {
+        "PF_NONE", "SStream", "SStride", "SPht", "HWP_BOP", "SPP", "CMC",
+        "IPCP", "IPCP_CS", "IPCP_CPLX", "Berti", "StoreStream", "CDP",
+        "SOpt", "DespacitoStream", "LLDP", "LLDPS", "LLDPT", "LLDPC"
+    };
+    static_assert(sizeof(names) / sizeof(names[0]) == NUM_PF_SOURCES);
+    return names[source < NUM_PF_SOURCES ? source : PF_NONE];
+}
+
 enum DcacheRespType
 {
     NONE = 0,

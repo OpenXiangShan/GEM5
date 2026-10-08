@@ -35,8 +35,8 @@ XsStreamPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrP
     if (pfi.isCacheMiss() && (streamBlkFilter.contains(block_addr))) {
         badPreNum++;
     }
-    STREAMEntry *entry = streamLookup(pfi, in_active_page, decr);
-    const bool lldp_feedback = entry->lldpFeedback;
+    streamLookup(pfi, in_active_page, decr);
+    const bool lldp_feedback = feedbackTable.contains(pc, pfi.contextId(), stream_type);
     if ((issuedPrefetches >= VALIDITYCHECKINTERVAL) && (enableAutoDepth)) {
         if ((double)late_num / issuedPrefetches >= LATECOVERAGE) {
             if (depth != DEPTHRIGHT)
@@ -67,19 +67,9 @@ XsStreamPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrP
 }
 
 void
-XsStreamPrefetcher::spatialFeedback(Addr pc, bool valid)
+XsStreamPrefetcher::spatialFeedback(const SpatialFeedback &feedback)
 {
-    if (valid) {
-        lldpFeedbackPCs.insert(pc);
-        for (STREAMEntry &entry : stream_array)
-            if (entry.isValid() && entry.pc == pc)
-                entry.lldpFeedback = true;
-    } else {
-        lldpFeedbackPCs.erase(pc);
-        for (STREAMEntry &entry : stream_array)
-            if (entry.isValid() && entry.pc == pc)
-                entry.lldpFeedback = false;
-    }
+    feedbackTable.update(feedback);
 }
 
 XsStreamPrefetcher::STREAMEntry *
@@ -101,7 +91,6 @@ XsStreamPrefetcher::streamLookup(const PrefetchInfo &pfi, bool &in_active_page, 
     if (entry) {
         stream_array.accessEntry(entry);
         entry->pc = pc;
-        entry->lldpFeedback = lldpFeedbackPCs.count(pc) != 0;
         uint64_t region_bit_accessed = 1UL << vaddr_offset;
         if (entry_plus)
             entry->decrMode = true;
@@ -125,7 +114,6 @@ XsStreamPrefetcher::streamLookup(const PrefetchInfo &pfi, bool &in_active_page, 
     entry->cnt = 1;
     entry->active = in_active_page;
     entry->pc = pc;
-    entry->lldpFeedback = lldpFeedbackPCs.count(pc) != 0;
     stream_array.insertEntry(regionHashTag(vaddr_tag_num), secure, entry);
     return entry;
 }
