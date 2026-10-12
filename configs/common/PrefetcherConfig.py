@@ -11,6 +11,20 @@ def _get_hwp(hwp_option):
     hwpClass = ObjectList.hwp_list.get(hwp_option)
     return hwpClass()
 
+def _add_l1_temporal(prefetcher, cpu, cache_level, options):
+    if cache_level != 'l1d' or not getattr(options, 'l1d_enable_tp', False):
+        return prefetcher
+    if isinstance(prefetcher, TemporalPrefetcher):
+        return prefetcher
+    temporal = TemporalPrefetcher(training_cpu=cpu)
+    if prefetcher == NULL:
+        return temporal
+    if isinstance(prefetcher, MultiPrefetcher):
+        prefetcher.prefetchers = list(prefetcher.prefetchers) + [temporal]
+        return prefetcher
+    return MultiPrefetcher(prefetchers=[prefetcher, temporal])
+
+
 def create_prefetcher(cpu, cache_level, options):
     prefetcher_attr = '{}_hwp_type'.format(cache_level)
     prefetcher_name = ''
@@ -21,15 +35,21 @@ def create_prefetcher(cpu, cache_level, options):
         print(f"create_prefetcher at {cache_level}: {prefetcher_name}")
 
     if prefetcher == NULL:
-        return NULL
+        return _add_l1_temporal(prefetcher, cpu, cache_level, options)
 
     if cpu != NULL:
         prefetcher.registerTLB(cpu.mmu.dtb, cpu.mmu.functional)
 
+    if prefetcher_name == 'TemporalPrefetcher':
+        if cache_level != 'l1d':
+            m5.util.fatal('TemporalPrefetcher is supported only on L1 DCache')
+        prefetcher.training_cpu = cpu
+        return prefetcher
+
     if prefetcher_name == 'LLDPrefetcher':
         if cache_level == 'l1d':
             prefetcher.training_cpu = cpu
-        return prefetcher
+        return _add_l1_temporal(prefetcher, cpu, cache_level, options)
 
     if prefetcher_name == 'MultiPrefetcher':
         for child in prefetcher.prefetchers:
@@ -118,4 +138,4 @@ def create_prefetcher(cpu, cache_level, options):
             prefetcher.queue_size = 64
             prefetcher.max_prefetch_requests_with_pending_translation = 128
 
-    return prefetcher
+    return _add_l1_temporal(prefetcher, cpu, cache_level, options)

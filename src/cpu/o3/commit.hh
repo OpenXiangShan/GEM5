@@ -588,9 +588,6 @@ private:
         statistics::Vector memRefs;
         /** Stat for the total number of committed loads. */
         statistics::Vector loads;
-        statistics::Scalar observedRetiredLoads, unobservedRetiredLoads,
-            retiredLoadsAllL1Hit, eligibleRetiredLoads, eligibleLoadsAllL1Hit;
-        statistics::Vector retiredLoadsHitL1BySource, eligibleLoadsHitL1BySource;
         /** Stat for the total number of committed atomics. */
         statistics::Vector amos;
         /** Total number of committed memory barriers. */

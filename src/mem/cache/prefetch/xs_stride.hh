@@ -15,7 +15,6 @@
 #include "debug/XSStridePrefetcher.hh"
 #include "mem/cache/prefetch/associative_set.hh"
 #include "mem/cache/prefetch/queued.hh"
-#include "mem/cache/prefetch/spatial_feedback.hh"
 #include "mem/packet.hh"
 #include "params/XSStridePrefetcher.hh"
 
@@ -59,8 +58,7 @@ class XSStridePrefetcher : public Queued
               depth(1),
               lateConf(4, 7),
               longStride(4, 7),
-              pc(0),
-              matchedSinceAlloc(false)
+              pc(0)
         {}
     };
 
@@ -90,7 +88,6 @@ class XSStridePrefetcher : public Queued
     };
 
     AssociativeSet<NonStrideEntry> nonStridePCs;
-    SpatialFeedbackTable feedbackTable;
 
     void markNonStridePC(Addr pc);
 
@@ -118,7 +115,6 @@ class XSStridePrefetcher : public Queued
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, bool late,
                            PrefetchSourceType pf_source, bool miss_repeat, bool enter_new_region, bool is_first_shot,
                            Addr &pf_addr, int64_t &learned_bop_offset);
-    void spatialFeedback(const SpatialFeedback &feedback);
 };
 }
 

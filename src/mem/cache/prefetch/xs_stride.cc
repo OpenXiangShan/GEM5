@@ -147,8 +147,6 @@ XSStridePrefetcher::strideLookup(AssociativeSet<StrideEntry> &stride, const Pref
             }
         }
         if (entry->conf >= 2) {
-            const bool lldp_feedback = feedbackTable.contains(
-                pfi.getPC(), pfi.contextId(), PrefetchSourceType::SStride);
             // if miss send 1*stride ~ depth*stride, else send depth*stride
             unsigned start_depth = pfi.isCacheMiss() ? std::max(1, (entry->depth - 4)) : entry->depth;
             Addr pf_addr = 0;
@@ -164,12 +162,6 @@ XSStridePrefetcher::strideLookup(AssociativeSet<StrideEntry> &stride, const Pref
                     sendPFWithFilter(pfi, blockAddress(pf_addr), addresses, 0, PrefetchSourceType::SStride, 1);
                 }
                 stride_pf = pf_addr;  // the longest lookahead
-            }
-            if (lldp_feedback) {
-                const Addr feedback_addr = lookupAddr + entry->stride * 8;
-                sendPFWithFilter(pfi, blockAddress(feedback_addr),
-                                 addresses, 0,
-                                 PrefetchSourceType::SStride, 1);
             }
 
             should_cover = true;
@@ -219,12 +211,6 @@ XSStridePrefetcher::periodStrideDepthDown()
         }
         depthDownCounter = 0;
     }
-}
-
-void
-XSStridePrefetcher::spatialFeedback(const SpatialFeedback &feedback)
-{
-    feedbackTable.update(feedback);
 }
 
 void
