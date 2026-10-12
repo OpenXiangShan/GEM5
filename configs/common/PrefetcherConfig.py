@@ -20,9 +20,14 @@ def _add_l1_temporal(prefetcher, cpu, cache_level, options):
     if prefetcher == NULL:
         return temporal
     if isinstance(prefetcher, MultiPrefetcher):
-        prefetcher.prefetchers = list(prefetcher.prefetchers) + [temporal]
+        children = list(prefetcher.prefetchers) + [temporal]
+        prefetcher.clear_child('prefetchers')
+        prefetcher.prefetchers = children
         return prefetcher
-    return MultiPrefetcher(prefetchers=[prefetcher, temporal])
+    combined = MultiPrefetcher(prefetchers=[prefetcher, temporal])
+    if cpu != NULL:
+        combined.registerTLB(cpu.mmu.dtb, cpu.mmu.functional)
+    return combined
 
 
 def create_prefetcher(cpu, cache_level, options):

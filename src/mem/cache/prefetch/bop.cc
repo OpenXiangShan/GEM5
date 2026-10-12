@@ -456,15 +456,16 @@ BOP::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriori
     if (!samePage(pfi.getAddr(), addr) && !crossPage) {
         return false;
     }
-    if (archDBer && cache->level() == 1) {
+    if (archDBer && cache->level() == 1 && pfi.hasPC()) {
         archDBer->l1PFTraceWrite(curTick(), pfi.getPC(), pfi.getAddr(), addr, src);
     }
-    if (filter->contains(addr)) {
+    if (filter && filter->contains(addr)) {
         DPRINTF(BOPPrefetcher, "Skip recently prefetched: %lx\n", addr);
         return false;
     } else {
         DPRINTF(BOPPrefetcher, "Send pf: %lx\n", addr);
-        filter->insert(addr, 0);
+        if (filter)
+            filter->insert(addr, 0);
         addresses.push_back(AddrPriority(addr, prio, src));
         return true;
     }
