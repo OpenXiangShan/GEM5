@@ -19,6 +19,17 @@ def _add_l1_temporal(prefetcher, cpu, cache_level, options):
     temporal = TemporalPrefetcher(training_cpu=cpu)
     if prefetcher == NULL:
         return temporal
+    composite = prefetcher if isinstance(prefetcher, XSCompositePrefetcher) else None
+    if isinstance(prefetcher, MultiPrefetcher):
+        composite = next((child for child in prefetcher.prefetchers
+                          if isinstance(child, XSCompositePrefetcher)), None)
+    if composite is not None:
+        # Keep the existing cache and downstream connections on XSComposite.
+        # TP keeps cache probes for demand queue cleanup and useful feedback.
+        # The composite forwards load training and cache callback feedback.
+        composite.tp = temporal
+        composite.enable_tp = True
+        return prefetcher
     if isinstance(prefetcher, MultiPrefetcher):
         children = list(prefetcher.prefetchers) + [temporal]
         prefetcher.clear_child('prefetchers')
