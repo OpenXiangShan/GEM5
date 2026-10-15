@@ -1522,7 +1522,7 @@ LSQUnit::executeLoadPipeSx()
                                 inst->readMemAccPredicate() &&
                                 request && request->isTranslationComplete() &&
                                 request->isMemAccessRequired() &&
-                                meta.lldpLoad && inst->effAddrValid() &&
+                                meta.lldpDirectLoad && inst->effAddrValid() &&
                                 !inst->faulted() && !inst->strictlyOrdered() &&
                                 !(inst->memReqFlags & Request::UNCACHEABLE)) {
                                 meta.lldpConsumerAddress = inst->physEffAddr;
