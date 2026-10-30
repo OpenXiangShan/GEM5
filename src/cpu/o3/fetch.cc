@@ -65,6 +65,7 @@
 #include "cpu/valuepred/example_value_predictor_metadata.hh"
 #include "debug/Activity.hh"
 #include "debug/Drain.hh"
+#include "debug/FastFetch.hh"
 #include "debug/Fetch.hh"
 #include "debug/FetchFault.hh"
 #include "debug/FetchVerbose.hh"
@@ -319,6 +320,7 @@ std::string Fetch::name() const { return cpu->name() + ".fetch"; }
 void
 Fetch::recordFastFetchAccepted(unsigned count)
 {
+    ++fetchStats.fastFetchAcceptedBundles;
     fetchStats.fastFetchAcceptedInsts += count;
 }
 
@@ -359,6 +361,8 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
              "Instructions considered by fast fetch"),
     ADD_STAT(fastFetchPublishedInsts, statistics::units::Count::get(),
              "Instructions published on the fast fetch channel"),
+    ADD_STAT(fastFetchAcceptedBundles, statistics::units::Count::get(),
+             "Fast fetch bundles successfully accepted by Decode"),
     ADD_STAT(fastFetchAcceptedInsts, statistics::units::Count::get(),
              "Instructions accepted from the fast fetch channel"),
     ADD_STAT(fastFetchDroppedBundles, statistics::units::Count::get(),
@@ -2126,6 +2130,10 @@ Fetch::sendInstructionsToDecode()
         toDecode->fastFetchSize = count;
         toDecode->fastFetchTid = tid;
         fetchStats.fastFetchPublishedInsts += count;
+        DPRINTF(FastFetch,
+                "publish tid=%u ftq=%llu candidates=%u count=%u first=%llu\n",
+                tid, fastFetchTargetId[tid], fastFetchCandidates[tid].size(),
+                count, count ? fastFetchCandidates[tid].front()->seqNum : 0);
         clearFastFetchState(tid);
         break;
     }
@@ -2199,6 +2207,10 @@ Fetch::sendInstructionsToDecode()
             assert(toDecode->size < MaxWidth);
             const auto &inst = insts.front();
             toDecode->insts[toDecode->size++] = inst;
+            DPRINTF(FastFetch,
+                    "send tid=%u seq=%llu pc=%#lx ftq=%llu\n",
+                    tid, inst->seqNum, inst->pcState().instAddr(),
+                    inst->getFtqId());
             DPRINTF(Fetch,
                     "[tid:%i] [sn:%llu] Sending instruction to decode "
                     "from fetch queue. Fetch queue size: %i.\n",
@@ -2874,6 +2886,16 @@ Fetch::processResolveUpdates()
             squashResolveQueue(tid, iewInfo.redirectLastValidSeqNum);
         }
         for (const auto &resolved : iewInfo.resolvedCFIs) {
+            DPRINTF(FastFetch,
+                    "resolve-input tid=%u seq=%llu pc=%#lx ftq=%llu "
+                    "taken=%u target=%#lx early_redirect=%u cutoff=%llu "
+                    "commit_squash=%u commit_cutoff=%llu\n",
+                    tid, resolved.seqNum, resolved.branch.pc, resolved.ftqId,
+                    resolved.taken, resolved.branch.target,
+                    iewInfo.redirectPending,
+                    iewInfo.redirectLastValidSeqNum,
+                    fromCommit->commitInfo[tid].squash,
+                    fromCommit->commitInfo[tid].doneSeqNum);
             if (!resolveSquashCutoff[tid] ||
                 resolved.seqNum <= *resolveSquashCutoff[tid]) {
                 enqueueSize++;
@@ -2934,6 +2956,8 @@ Fetch::processResolveUpdates()
         auto &entry = resolveQueue.front();
         ThreadID tid = entry.tid;
         bool success = dbpbtb->resolveUpdate(entry.events);
+        DPRINTF(FastFetch, "resolve-update tid=%u ftq=%llu count=%u success=%u\n",
+                tid, entry.ftqId, entry.events.size(), success);
         if (success) {
             dbpbtb->notifyResolveSuccess(tid);
             fetchStats.resolveDequeueEventCount += entry.events.size();
@@ -2955,6 +2979,8 @@ Fetch::squashResolveQueue(ThreadID tid, InstSeqNum squashSeqNum)
     cutoff = squashSeqNum;
     DPRINTF(Fetch, "[tid:%i] Resolve queue squash cutoff=%llu\n",
             tid, squashSeqNum);
+    DPRINTF(FastFetch, "resolve-cutoff tid=%u seq=%llu queued=%u\n",
+            tid, squashSeqNum, resolveQueue.size());
     for (auto entry = resolveQueue.begin(); entry != resolveQueue.end();) {
         if (entry->tid != tid) {
             ++entry;
@@ -3015,6 +3041,12 @@ Fetch::handleCommitSignals(ThreadID tid)
         commit_info.squashCause == SquashCause::MemOrderViolation ||
         commit_info.squashCause == SquashCause::ValuePrediction ||
         commit_info.squashCause == SquashCause::LongLatencyFlush;
+
+    DPRINTF(FastFetch,
+            "recovery tid=%u cause=%u seq=%llu pc=%#lx arm=%u\n",
+            tid, static_cast<unsigned>(commit_info.squashCause),
+            commit_info.doneSeqNum, commit_info.pc->instAddr(),
+            enableFastFetch && arm_fast_fetch && !commit_info.isTrapSquash);
 
     // Check squash signals from commit.
     DPRINTF(Fetch,
@@ -3206,6 +3238,12 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
 void
 Fetch::clearFastFetchState(ThreadID tid)
 {
+    if (fastFetchPending[tid]) {
+        DPRINTF(FastFetch,
+                "clear tid=%u ftq=%llu ready=%u candidates=%u\n",
+                tid, fastFetchTargetId[tid], fastFetchReady[tid],
+                fastFetchCandidates[tid].size());
+    }
     fastFetchPending[tid] = false;
     fastFetchReady[tid] = false;
     fastFetchTargetId[tid] = 0;
@@ -3217,6 +3255,8 @@ Fetch::armFastFetch(ThreadID tid)
 {
     clearFastFetchState(tid);
     fastFetchPending[tid] = enableFastFetch;
+    DPRINTF(FastFetch, "arm tid=%u enabled=%u bytes=%u\n",
+            tid, fastFetchPending[tid], fastFetchBytes);
 }
 
 void
@@ -3233,6 +3273,8 @@ Fetch::collectFastFetchCandidate(const DynInstPtr &instruction)
         fastFetchTargetId[tid] = ftq_id;
     } else if (fastFetchTargetId[tid] != ftq_id) {
         fastFetchReady[tid] = true;
+        DPRINTF(FastFetch, "stop tid=%u reason=next-block ftq=%llu next=%llu\n",
+                tid, fastFetchTargetId[tid], ftq_id);
         return;
     }
 
@@ -3243,16 +3285,19 @@ Fetch::collectFastFetchCandidate(const DynInstPtr &instruction)
     const Addr inst_end = instruction->pcState().getFallThruPC();
     bool stop = instruction->faulted() || instruction->isVector() ||
                 instruction->staticInst->isVectorConfig();
+    const char *stop_reason = stop ? "fault-or-vector" : "none";
 
     if (!stop && (inst_start < block_start || inst_end > block_end ||
                   inst_end > read_end)) {
         stop = true;
+        stop_reason = "window-boundary";
     }
 
     const Addr inst_bytes = inst_end - inst_start;
     if (!stop && instruction->readPredTaken() &&
         (!instruction->isControl() || inst_bytes == 4)) {
         stop = true;
+        stop_reason = "predicted-taken";
     }
 
     if (!stop) {
@@ -3260,6 +3305,7 @@ Fetch::collectFastFetchCandidate(const DynInstPtr &instruction)
         ++fetchStats.fastFetchCandidateInsts;
         if (instruction->isDirectCtrl() || instruction->isIndirectCtrl()) {
             stop = true;
+            stop_reason = "control";
         }
     }
 
@@ -3267,6 +3313,13 @@ Fetch::collectFastFetchCandidate(const DynInstPtr &instruction)
         fastFetchCandidates[tid].size() >= MaxWidth) {
         fastFetchReady[tid] = true;
     }
+    DPRINTF(FastFetch,
+            "candidate tid=%u seq=%llu pc=%#lx end=%#lx ftq=%llu "
+            "block=[%#lx,%#lx) window_end=%#lx taken=%u count=%u "
+            "ready=%u stop=%s\n",
+            tid, instruction->seqNum, inst_start, inst_end, ftq_id,
+            block_start, block_end, read_end, instruction->readPredTaken(),
+            fastFetchCandidates[tid].size(), fastFetchReady[tid], stop_reason);
 }
 
 bool
@@ -3304,6 +3357,13 @@ Fetch::processPredecodeStage(ThreadID tid)
         const auto fault = classifyPredecodeFault(
             instruction, instruction->staticInst);
         instruction->setPredecodeChecked();
+        if (instruction->isFastFetchAccepted() || fault != PredecodeFault::None) {
+            DPRINTF(FastFetch,
+                    "predecode tid=%u seq=%llu pc=%#lx ftq=%llu fast=%u fault=%u\n",
+                    tid, instruction->seqNum, instruction->pcState().instAddr(),
+                    instruction->getFtqId(), instruction->isFastFetchAccepted(),
+                    static_cast<unsigned>(fault));
+        }
         if (instruction->isFastFetchAccepted()) {
             ++fetchStats.fastFetchPredecodeChecked;
         }
@@ -3393,6 +3453,12 @@ Fetch::handlePredecodeFault(ThreadID tid, const DynInstPtr &instruction,
             "[tid:%i] Predecode redirect (%s) at PC %#lx to %#lx, seq=%llu\n",
             tid, faultName, instruction->pcState().instAddr(),
             target.instAddr(), instruction->seqNum);
+    DPRINTF(FastFetch,
+            "redirect tid=%u seq=%llu pc=%#lx target=%#lx ftq=%llu "
+            "fast=%u reason=%s\n",
+            tid, instruction->seqNum, instruction->pcState().instAddr(),
+            target.instAddr(), instruction->getFtqId(),
+            instruction->isFastFetchAccepted(), faultName);
 
     instruction->setPredTaken(actuallyTaken);
     instruction->setPredTarg(target);
