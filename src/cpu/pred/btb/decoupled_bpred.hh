@@ -165,6 +165,10 @@ class DecoupledBPUWithBTB : public BPredUnit
 
     void processNewPrediction(ThreadID tid);
     void enqueueSecondBlock(ThreadID tid);
+    void recordTwoTakenBlockEnqueue(FetchTarget &target,
+                                  TwoTakenBlockKind kind);
+    void recordTwoTakenBlockOutcome(const FetchTarget &target,
+                                  const PreparedUpdate &update);
 
     void enqueuePrediction(ThreadID tid, FullBTBPrediction &pred);
     FetchTarget createFetchTargetEntry(ThreadID tid, Addr startPC, FullBTBPrediction &pred);
@@ -277,8 +281,6 @@ class DecoupledBPUWithBTB : public BPredUnit
 
         statistics::Distribution ftqEntryDist;
         statistics::Scalar ftqEntryEnqueued;
-        statistics::Scalar secondBlockEnqueued;
-        statistics::Scalar secondBlockFtqBlocked;
         statistics::Scalar ftqEntryCommitted;
         statistics::Scalar controlSquashFromDecode;
         statistics::Scalar controlSquashFromCommit;
@@ -324,6 +326,19 @@ class DecoupledBPUWithBTB : public BPredUnit
                     unsigned ftqSize, unsigned predictWidth, unsigned maxInstsNum,
                     unsigned numThreads);
     } dbpBtbStats;
+
+    struct TwoTakenStats : public statistics::Group
+    {
+        explicit TwoTakenStats(statistics::Group *parent);
+
+        statistics::Scalar firstblockEnqueued;
+        statistics::Scalar secondBlockEnqueued;
+        statistics::Scalar secondBlockFtqBlocked;
+        statistics::Scalar secondBlockTypeFiltered;
+        statistics::Vector2d blockEnqueuedByType;
+        statistics::Vector2d blockCommitedByType;
+        statistics::Vector2d blockCorrectByType;
+    } twoTakenStats;
 
     std::unique_ptr<BPUProfiler> profiler;
 

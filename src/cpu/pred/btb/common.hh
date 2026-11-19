@@ -221,6 +221,15 @@ struct PathHistoryUpdate
     Addr target = 0;
 };
 
+// Which role this FTQ entry had when the predictor issued the pair.
+enum class TwoTakenBlockKind : uint8_t
+{
+    TwoTakenFirst,
+    TwoTakenSecond,
+    OrdinarySecond,
+    None
+};
+
 /**
  * @brief Fetch Stream representing a sequence of instructions with prediction info
  *
@@ -262,10 +271,12 @@ struct FetchTarget
     int fetchInstNum;
     int commitInstNum;
     int commitInstBytes;
+    Addr committedEndPC{0}; // Actual next PC of the last retired instruction
     bool isTwoTakenBlock;  // second block enqueued with its first block
     bool isTwoFetchBlock;  // fetched in the same buffer as the previous block
     Tick enqTick;          // when this block entered FTQ
     Tick fetchTick;        // when fetch consumed this block
+    TwoTakenBlockKind twoTakenBlockKind{TwoTakenBlockKind::None};
 
     int s1Source; // which stage the prediction comes from
     int s3Source; // which stage the prediction comes from
