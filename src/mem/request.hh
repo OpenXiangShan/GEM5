@@ -87,10 +87,7 @@ enum PrefetchSourceType
     DespacitoStream,
     LLDP,
     LLDPS,
-    LLDPT,
     LLDPC,
-    LLDPS_T,
-    LLDPC_T,
     TP,
     NUM_PF_SOURCES
 };
@@ -101,8 +98,7 @@ prefetchSourceTypeName(unsigned source)
     static constexpr const char *names[] = {
         "PF_NONE", "SStream", "SStride", "SPht", "HWP_BOP", "SPP", "CMC",
         "IPCP", "IPCP_CS", "IPCP_CPLX", "Berti", "StoreStream", "CDP",
-        "SOpt", "DespacitoStream", "LLDP", "LLDPS", "LLDPT", "LLDPC",
-        "LLDPS_T", "LLDPC_T", "TP"
+        "SOpt", "DespacitoStream", "LLDP", "LLDPS", "LLDPC", "TP"
     };
     static_assert(sizeof(names) / sizeof(names[0]) == NUM_PF_SOURCES);
     return names[source < NUM_PF_SOURCES ? source : PF_NONE];
@@ -112,15 +108,13 @@ inline bool
 isLldpPrefetchSource(PrefetchSourceType source)
 {
     return source == enums::LLDP || source == enums::LLDPS ||
-        source == enums::LLDPT || source == enums::LLDPC ||
-        source == enums::LLDPS_T || source == enums::LLDPC_T;
+        source == enums::LLDPC;
 }
 
 inline bool
 isLldpPrefetchSource(PrefetchSourceType source)
 {
-    return source == LLDP || source == LLDPS || source == LLDPT ||
-        source == LLDPC || source == LLDPS_T || source == LLDPC_T;
+    return source == LLDP || source == LLDPS || source == LLDPC;
 }
 
 enum DcacheRespType
@@ -425,7 +419,6 @@ class Request
         Addr prefetchConsumerPC;
         uint64_t prefetchGeneration;
         uint64_t prefetchCandidateId;
-        Addr prefetchLldpAddrP;
         uint16_t prefetchDataOffset;
         uint8_t prefetchDataSize;
         bool prefetchDataSignExtend;
@@ -438,7 +431,7 @@ class Request
             prefetchSource(PF_NONE),
             prefetchDepth(0), prefetchProducerPC(0), prefetchConsumerPC(0),
             prefetchGeneration(0),
-            prefetchCandidateId(0), prefetchLldpAddrP(0),
+            prefetchCandidateId(0),
             prefetchDataOffset(0),
             prefetchDataSize(0), prefetchDataSignExtend(false) {}
 
@@ -447,7 +440,7 @@ class Request
             instXsMetadata(instMeta),
             prefetchSource(PF_NONE), prefetchDepth(0),
             prefetchProducerPC(0), prefetchConsumerPC(0), prefetchGeneration(0),
-            prefetchCandidateId(0), prefetchLldpAddrP(0),
+            prefetchCandidateId(0),
             prefetchDataOffset(0),
             prefetchDataSize(0), prefetchDataSignExtend(false) {}
 
@@ -456,7 +449,7 @@ class Request
             instXsMetadata(nullptr),
             prefetchSource(pfSource), prefetchDepth(0),
             prefetchProducerPC(0), prefetchConsumerPC(0), prefetchGeneration(0),
-            prefetchCandidateId(0), prefetchLldpAddrP(0),
+            prefetchCandidateId(0),
             prefetchDataOffset(0),
             prefetchDataSize(0), prefetchDataSignExtend(false) {}
 
@@ -465,7 +458,7 @@ class Request
             instXsMetadata(nullptr),
             prefetchSource(pfSource), prefetchDepth(pfDepth),
             prefetchProducerPC(0), prefetchConsumerPC(0), prefetchGeneration(0),
-            prefetchCandidateId(0), prefetchLldpAddrP(0),
+            prefetchCandidateId(0),
             prefetchDataOffset(0),
             prefetchDataSize(0), prefetchDataSignExtend(false) {}
 
@@ -477,7 +470,7 @@ class Request
               prefetchProducerPC(producer_pc),
               prefetchConsumerPC(0),
               prefetchGeneration(generation),
-              prefetchCandidateId(candidate_id), prefetchLldpAddrP(0),
+              prefetchCandidateId(candidate_id),
               prefetchDataOffset(0),
               prefetchDataSize(0), prefetchDataSignExtend(false) {}
 
@@ -490,7 +483,6 @@ class Request
             prefetchConsumerPC = 0;
             prefetchGeneration = 0;
             prefetchCandidateId = 0;
-            prefetchLldpAddrP = 0;
             prefetchDataOffset = 0;
             prefetchDataSize = 0;
             prefetchDataSignExtend = false;

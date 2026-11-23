@@ -1513,26 +1513,6 @@ LSQUnit::executeLoadPipeSx()
                         // Loads will mark themselves as executed, and their writeback
                         // event adds the instruction to the queue to commit
                         fault = loadDoSendRequest(inst);
-                        {
-                            const auto *request = inst->savedRequest;
-                            auto &meta = *inst->xsMeta;
-                            if (fault == NoFault &&
-                                !inst->replayOrSkipFollowingPipe() &&
-                                inst->readPredicate() &&
-                                inst->readMemAccPredicate() &&
-                                request && request->isTranslationComplete() &&
-                                request->isMemAccessRequired() &&
-                                meta.lldpDirectLoad && inst->effAddrValid() &&
-                                !inst->faulted() && !inst->strictlyOrdered() &&
-                                !(inst->memReqFlags & Request::UNCACHEABLE)) {
-                                meta.lldpConsumerAddress = inst->physEffAddr;
-                                meta.lldpConsumerAddressValid = true;
-                                if (!meta.lldpAddressNotified) {
-                                    meta.lldpAddressNotified = true;
-                                    cpu->ppLldpAddressTrain->notify(inst->xsMeta);
-                                }
-                            }
-                        }
                         iewStage->SquashCheckAfterExe(inst);
                         break;
                     case 2:
