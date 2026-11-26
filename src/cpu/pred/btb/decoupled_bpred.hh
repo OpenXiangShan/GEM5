@@ -150,6 +150,7 @@ class DecoupledBPUWithBTB : public BPredUnit
     const unsigned resolveBlockThreshold;
 
     const unsigned twoTakenMaxRunAhead;
+    const bool twoTakenFilterIndirectCallsAndReturns;
 
     bool sharedFTQMode() const;
     unsigned activeFTQThreads() const;

@@ -72,6 +72,8 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
       ftq(p.numThreads, p.ftq_size),
       resolveBlockThreshold(p.resolveBlockThreshold),
       twoTakenMaxRunAhead(p.twoTakenMaxRunAhead),
+      twoTakenFilterIndirectCallsAndReturns(
+          p.twoTakenFilterIndirectCallsAndReturns),
       dbpBtbStats(this, p.numStages, p.ftq_size, p.predictWidth, maxInstsNum, p.numThreads),
       twoTakenStats(this),
       profiler(p.enableBpuProfiler
