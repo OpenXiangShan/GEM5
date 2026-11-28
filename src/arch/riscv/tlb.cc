@@ -980,7 +980,10 @@ void
 TLB::demapPage(Addr vpn, uint64_t asid)
 {
     demapLocal(vpn, asid);
-    sharedL2()->demapPageL2(vpn, asid);
+    if (TLB *shared = sharedL2())
+        shared->demapPageL2(vpn, asid);
+    else
+        advanceTranslationGen();
 }
 
 void
@@ -1126,8 +1129,12 @@ TLB::flushAll()
 {
     if (is_L1tlb) {
         flushLocal();
-        if (sharedL2() != this)
-            sharedL2()->advanceTranslationGen();
+        if (TLB *shared = sharedL2()) {
+            if (shared != this)
+                shared->advanceTranslationGen();
+        } else {
+            advanceTranslationGen();
+        }
     }
     if (isStage2 || isTheSharedL2) {
         advanceTranslationGen();
@@ -1809,16 +1816,17 @@ TLB::sendPreHitOnHitRequest(TlbEntry *e_pre_1, TlbEntry *e_pre_2, const RequestP
         l2tlb = static_cast<TLB *>(nextLevel());
     }
     assert(l2tlb != nullptr);
+    RequestPtr pre_req = std::make_shared<Request>(*req);
     pre_entry.vaddr = pre_block;
     pre_entry.asid = asid;
     pre_entry.logBytes = PageShift;
     pre_entry.used = false;
     if (forward) {
-        req->setForwardPreVaddr(pre_block);
+        pre_req->setForwardPreVaddr(pre_block);
         l2tlb->insertForwardPre(pre_block, pre_entry);
         pre_precision = forwardPrePrecision;
     } else {
-        req->setBackPreVaddr(pre_block);
+        pre_req->setBackPreVaddr(pre_block);
         l2tlb->insertBackPre(pre_block, pre_entry);
         pre_precision = backPrePrecision;
     }
@@ -1827,11 +1835,11 @@ TLB::sendPreHitOnHitRequest(TlbEntry *e_pre_1, TlbEntry *e_pre_2, const RequestP
         e_pre = e_pre_1;
     else
         e_pre = e_pre_2;
-    Fault pre_fault = L2TLBCheck(e_pre->pte, check_level, status, pmode, pre_block, mode, req, forward, !forward);
+    Fault pre_fault = L2TLBCheck(e_pre->pte, check_level, status, pmode, pre_block, mode, pre_req, forward, !forward);
     if ((pre_fault == NoFault) && (!hitInSp) && pre_precision) {
         DPRINTF(TLBGPre, "pre_vaddr %#x\n", pre_block);
-        walker->start(*this, e_pre->pte.ppn, tc, translation, req, mode, forward, !forward, check_level - 1, true,
-                      e_pre->asid);
+        walker->start(*this, e_pre->pte.ppn, tc, nullptr, pre_req, mode,
+                      forward, !forward, check_level - 1, true, e_pre->asid);
     }
 }
 std::pair<bool, Fault>
@@ -1914,7 +1922,7 @@ TLB::captureTranslationContext(ThreadContext *tc, const RequestPtr &req,
                                BaseMMU::Mode mode)
 {
     TranslationContext ctx;
-    ctx.gen = sharedL2()->getTranslationGen();
+    ctx.gen = getSharedTranslationGen();
     // Re-evaluate the route used by translate(), rather than trusting the
     // stage marker left on a request by its previous attempt.
     bool two_stage = useTwoStageRoute(tc, req, mode);
@@ -2685,25 +2693,32 @@ TLB::useNewPriv(ThreadContext *tc)
 bool
 TLB::hasTwoStageTranslation(ThreadContext *tc, const RequestPtr &req, BaseMMU::Mode mode)
 {
-    STATUS status = (STATUS)tc->readMiscReg(MISCREG_STATUS);
-    int v_mode = tc->readMiscReg(MISCREG_VIRMODE);
-    return (req->get_h_inst()) || (status.mprv && status.mpv) || v_mode;
+    int virt = 0;
+    PrivilegeMode pmode = PrivilegeMode::PRV_M;
+    effectiveTwoStagePriv(tc, req, mode, virt, pmode);
+    return virt != 0;
 }
 
 bool
 TLB::useTwoStageRoute(ThreadContext *tc, const RequestPtr &req,
                       BaseMMU::Mode mode)
 {
+    int virt = 0;
+    PrivilegeMode stage_pmode = PrivilegeMode::PRV_M;
+    effectiveTwoStagePriv(tc, req, mode, virt, stage_pmode);
+    if (virt == 0)
+        return false;
+
     const auto pmode = getMemPriv(tc, mode);
     const SATP satp = tc->readMiscReg(MISCREG_SATP);
     const bool physical = (req->getFlags() & Request::PHYSICAL) ||
         pmode == PrivilegeMode::PRV_M || satp.mode == AddrXlateMode::BARE;
     if (!physical)
-        return hasTwoStageTranslation(tc, req, mode);
+        return true;
 
     const SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     const HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    return pmode < PrivilegeMode::PRV_M &&
+    return stage_pmode < PrivilegeMode::PRV_M &&
         (hgatp.mode == NEMU_SATP_SV39 || vsatp.mode == NEMU_SATP_SV39 ||
          hgatp.mode == NEMU_SATP_SV48 || vsatp.mode == NEMU_SATP_SV48);
 }
