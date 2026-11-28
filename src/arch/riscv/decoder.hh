@@ -58,8 +58,9 @@ class Decoder : public InstDecoder
     VTYPE machVtype;
 
     /// A cache of decoded instruction objects.
-    static GenericISA::BasicDecodeCache<Decoder, ExtMachInst> defaultCache;
-    friend class GenericISA::BasicDecodeCache<Decoder, ExtMachInst>;
+    // Compressed and uncompressed instructions are both halfword aligned.
+    static GenericISA::BasicDecodeCache<Decoder, ExtMachInst, 1> defaultCache;
+    friend class GenericISA::BasicDecodeCache<Decoder, ExtMachInst, 1>;
 
     StaticInstPtr decodeInst(ExtMachInst mach_inst);
 

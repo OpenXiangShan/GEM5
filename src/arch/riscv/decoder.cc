@@ -38,7 +38,7 @@ namespace gem5
 namespace RiscvISA
 {
 
-GenericISA::BasicDecodeCache<Decoder, ExtMachInst> Decoder::defaultCache;
+GenericISA::BasicDecodeCache<Decoder, ExtMachInst, 1> Decoder::defaultCache;
 
 void Decoder::reset()
 {
