@@ -453,7 +453,7 @@ class CacheBlk : public TaggedEntry
           default:    s = 'T'; break; // @TODO add other types
         }
         return csprintf("state: %x (%c) writable: %d readable: %d "
-            "dirty: %d prefetched: %d | %s", coherence, s,
+            "dirty: %d prefetched: %d | %s", unsigned(coherence), s,
             isSet(WritableBit), isSet(ReadableBit), isSet(DirtyBit),
             wasPrefetched(), TaggedEntry::print());
     }
@@ -522,8 +522,18 @@ class CacheBlk : public TaggedEntry
 
   protected:
     /** The current coherence status of this block. @sa CoherenceBits */
-    unsigned coherence = 0;
+    uint8_t coherence = 0;
 
+  private:
+    /** Whether this block is an unaccessed hardware prefetch. */
+    bool _prefetched = false;
+
+    bool _ever_prefetched = false;
+
+    /** Whether there is a pending invalidate on this block. */
+    bool _needInvalidate = false;
+
+  protected:
     // The following setters have been marked as protected because their
     // respective variables should only be modified at 2 moments:
     // invalidation and insertion. Because of that, they shall only be
@@ -559,21 +569,14 @@ class CacheBlk : public TaggedEntry
     /** Number of demand hits to this block since it was brought in. */
     unsigned _refDemandHits = 0;
 
+    /** Way of the most recent hit. */
+    int _way = DEFAULTWAYPRE;
+
     /**
      * Tick on which the block was inserted in the cache. Its value is only
      * meaningful if the block is valid.
      */
     Tick _tickInserted = 0;
-
-    /** Whether this block is an unaccessed hardware prefetch. */
-    bool _prefetched = 0;
-
-    bool _ever_prefetched = 0;
-
-    /** Whether there is a pending invalidate on this block. */
-    bool _needInvalidate = 0;
-    /**if the blk hit which is the hit way ? */
-    int _way = DEFAULTWAYPRE;
 };
 
 /**

@@ -107,3 +107,48 @@ TEST_F(CacheBlkLocks, MoveAndInvalidate)
     target.invalidate();
     EXPECT_FALSE(write(target, 1, 0x1000));
 }
+
+TEST_F(CacheBlkLocks, CoherenceAndFlagsRemainIndependent)
+{
+    for (unsigned bits = 0; bits <= CacheBlk::AllBits; bits += 2) {
+        for (unsigned flags = 0; flags < 12; ++flags) {
+            CacheBlk block;
+            const bool secure = flags & 1;
+            const bool pending = flags & 2;
+            const unsigned prefetch = flags / 4;
+            block.insert(0x123, secure);
+            block.setCoherenceBits(bits);
+            block.setHitWay(63);
+            block.increaseRefCount();
+            block.increaseDemandHits();
+            if (prefetch)
+                block.setPrefetched();
+            if (prefetch == 2)
+                block.clearPrefetched();
+            if (pending)
+                block.setPendingInvalidate();
+
+            EXPECT_EQ(block.isSet(CacheBlk::WritableBit),
+                      bool(bits & CacheBlk::WritableBit));
+            EXPECT_EQ(block.isSet(CacheBlk::ReadableBit),
+                      bool(bits & CacheBlk::ReadableBit));
+            EXPECT_EQ(block.isSet(CacheBlk::DirtyBit),
+                      bool(bits & CacheBlk::DirtyBit));
+            EXPECT_EQ(block.wasPrefetched(), prefetch == 1);
+            EXPECT_EQ(block.wasEverPrefetched(), prefetch != 0);
+            EXPECT_EQ(block.needInvalidate(), pending);
+            EXPECT_EQ(block.isSecure(), secure);
+            EXPECT_EQ(block.hitway(), 63);
+            EXPECT_EQ(block.getRefCount(), 1);
+            EXPECT_EQ(block.getDemandHits(), 1);
+            EXPECT_EQ(block.print().find(csprintf("state: %x ", bits)), 0);
+
+            block.invalidate();
+            EXPECT_FALSE(block.wasPrefetched());
+            EXPECT_FALSE(block.wasEverPrefetched());
+            EXPECT_FALSE(block.needInvalidate());
+            EXPECT_EQ(block.getRefCount(), 0);
+            EXPECT_EQ(block.getDemandHits(), 0);
+        }
+    }
+}
