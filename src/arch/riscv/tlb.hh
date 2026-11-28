@@ -244,6 +244,11 @@ class TLB : public BaseTLB
 
     /** Current value of the hart-shared invalidation generation. */
     uint64_t getTranslationGen() const { return translationGen; }
+    uint64_t getSharedTranslationGen()
+    {
+        TLB *shared = sharedL2();
+        return shared ? shared->getTranslationGen() : getTranslationGen();
+    }
     /** Invalidate every translation result captured before this call. */
     void advanceTranslationGen() { translationGen++; }
 

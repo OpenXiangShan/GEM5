@@ -469,7 +469,6 @@ Walker::recvTimingResp(PacketPtr pkt)
         assert(outstandingPtwMemReqs > 0);
         outstandingPtwMemReqs--;
     }
-
     std::vector<PacketPtr> waiterResponses;
     waiterResponses.reserve(senderState->coalescedReads.size());
     for (const auto &waiter : senderState->coalescedReads) {
@@ -488,30 +487,38 @@ Walker::recvTimingResp(PacketPtr pkt)
     }
     l0ReadGroups.remove(senderState);
 
-    auto finishState = [this](WalkerState *senderWalk, PacketPtr response) {
+    std::vector<std::pair<BaseMMU::Mode,
+                          std::list<WalkerState::RequestorState>>>
+        deferredRetries;
+
+    auto finishState = [this, &deferredRetries](WalkerState *senderWalk,
+                                                PacketPtr response) {
         bool walkComplete = senderWalk->recvPacket(response);
-        if (!walkComplete)
-            return;
         std::list<WalkerState::RequestorState> staleRequestors;
-        const bool stale = senderWalk->resultStale;
         const auto retryMode = senderWalk->mode;
-        if (stale)
-            staleRequestors.splice(staleRequestors.end(), senderWalk->requestors);
-        for (auto iter = currStates.begin(); iter != currStates.end(); ++iter) {
-            if (*iter == senderWalk) {
-                DPRINTF(PageTableWalker,
-                        "Walk complete for %#lx (pc=%#lx), erase it\n",
-                        senderWalk->mainReq->getVaddr(),
-                        senderWalk->mainReq->getPC());
-                currStates.erase(iter);
-                break;
+        staleRequestors.splice(staleRequestors.end(), senderWalk->staleRetries);
+        if (walkComplete) {
+            const bool stale = senderWalk->resultStale;
+            if (stale)
+                staleRequestors.splice(staleRequestors.end(),
+                                       senderWalk->requestors);
+            for (auto iter = currStates.begin(); iter != currStates.end();
+                 ++iter) {
+                if (*iter == senderWalk) {
+                    DPRINTF(PageTableWalker,
+                            "Walk complete for %#lx (pc=%#lx), erase it\n",
+                            senderWalk->mainReq->getVaddr(),
+                            senderWalk->mainReq->getPC());
+                    currStates.erase(iter);
+                    break;
+                }
             }
+            releasePtwLevel(senderWalk);
+            delete senderWalk;
         }
-        releasePtwLevel(senderWalk);
-        delete senderWalk;
-        for (auto &requestor : staleRequestors) {
-            tlb->retryTimingPtwMiss(requestor.tc, requestor.translation,
-                                    requestor.req, retryMode, true);
+        if (!staleRequestors.empty()) {
+            deferredRetries.emplace_back(retryMode,
+                                         std::move(staleRequestors));
         }
     };
 
@@ -519,6 +526,20 @@ Walker::recvTimingResp(PacketPtr pkt)
     for (size_t i = 0; i < senderState->coalescedReads.size(); ++i)
         finishState(senderState->coalescedReads[i].first, waiterResponses[i]);
     delete senderState;
+
+    for (auto &[retryMode, staleRequestors] : deferredRetries) {
+        for (auto &r : staleRequestors) {
+            if (r.fromForwardPreReq || r.fromBackPreReq || !r.translation)
+                continue;
+            if (r.translation->squashed()) {
+                r.translation->finish(NoFault, r.req, r.tc, retryMode);
+                r.translation = nullptr;
+            } else {
+                tlb->retryTimingPtwMiss(r.tc, r.translation, r.req,
+                                        retryMode, true);
+            }
+        }
+    }
     retryPtwLevelBlockedStates();
     retryPtwMissQueue();
     return true;
@@ -547,13 +568,18 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
     const bool l0Read = pkt->isRead() && pkt->getSize() == 64 &&
         (pkt->getAddr() & 63) == 0 &&
         sendingState->currentPtwResourceLevel() == 0;
+    const uint64_t currentGen = tlb->getSharedTranslationGen();
+    const bool canCoalesceL0 = l0Read && !sendingState->resultStale &&
+        !sendingState->finishing && sendingState->startGen == currentGen;
 
-    if (l0Read) {
+    if (canCoalesceL0) {
         for (auto *group : l0ReadGroups) {
             WalkerState *leader = group->senderWalk;
             const bool sameContext =
                 group->readAddr == pkt->getAddr() &&
                 group->readSize == pkt->getSize() &&
+                !leader->resultStale && !leader->finishing &&
+                leader->startGen == sendingState->startGen &&
                 leader->walkContext == sendingState->walkContext &&
                 leader->translateMode == sendingState->translateMode &&
                 leader->inGstage == sendingState->inGstage &&
@@ -566,7 +592,7 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
     }
 
     WalkerSenderState* walker_state = new WalkerSenderState(sendingState);
-    if (l0Read) {
+    if (canCoalesceL0) {
         walker_state->readAddr = pkt->getAddr();
         walker_state->readSize = pkt->getSize();
     }
@@ -579,7 +605,7 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
             outstandingPtwMemReqs++;
             stats.ptwMemCount++;
         }
-        if (l0Read)
+        if (canCoalesceL0)
             l0ReadGroups.push_back(walker_state);
         return true;
     }
@@ -630,7 +656,14 @@ Walker::WalkerState::initState(ThreadContext *_tc, const RequestPtr &_req, BaseM
         virt = _req->get_virt();
         GstageFault = false;
         tlbHit = false;
+        resultStale = false;
+        finishing = false;
+        leafInsertedToL1 = false;
+        staleRetries.clear();
+        requestors.back().fault = NoFault;
+        requestors.back().pmpChecked = false;
         walkContext = walker->tlb->captureTranslationContext(_tc, _req, _mode);
+        startGen = walker->tlb->getSharedTranslationGen();
         DPRINTF(PageTableWalker, "WalkerState::initState for req %#x (vaddr %#x):\n", _req, _req->getVaddr());
         DPRINTFR(PageTableWalker, "\tvsatp %#x(mode: %d, asid: %#x, ppn:%#x)\n",
                  vsatp, vsatp >> 60, (vsatp >> 44) & 0xffff, vsatp & 0xfffffffffff);
@@ -643,6 +676,8 @@ Walker::WalkerState::initState(ThreadContext *_tc, const RequestPtr &_req, BaseM
         requestors.back().tc = _tc;
         requestors.back().fromForwardPreReq = _from_forward_pre_req;
         requestors.back().fromBackPreReq = _from_back_pre_req;
+        if (_from_forward_pre_req || _from_back_pre_req)
+            requestors.back().translation = nullptr;
         if (functional) {
             mainReq = _req;
             mainFault = NoFault;
@@ -662,12 +697,19 @@ Walker::WalkerState::initState(ThreadContext *_tc, const RequestPtr &_req, BaseM
         fromBackPre = _from_back_pre_req;
         translateMode = defaultmode;
         hgatp = _tc->readMiscReg(MISCREG_HGATP);
-        walkContext = walker->tlb->captureTranslationContext(_tc, _req, _mode);
         isHInst = false;
         isVsatp0Mode = false;
         GstageFault = false;
         tlbHit = false;
+        resultStale = false;
+        finishing = false;
+        leafInsertedToL1 = false;
+        staleRetries.clear();
+        requestors.back().fault = NoFault;
+        requestors.back().pmpChecked = false;
         assert(functional || !_req->get_h_inst());
+        walkContext = walker->tlb->captureTranslationContext(_tc, _req, _mode);
+        startGen = walker->tlb->getSharedTranslationGen();
     }
 }
 
@@ -677,8 +719,9 @@ Walker::WalkerState::tryCoalesce(ThreadContext *_tc, BaseMMU::Translation *trans
                                  BaseMMU::Mode _mode, bool from_l2tlb, Addr asid, bool from_forward_pre_req,
                                  bool from_back_pre_req)
 {
-    if (finishing || resultStale ||
-        (translateMode == twoStageMode && !requestors.empty() &&
+    if (finishing || resultStale || nextline ||
+        startGen != walker->tlb->getSharedTranslationGen() ||
+        (!requestors.empty() &&
          !walker->tlb->translationContextValid(walkContext,
                  requestors.front().tc, mainReq, mode))) {
         return std::make_pair(false, NoFault);
@@ -768,6 +811,8 @@ Walker::WalkerState::tryCoalesce(ThreadContext *_tc, BaseMMU::Translation *trans
             requestors.emplace_back(_tc, req, translation);
             requestors.back().fromForwardPreReq = from_forward_pre_req;
             requestors.back().fromBackPreReq = from_back_pre_req;
+            if (from_forward_pre_req || from_back_pre_req)
+                requestors.back().translation = nullptr;
             auto &r = requestors.back();
             Fault new_fault = NoFault;
             if (mainFault != NoFault) {
@@ -795,22 +840,31 @@ void
 Walker::dol2TLBHit()
 {
     DPRINTF(PageTableWalker2, "dol2tlbhit %d\n", curCycle());
-    while (!L2TLBrequestors.empty()) {
-        L2TlbState dol2TLBHitrequestors = L2TLBrequestors.front();
-        L2TLBrequestors.pop_front();
+    std::list<L2TlbState> pending;
+    pending.swap(L2TLBrequestors);
+    while (!pending.empty()) {
+        L2TlbState dol2TLBHitrequestors = pending.front();
+        pending.pop_front();
 
-        if (dol2TLBHitrequestors.translation &&
-            !tlb->translationContextValid(dol2TLBHitrequestors.context,
+        if (!tlb->translationContextValid(dol2TLBHitrequestors.context,
                                           dol2TLBHitrequestors.tc,
                                           dol2TLBHitrequestors.req,
                                           dol2TLBHitrequestors.mode)) {
             DPRINTF(PageTableWalker2,
                     "stale delayed L2 hit for vaddr %#lx, retranslate\n",
                     dol2TLBHitrequestors.req->getVaddr());
-            tlb->retryTimingPtwMiss(dol2TLBHitrequestors.tc,
-                                    dol2TLBHitrequestors.translation,
-                                    dol2TLBHitrequestors.req,
-                                    dol2TLBHitrequestors.mode, true);
+            if (dol2TLBHitrequestors.translation &&
+                dol2TLBHitrequestors.translation->squashed()) {
+                dol2TLBHitrequestors.translation->finish(
+                    NoFault, dol2TLBHitrequestors.req,
+                    dol2TLBHitrequestors.tc, dol2TLBHitrequestors.mode);
+                dol2TLBHitrequestors.translation = nullptr;
+            } else if (dol2TLBHitrequestors.translation) {
+                tlb->retryTimingPtwMiss(dol2TLBHitrequestors.tc,
+                                        dol2TLBHitrequestors.translation,
+                                        dol2TLBHitrequestors.req,
+                                        dol2TLBHitrequestors.mode, true);
+            }
             continue;
         }
 
@@ -848,6 +902,7 @@ Walker::dol2TLBHit()
             dol2TLBHitrequestors.translation->finish(
                 l2tlbFault, dol2TLBHitrequestors.req, dol2TLBHitrequestors.tc,
                 dol2TLBHitrequestors.mode);
+            dol2TLBHitrequestors.translation = nullptr;
         }
 
         DPRINTF(
@@ -864,7 +919,8 @@ Walker::WalkerState::anyRequestorSquashed() const
     bool any_squashed =
         std::accumulate(requestors.begin(), requestors.end(), false,
                         [](bool acc, const RequestorState &r) {
-                            return acc || r.translation->squashed();
+                            return acc || (r.translation &&
+                                           r.translation->squashed());
                         });
     return any_squashed;
 }
@@ -875,7 +931,8 @@ Walker::WalkerState::allRequestorSquashed() const
     bool all_squashed =
         std::accumulate(requestors.begin(), requestors.end(), true,
                         [](bool acc, const RequestorState &r) {
-                            return acc && r.translation->squashed();
+                            return acc && (r.translation &&
+                                           r.translation->squashed());
                         });
     return all_squashed;
 }
@@ -980,6 +1037,12 @@ Walker::WalkerState::startFunctional(Addr &addr, unsigned &logBytes,
 Fault
 Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
 {
+    if (!functional && startGen != walker->tlb->getSharedTranslationGen()) {
+        resultStale = true;
+        delete read;
+        read = nullptr;
+        return NoFault;
+    }
     assert(state != Ready && state != Waiting);
     Fault fault = NoFault;
     write = NULL;
@@ -1261,6 +1324,12 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
 Fault
 Walker::WalkerState::twoStageWalk(PacketPtr &write)
 {
+    if (!functional && startGen != walker->tlb->getSharedTranslationGen()) {
+        resultStale = true;
+        delete read;
+        read = nullptr;
+        return NoFault;
+    }
     Fault fault;
     bool doEndWalk = false;
     PTE pte;
@@ -1524,6 +1593,12 @@ Fault
 Walker::WalkerState::stepWalk(PacketPtr &write)
 {
     assert(state != Ready && state != Waiting);
+    if (!functional && startGen != walker->tlb->getSharedTranslationGen()) {
+        resultStale = true;
+        delete read;
+        read = nullptr;
+        return NoFault;
+    }
     Fault fault = NoFault;
     write = NULL;
     uint64_t vaddr_choose;
@@ -1756,6 +1831,31 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
             write = NULL;
         }
 
+        if (doTLBInsert && !functional) {
+            bool has_demand = false;
+            bool any_demand_pmp_ok = false;
+            for (auto &r : requestors) {
+                if (r.fromForwardPreReq || r.fromBackPreReq)
+                    continue;
+                has_demand = true;
+                if (!walker->tlb->translationContextValid(
+                        walkContext, r.tc, r.req, mode)) {
+                    continue;
+                }
+                Addr r_vaddr = VADDR_SEXT(satp.mode, r.req->getVaddr());
+                Addr r_paddr = walker->tlb->getEntryPaddr(&entry, r_vaddr);
+                r.req->setPaddr(r_paddr);
+                walker->pma->check(r.req);
+                r.fault = walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
+                r.pmpChecked = true;
+                if (r.fault == NoFault)
+                    any_demand_pmp_ok = true;
+            }
+            if (has_demand && !any_demand_pmp_ok) {
+                doTLBInsert = false;
+            }
+        }
+
         if (doTLBInsert) {  //write back L1
             if (!functional) {
                 if (((!entry.fromForwardPreReq) && (!entry.fromBackPreReq)) || (preHitInPtw)) {
@@ -1770,6 +1870,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                         if (walker->tlb->buildL1CompressedEntry(entry.vaddr, entry, l1_compress_ptes, direct, level,
                                                                  compressed_entry)) {
                             walker->tlb->insert(compressed_entry.vaddr, compressed_entry, false, direct);
+                            leafInsertedToL1 = true;
                             TlbEntry *l1_entry = walker->tlb->lookup(entry.vaddr, entry.asid, BaseMMU::Read, true,
                                                                      false, direct);
                             if (l1_entry && l1_entry->isCompressed)
@@ -1777,10 +1878,12 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                         } else if (walker->tlb->buildSingleL1CompressedEntry(entry.vaddr, entry, direct,
                                                                               compressed_entry)) {
                             walker->tlb->insert(compressed_entry.vaddr, compressed_entry, false, direct);
+                            leafInsertedToL1 = true;
                             walker->tlb->recordL1CompressedEntry(compressed_entry);
                         }
                     } else {
                         walker->tlb->insert(entry.vaddr, entry, false, direct);
+                        leafInsertedToL1 = true;
                     }
                 }
                 finishDefaultTranslate = true;
@@ -2367,16 +2470,19 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
     int request_num = 0;
 
     if (requestors.size() == 0) {
-        // if were were squashed, return true once inflight is zero and
-        // this WalkerState will be freed there.
+        // Squashed and hardware-prefetch walks have no translation callback.
+        // Retire them without interpreting a response from an older generation.
+        resultStale = resultStale ||
+            startGen != walker->tlb->getSharedTranslationGen();
+        delete pkt;
         DPRINTF(PageTableWalker,
                 "%#lx (pc=%#lx) has been previously squashed, inflight=%u\n",
                 mainReq->getVaddr(), mainReq->getPC(), inflight);
         return (inflight == 0);
     }
-    if (translateMode == twoStageMode &&
-        (resultStale || !walker->tlb->translationContextValid(
-             walkContext, requestors.front().tc, mainReq, mode))) {
+    if (startGen != walker->tlb->getSharedTranslationGen() || resultStale ||
+        (!nextline && !walker->tlb->translationContextValid(
+            walkContext, requestors.front().tc, mainReq, mode))) {
         resultStale = true;
         delete pkt;
         delete read;
@@ -2456,6 +2562,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                 Fault requestFault = walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
                 if (requestFault != NoFault) {
                     r.translation->finish(requestFault, r.req, r.tc, mode);
+                    r.translation = nullptr;
                     continue;
                 }
                 if (!refilled && !functional) {
@@ -2464,10 +2571,12 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                     refilled = true;
                 }
                 r.translation->finish(mainFault, r.req, r.tc, mode);
+                r.translation = nullptr;
             }
             else{
                 r.fault = pageFaultOnRequestor(r, GstageFault);
                 r.translation->finish(r.fault, r.req, r.tc, mode);
+                r.translation = nullptr;
                 DPRINTF(PageTableWalkerTwoStage, "translate fault vaddr %lx\n", mainReq->getVaddr());
             }
         }
@@ -2477,6 +2586,15 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
         (!nextline)) {
         state = Ready;
         nextState = Waiting;
+        // Reject a walk whose translation context crossed an invalidation barrier.
+        if (startGen != walker->tlb->getSharedTranslationGen() ||
+            resultStale || (!requestors.empty() &&
+            !walker->tlb->translationContextValid(
+                walkContext, requestors.front().tc, mainReq, mode))) {
+            resultStale = true;
+            return true;
+        }
+        finishing = true;
         //int flag_squashed =0;
         DPRINTF(PageTableWalker3,
                 " !next_line All ops finished for table walk of %#lx "
@@ -2489,6 +2607,14 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                 (mainReq->getVaddr() >> 12) << 12);
         for (auto &r : requestors) {
             if ((!r.fromForwardPreReq) && (!r.fromBackPreReq)) {
+                if (!walker->tlb->translationContextValid(
+                        walkContext, r.tc, r.req, mode)) {
+                    if (r.translation) {
+                        staleRetries.push_back(r);
+                        r.translation = nullptr;
+                    }
+                    continue;
+                }
                 if (mainFault == NoFault) {
                     /*
                      * Finish the translation. Now that we know the right entry
@@ -2500,38 +2626,40 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                     Addr vaddr = r.req->getVaddr();
                     vaddr = VADDR_SEXT(satp.mode, vaddr);
 
-                    if (r.translation->squashed()) {
+                    if (r.translation && r.translation->squashed()) {
                         squashed_num++;
                     }
                     request_num++;
-                    Addr paddr = walker->tlb->translateWithTLB(vaddr, satp.asid, mode, direct);
+                    Addr paddr = leafInsertedToL1 ?
+                        walker->tlb->translateWithTLB(
+                            vaddr, satp.asid, mode, direct) :
+                        walker->tlb->getEntryPaddr(&entry, vaddr);
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
-                    // do pmp check if any checking condition is met.
-                    // mainFault will be NoFault if pmp checks are
-                    // passed, otherwise an address fault will be returned.
-                    mainFault =
+                    // Perform per-requestor PMP check without mutating
+                    // mainFault or leaking the WalkerState on rejection.
+                    Fault requestFault = r.pmpChecked ?
+                        r.fault :
                         walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
-                    if (mainFault != NoFault) {
-                        // Prefetched assert is ignored
-                        if (entry.fromForwardPreReq || entry.fromBackPreReq) {
-                            // TLB are not finished to prevent memory leaks
-                            warn("tlb-req paddr overflow "
-                                "vaddr: %lx paddr: %lx\n", vaddr, paddr);
-                            return true;
-                        } else {
-                            warn("paddr overflow "
-                                "vaddr: %lx paddr: %lx\n", vaddr, paddr);
-                            r.translation->finish(mainFault, r.req, r.tc, mode);
-                            return false;
+                    if (requestFault != NoFault) {
+                        warn("paddr overflow "
+                            "vaddr: %lx paddr: %lx\n", vaddr, paddr);
+                        if (r.translation) {
+                            r.translation->finish(requestFault, r.req, r.tc,
+                                                  mode);
+                            r.translation = nullptr;
                         }
+                        continue;
                     }
                     // Let the CPU continue.
                     DPRINTF(PageTableWalker,
                             "Finished walk for %#lx (pc=%#lx) Paddr %#x\n",
                             r.req->getVaddr(), r.req->getPC(), paddr);
-                    r.translation->finish(mainFault, r.req, r.tc, mode);
+                    if (r.translation) {
+                        r.translation->finish(NoFault, r.req, r.tc, mode);
+                        r.translation = nullptr;
+                    }
                 } else {
                     // There was a fault during the walk. Let the CPU know.
                     DPRINTF(PageTableWalker,
@@ -2539,7 +2667,10 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                             r.req->getVaddr(), r.req->getPC());
                     // recreate the fault to ensure that the faulting address matches
                     r.fault = pageFaultOnRequestor(r, false);
-                    r.translation->finish(r.fault, r.req, r.tc, mode);
+                    if (r.translation) {
+                        r.translation->finish(r.fault, r.req, r.tc, mode);
+                        r.translation = nullptr;
+                    }
                 }
 
             } else {
@@ -2566,6 +2697,14 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                 if (r.fromForwardPreReq != r.req->get_forward_pre_tlb()) {
                     panic( "wrong pref vaddr %lx prevaddr %lx\n", r.req->getVaddr(),r.req->getForwardPreVaddr());
                 }
+                if (r.fromForwardPreReq || r.fromBackPreReq || !r.translation)
+                    continue;
+                if (!walker->tlb->translationContextValid(
+                        walkContext, r.tc, r.req, mode)) {
+                    staleRetries.push_back(r);
+                    r.translation = nullptr;
+                    continue;
+                }
                 if (mainFault == NoFault) {
                     /*
                      * Finish the translation. Now that we know the right entry
@@ -2580,16 +2719,23 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                         squashed_num++;
                     }
                     request_num++;
-                    Addr paddr = walker->tlb->translateWithTLB(vaddr, satp.asid, mode, direct);
+                    Addr paddr = leafInsertedToL1 ?
+                        walker->tlb->translateWithTLB(
+                            vaddr, satp.asid, mode, direct) :
+                        walker->tlb->getEntryPaddr(&entry, vaddr);
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
-                    // do pmp check if any checking condition is met.
-                    // mainFault will be NoFault if pmp checks are
-                    // passed, otherwise an address fault will be returned.
-                    mainFault =
+                    Fault requestFault = r.pmpChecked ?
+                        r.fault :
                         walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
-                    assert(mainFault == NoFault);
+                    if (requestFault != NoFault) {
+                        warn("paddr overflow "
+                            "vaddr: %lx paddr: %lx\n", vaddr, paddr);
+                        r.translation->finish(requestFault, r.req, r.tc, mode);
+                        r.translation = nullptr;
+                        continue;
+                    }
 
                     // Let the CPU continue.
                     DPRINTF(PageTableWalker,
@@ -2597,7 +2743,8 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                             "Finished walk for %#lx (pc=%#lx), requestors size: %lu, ws: %p\n",
                             r.req->getVaddr(), r.req->getPC(), requestors.size(), this);
 
-                    r.translation->finish(mainFault, r.req, r.tc, mode);
+                    r.translation->finish(NoFault, r.req, r.tc, mode);
+                    r.translation = nullptr;
                 } else {
                     // There was a fault during the walk. Let the CPU know.
                     DPRINTF(PageTableWalker,
@@ -2607,6 +2754,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                     // recreate the fault to ensure that the faulting address matches
                     r.fault = pageFaultOnRequestor(r, false);
                     r.translation->finish(r.fault, r.req, r.tc, mode);
+                    r.translation = nullptr;
                 }
             }
         }
