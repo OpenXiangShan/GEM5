@@ -196,6 +196,8 @@ if env['CONF']['TARGET_ISA'] == 'null':
           '../../sim/globals.cc',
           '../../sim/tags.cc')
 else:
+    GTest('demand_fetch_request.test', 'demand_fetch_request.test.cc',
+          '../../sim/cur_tick.cc')
     # Under real ISAs, link against common trace infra and avoid duplicate
     # compilation of cur_tick and stats glue (already provided by libs).
     env.Append(LIBS=['z'])
