@@ -70,6 +70,8 @@ Queued::DeferredPacket::createPkt(Addr paddr, unsigned blk_size, RequestorID req
         req->setPaddr(paddr);
     } else {
         req = std::make_shared<Request>(paddr, blk_size, 0, requestor_id);
+        if (pf_src == PrefetchSourceType::TP)
+            req->setContext(pfInfo.contextId());
     }
 
     req->setFlags(Request::PREFETCH);

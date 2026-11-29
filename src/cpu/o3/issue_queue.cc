@@ -508,7 +508,7 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative)
                     chain = lldp::Chain::start(inst->pcState().instAddr());
                     chain.producerFloating = inst->isFloating();
                     chain.replayable = !inst->isVector() &&
-                        !inst->isFloating() && !inst->isLoadReserved();
+                        !inst->isFloating() && !inst->staticInst->isLoadReserved();
                 } else if (arithmetic && inst->lldpChain.valid) {
                     const auto form = lldp::sourceForm(
                         inst->staticInst->numSrcRegs(),
@@ -1098,7 +1098,7 @@ Scheduler::addToFU(const DynInstPtr& inst)
         const auto load = lldp::decodeLoad(name);
         meta.lldpDirectLoad = inst->staticInst->supportsLldp() &&
             !inst->isVector() && !inst->isAtomic() &&
-            !inst->isLoadReserved() && load.size != 0;
+            !inst->staticInst->isLoadReserved() && load.size != 0;
         meta.lldpLoad = meta.lldpDirectLoad && !inst->isFloating() &&
             !load.floating;
         meta.lldpSize = load.size;

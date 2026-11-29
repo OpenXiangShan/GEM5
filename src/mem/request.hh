@@ -101,14 +101,7 @@ prefetchSourceTypeName(unsigned source)
         "SOpt", "DespacitoStream", "LLDP", "LLDPS", "LLDPC", "TP"
     };
     static_assert(sizeof(names) / sizeof(names[0]) == NUM_PF_SOURCES);
-    return names[source < NUM_PF_SOURCES ? source : PF_NONE];
-}
-
-inline bool
-isLldpPrefetchSource(PrefetchSourceType source)
-{
-    return source == enums::LLDP || source == enums::LLDPS ||
-        source == enums::LLDPC;
+    return source < NUM_PF_SOURCES ? names[source] : names[PF_NONE];
 }
 
 inline bool

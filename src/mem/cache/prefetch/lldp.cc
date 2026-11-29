@@ -1072,13 +1072,15 @@ LLDPrefetcher::pfHitInWB(PrefetchSourceType source,
 }
 
 void
-LLDPrefetcher::recordIssuedPrefetchStats(const PacketPtr &pkt)
+LLDPrefetcher::notifyPrefetchSent(const PacketPtr &pkt)
 {
-    Base::recordIssuedPrefetchStats(pkt);
-    if (pkt && pkt->req && pkt->req->hasXsMetadata() &&
-        pkt->req->getXsMetadata().prefetchCandidateId) {
+    if (!pkt->req->hasXsMetadata())
+        return;
+    const auto &metadata = pkt->req->getXsMetadata();
+    const uint64_t id = metadata.prefetchCandidateId;
+    if (isLldpPrefetchSource(metadata.prefetchSource) &&
+        id && (id >> 48) == requestorId)
         stats.candidateIssued++;
-    }
 }
 } // namespace prefetch
 } // namespace gem5

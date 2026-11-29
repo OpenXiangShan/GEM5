@@ -117,6 +117,27 @@ Multi::notifyPrefetchMerged(uint64_t candidate_id)
 }
 
 void
+Multi::notifyPrefetchSent(const PacketPtr &pkt)
+{
+    for (auto pf : prefetchers)
+        pf->notifyPrefetchSent(pkt);
+}
+
+void
+Multi::notifyPrefetchRead(uint64_t id, bool hit, bool ready)
+{
+    for (auto pf : prefetchers)
+        pf->notifyPrefetchRead(id, hit, ready);
+}
+
+void
+Multi::notifyPrefetchResidencyEnd(uint64_t id)
+{
+    for (auto pf : prefetchers)
+        pf->notifyPrefetchResidencyEnd(id);
+}
+
+void
 Multi::notifyCandidateDemand(uint64_t candidate_id, const PacketPtr &demand)
 {
     for (auto pf : prefetchers)

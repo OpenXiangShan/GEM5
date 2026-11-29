@@ -235,7 +235,7 @@ class LLDPrefetcher : public Queued
     void pfHitInWB(PrefetchSourceType source) override;
     void pfHitInWB(PrefetchSourceType source,
                    uint64_t candidate_id) override;
-    void recordIssuedPrefetchStats(const PacketPtr &pkt) override;
+    void notifyPrefetchSent(const PacketPtr &pkt) override;
     void calculatePrefetch(const PrefetchInfo &,
                            std::vector<AddrPriority> &) override {}
     void addToQueue(std::list<DeferredPacket> &queue,

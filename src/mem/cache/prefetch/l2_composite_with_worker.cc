@@ -200,6 +200,13 @@ L2CompositeWithWorkerPrefetcher::hintData(const lldp::Hint &hint,
 }
 
 void
+L2CompositeWithWorkerPrefetcher::notifyPrefetchSent(const PacketPtr &pkt)
+{
+    if (enableLLDP)
+        lldp->notifyPrefetchSent(pkt);
+}
+
+void
 L2CompositeWithWorkerPrefetcher::notifyPrefetchUseful(
     PrefetchSourceType source, uint64_t candidate_id)
 {
