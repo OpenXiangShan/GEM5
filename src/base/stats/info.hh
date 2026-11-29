@@ -77,6 +77,29 @@ const FlagsType __reserved =    init | display;
 struct StorageParams;
 struct Output;
 
+/** Vector labels share immutable strings across statistics. */
+class LabelVector
+{
+  private:
+    std::vector<const std::string *> labels;
+    static const std::string &intern(const std::string &label);
+
+  public:
+    bool empty() const { return labels.empty(); }
+    size_t size() const { return labels.size(); }
+    void resize(size_t size) { labels.resize(size, &intern("")); }
+    const std::string &operator[](size_t index) const
+    {
+        return *labels[index];
+    }
+    void set(size_t index, const std::string &label)
+    {
+        labels[index] = &intern(label);
+    }
+    void assign(const std::vector<std::string> &values);
+    std::vector<std::string> values() const;
+};
+
 class Info
 {
   public:
@@ -185,8 +208,8 @@ class VectorInfo : public Info
 {
   public:
     /** Names and descriptions of subfields. */
-    std::vector<std::string> subnames;
-    std::vector<std::string> subdescs;
+    LabelVector subnames;
+    LabelVector subdescs;
 
   public:
     void enable();
@@ -211,8 +234,8 @@ class VectorDistInfo : public Info
     std::vector<DistData> data;
 
     /** Names and descriptions of subfields. */
-    std::vector<std::string> subnames;
-    std::vector<std::string> subdescs;
+    LabelVector subnames;
+    LabelVector subdescs;
     void enable();
 
   protected:
@@ -227,9 +250,9 @@ class Vector2dInfo : public Info
 {
   public:
     /** Names and descriptions of subfields. */
-    std::vector<std::string> subnames;
-    std::vector<std::string> subdescs;
-    std::vector<std::string> y_subnames;
+    LabelVector subnames;
+    LabelVector subdescs;
+    LabelVector y_subnames;
 
     size_type x;
     size_type y;
