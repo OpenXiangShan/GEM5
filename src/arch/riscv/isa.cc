@@ -266,6 +266,19 @@ namespace RiscvISA
     [MISCREG_NMIVEC]        = "NMIVEC",
     [MISCREG_NMIE]          = "NMIE",
     [MISCREG_NMIP]          = "NMIP",
+    [MISCREG_MSTATEEN0]     = "MSTATEEN0",
+    [MISCREG_MSTATEEN1]     = "MSTATEEN1",
+    [MISCREG_MSTATEEN2]     = "MSTATEEN2",
+    [MISCREG_MSTATEEN3]     = "MSTATEEN3",
+    [MISCREG_SENVCFG]       = "SENVCFG",
+    [MISCREG_SSTATEEN0]     = "SSTATEEN0",
+    [MISCREG_SSTATEEN1]     = "SSTATEEN1",
+    [MISCREG_SSTATEEN2]     = "SSTATEEN2",
+    [MISCREG_SSTATEEN3]     = "SSTATEEN3",
+    [MISCREG_HSTATEEN0]     = "HSTATEEN0",
+    [MISCREG_HSTATEEN1]     = "HSTATEEN1",
+    [MISCREG_HSTATEEN2]     = "HSTATEEN2",
+    [MISCREG_HSTATEEN3]     = "HSTATEEN3",
 }};
 
 
@@ -829,6 +842,10 @@ ISA::unserialize(CheckpointIn &cp)
 {
     DPRINTF(Checkpoint, "Unserializing Riscv Misc Registers\n");
     UNSERIALIZE_CONTAINER(miscRegFile);
+    if (miscRegFile.size() < NUM_MISCREGS) {
+        // Older gem5 checkpoints predate the extra restore CSRs.
+        miscRegFile.resize(NUM_MISCREGS);
+    }
 }
 
 const int WARN_FAILURE = 10000;
