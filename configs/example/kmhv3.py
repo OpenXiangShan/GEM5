@@ -73,11 +73,7 @@ def setKmhV3Params(args, system):
         predecode_enabled = not getattr(args, "enable_trace_mode", False)
         cpu.enablePredecode = predecode_enabled
         cpu.enableFastFetch = predecode_enabled and not args.smt
-        cpu.fastFetchAllowBlockedDecode = True
-        cpu.enableFastFetchContinuation = cpu.enableFastFetch
-        cpu.enableFastFetchMaskRouting = cpu.enableFastFetch
         cpu.enableFastFetchOnEmpty = cpu.enableFastFetch
-        cpu.fastFetchBytes = 64
 
         # decode
         cpu.fetchToDecodeDelay = 3

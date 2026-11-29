@@ -157,7 +157,7 @@ squashCauseToStallReason(SquashCause cause)
 enum class FastFetchStopReason
 {
     None, InstructionLimit, ByteLimit, Safety, Fusion, Blocked,
-    OlderNormal, Stale, SingleBundle, NumReasons
+    OlderNormal, Stale, NumReasons
 };
 
 struct FetchStruct
@@ -165,10 +165,6 @@ struct FetchStruct
     int size;
 
     DynInstPtr insts[MaxWidth];
-    int fastFetchSize;
-    ThreadID fastFetchTid;
-    bool fastFetchContinuation;
-    DynInstPtr fastFetchInsts[MaxWidth];
     std::bitset<MaxWidth> fastFetchMask;
     std::bitset<MaxWidth> normalFetchMask;
     bool fastFetchRouted;

@@ -204,7 +204,6 @@ class Decode
      */
     void moveInstsToBuffer();
     void routeFastFetchPacket();
-    void acceptFastFetch();
 
     void checkSquash();
 
@@ -317,9 +316,8 @@ class Decode
 
     /** Whether the post-recovery fast path is enabled. */
     const bool enableFastFetch;
-    const bool fastFetchAllowBlockedDecode;
-    const bool enableFastFetchContinuation;
-    const bool enableFastFetchMaskRouting;
+    /** Keep mask routing active for matched fast-disabled controls. */
+    const bool fastFetchRouting;
 
     /** Decode to fetch feedback delay for stage backpressure. */
     Cycles decodeToFetchDelay;

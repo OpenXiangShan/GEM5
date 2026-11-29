@@ -434,7 +434,6 @@ class Fetch
 
     void clearFastFetchState(ThreadID tid);
     void armFastFetch(ThreadID tid, bool on_empty = false);
-    void collectFastFetchCandidate(const DynInstPtr &instruction);
     bool prepareFastFetchMask(const DynInstPtr &instruction);
 
     /**
@@ -625,8 +624,7 @@ class Fetch
     void cleanupTraceMetadataOnCommit(InstSeqNum seqNum);
 
     void recordFastFetchAccepted(ThreadID tid, unsigned count, bool continuation);
-    void recordFastFetchDropped(const DynInstPtr &instruction);
-    void recordFastFetchDedup(unsigned count);
+    void recordFastFetchDropped();
     uint64_t getFastFetchEpoch(ThreadID tid) const
     { return fastFetchEpoch[tid]; }
     void stopFastFetchEpoch(ThreadID tid, uint64_t epoch);
@@ -840,10 +838,10 @@ class Fetch
     /** The width of decode in instructions. */
     unsigned decodeWidth;
 
-    /** Enable the idealized post-recovery fast fetch path. */
+    /** Enable the post-recovery fast-fetch bypass. */
     const bool enableFastFetch;
-    const bool enableFastFetchContinuation;
-    const bool enableFastFetchMaskRouting;
+    /** Use early mask routing only on the supported frontend pipeline. */
+    const bool fastFetchRouting;
     const bool enableFastFetchOnEmpty;
     const Cycles normalDeliveryDelay;
 
@@ -1188,10 +1186,6 @@ class Fetch
     /** Fast-fetch state after a backend recovery. */
     bool fastFetchPending[MaxThreads]{};
     bool fastFetchEmptyEpoch[MaxThreads]{};
-    bool fastFetchReady[MaxThreads]{};
-    bool fastFetchContinuing[MaxThreads]{};
-    unsigned fastFetchTargetId[MaxThreads]{};
-    std::deque<DynInstPtr> fastFetchCandidates[MaxThreads];
     uint64_t fastFetchEpoch[MaxThreads]{};
     unsigned fastFetchBlockInsts[MaxThreads]{};
     bool fastFetchBlockValid[MaxThreads]{};
@@ -1277,7 +1271,6 @@ class Fetch
         statistics::Scalar fastFetchEmptyAcceptedBundles;
         statistics::Scalar fastFetchEmptyAcceptedInsts;
         statistics::Scalar fastFetchDroppedBundles;
-        statistics::Scalar fastFetchNormalDedupInsts;
         statistics::Scalar fastFetchPredecodeChecked;
         statistics::Scalar fastFetchPredecodeRedirects;
         statistics::Scalar fastFetchCompleteBlocks;

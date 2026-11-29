@@ -112,8 +112,10 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
       twoFetchMaxBytes(params.twoFetchMaxBytes),
       decodeWidth(params.decodeWidth),
       enableFastFetch(params.enableFastFetch),
-      enableFastFetchContinuation(params.enableFastFetchContinuation),
-      enableFastFetchMaskRouting(params.enableFastFetchMaskRouting),
+      fastFetchRouting(params.enablePredecode && params.numThreads == 1 &&
+                       !params.enableTraceMode &&
+                       !params.enableDecodeFusionCompaction &&
+                       params.fetchToDecodeDelay >= Cycles(3)),
       enableFastFetchOnEmpty(params.enableFastFetchOnEmpty),
       normalDeliveryDelay(params.fetchToDecodeDelay),
       fastFetchBytes(params.fastFetchBytes),
@@ -159,18 +161,10 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
         panic_if(fastFetchBytes == 0 || fastFetchBytes > fetchBufferSize,
                  "fastFetchBytes (%u) must be in [1, fetchBufferSize=%u]",
                  fastFetchBytes, fetchBufferSize);
-        panic_if(!enablePredecode || numThreads != 1,
-                 "fast fetch requires single-thread predecode");
-        panic_if(params.fetchToDecodeDelay < Cycles(2),
-                 "fast fetch requires fetchToDecodeDelay >= 2");
+        panic_if(!fastFetchRouting,
+                 "fast fetch requires single-thread non-trace predecode "
+                 "without compaction and fetchToDecodeDelay >= 3");
     }
-    panic_if(enableFastFetchMaskRouting &&
-             (!enablePredecode || numThreads != 1 || params.enableTraceMode ||
-              params.enableDecodeFusionCompaction ||
-              normalDeliveryDelay < Cycles(3)),
-             "mask routing requires single-thread non-trace predecode "
-             "without compaction "
-             "and fetchToDecodeDelay >= 3");
     panic_if(numFetchTargetThreads == 0 ||
              numFetchTargetThreads > numThreads ||
              numFetchTargetThreads > 2,
@@ -341,22 +335,9 @@ Fetch::recordFastFetchAccepted(ThreadID tid, unsigned count, bool continuation)
 }
 
 void
-Fetch::recordFastFetchDropped(const DynInstPtr &instruction)
+Fetch::recordFastFetchDropped()
 {
     ++fetchStats.fastFetchDroppedBundles;
-    if (enableFastFetchMaskRouting) {
-        return;
-    }
-    const ThreadID tid = instruction->threadNumber;
-    if (localSquashVer[tid].getVersion() == instruction->getVersion()) {
-        clearFastFetchState(tid);
-    }
-}
-
-void
-Fetch::recordFastFetchDedup(unsigned count)
-{
-    fetchStats.fastFetchNormalDedupInsts += count;
 }
 
 void
@@ -420,8 +401,6 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
              "Instructions accepted in IBuffer-empty fast opportunities"),
     ADD_STAT(fastFetchDroppedBundles, statistics::units::Count::get(),
              "Fast fetch bundles dropped by Decode"),
-    ADD_STAT(fastFetchNormalDedupInsts, statistics::units::Count::get(),
-             "Normal-path instructions removed after fast fetch acceptance"),
     ADD_STAT(fastFetchPredecodeChecked, statistics::units::Count::get(),
              "Fast instructions checked by the normal predecode path"),
     ADD_STAT(fastFetchPredecodeRedirects, statistics::units::Count::get(),
@@ -643,8 +622,7 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
             .subname(4, "Fusion")
             .subname(5, "Blocked")
             .subname(6, "OlderNormal")
-            .subname(7, "Stale")
-            .subname(8, "SingleBundle");
+            .subname(7, "Stale");
         loadFeedbackDist
             .init(0, 4, 1)
             .flags(statistics::pdf);
@@ -2109,9 +2087,6 @@ void
 Fetch::sendInstructionsToDecode()
 {
 
-    toDecode->fastFetchSize = 0;
-    toDecode->fastFetchTid = InvalidThreadID;
-    toDecode->fastFetchContinuation = false;
     toDecode->fastFetchMask.reset();
     toDecode->normalFetchMask.reset();
     toDecode->fastFetchRouted = false;
@@ -2125,16 +2100,6 @@ Fetch::sendInstructionsToDecode()
 
     bool any_thread_active = false;
     for (int i = 0; i < numThreads; i++) {
-        if (!enableFastFetchMaskRouting && fastFetchContinuing[i] &&
-            (stallSig->blockFetch[i] || stallSig->blockDecode[i] ||
-             !cpu->getDecode()->fastFetchBufferEmpty(i))) {
-            DPRINTF(FastFetch,
-                    "stop tid=%u reason=continuation-unavailable "
-                    "fetch_blocked=%u decode_blocked=%u empty=%u\n",
-                    i, stallSig->blockFetch[i], stallSig->blockDecode[i],
-                    cpu->getDecode()->fastFetchBufferEmpty(i));
-            clearFastFetchState(i);
-        }
         if (!stallSig->blockFetch[i]) {
             any_thread_active = true;
             //break;
@@ -2212,67 +2177,6 @@ Fetch::sendInstructionsToDecode()
         return;
     }
 
-    for (ThreadID tid = 0; !enableFastFetchMaskRouting && tid < numThreads;
-         ++tid) {
-        if (fastFetchContinuing[tid]) {
-            if (fetchQueue[tid].empty()) {
-                continue;
-            }
-            if (fastFetchCandidates[tid].empty()) {
-                if (fetchQueue[tid].front()->getFtqId() ==
-                    fastFetchTargetId[tid]) {
-                    DPRINTF(FastFetch,
-                            "stop tid=%u reason=block-prefix-ended ftq=%llu\n",
-                            tid, fastFetchTargetId[tid]);
-                    clearFastFetchState(tid);
-                    continue;
-                }
-                fastFetchReady[tid] = false;
-                for (const auto &instruction : fetchQueue[tid]) {
-                    collectFastFetchCandidate(instruction);
-                    if (fastFetchReady[tid]) {
-                        break;
-                    }
-                }
-            }
-            if (!fastFetchReady[tid] || fastFetchCandidates[tid].empty() ||
-                fastFetchCandidates[tid].front() != fetchQueue[tid].front()) {
-                DPRINTF(FastFetch,
-                        "stop tid=%u reason=continuation-prefix ftq=%llu\n",
-                        tid, fastFetchTargetId[tid]);
-                clearFastFetchState(tid);
-                continue;
-            }
-        }
-        if (!fastFetchReady[tid] || stallSig->blockFetch[tid]) {
-            continue;
-        }
-        const auto count = std::min<size_t>(fastFetchCandidates[tid].size(),
-                                            decodeWidth);
-        for (size_t i = 0; i < count; ++i) {
-            toDecode->fastFetchInsts[i] = fastFetchCandidates[tid][i];
-        }
-        toDecode->fastFetchSize = count;
-        toDecode->fastFetchTid = tid;
-        toDecode->fastFetchContinuation = fastFetchContinuing[tid];
-        fetchStats.fastFetchPublishedInsts += count;
-        DPRINTF(FastFetch,
-                "publish tid=%u ftq=%llu candidates=%u count=%u first=%llu "
-                "continuation=%u\n",
-                tid, fastFetchTargetId[tid], fastFetchCandidates[tid].size(),
-                count, count ? fastFetchCandidates[tid].front()->seqNum : 0,
-                fastFetchContinuing[tid]);
-        if (count == 0 || !enableFastFetchContinuation) {
-            clearFastFetchState(tid);
-        } else {
-            fastFetchCandidates[tid].erase(
-                fastFetchCandidates[tid].begin(),
-                fastFetchCandidates[tid].begin() + count);
-            fastFetchContinuing[tid] = true;
-        }
-        break;
-    }
-
     const ThreadID primary_tid = selectUnstalledThread();
 
     if (primary_tid == InvalidThreadID) {
@@ -2338,29 +2242,26 @@ Fetch::sendInstructionsToDecode()
             }
         }
 
-        if (enableFastFetch && enableFastFetchMaskRouting &&
+        if (enableFastFetch && fastFetchRouting &&
             enableFastFetchOnEmpty && !fastFetchPending[tid] && !insts.empty() &&
             fetchStatus[tid] == Running && !redirectPending[tid] &&
             !cpu->isDraining() && cpu->getDecode()->canStartEmptyFastFetch(tid)) {
             armFastFetch(tid, true);
         }
-        const bool first_fast = enableFastFetchMaskRouting && !insts.empty() &&
+        const bool first_fast = fastFetchRouting && !insts.empty() &&
                                 prepareFastFetchMask(insts.front());
         const bool split_block = first_fast;
         const auto packet_block = insts.empty() ? 0 : insts.front()->getFtqId();
-        if (enableFastFetchMaskRouting) {
+        if (fastFetchRouting) {
             toDecode->fastFetchEpoch = fastFetchEpoch[tid];
-            toDecode->fastFetchTid = tid;
-            toDecode->fastFetchContinuation = fastFetchContinuing[tid];
         }
         while (!insts.empty() && thread_insts < decodeWidth &&
                (!split_block || insts.front()->getFtqId() == packet_block)) {
             assert(toDecode->size < MaxWidth);
             const auto &inst = insts.front();
-            if (enableFastFetchMaskRouting &&
+            if (fastFetchRouting &&
                 (thread_insts == 0 ? first_fast : prepareFastFetchMask(inst))) {
                 toDecode->fastFetchMask.set(toDecode->size);
-                ++toDecode->fastFetchSize;
                 ++fetchStats.fastFetchPublishedInsts;
             }
             toDecode->normalFetchMask.set(toDecode->size);
@@ -2378,7 +2279,7 @@ Fetch::sendInstructionsToDecode()
             insts.pop_front();
             ++thread_insts;
         }
-        if (enableFastFetchMaskRouting && thread_insts) {
+        if (fastFetchRouting && thread_insts) {
             const auto &last = toDecode->insts[toDecode->size - 1];
             toDecode->fastFetchBlockComplete =
                 last->pcState().getFallThruPC() >= last->getFetchBlockEndPC() ||
@@ -2386,19 +2287,12 @@ Fetch::sendInstructionsToDecode()
                 (!insts.empty() && insts.front()->getFtqId() != packet_block);
             DPRINTF(FastFetch,
                     "packet tid=%u epoch=%llu ftq=%llu size=%u mask=%#llx "
-                    "ready=%llu complete=%u reason=%u continuation=%u\n",
+                    "ready=%llu complete=%u reason=%u\n",
                     tid, toDecode->fastFetchEpoch, packet_block, thread_insts,
                     toDecode->fastFetchMask.to_ullong(),
                     static_cast<uint64_t>(toDecode->normalReadyCycle),
                     toDecode->fastFetchBlockComplete,
-                    static_cast<unsigned>(toDecode->fastFetchStopReason),
-                    toDecode->fastFetchContinuation);
-            if (toDecode->fastFetchSize) {
-                fastFetchContinuing[tid] = true;
-                if (!enableFastFetchContinuation) {
-                    fastFetchPending[tid] = false;
-                }
-            }
+                    static_cast<unsigned>(toDecode->fastFetchStopReason));
         }
 
         total_insts_to_decode += thread_insts;
@@ -3420,16 +3314,10 @@ Fetch::clearFastFetchState(ThreadID tid)
 {
     if (fastFetchPending[tid]) {
         DPRINTF(FastFetch,
-                "clear tid=%u ftq=%llu ready=%u candidates=%u\n",
-                tid, fastFetchTargetId[tid], fastFetchReady[tid],
-                fastFetchCandidates[tid].size());
+                "clear tid=%u epoch=%llu\n", tid, fastFetchEpoch[tid]);
     }
     fastFetchPending[tid] = false;
     fastFetchEmptyEpoch[tid] = false;
-    fastFetchReady[tid] = false;
-    fastFetchContinuing[tid] = false;
-    fastFetchTargetId[tid] = 0;
-    fastFetchCandidates[tid].clear();
     fastFetchBlockInsts[tid] = 0;
     fastFetchBlockValid[tid] = false;
     fastFetchBlockStopped[tid] = false;
@@ -3438,12 +3326,10 @@ Fetch::clearFastFetchState(ThreadID tid)
 void
 Fetch::armFastFetch(ThreadID tid, bool on_empty)
 {
-    if (on_empty) {
-        fastFetchContinuing[tid] = false;
-    } else {
+    if (!on_empty) {
         clearFastFetchState(tid);
     }
-    if (enableFastFetchMaskRouting) {
+    if (fastFetchRouting) {
         ++fastFetchEpoch[tid];
         panic_if(fastFetchEpoch[tid] == 0, "Fast fetch epoch overflow");
     }
@@ -3461,71 +3347,6 @@ Fetch::armFastFetch(ThreadID tid, bool on_empty)
         DPRINTF(FastFetch, "arm tid=%u enabled=%u bytes=%u epoch=%llu\n",
                 tid, fastFetchPending[tid], fastFetchBytes, fastFetchEpoch[tid]);
     }
-}
-
-void
-Fetch::collectFastFetchCandidate(const DynInstPtr &instruction)
-{
-    if (enableFastFetchMaskRouting || !enableFastFetch ||
-        !fastFetchPending[instruction->threadNumber] ||
-        fastFetchReady[instruction->threadNumber]) {
-        return;
-    }
-
-    const ThreadID tid = instruction->threadNumber;
-    const auto ftq_id = instruction->getFtqId();
-    if (fastFetchCandidates[tid].empty()) {
-        fastFetchTargetId[tid] = ftq_id;
-    } else if (fastFetchTargetId[tid] != ftq_id) {
-        fastFetchReady[tid] = true;
-        DPRINTF(FastFetch, "stop tid=%u reason=next-block ftq=%llu next=%llu\n",
-                tid, fastFetchTargetId[tid], ftq_id);
-        return;
-    }
-
-    const Addr block_start = instruction->getFetchBlockStartPC();
-    const Addr block_end = instruction->getFetchBlockEndPC();
-    const Addr read_end = std::min(block_end, block_start + fastFetchBytes);
-    const Addr inst_start = instruction->pcState().instAddr();
-    const Addr inst_end = instruction->pcState().getFallThruPC();
-    bool stop = instruction->faulted() || instruction->isVector() ||
-                instruction->staticInst->isVectorConfig();
-    const char *stop_reason = stop ? "fault-or-vector" : "none";
-
-    if (!stop && (inst_start < block_start || inst_end > block_end ||
-                  inst_end > read_end)) {
-        stop = true;
-        stop_reason = "window-boundary";
-    }
-
-    const Addr inst_bytes = inst_end - inst_start;
-    if (!stop && instruction->readPredTaken() &&
-        (!instruction->isControl() || inst_bytes == 4)) {
-        stop = true;
-        stop_reason = "predicted-taken";
-    }
-
-    if (!stop) {
-        fastFetchCandidates[tid].push_back(instruction);
-        ++fetchStats.fastFetchCandidateInsts;
-        if ((instruction->isDirectCtrl() || instruction->isIndirectCtrl()) &&
-            (!instruction->isCondCtrl() || instruction->readPredTaken())) {
-            stop = true;
-            stop_reason = "control";
-        }
-    }
-
-    if (stop || inst_end >= read_end || inst_end >= block_end ||
-        fastFetchCandidates[tid].size() >= MaxWidth) {
-        fastFetchReady[tid] = true;
-    }
-    DPRINTF(FastFetch,
-            "candidate tid=%u seq=%llu pc=%#lx end=%#lx ftq=%llu "
-            "block=[%#lx,%#lx) window_end=%#lx taken=%u count=%u "
-            "ready=%u stop=%s\n",
-            tid, instruction->seqNum, inst_start, inst_end, ftq_id,
-            block_start, block_end, read_end, instruction->readPredTaken(),
-            fastFetchCandidates[tid].size(), fastFetchReady[tid], stop_reason);
 }
 
 bool
@@ -4006,10 +3827,6 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
     predictedBranch = lookupAndUpdateNextPC(
         instruction, *next_pc, allow_two_fetch, continued_to_next_target,
         false_hit);
-
-    if (!fastFetchContinuing[tid]) {
-        collectFastFetchCandidate(instruction);
-    }
 
     if (predictedBranch) {
         DPRINTF(Fetch, "[tid:%i] Branch detected with PC = %s, target = %s\n",
