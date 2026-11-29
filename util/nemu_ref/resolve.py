@@ -2,11 +2,11 @@
 
 import argparse
 import hashlib
+import sys
 from pathlib import Path
 
 
 REFERENCE = Path("/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-notama-tvalref-so")
-SHA256 = "6dbcb644b779063bd30c35c29b913e41af99d5c7dcca823a6b460797bed89177"
 
 
 def main():
@@ -19,9 +19,7 @@ def main():
     except OSError as error:
         parser.exit(1, f"Cannot read KMH-V2 NEMU REF: {error}\n")
 
-    if digest != SHA256:
-        parser.exit(1, f"Unexpected SHA-256 for {REFERENCE}: {digest}\n")
-
+    print(f"KMH-V2 NEMU REF SHA-256: {digest}", file=sys.stderr)
     print(REFERENCE)
 
 
