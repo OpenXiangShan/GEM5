@@ -34,6 +34,8 @@ jobs:
     name: Quick Build, Unit Tests & Smoke Test
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       
       - uses: ./.github/actions/build-dramsim
       
@@ -62,17 +64,49 @@ jobs:
           # 提取 PR 分支的 IPC
           IPC_PR=$(grep "cpu.ipc" ./m5out/stats.txt | awk '{print $2}')
           echo "PR branch Coremark IPC: ${IPC_PR}"
-          echo "${IPC_PR}" > /tmp/ipc_pr.txt
+          echo "${IPC_PR}" > "$RUNNER_TEMP/ipc_pr.txt"
+
+      - name: Select SPEC IPC checks
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        id: spec
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- src configs/common configs/example/kmhv3.py ext/dramsim3 \
+              util/nemu_ref util/xs_scripts/ci .github/actions/build-dramsim .github/workflows/pr-quick-check.yml ':!*.md'; then
+            exit 0
+          fi
+          # Keep the same runner and checkpoint selection across the base checkout.
+          tools=$(mktemp -d "$RUNNER_TEMP/pr-spec.XXXXXX")
+          cp -r util/xs_scripts/ci "$tools/"
+          echo "dir=$tools" >> "$GITHUB_OUTPUT"
+
+      - name: Select regular SPEC06 slices
+        id: slices
+        if: steps.spec.outputs.dir != ''
+        continue-on-error: true
+        working-directory: ${{ steps.spec.outputs.dir }}
+        run: |
+          curl -fsSL --retry 2 --max-time 30 -o ckpt_select.py \
+            https://raw.githubusercontent.com/OpenXiangShan/XiangShan/158bf78383df43c5ef1eae1047409af593d40272/.github/workflows/ckpt_select.py
+          python3 -m ci.pr_slices > spec06.lst
+
+      - name: Run PR SPEC slices
+        id: spec_pr
+        if: steps.slices.outcome == 'success'
+        continue-on-error: true
+        working-directory: ${{ steps.spec.outputs.dir }}
+        env:
+          SIDE: current
+        run: &measure_spec |
+          python3 -m ci.run_perf_ci --repo "$GITHUB_WORKSPACE" --archive-root "$PWD/$SIDE" \
+            --build-type opt --config-path configs/example/kmhv3.py --local-jobs 4 \
+            --benchmark-type spec06-rva23-novec-gcc16-1.0c --workload-list spec06.lst \
+            --extra-args="--warmup-insts-no-switch=1000000 --maxinsts=5000000"
       
       - name: Test base branch for comparison
         run: |
           
-          # 保存当前分支
-          CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-          
-          # 切换到目标分支
-          git fetch origin ${{ github.base_ref }}
-          git checkout origin/${{ github.base_ref }}
+          # Compare against the base used to produce this PR merge commit.
+          git checkout --detach "$GITHUB_SHA^1"
 
           # A historical base without FCSR support must retain its own ABI.
           if [[ -f util/nemu_ref/resolve.py ]]; then
@@ -100,19 +134,39 @@ jobs:
           # 提取基线分支的 IPC
           IPC_BASE=$(grep "cpu.ipc" ./m5out/stats.txt | awk '{print $2}')
           echo "Base branch Coremark IPC: ${IPC_BASE}"
-          echo "${IPC_BASE}" > /tmp/ipc_base.txt
-          
-          # 切换回 PR 分支
-          git checkout ${CURRENT_BRANCH}
+          echo "${IPC_BASE}" > "$RUNNER_TEMP/ipc_base.txt"
+
+      - name: Run base SPEC slices
+        id: spec_base
+        if: steps.spec_pr.outcome == 'success'
+        continue-on-error: true
+        working-directory: ${{ steps.spec.outputs.dir }}
+        env:
+          SIDE: base
+        run: *measure_spec
+
+      - name: Compare SPEC IPC
+        id: spec_report
+        if: steps.spec_base.outcome == 'success'
+        continue-on-error: true
+        working-directory: ${{ steps.spec.outputs.dir }}
+        env:
+          BASE: ${{ steps.spec_base.outputs.archive }}
+          CURRENT: ${{ steps.spec_pr.outputs.archive }}
+        run: python3 -m ci.pr_ipc "$BASE" "$CURRENT" > "$RUNNER_TEMP/spec-ipc.md"
       
       - name: Comment IPC comparison to PR
         continue-on-error: true  # Fork PRs don't have write permission
         uses: actions/github-script@v9
+        env:
+          SPEC_REQUESTED: ${{ steps.spec.outputs.dir != '' }}
+          SPEC_READY: ${{ steps.spec_report.outcome == 'success' }}
         with:
           script: |
             const fs = require('fs');
-            const ipcPR = parseFloat(fs.readFileSync('/tmp/ipc_pr.txt', 'utf8').trim());
-            const ipcBase = parseFloat(fs.readFileSync('/tmp/ipc_base.txt', 'utf8').trim());
+            const dir = process.env.RUNNER_TEMP;
+            const ipcPR = parseFloat(fs.readFileSync(`${dir}/ipc_pr.txt`, 'utf8').trim());
+            const ipcBase = parseFloat(fs.readFileSync(`${dir}/ipc_base.txt`, 'utf8').trim());
             
             const diff = ipcPR - ipcBase;
             const diffPercent = ((diff / ipcBase) * 100).toFixed(2);
@@ -121,9 +175,16 @@ jobs:
             
             const comment = `## 🚀 Coremark Smoke Test Results\n\n| Branch | IPC | Change |\n|--------|-----|--------|\n| Base (\`${{ github.base_ref }}\`) | \`${ipcBase.toFixed(4)}\` | - |\n| This PR | \`${ipcPR.toFixed(4)}\` | ${emoji} \`${diffSign}${diff.toFixed(4)}\` (\`${diffSign}${diffPercent}%\`) |\n\n✅ Difftest smoke test passed!`;
             
+            let spec = '';
+            if (process.env.SPEC_REQUESTED === 'true') {
+              const run = `${context.serverUrl}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`;
+              spec = '\n\n' + (process.env.SPEC_READY === 'true'
+                ? fs.readFileSync(`${dir}/spec-ipc.md`, 'utf8')
+                : `SPEC IPC comparison incomplete. [Actions run](${run})`);
+            }
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
-              body: comment
+              body: comment + spec
             });

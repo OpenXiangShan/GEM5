@@ -279,8 +279,8 @@ python actions_gem5.py --token <github-token> --always-on
 
 ## 💡 常见问题
 
-**Q: 为什么 PR 不再自动运行性能测试？**
-A: 性能测试耗时长，会拖慢 PR 审查。现在改为按需触发，既节省资源，又保持灵活性。
+**Q: 哪些 PR 会自动收到 SPEC IPC 对比？**
+A: 同仓库、目标为 `xs-dev` 的 PR 改动模型源码、KMHv3 配置或相关 CI 路径时，Quick Check 会在 Coremark 评论中附上 SPEC06 IPC。CI 复用固定版本的 RTL 选片脚本，在预计耗时低于 30,000 秒的 GCC16 SPEC06 切片中，为每个 benchmark 选权重最高的一片。PR 和 base 共用一次生成的常规切片清单，每片预热 100 万条、测量 400 万条。报告列出逐片 IPC、变化率和几何平均。SPEC 失败时附 CI 日志入口。
 
 **Q: 如何触发性能测试？**
 A: 在 PR 上添加 `perf` 或 `perf-align` 标签；需要自定义配置时使用 `manual-perf.yml`。
