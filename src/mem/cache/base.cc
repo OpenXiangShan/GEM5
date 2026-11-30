@@ -67,7 +67,6 @@
 #include "debug/CacheVerbose.hh"
 #include "debug/HWPrefetch.hh"
 #include "debug/MSHR.hh"
-#include "debug/TagReadFail.hh"
 #include "mem/cache/compressors/base.hh"
 #include "mem/cache/mshr.hh"
 #include "mem/cache/prefetch/associative_set_impl.hh"
@@ -142,10 +141,7 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
       mshrQueue("MSHRs", p.mshrs, 0, p.demand_mshr_reserve, p.name),
       writeBuffer("write buffer", p.write_buffers, p.mshrs, p.name),
       tags(p.tags),
-      tagLoadReadPorts(p.tag_load_read_ports),
       sliceNum(p.num_slices),
-      freeTagLoadReadPorts(p.tag_load_read_ports),
-      lastTagAccessCheckCycle(0),
       lastMSHRAllocCycle(0),
       mshrAllocPerCycle(p.mshr_alloc_per_cycle),
       compressor(p.compressor),
@@ -658,20 +654,6 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
 
         }
     }
-}
-
-bool
-BaseCache::tryAccessTag(PacketPtr pkt)
-{
-    if ((cacheLevel == 1) && pkt->needsResponse() && pkt->isRead()) {
-        if (!tagAccessCheck()) {
-            // send tag read fail signal to lsu
-            stats.loadTagReadFails++;
-            pkt->tagReadFail = true;
-            return false;
-        }
-    }
-    return true;
 }
 
 bool
@@ -3292,8 +3274,6 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "number of demand requests that merged into prefetch MSHR"),
     ADD_STAT(squashedDemandHits, statistics::units::Count::get(),
              "number of squashed inst block demand hits"),
-    ADD_STAT(loadTagReadFails, statistics::units::Count::get(),
-             "number of load Tag read fail because of prefetcher"),
     ADD_STAT(MSHRArbFails,statistics::units::Count::get(),
              "number of MSHR arbitration fails (one miss per cycle)"),
     ADD_STAT(DcacheRefillTimes, statistics::units::Count::get(),
@@ -3613,16 +3593,11 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
         // state not worsened). Misses still NAK+retry. mustSendRetry is
         // left untouched so the retry owed to NAK'd misses still fires
         // when the cache unblocks.
-        if (cache.hitUnderBlock && cache.probeHit(pkt) &&
-            cache.tryAccessTag(pkt)) {
+        if (cache.hitUnderBlock && cache.probeHit(pkt)) {
             cache.incHitUnderBlockServed();
             return true;
         }
         mustSendRetry = true;
-        return false;
-    }
-    if (!cache.tryAccessTag(pkt)) {
-        DPRINTF(TagReadFail, "tryAccessTag fails addr: %lx\n", pkt->getAddr());
         return false;
     }
     int sliceidx = cache.getSliceIdx(pkt->getAddr());

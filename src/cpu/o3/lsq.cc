@@ -1047,6 +1047,7 @@ LSQ::advanceDcacheMainPipe()
         next_s4_data_write = s4_data_write;
     }
 
+    // A prefetch hit completes in S3 and has no work in S4.
     if (s3_tag_write.valid && !s3_can_go) {
         next_s3_tag_write = s3_tag_write;
     } else if (s3_tag_write.valid && !s3_tag_write.req.isPrefetch()) {
@@ -1083,6 +1084,8 @@ LSQ::advanceDcacheMainPipe()
     } else {
         auto &entry = dcachePrefetchEntry;
         if (!entry.valid && readyDcachePrefetch()) {
+            // A pure prefetch looks up the tag without writing it or
+            // reading or writing the data array.
             entry = {true, takeDcachePrefetch()};
             entry.req.setKey = getDcacheSetKey(entry.req.addr);
             DPRINTF(HWPrefetch, "MainPipe entry received %#x\n", entry.req.addr);
@@ -1300,6 +1303,8 @@ LSQ::isDcacheMainPipeSetBlocked(uint64_t set_key) const
          ++stage) {
         const auto &pipe_stage =
             dcacheMainPipeStage(static_cast<DcacheMainPipeStage>(stage));
+        // A pure prefetch in S1-S3 does not block later same-set requests
+        // because it does not modify the cache line.
         if (pipe_stage.valid && !pipe_stage.req.isPrefetch() &&
             pipe_stage.req.setKey == set_key) {
             return true;

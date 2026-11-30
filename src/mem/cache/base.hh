@@ -397,15 +397,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     /** Tag and data Storage */
     BaseTags *tags;
 
-    /** Max Tag read ports for L1 Load/pretche */
-    const unsigned tagLoadReadPorts;
-
     const int sliceNum;
-
-    /** Available Tag read ports for L1 Load/pretche */
-    unsigned freeTagLoadReadPorts;
-
-    Cycles lastTagAccessCheckCycle;
 
     /**
      * Arbitration state for per-cycle MSHR allocations/merges.
@@ -636,7 +628,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
      */
     virtual void recvTimingReq(PacketPtr pkt);
 
-    bool tryAccessTag(PacketPtr pkt);
 
     void calReqInterval(PacketPtr pkt);
 
@@ -1349,9 +1340,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
         /** Number of demand hits that accessed squashed inst blocks. */
         statistics::Scalar squashedDemandHits;
 
-        /** Number of load Tag read fail because of prefetcher. */
-        statistics::Scalar loadTagReadFails;
-
         /**
          * Number of times MSHR arbitration failed due to the
          * one-miss-per-cycle limit.
@@ -1367,8 +1355,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
         statistics::Scalar MSHRAliasFails;
 
         statistics::Scalar FindHitInWriteBuffer;
-
-        /** Number of prefetch req Tag read fail because of load. */
 
         /** Number of data expansions. */
         statistics::Scalar dataExpansions;
@@ -1575,21 +1561,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
             if (tmp_meta.instXsMetadata->squashed){
                 stats.squashedDemandHits++;
             }
-        }
-    }
-
-    bool tagAccessCheck()
-    {
-        Cycles currentCycle = curCycle();
-        if (currentCycle != lastTagAccessCheckCycle) {
-            freeTagLoadReadPorts = tagLoadReadPorts;
-        }
-        lastTagAccessCheckCycle = currentCycle;
-        if (freeTagLoadReadPorts == 0) {
-            return false;
-        } else {
-            freeTagLoadReadPorts--;
-            return true;
         }
     }
 
