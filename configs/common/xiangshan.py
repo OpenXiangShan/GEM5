@@ -1094,7 +1094,8 @@ def xiangshan_system_init(*, smt=False):
     )
     parser.add_argument(
         "--enable-dip", dest="enable_dip", action="store_true", default=None,
-        help="Enable DIP dispatch per-instruction cycle stacks",
+        help="Enable DIP dispatch per-instruction cycle stacks "
+             "(default for Classic without SMT)",
     )
     parser.add_argument(
         "--disable-dip", dest="enable_dip", action="store_false", default=None,
@@ -1110,13 +1111,14 @@ def xiangshan_system_init(*, smt=False):
     parser.add_argument(
         "--enable-tea",
         action="store_true",
-        default=True,
-        help="Enable O3 Timing Event Attribution sampling (default)",
+        default=None,
+        help="Enable O3 Timing Event Attribution sampling (default for Classic)",
     )
     parser.add_argument(
         "--disable-tea",
         dest="enable_tea",
         action="store_false",
+        default=None,
         help="Disable O3 Timing Event Attribution sampling",
     )
     parser.add_argument(
@@ -1255,8 +1257,11 @@ def xiangshan_system_init(*, smt=False):
         Ruby.define_options(parser)
     args = parser.parse_args()
 
+    # Ruby does not supply the cache access depth used by either profiler.
+    if args.enable_tea is None:
+        args.enable_tea = not args.ruby
     if args.enable_dip is None:
-        args.enable_dip = not args.smt
+        args.enable_dip = not args.ruby and not args.smt
 
     if args.enable_dip and args.smt:
         parser.error("--enable-dip is not supported with --smt; "
@@ -1265,14 +1270,12 @@ def xiangshan_system_init(*, smt=False):
     if args.enable_tea and args.ruby:
         parser.error("--enable-tea is not supported with --ruby. "
                      "Ruby memory system does not populate cacheAccessDepth "
-                     "required for TEA cache event attribution; "
-                     "use --disable-tea --disable-dip with --ruby.")
+                     "required for TEA cache event attribution.")
 
     if args.enable_dip and args.ruby:
         parser.error("--enable-dip is not supported with --ruby. "
                      "Ruby memory system does not populate cacheAccessDepth "
-                     "required for DIP cache event attribution; "
-                     "use --disable-dip with --ruby.")
+                     "required for DIP cache event attribution.")
 
     # Validate MLP-aware policy combinations before CPU construction:
     # MlpAwarePolicy needs its predictor and a non-BaseLine fetch block
