@@ -380,7 +380,7 @@ BaseCache::getMshrOccupancyRatio() const
 }
 
 bool
-BaseCache::checkAndAllocateMSHRCycle(PacketPtr pkt)
+BaseCache::tryAcquireMSHRCycle()
 {
     // No arbitration limit when set to -1.
     if (mshrAllocPerCycle < 0)
@@ -401,7 +401,16 @@ BaseCache::checkAndAllocateMSHRCycle(PacketPtr pkt)
         return true;
     }
 
-    // Exceeded per-cycle limit: fail and account.
+    return false;
+}
+
+bool
+BaseCache::checkAndAllocateMSHRCycle(PacketPtr pkt)
+{
+    if (tryAcquireMSHRCycle())
+        return true;
+
+    // Undo the timing request's miss accounting on arbitration failure.
     stats.MSHRArbFails++;
     pkt->setMshrArbFailed();
     pkt->req->decAccessDepth();
@@ -716,10 +725,6 @@ BaseCache::recvTimingReq(PacketPtr pkt)
     if (pkt->cmd == MemCmd::HardPFReq) {
         if (prefetcher) {
             prefetcher->recvPrefetchFromCache(pkt);
-            if (usesDcachePrefetchMainPipe()) {
-                notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
-                return;
-            }
             // schedule a prefetch
             Tick next_pf_time = std::max(prefetcher->nextPrefetchReadyTime(),
                                          curTick() + cyclesToTicks(Cycles(lookupLatency)));
@@ -954,7 +959,7 @@ BaseCache::dcacheMainPipeEffectiveMSHRFull() const
 }
 
 bool
-BaseCache::dcacheMainPipeCanPrefetch() const
+BaseCache::hasMSHRCapacityForPrefetch() const
 {
     return mshrQueue.canPrefetchWithExtraAllocated(
         dcacheMainPipeHeldMSHRCredits);
@@ -1058,20 +1063,29 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
             prefetcher->streamPflate();
         DPRINTF(HWPrefetch, "%s prefetch %#x hit in %s\n",
                 main_pipe ? "MainPipe" : "Classic", addr, late);
-    } else if (!main_pipe || dcacheMainPipeCanPrefetch()) {
-        // MainPipe checks its own miss admission, not CPU-side retry state.
-        DPRINTF(HWPrefetch, "%s prefetch %#x allocated MSHR\n",
-                main_pipe ? "MainPipe" : "Classic", addr);
-        assert(pkt->req->requestorId() < system->maxRequestors());
-        stats.cmdStats(pkt).mshrMisses[pkt->req->requestorId()]++;
-        // S2 is outside the send arbiter, so schedule the outbound request.
-        return allocateMissBuffer(packet.release(),
-                                  main_pipe ? clockEdge() : curTick(),
-                                  main_pipe);
-    } else {
-        DPRINTF(HWPrefetch, "MainPipe prefetch %#x rejected\n", addr);
+        return nullptr;
     }
-    return nullptr;
+
+    if (main_pipe) {
+        if (!hasMSHRCapacityForPrefetch()) {
+            DPRINTF(HWPrefetch,
+                    "MainPipe prefetch %#x rejected: MSHR capacity\n", addr);
+            return nullptr;
+        }
+        if (!tryAcquireMSHRCycle()) {
+            DPRINTF(HWPrefetch,
+                    "MainPipe prefetch %#x rejected: MSHR bandwidth\n", addr);
+            return nullptr;
+        }
+    }
+
+    DPRINTF(HWPrefetch, "%s prefetch %#x allocated MSHR\n",
+            main_pipe ? "MainPipe" : "Classic", addr);
+    assert(pkt->req->requestorId() < system->maxRequestors());
+    stats.cmdStats(pkt).mshrMisses[pkt->req->requestorId()]++;
+    // S2 is outside the send arbiter, so schedule the outbound request.
+    return allocateMissBuffer(packet.release(),
+                              main_pipe ? clockEdge() : curTick(), main_pipe);
 }
 
 void
@@ -1312,7 +1326,7 @@ BaseCache::recvTimingResp(PacketPtr pkt)
             // Request the bus for a prefetch if this deallocation freed enough
             // MSHRs for a prefetch to take place
             if (prefetcher && !usesDcachePrefetchMainPipe() &&
-                dcacheMainPipeCanPrefetch() && !isBlocked()) {
+                hasMSHRCapacityForPrefetch() && !isBlocked()) {
                 Tick next_pf_time =
                     std::max(prefetcher->nextPrefetchReadyTime(), clockEdge());
                 if (next_pf_time != MaxTick)
@@ -1659,7 +1673,7 @@ BaseCache::getNextQueueEntry()
     // fall through... no pending requests.  Try a prefetch.
     assert(!miss_mshr && !wq_entry);
     if (prefetcher && !usesDcachePrefetchMainPipe() &&
-        dcacheMainPipeCanPrefetch() && !isBlocked()) {
+        hasMSHRCapacityForPrefetch() && !isBlocked()) {
         if (auto *pkt = prefetcher->getPacket()) {
             bool hit = false;
             if (auto *mshr = handlePrefetch(pkt, hit))
@@ -1670,7 +1684,7 @@ BaseCache::getNextQueueEntry()
     }
 
     if (prefetcher && !usesDcachePrefetchMainPipe() &&
-        (!dcacheMainPipeCanPrefetch() || isBlocked()) &&
+        (!hasMSHRCapacityForPrefetch() || isBlocked()) &&
         prefetcher->hasHintDownStream() && Prefetch_CanOffload) {
         DPRINTF(HWPrefetch, "Offloading prefetch to downstream cache\n");
         prefetcher->offloadToDownStream();
@@ -2795,7 +2809,7 @@ BaseCache::nextQueueReadyTime() const
     // Don't signal prefetch ready time if no MSHRs available
     // Will signal once enoguh MSHRs are deallocated
     if (prefetcher && !usesDcachePrefetchMainPipe() &&
-        dcacheMainPipeCanPrefetch() && !isBlocked()) {
+        hasMSHRCapacityForPrefetch() && !isBlocked()) {
         nextReady = std::min(nextReady, prefetcher->nextPrefetchReadyTime());
     }
 
