@@ -674,6 +674,11 @@ class Commit
 
         /** Number of cycles where the commit bandwidth limit is reached. */
         statistics::Scalar commitEligibleSamples;
+        /** Cycles in which an attempted retirement stops at a ROB head
+         * waiting on data address translation. */
+        statistics::Scalar robHeadDataTlbStallCycles;
+        statistics::Scalar robHeadLoadTlbStallCycles;
+        statistics::Scalar robHeadStoreTlbStallCycles;
         /** Physical Hybrid entries released by commit or squash draining. */
         statistics::Scalar hybridCommittedEntries;
         statistics::Scalar hybridDrainedEntries;

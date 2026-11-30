@@ -229,6 +229,8 @@ struct TlbEntry : public Serializable
     bool isSquashed;
 
     bool used;
+    bool crossFilled = false;
+    bool crossFillUsed = false;
     bool isPre;
     bool fromForwardPreReq;
     bool fromBackPreReq;

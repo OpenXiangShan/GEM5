@@ -194,6 +194,8 @@ namespace RiscvISA
             TLB::TranslationContext walkContext;
             bool resultStale;
             bool finishing;
+            bool crossFillOffered = false;
+            void finishDirect(const Fault &fault, RequestorState &requestor);
 
             Request::Flags tlbflags;
             bool waitingForPtwLevel;
@@ -400,7 +402,8 @@ namespace RiscvISA
         void retryPtwLevelBlockedStates();
         bool ptwMissQueueHintMatch(const MissQueueEntry &entry,
                                    const TlbEntry &refill_entry,
-                                   uint8_t translateMode) const;
+                                   uint8_t translateMode,
+                                   BaseMMU::Mode refill_mode) const;
       public:
         bool is_from_pre_req;
 
@@ -422,6 +425,7 @@ namespace RiscvISA
 
 
         EventFunctionWrapper doL2TLBHitEvent;
+        EventFunctionWrapper crossFillEvent;
 
         // Functions for dealing with packets.
         bool recvTimingResp(PacketPtr pkt);
@@ -439,7 +443,9 @@ namespace RiscvISA
         {
             return !ptwMissQueue.empty() || !ptwMissQueueWaiters.empty();
         }
-        void notifyTlbRefillHint(const TlbEntry &entry, uint8_t translateMode);
+        void notifyTlbRefillHint(const TlbEntry &entry, uint8_t translateMode,
+                                 BaseMMU::Mode refill_mode);
+        void scheduleCrossFill(Tick edge);
         void retryPtwMissQueue();
         //bool pre_ptw;
 
@@ -482,7 +488,9 @@ namespace RiscvISA
             ptwMissQueueHeadRequeued(false),
             lastPtwMemCycleTick(0),
             outstandingPtwMemReqs(0),
-            doL2TLBHitEvent([this]{dol2TLBHit();},name())
+            doL2TLBHitEvent([this]{dol2TLBHit();},name()),
+            crossFillEvent([this]{tlb->publishCrossFill();},
+                           name() + ".crossFill", false, Event::Default_Pri + 1)
         {
         }
     };

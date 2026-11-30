@@ -304,6 +304,14 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
                "Class of committed instruction"),
       ADD_STAT(commitEligibleSamples, statistics::units::Cycle::get(),
                "number cycles where commit BW limit reached"),
+      ADD_STAT(robHeadDataTlbStallCycles, statistics::units::Cycle::get(),
+               "Cycles in which retirement reaches a ROB head awaiting "
+               "data address translation"),
+      ADD_STAT(robHeadLoadTlbStallCycles, statistics::units::Cycle::get(),
+               "ROB head data translation stall cycles attributed to loads"),
+      ADD_STAT(robHeadStoreTlbStallCycles, statistics::units::Cycle::get(),
+               "ROB head data translation stall cycles attributed to stores "
+               "and atomics"),
       ADD_STAT(hybridCommittedEntries, statistics::units::Count::get(),
                "Hybrid physical entries released by successful retirement"),
       ADD_STAT(hybridDrainedEntries, statistics::units::Count::get(),
@@ -1616,6 +1624,7 @@ Commit::commitInsts()
     uint64_t checked_entry = 0;
     std::array<unsigned, MaxThreads> num_committed_per_thread = {};
     std::array<unsigned, MaxThreads> commit_width_per_thread = {};
+    bool counted_data_tlb_stall = false;
 
     DynInstPtr head_inst;
 
@@ -1660,6 +1669,20 @@ Commit::commitInsts()
                 head_inst->readyToCommit() :
                 rob->isHeadGroupReady(commit_thread, &group_blocker);
             if (!entry_ready) {
+                // A younger member of a commit group can prevent retirement
+                // even if the head is ready. Attribute only a blocked head,
+                // and count the first such head each cycle with SMT.
+                if (!counted_data_tlb_stall && !head_inst->readyToCommit() &&
+                    !head_inst->isSquashed() && head_inst->isIssued() &&
+                    head_inst->isTranslationDelayed()) {
+                    ++stats.robHeadDataTlbStallCycles;
+                    if (head_inst->isLoad()) {
+                        ++stats.robHeadLoadTlbStallCycles;
+                    } else {
+                        ++stats.robHeadStoreTlbStallCycles;
+                    }
+                    counted_data_tlb_stall = true;
+                }
                 if (auto *tea = cpu->getTea()) {
                     tea->stall(commit_thread, group_blocker);
                 }

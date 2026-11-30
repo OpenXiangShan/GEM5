@@ -918,7 +918,7 @@ def build_xiangshan_system(args):
     return _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby)
 
 
-def xiangshan_system_init(*, smt=False):
+def xiangshan_system_init(*, smt=False, add_options=None):
     _warn_if_deprecated_xiangshan_entrypoint()
     # Add args
     parser = argparse.ArgumentParser()
@@ -926,6 +926,8 @@ def xiangshan_system_init(*, smt=False):
     parser.set_defaults(smt=smt)
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
+    if add_options is not None:
+        add_options(parser)
     parser.add_argument(
         "--enable-value-prediction",
         action="store_true",

@@ -127,17 +127,42 @@ firstValidIdx(uint8_t valid_idx)
     return -1;
 }
 
+static size_t
+l1Size(int size)
+{
+    fatal_if(size <= 0, "TLB size must be positive");
+    return size;
+}
+
+TLB::L1Bank::L1Bank(size_t size) : entries(size)
+{
+    for (auto &entry : entries) {
+        entry.trieHandle = nullptr;
+        freeList.push_back(&entry);
+    }
+}
+
 TLB::TLB(const Params &p) :
     BaseTLB(p), is_dtlb(p.is_dtlb),is_L1tlb(p.is_L1tlb),isStage2(p.is_stage2),
     isTheSharedL2(p.is_the_sharedL2),
     enableL1DirectCompression(p.enable_l1_direct_compression),
-    size(p.size),sizeBack(32),
+    sizeBack(32),
     l2TlbL3Size(p.l2tlb_l3_size),
     l2TlbL2Size(p.l2tlb_l2_size),l2TlbL1Size(p.l2tlb_l1_size),
     l2TlbL0Size(p.l2tlb_l0_size),l2TlbSpSize(p.l2tlb_sp_size),
     L2TLB_L1_MASK(0),L2TLB_L0_MASK(0),
     regulationNum(p.regulation_num),
-    tlb(size),lruSeq(0),hitInSp(false),
+    loadBank(p.is_L1tlb ? l1Size(p.size) : 0),
+    storeBank(p.store_size),
+    shadowLoadBank(p.store_to_load_refill != "off" &&
+                   !p.enable_l1_direct_compression ? l1Size(p.size) : 0),
+    splitData(p.store_size != 0),
+    crossFill(p.store_to_load_refill != "off"),
+    selectiveCrossFill(p.store_to_load_refill == "selective"),
+    crossFillL2(p.store_to_load_source != "ptw"),
+    crossFillPtw(p.store_to_load_source != "l2"),
+    immediateCrossFill(p.store_to_load_timing == "immediate"),
+    lruSeq(0),hitInSp(false),
     hitPreEntry(0),hitPreNum(0),
     RemovePreUnused(0),AllPre(0),
     isOpenAutoNextLine(p.is_open_nextline),
@@ -157,15 +182,21 @@ TLB::TLB(const Params &p) :
     tlbL2Sp(l2TlbSpSize),
     forwardPre(forwardPreSize),backPre(32)
 {
+    fatal_if(splitData && (!is_dtlb || !is_L1tlb || isStage2 || !FullSystem),
+             "Split L1 banks require a full-system data TLB with shared L2");
+    fatal_if(crossFill && (!splitData ||
+             (!selectiveCrossFill && p.store_to_load_refill != "always")),
+             "Invalid store-to-load refill policy for this TLB");
+    fatal_if(p.store_to_load_source != "both" &&
+             p.store_to_load_source != "l2" && p.store_to_load_source != "ptw",
+             "Invalid store-to-load refill source");
+    fatal_if(p.store_to_load_timing != "limited" && !immediateCrossFill,
+             "Invalid store-to-load refill timing");
     L2TLB_L1_MASK = (((uint64_t)1) << static_cast<int>(std::log2(l2TlbL1Size / L2L1LRU_NUM))) - 1;
     L2TLB_L0_MASK = (((uint64_t)1) << static_cast<int>(std::log2(l2TlbL0Size / L2L0LRU_NUM))) - 1;
 
     if (is_L1tlb) {
         DPRINTF(TLBVerbose, "tlb11\n");
-        for (size_t x = 0; x < size; x++) {
-            tlb[x].trieHandle = nullptr;
-            freeList.push_back(&tlb[x]);
-        }
         walker = p.walker;
         walker->setTLB(this);
         TLB *l2tlb;
@@ -175,7 +206,8 @@ TLB::TLB(const Params &p) :
             l2tlb = static_cast<TLB *>(nextLevel());
         }
         walker->setL2TLB(l2tlb);
-        DPRINTF(TLBVerbose, "tlb11 tlb_size %d size() %d\n", size, tlb.size());
+        DPRINTF(TLBVerbose, "L1 entries: %zu + %zu store entries\n",
+                loadBank.entries.size(), storeBank.entries.size());
 
     }
     if (isStage2 || isTheSharedL2) {
@@ -232,19 +264,28 @@ TLB::configL2Tlb(EntryList *List_choose, TlbEntryTrie *Trie_l2_choose, std::vect
     }
 }
 
-void
-TLB::evictLRU()
+size_t
+TLB::L1Bank::lruVictim() const
 {
-    // Find the entry with the lowest (and hence least recently updated)
-    // sequence number.
-
+    assert(!entries.empty() && freeList.empty());
     size_t lru = 0;
-    for (size_t i = 1; i < size; i++) {
-        if (tlb[i].lruSeq < tlb[lru].lruSeq)
+    for (size_t i = 1; i < entries.size(); i++) {
+        if (entries[i].lruSeq < entries[lru].lruSeq)
             lru = i;
     }
+    return lru;
+}
 
-    remove(lru);
+bool
+TLB::usesStoreBank(BaseMMU::Mode mode, uint8_t translate_mode) const
+{
+    return splitData && translate_mode == direct && mode == BaseMMU::Write;
+}
+
+TLB::L1Bank &
+TLB::l1Bank(BaseMMU::Mode mode, uint8_t translate_mode)
+{
+    return usesStoreBank(mode, translate_mode) ? storeBank : loadBank;
 }
 void
 TLB::evictForwardPre()
@@ -364,15 +405,30 @@ TLB::l2TLBEvictLRU(int l2TLBlevel, Addr vaddr)
 }
 
 TlbEntry *
+TLB::findL1Entry(L1Bank &bank, Addr addr, uint16_t asid,
+                 uint8_t translate_mode)
+{
+    auto *entry = bank.trie.lookup(buildKey(addr, asid, translate_mode));
+    if (entry && entry->isCompressed &&
+        !(entry->validIdx & (1 << ((addr >> PageShift) & VADDR_CHOOSE_MASK)))) {
+        return lookupL1CompressedFallback(addr, asid, translate_mode,
+                                          entry, bank);
+    }
+    return entry;
+}
+
+TlbEntry *
 TLB::lookup(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden,
             bool sign_used, uint8_t translateMode, bool is_prefetch)
 {
-    TlbEntry *entry = trie.lookup(buildKey(vpn, asid, translateMode));
+    auto &bank = l1Bank(mode, translateMode);
+    TlbEntry *entry = bank.trie.lookup(buildKey(vpn, asid, translateMode));
     if (!hidden && entry && entry->isCompressed) {
         const uint8_t sub_idx = (vpn >> PageShift) & VADDR_CHOOSE_MASK;
         if (!(entry->validIdx & (1 << sub_idx))) {
             TlbEntry *fallback_entry =
-                lookupL1CompressedFallback(vpn, asid, translateMode, entry);
+                lookupL1CompressedFallback(vpn, asid, translateMode, entry,
+                                           bank);
             if (fallback_entry) {
                 entry = fallback_entry;
                 if (!hidden && !is_prefetch) {
@@ -394,6 +450,12 @@ TLB::lookup(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden,
     }
 
     if (!hidden) {
+        if (mode == BaseMMU::Read && translateMode == direct &&
+            !shadowLoadBank.entries.empty()) {
+            auto *shadow = findL1Entry(shadowLoadBank, vpn, asid, direct);
+            if (shadow)
+                shadow->lruSeq = nextSeq();
+        }
         if (entry)
             entry->lruSeq = nextSeq();
 
@@ -669,8 +731,27 @@ TLB::lookupL2TLB(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden, int f
 }
 
 TlbEntry *
-TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t translateMode) //insertion function entry
+TLB::insert(Addr vpn, const TlbEntry &entry, bool squashed_update,
+            uint8_t translateMode, BaseMMU::Mode mode)
 {
+    return insertL1(vpn, entry, squashed_update, translateMode, mode, false);
+}
+
+TlbEntry *
+TLB::insertL1(Addr vpn, const TlbEntry &entry, bool squashed_update,
+              uint8_t translateMode, BaseMMU::Mode mode, bool cross_insert)
+{
+    auto &bank = l1Bank(mode, translateMode);
+    if (!cross_insert && !squashed_update && mode == BaseMMU::Read &&
+        translateMode == direct) {
+        updateShadowLoad(vpn, entry);
+    }
+    if (crossFill && !cross_insert && !squashed_update &&
+        mode == BaseMMU::Read && translateMode == direct &&
+        !entry.fromForwardPreReq && !entry.fromBackPreReq) {
+        lastDemandLoadRefillCycle = walker->cpuCycle();
+    }
+
     DPRINTF(TLBGPre, "insert(vpn=%#x, asid=%#x): ppn=%#x pte=%#x size=%#x\n",
             vpn, translateMode == gstage ? entry.vmid : entry.asid, entry.paddr, entry.pte, entry.size());
 
@@ -682,17 +763,17 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
                  "normal direct L1 entry inserted while compression is "
                  "enabled: vpn %#x pte %#x level %d\n",
                  vpn, entry.pte, (int)entry.level);
-        return insert(compressed_entry.vaddr, compressed_entry, false,
-                      translateMode);
+        return insertL1(compressed_entry.vaddr, compressed_entry, false,
+                        translateMode, mode, cross_insert);
     }
 
     if (!squashed_update && enableL1DirectCompression &&
         translateMode == direct) {
         TlbEntry *merged_entry = prepareL1CompressedInsert(
-            entry, translateMode);
+            entry, translateMode, bank);
         if (merged_entry) {
-            if (walker)
-                walker->notifyTlbRefillHint(*merged_entry, translateMode);
+            if (walker && !cross_insert)
+                walker->notifyTlbRefillHint(*merged_entry, translateMode, mode);
             return merged_entry;
         }
     }
@@ -700,9 +781,9 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
     // If somebody beat us to it, just use that existing entry.
     TlbEntry *newEntry = nullptr;
     if (translateMode == gstage)
-        newEntry = lookup(vpn, entry.vmid, BaseMMU::Read, true, false, translateMode);
+        newEntry = lookup(vpn, entry.vmid, mode, true, false, translateMode);
     else
-        newEntry = lookup(vpn, entry.asid, BaseMMU::Read, true, false, translateMode);
+        newEntry = lookup(vpn, entry.asid, mode, true, false, translateMode);
 
     if (squashed_update) {
         if (newEntry) {
@@ -721,7 +802,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
 
     if (translateMode == allstage && newEntry) {
         if (newEntry->vmid != entry.vmid || newEntry->logBytes != entry.logBytes) {
-            remove(newEntry - tlb.data());
+            remove(bank, newEntry - bank.entries.data());
             newEntry = nullptr;
         } else {
             TlbEntryTrie::Handle kept_handle = newEntry->trieHandle;
@@ -731,7 +812,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
             newEntry->vaddr = vpn;
             newEntry->lruSeq = nextSeq();
             if (walker)
-                walker->notifyTlbRefillHint(*newEntry, translateMode);
+                walker->notifyTlbRefillHint(*newEntry, translateMode, mode);
             return newEntry;
         }
     }
@@ -779,16 +860,16 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
             DPRINTF(TLBGPre, "l1 newEntry->vaddr %#x vpn %#x \n", newEntry->vaddr, vpn);
         }
 
-        if (walker)
-            walker->notifyTlbRefillHint(*newEntry, translateMode);
+        if (walker && !cross_insert)
+            walker->notifyTlbRefillHint(*newEntry, translateMode, mode);
         return newEntry;
     }
 
-    if (freeList.empty())
-        evictLRU();
+    if (bank.freeList.empty())
+        remove(bank, bank.lruVictim(), true);
 
-    newEntry = freeList.front();
-    freeList.pop_front();
+    newEntry = bank.freeList.front();
+    bank.freeList.pop_front();
 
     Addr key = buildKey(vpn, entry.asid, translateMode);
     if (translateMode == gstage)
@@ -797,15 +878,15 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
     newEntry->translateMode = translateMode;
     newEntry->lruSeq = nextSeq();
     newEntry->vaddr = vpn;
-    newEntry->trieHandle = trie.insert(
+    newEntry->trieHandle = bank.trie.insert(
         key, TlbEntryTrie::MaxBits - entry.logBytes + PGSHFT, newEntry);
     DPRINTF(TLBVerbosel2, "trie insert key %#x logbytes %#x paddr %#x\n", key,
             entry.logBytes, newEntry->paddr);
     // stats all insert number
     stats.ALLInsert++;
     allUsed++;
-    if (walker)
-        walker->notifyTlbRefillHint(*newEntry, translateMode);
+    if (walker && !cross_insert)
+        walker->notifyTlbRefillHint(*newEntry, translateMode, mode);
     return newEntry;
 }
 
@@ -1003,8 +1084,6 @@ TLB::demapPage(Addr vpn, uint64_t asid)
     DPRINTF(TLBGPre, "flush(vpn=%#x, asid=%#x)\n", vpn, asid);
     asid &= 0xFFFF;
 
-    size_t i;
-
     TLB *l2tlb;
     if (isStage2) {
         l2tlb = this;
@@ -1037,37 +1116,23 @@ TLB::demapPage(Addr vpn, uint64_t asid)
     else {
         DPRINTF(TLB, "flush(vpn=%#x, asid=%#x)\n", vpn, asid);
         DPRINTF(TLB, "l1tlb flush(vpn=%#x, asid=%#x)\n", vpn, asid);
-        if (vpn != 0 && asid != 0) {
-            for (i = 0; i < size; i++) {
-                if (!tlb[i].trieHandle)
+        for (auto *bank : {&loadBank, &storeBank, &shadowLoadBank}) {
+            for (size_t i = 0; i < bank->entries.size(); ++i) {
+                const auto &entry = bank->entries[i];
+                if (!entry.trieHandle)
                     continue;
-                if (vaddrMatches(tlb[i]) && tlb[i].asid == asid) {
-                    remove(i);
-                    continue;
-                }
-                if (tlb[i].trieHandle) {
-                    Addr mask = ~(tlb[i].size() - 1);
-                    if ((vpn & mask) == (tlb[i].gpaddr & mask) &&
-                        tlb[i].vmid == asid)
-                        remove(i);
-                }
+                const Addr page_mask = ~(entry.size() - 1);
+                const bool matches_va = (vpn == 0 || vaddrMatches(entry)) &&
+                    (asid == 0 || entry.asid == asid);
+                const bool matches_gpa = bank != &shadowLoadBank &&
+                    (vpn == 0 || (vpn & page_mask) ==
+                                 (entry.gpaddr & page_mask)) &&
+                    (asid == 0 || entry.vmid == asid);
+                if (matches_va || matches_gpa)
+                    remove(*bank, i);
             }
-            l2tlb->demapPageL2(vpn, asid);
-        } else {
-            for (i = 0; i < size; i++) {
-                if (tlb[i].trieHandle) {
-                    if ((vpn == 0 || vaddrMatches(tlb[i])) &&
-                        (asid == 0 || tlb[i].asid == asid))
-                        remove(i);
-                }
-                if (tlb[i].trieHandle) {
-                    Addr mask = ~(tlb[i].size() - 1);
-                    if ((vpn == 0 || (vpn & mask) == (tlb[i].gpaddr & mask)) && (asid == 0 || tlb[i].vmid == asid))
-                        remove(i);
-                }
-            }
-            l2tlb->demapPageL2(vpn, asid);
         }
+        l2tlb->demapPageL2(vpn, asid);
     }
 }
 
@@ -1184,9 +1249,11 @@ TLB::flushAll()
     if (isStage2 || isTheSharedL2)
         advanceTranslationGen();
     if (is_L1tlb) {
-        for (i = 0; i < size; i++) {
-            if (tlb[i].trieHandle)
-                remove(i);
+        for (auto *bank : {&loadBank, &storeBank, &shadowLoadBank}) {
+            for (i = 0; i < bank->entries.size(); i++) {
+                if (bank->entries[i].trieHandle)
+                    remove(*bank, i);
+            }
         }
     }
     if (isStage2 || isTheSharedL2) {
@@ -1202,18 +1269,22 @@ TLB::flushAll()
 }
 
 void
-TLB::remove(size_t idx)
+TLB::remove(L1Bank &bank, size_t idx, bool eviction)
 {
-    assert(tlb[idx].trieHandle);
-    if (tlb[idx].used) {
-        stats.l1tlbUsedRemove++;
-    } else {
-        stats.l1tlbUnusedRemove++;
+    auto &entry = bank.entries[idx];
+    assert(entry.trieHandle);
+    if (&bank != &shadowLoadBank) {
+        if (entry.used)
+            stats.l1tlbUsedRemove++;
+        else
+            stats.l1tlbUnusedRemove++;
+        if (eviction && entry.crossFilled && !entry.crossFillUsed)
+            stats.crossFillUnusedEvictions++;
+        stats.l1tlbRemove++;
     }
-    trie.remove(tlb[idx].trieHandle);
-    tlb[idx].trieHandle = nullptr;
-    freeList.push_back(&tlb[idx]);
-    stats.l1tlbRemove++;
+    bank.trie.remove(entry.trieHandle);
+    entry.trieHandle = nullptr;
+    bank.freeList.push_back(&entry);
 }
 
 void
@@ -1432,7 +1503,7 @@ TLB::refillHintMaySatisfy(const RequestPtr &req, ThreadContext *tc,
 TlbEntry *
 TLB::lookupL1CompressedFallback(Addr vaddr, uint16_t asid,
                                 uint8_t translateMode,
-                                const TlbEntry *missed_entry)
+                                const TlbEntry *missed_entry, L1Bank &bank)
 {
     if (!enableL1DirectCompression || translateMode != direct)
         return nullptr;
@@ -1441,8 +1512,7 @@ TLB::lookupL1CompressedFallback(Addr vaddr, uint16_t asid,
     const Addr block_base = l1CompressedBlockBase(vaddr);
 
     TlbEntry *fallback = nullptr;
-    for (size_t i = 0; i < size; i++) {
-        TlbEntry &entry = tlb[i];
+    for (auto &entry : bank.entries) {
         if (&entry == missed_entry || !entry.trieHandle)
             continue;
         if (!entry.isCompressed || entry.translateMode != direct)
@@ -1462,7 +1532,8 @@ TLB::lookupL1CompressedFallback(Addr vaddr, uint16_t asid,
 }
 
 TlbEntry *
-TLB::prepareL1CompressedInsert(const TlbEntry &entry, uint8_t translateMode)
+TLB::prepareL1CompressedInsert(const TlbEntry &entry, uint8_t translateMode,
+                               L1Bank &bank)
 {
     if (!entry.isCompressed || translateMode != direct)
         return nullptr;
@@ -1472,14 +1543,14 @@ TLB::prepareL1CompressedInsert(const TlbEntry &entry, uint8_t translateMode)
         tlbKeyComparablePageBase(entry.vaddr, entry.logBytes);
     const Addr block_limit = block_base + entry.size();
 
-    auto reinsert_narrow = [this](TlbEntry &narrow_entry,
+    auto reinsert_narrow = [this, &bank](TlbEntry &narrow_entry,
                                   size_t entry_idx) {
         const int narrow_idx = firstValidIdx(narrow_entry.validIdx);
         panic_if(narrow_idx < 0,
                  "compressed TLB entry has no valid subentry\n");
 
         if (narrow_entry.trieHandle) {
-            trie.remove(narrow_entry.trieHandle);
+            bank.trie.remove(narrow_entry.trieHandle);
             narrow_entry.trieHandle = nullptr;
         }
         narrow_entry.l1CompressedNarrow = true;
@@ -1490,11 +1561,11 @@ TLB::prepareL1CompressedInsert(const TlbEntry &entry, uint8_t translateMode)
         narrow_entry.vaddr = narrow_base;
         const Addr narrow_vaddr =
             narrow_base + (static_cast<Addr>(narrow_idx) << PageShift);
-        for (size_t j = 0; j < size; j++) {
+        for (size_t j = 0; j < bank.entries.size(); j++) {
             if (j == entry_idx)
                 continue;
 
-            TlbEntry &other_entry = tlb[j];
+            TlbEntry &other_entry = bank.entries[j];
             if (!other_entry.trieHandle || !other_entry.isCompressed ||
                 !other_entry.l1CompressedNarrow ||
                 other_entry.translateMode != direct ||
@@ -1503,7 +1574,7 @@ TLB::prepareL1CompressedInsert(const TlbEntry &entry, uint8_t translateMode)
 
             const int other_idx = firstValidIdx(other_entry.validIdx);
             if (other_idx < 0) {
-                remove(j);
+                remove(bank, j);
                 continue;
             }
 
@@ -1513,17 +1584,17 @@ TLB::prepareL1CompressedInsert(const TlbEntry &entry, uint8_t translateMode)
             Addr other_vaddr =
                 other_base + (static_cast<Addr>(other_idx) << PageShift);
             if (other_vaddr == narrow_vaddr)
-                remove(j);
+                remove(bank, j);
         }
 
         const Addr narrow_key =
             buildKey(narrow_vaddr, narrow_entry.asid, direct);
         narrow_entry.trieHandle =
-            trie.insert(narrow_key, TlbEntryTrie::MaxBits, &narrow_entry);
+            bank.trie.insert(narrow_key, TlbEntryTrie::MaxBits, &narrow_entry);
     };
 
-    for (size_t i = 0; i < size; i++) {
-        TlbEntry &old_entry = tlb[i];
+    for (size_t i = 0; i < bank.entries.size(); i++) {
+        TlbEntry &old_entry = bank.entries[i];
         if (!old_entry.trieHandle)
             continue;
         if (old_entry.translateMode != direct)
@@ -1544,7 +1615,7 @@ TLB::prepareL1CompressedInsert(const TlbEntry &entry, uint8_t translateMode)
                 old_entry.validIdx &= ~entry.validIdx;
                 old_entry.pteIdx &= ~entry.validIdx;
                 if (!old_entry.validIdx) {
-                    remove(i);
+                    remove(bank, i);
                     continue;
                 }
 
@@ -1558,7 +1629,7 @@ TLB::prepareL1CompressedInsert(const TlbEntry &entry, uint8_t translateMode)
                 old_entry.validIdx &= ~entry.validIdx;
                 old_entry.pteIdx &= ~entry.validIdx;
                 if (!old_entry.validIdx) {
-                    remove(i);
+                    remove(bank, i);
                 } else {
                     reinsert_narrow(old_entry, i);
                 }
@@ -1573,6 +1644,11 @@ TLB::prepareL1CompressedInsert(const TlbEntry &entry, uint8_t translateMode)
             old_entry.vaddr = block_base;
             old_entry.validIdx |= new_valid_idx;
             old_entry.pteIdx |= entry.pteIdx & old_entry.validIdx;
+            if (old_entry.crossFilled && new_valid_idx) {
+                // A demand refill now owns part of the compressed entry.
+                old_entry.crossFilled = false;
+                old_entry.crossFillUsed = false;
+            }
             old_entry.pte = entry.pte;
             old_entry.lruSeq = nextSeq();
             if (!old_entry.l1CompressedNarrow)
@@ -1580,7 +1656,7 @@ TLB::prepareL1CompressedInsert(const TlbEntry &entry, uint8_t translateMode)
             continue;
         }
 
-        remove(i);
+        remove(bank, i);
     }
 
     return merged_entry;
@@ -1689,6 +1765,182 @@ TLB::translateWithTLB(Addr vaddr, uint16_t asid, BaseMMU::Mode mode, uint8_t tra
     Addr paddr = getEntryPaddr(e, vaddr);
     DPRINTF(TLBGPre, "translateWithTLB vaddr %#x paddr %#x\n", vaddr, paddr);
     return paddr;
+}
+
+void
+TLB::updateShadowLoad(Addr vaddr, const TlbEntry &entry)
+{
+    auto &bank = shadowLoadBank;
+    if (bank.entries.empty() ||
+        findL1Entry(bank, vaddr, entry.asid, direct))
+        return;
+
+    if (bank.freeList.empty())
+        remove(bank, bank.lruVictim());
+    auto *slot = bank.freeList.front();
+    bank.freeList.pop_front();
+    *slot = entry;
+    slot->lruSeq = nextSeq();
+    slot->trieHandle = bank.trie.insert(
+        buildKey(entry.vaddr, entry.asid, direct),
+        TlbEntryTrie::MaxBits - entry.logBytes + PGSHFT, slot);
+}
+
+bool
+TLB::acceptCrossFill(const CrossFill &fill)
+{
+    const auto &entry = fill.entry;
+    const Addr vaddr = fill.req->getVaddr();
+    if (findL1Entry(loadBank, vaddr, entry.asid, direct)) {
+        stats.crossFillDuplicateDrops++;
+        return false;
+    }
+    if (selectiveCrossFill && loadBank.freeList.empty()) {
+        const auto &victim = loadBank.entries[loadBank.lruVictim()];
+        if (!victim.crossFilled || victim.crossFillUsed) {
+            stats.crossFillPolicyDrops++;
+            return false;
+        }
+    }
+
+    auto copy = entry;
+    copy.used = false;
+    copy.isSquashed = false;
+    copy.isPre = false;
+    copy.fromForwardPreReq = false;
+    copy.fromBackPreReq = false;
+    copy.preSign = false;
+    copy.crossFilled = true;
+    copy.crossFillUsed = false;
+    if (enableL1DirectCompression) {
+        TlbEntry compressed;
+        if (!buildSingleL1CompressedEntry(vaddr, copy, direct, compressed)) {
+            stats.crossFillPolicyDrops++;
+            return false;
+        }
+        const Addr base = tlbKeyComparablePageBase(compressed.vaddr,
+                                                   compressed.logBytes);
+        // Keep provenance at entry granularity. Do not let an optional fill
+        // merge with, narrow, or replace an overlapping demand block.
+        for (const auto &resident : loadBank.entries) {
+            if (!resident.trieHandle || resident.translateMode != direct ||
+                resident.asid != compressed.asid)
+                continue;
+            const Addr resident_base = tlbKeyComparablePageBase(
+                resident.vaddr, resident.logBytes);
+            if ((base >= resident_base &&
+                 base - resident_base < resident.size()) ||
+                (resident_base >= base &&
+                 resident_base - base < compressed.size())) {
+                stats.crossFillPolicyDrops++;
+                return false;
+            }
+        }
+        copy = compressed;
+    }
+
+    const auto page = buildKey(vaddr, entry.asid, direct);
+    if (pendingLoadPages.count(page))
+        stats.crossFillLate++;
+    insertL1(copy.vaddr, copy, false, direct, BaseMMU::Read, true);
+    (fill.source == RefillSource::L2 ?
+        stats.crossFillFromL2 : stats.crossFillFromPtw)++;
+    return true;
+}
+
+void
+TLB::publishCrossFill()
+{
+    assert(!pendingCrossFills.empty());
+    auto fill = std::move(pendingCrossFills.front());
+    pendingCrossFills.pop_front();
+    assert(fill.ready == curTick());
+    if (!translationContextValid(fill.context, fill.tc, fill.req,
+                                 BaseMMU::Write)) {
+        stats.crossFillStaleDrops++;
+    } else if (lastDemandLoadRefillCycle == walker->cpuCycle()) {
+        stats.crossFillPortDrops++;
+    } else {
+        acceptCrossFill(fill);
+    }
+    if (!pendingCrossFills.empty())
+        walker->scheduleCrossFill(pendingCrossFills.front().ready);
+}
+
+void
+TLB::recordRefillCompletion(ThreadContext *tc, const RequestPtr &req,
+                            BaseMMU::Mode mode, const TlbEntry &entry,
+                            RefillSource source, bool copy)
+{
+    if (!is_dtlb || req->isPrefetch())
+        return;
+
+    if (mode == BaseMMU::Read) {
+        (source == RefillSource::L2 ?
+            stats.loadL2LeafReturns : stats.loadPtwReturns)++;
+        return;
+    }
+    if (mode != BaseMMU::Write)
+        return;
+
+    (source == RefillSource::L2 ?
+        stats.storeL2LeafReturns : stats.storePtwReturns)++;
+    if (!crossFill || !copy || req->isAtomic() || req->isLLSC() ||
+        (source == RefillSource::L2 ? !crossFillL2 : !crossFillPtw))
+        return;
+
+    if (findL1Entry(loadBank, req->getVaddr(), entry.asid, direct)) {
+        stats.crossFillDuplicateDrops++;
+        return;
+    }
+    CrossFill fill{entry, tc, req, captureTranslationContext(tc, req, mode),
+                   source};
+    if (immediateCrossFill) {
+        acceptCrossFill(fill);
+    } else {
+        const Tick edge = walker->clockEdge();
+        fill.ready = edge == curTick() ? walker->clockEdge(Cycles(1)) : edge;
+        if (!pendingCrossFills.empty() &&
+            pendingCrossFills.back().ready == fill.ready) {
+            stats.crossFillPortDrops++;
+            return;
+        }
+        // Responses on the publishing edge can queue work for the next edge.
+        const bool schedule = pendingCrossFills.empty();
+        pendingCrossFills.push_back(std::move(fill));
+        if (schedule)
+            walker->scheduleCrossFill(pendingCrossFills.front().ready);
+    }
+}
+
+void
+TLB::finishTiming(BaseMMU::Translation *translation, const Fault &fault,
+                  const RequestPtr &req, ThreadContext *tc,
+                  BaseMMU::Mode mode)
+{
+    if (crossFill && mode == BaseMMU::Read) {
+        const auto pending = pendingLoads.find(req.get());
+        if (pending != pendingLoads.end()) {
+            const auto page = pendingLoadPages.find(pending->second);
+            assert(page != pendingLoadPages.end());
+            if (--page->second == 0)
+                pendingLoadPages.erase(page);
+            pendingLoads.erase(pending);
+        }
+    }
+    if (is_dtlb && !req->isPrefetch() && !translation->squashed() &&
+        fault == NoFault && !(req->getFlags() & Request::PHYSICAL) &&
+        !req->get_two_stage_state()) {
+        const Tick ticks = curTick() - req->time();
+        if (mode == BaseMMU::Read) {
+            stats.loadTranslationTicks += ticks;
+            stats.loadTranslationCompletions++;
+        } else if (mode == BaseMMU::Write) {
+            stats.storeTranslationTicks += ticks;
+            stats.storeTranslationCompletions++;
+        }
+    }
+    translation->finish(fault, req, tc, mode);
 }
 
 void
@@ -1949,7 +2201,7 @@ TLB::retryTimingPtwMiss(ThreadContext *tc,
     req->setPte(0);
     Fault fault = translate(req, tc, translation, mode, delayed, from_miss_queue);
     if (!delayed || fault != NoFault) {
-        translation->finish(fault, req, tc, mode);
+        finishTiming(translation, fault, req, tc, mode);
         return true;
     }
     return false;
@@ -2362,7 +2614,7 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
 Fault
 TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
                  BaseMMU::Translation *translation, BaseMMU::Mode mode,
-                 bool &delayed, bool from_miss_queue)
+                 bool &delayed, bool from_miss_queue, bool first_lookup)
 {
     delayed = false;
     SATP satp = tc->readMiscReg(MISCREG_SATP);
@@ -2392,6 +2644,25 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
     TlbEntry *back_pre[L_L2SUM] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     const bool is_prefetch = req->isPrefetch();
     e[0] = lookup(vaddr, satp.asid, mode, false, true, direct, is_prefetch);
+    const bool first_demand = is_dtlb && first_lookup && !is_prefetch;
+    const bool initial_hit = e[0] != nullptr;
+    if (first_demand) {
+        if (mode == BaseMMU::Read) {
+            (initial_hit ? stats.l1LoadHits : stats.l1LoadMisses)++;
+            if (!initial_hit && crossFill) {
+                const Addr page = buildKey(vaddr, satp.asid, direct);
+                if (pendingLoads.emplace(req.get(), page).second)
+                    ++pendingLoadPages[page];
+            }
+            if (!shadowLoadBank.entries.empty()) {
+                if (!initial_hit && findL1Entry(shadowLoadBank, vaddr,
+                                               satp.asid, direct))
+                    stats.crossFillPollutionMisses++;
+            }
+        } else if (mode == BaseMMU::Write) {
+            (initial_hit ? stats.l1StoreHits : stats.l1StoreMisses)++;
+        }
+    }
     if (!is_prefetch) {
         if (e[0]) {
             stats.l1InitialLookupHits++;
@@ -2648,6 +2919,17 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
     }
     assert(e[0] != nullptr);
     paddr = getEntryPaddr(e[0], vaddr);
+    if (is_dtlb && mode == BaseMMU::Read && !is_prefetch) {
+        if (first_demand && initial_hit && e[0]->crossFilled &&
+            !e[0]->crossFillUsed) {
+            e[0]->crossFillUsed = true;
+            stats.crossFillUseful++;
+        }
+        // A successful load suppressed a refill the shadow may have needed.
+        // Model it here without changing timing in the real bank.
+        if (first_demand && initial_hit)
+            updateShadowLoad(vaddr, *e[0]);
+    }
 
     DPRINTF(TLBVerbosel2, "translate(vpn=%#x, asid=%#x): %#x pc%#x\n", vaddr,
             satp.asid, paddr, req->getPC());
@@ -2793,7 +3075,7 @@ TLB::isaMMUCheck(ThreadContext *tc, Addr vaddr, BaseMMU::Mode mode)
 Fault
 TLB::translate(const RequestPtr &req, ThreadContext *tc,
                BaseMMU::Translation *translation, BaseMMU::Mode mode,
-               bool &delayed, bool from_miss_queue)
+               bool &delayed, bool from_miss_queue, bool first_lookup)
 {
     delayed = false;
 
@@ -2836,7 +3118,7 @@ TLB::translate(const RequestPtr &req, ThreadContext *tc,
                 req->setTwoStageState(false, 0, 0);
                 controlNum++;
                 fault = doTranslate(req, tc, translation, mode, delayed,
-                                    from_miss_queue);
+                                    from_miss_queue, first_lookup);
             }
         }
 
@@ -2901,9 +3183,9 @@ TLB::translateTiming(const RequestPtr &req, ThreadContext *tc,
 {
     bool delayed;
     assert(translation);
-    Fault fault = translate(req, tc, translation, mode, delayed);
+    Fault fault = translate(req, tc, translation, mode, delayed, false, true);
     if (!delayed){
-        translation->finish(fault, req, tc, mode);
+        finishTiming(translation, fault, req, tc, mode);
     }
     else
         translation->markDelayed();
@@ -3025,35 +3307,51 @@ TLB::finalizePhysical(const RequestPtr &req,
 void
 TLB::serialize(CheckpointOut &cp) const
 {
-    // Only store the entries in use.
-    printf("serialize\n");
-    uint32_t _size = size - freeList.size();
-    SERIALIZE_SCALAR(_size);
     SERIALIZE_SCALAR(lruSeq);
+    serializeBank(cp, loadBank);
+    if (splitData) {
+        ScopedCheckpointSection section(cp, "storeBank");
+        serializeBank(cp, storeBank);
+    }
+}
 
+void
+TLB::serializeBank(CheckpointOut &cp, const L1Bank &bank) const
+{
+    auto _size = static_cast<uint32_t>(
+        bank.entries.size() - bank.freeList.size());
+    SERIALIZE_SCALAR(_size);
     uint32_t _count = 0;
-    for (uint32_t x = 0; x < size; x++) {
-        if (tlb[x].trieHandle != nullptr)
-            tlb[x].serializeSection(cp, csprintf("Entry%d", _count++));
+    for (const auto &entry : bank.entries) {
+        if (entry.trieHandle)
+            entry.serializeSection(cp, csprintf("Entry%d", _count++));
     }
 }
 
 void
 TLB::unserialize(CheckpointIn &cp)
 {
-    // Do not allow to restore with a smaller tlb.
-    printf("unserialize\n");
+    UNSERIALIZE_SCALAR(lruSeq);
+    if (is_L1tlb)
+        unserializeBank(cp, loadBank);
+    if (splitData && cp.sectionExists(currentSection() + ".storeBank")) {
+        ScopedCheckpointSection section(cp, "storeBank");
+        unserializeBank(cp, storeBank);
+    }
+}
+
+void
+TLB::unserializeBank(CheckpointIn &cp, L1Bank &bank)
+{
     uint32_t _size;
     UNSERIALIZE_SCALAR(_size);
-    if (_size > size) {
+    if (_size > bank.entries.size()) {
         fatal("TLB size less than the one in checkpoint!");
     }
 
-    UNSERIALIZE_SCALAR(lruSeq);
-
     for (uint32_t x = 0; x < _size; x++) {
-        TlbEntry *newEntry = freeList.front();
-        freeList.pop_front();
+        TlbEntry *newEntry = bank.freeList.front();
+        bank.freeList.pop_front();
 
         newEntry->unserializeSection(cp, csprintf("Entry%d", x));
         Addr key_vaddr = newEntry->vaddr;
@@ -3067,7 +3365,7 @@ TLB::unserialize(CheckpointIn &cp)
             trie_width = TlbEntryTrie::MaxBits;
         }
         Addr key = buildKey(key_vaddr, newEntry->asid, 0);
-        newEntry->trieHandle = trie.insert(key, trie_width, newEntry);
+        newEntry->trieHandle = bank.trie.insert(key, trie_width, newEntry);
     }
 }
 
@@ -3164,6 +3462,50 @@ TLB::TlbStats::TlbStats(statistics::Group *parent)
                "number of non-prefetch direct one-stage initial L1 lookup misses"),
       ADD_STAT(l1InitialCompressedHits, statistics::units::Count::get(),
                "number of non-prefetch direct one-stage initial L1 lookup hits served by compressed entries"),
+      ADD_STAT(l1LoadHits, statistics::units::Count::get(),
+               "First demand load L1 hits"),
+      ADD_STAT(l1LoadMisses, statistics::units::Count::get(),
+               "First demand load L1 misses"),
+      ADD_STAT(l1StoreHits, statistics::units::Count::get(),
+               "First demand store L1 hits"),
+      ADD_STAT(l1StoreMisses, statistics::units::Count::get(),
+               "First demand store L1 misses"),
+      ADD_STAT(loadL2LeafReturns, statistics::units::Count::get(),
+               "Demand loads successfully translated by an L2 leaf"),
+      ADD_STAT(storeL2LeafReturns, statistics::units::Count::get(),
+               "Demand stores successfully translated by an L2 leaf"),
+      ADD_STAT(loadPtwReturns, statistics::units::Count::get(),
+               "Demand loads successfully translated by a page walk"),
+      ADD_STAT(storePtwReturns, statistics::units::Count::get(),
+               "Demand stores successfully translated by a page walk"),
+      ADD_STAT(loadTranslationTicks, statistics::units::Tick::get(),
+               "Total successful demand load translation ticks"),
+      ADD_STAT(storeTranslationTicks, statistics::units::Tick::get(),
+               "Total successful demand store translation ticks"),
+      ADD_STAT(loadTranslationCompletions, statistics::units::Count::get(),
+               "Successful demand load translations"),
+      ADD_STAT(storeTranslationCompletions, statistics::units::Count::get(),
+               "Successful demand store translations"),
+      ADD_STAT(crossFillFromL2, statistics::units::Count::get(),
+               "Cross fills installed from an L2 leaf"),
+      ADD_STAT(crossFillFromPtw, statistics::units::Count::get(),
+               "Cross fills installed from a page walk"),
+      ADD_STAT(crossFillUseful, statistics::units::Count::get(),
+               "Cross fills used by a subsequent demand load L1 hit"),
+      ADD_STAT(crossFillLate, statistics::units::Count::get(),
+               "Cross fills installed with a same-page load miss pending"),
+      ADD_STAT(crossFillUnusedEvictions, statistics::units::Count::get(),
+               "Unused cross fills evicted by replacement"),
+      ADD_STAT(crossFillPortDrops, statistics::units::Count::get(),
+               "Cross fills dropped due to write port contention"),
+      ADD_STAT(crossFillPollutionMisses, statistics::units::Count::get(),
+               "Demand load misses that hit in the shadow bank"),
+      ADD_STAT(crossFillPolicyDrops, statistics::units::Count::get(),
+               "Cross fills rejected by the selective policy"),
+      ADD_STAT(crossFillDuplicateDrops, statistics::units::Count::get(),
+               "Cross fills suppressed by an existing translation"),
+      ADD_STAT(crossFillStaleDrops, statistics::units::Count::get(),
+               "Cross fills rejected after a context change"),
       ADD_STAT(l2tlbRemove, statistics::units::Count::get(),
                "l2tlb remove"),
       ADD_STAT(l2tlbUsedRemove, statistics::units::Count::get(),

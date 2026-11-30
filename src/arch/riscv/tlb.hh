@@ -34,7 +34,9 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <list>
+#include <unordered_map>
 #include <vector>
 
 #include "arch/generic/tlb.hh"
@@ -69,7 +71,6 @@ class TLB : public BaseTLB
     bool isStage2;
     bool isTheSharedL2;
     bool enableL1DirectCompression;
-    size_t size;
     size_t sizeBack;
     size_t l2TlbL3Size;
     size_t l2TlbL2Size;
@@ -83,9 +84,21 @@ class TLB : public BaseTLB
 
   protected:
     uint64_t regulationNum;
-    std::vector<TlbEntry> tlb;  // our TLB
-    TlbEntryTrie trie;          // for quick access
-    EntryList freeList;         // free entries
+    struct L1Bank
+    {
+        explicit L1Bank(size_t size);
+        std::vector<TlbEntry> entries;
+        TlbEntryTrie trie;
+        EntryList freeList;
+        size_t lruVictim() const;
+    };
+
+    L1Bank loadBank;
+    L1Bank storeBank;
+    L1Bank shadowLoadBank;
+    const bool splitData;
+    const bool crossFill, selectiveCrossFill, crossFillL2, crossFillPtw;
+    const bool immediateCrossFill;
     uint64_t lruSeq;
     bool  hitInSp;
     uint64_t hitPreEntry;
@@ -178,6 +191,16 @@ class TLB : public BaseTLB
         statistics::Scalar l1InitialLookupHits;
         statistics::Scalar l1InitialLookupMisses;
         statistics::Scalar l1InitialCompressedHits;
+        statistics::Scalar l1LoadHits, l1LoadMisses, l1StoreHits, l1StoreMisses;
+        statistics::Scalar loadL2LeafReturns, storeL2LeafReturns;
+        statistics::Scalar loadPtwReturns, storePtwReturns;
+        statistics::Scalar loadTranslationTicks, storeTranslationTicks;
+        statistics::Scalar loadTranslationCompletions, storeTranslationCompletions;
+        statistics::Scalar crossFillFromL2, crossFillFromPtw;
+        statistics::Scalar crossFillUseful, crossFillLate;
+        statistics::Scalar crossFillUnusedEvictions, crossFillPortDrops;
+        statistics::Scalar crossFillPollutionMisses, crossFillPolicyDrops;
+        statistics::Scalar crossFillDuplicateDrops, crossFillStaleDrops;
 
         statistics::Vector l2tlbRemove;
         statistics::Vector l2tlbUsedRemove;
@@ -251,11 +274,24 @@ class TLB : public BaseTLB
     typedef RiscvTLBParams Params;
     TLB(const Params &p);
 
+    enum class RefillSource { L2, Ptw };
+    bool isSplitData() const { return splitData; }
+    bool usesStoreBank(BaseMMU::Mode mode, uint8_t translate_mode) const;
+    void recordRefillCompletion(ThreadContext *tc, const RequestPtr &req,
+                                BaseMMU::Mode mode, const TlbEntry &entry,
+                                RefillSource source, bool copy);
+    void finishTiming(BaseMMU::Translation *translation, const Fault &fault,
+                      const RequestPtr &req, ThreadContext *tc,
+                      BaseMMU::Mode mode);
+    void publishCrossFill();
+
     Walker *getWalker();
 
     void takeOverFrom(BaseTLB *old) override {}
 
-    TlbEntry *insert(Addr vpn, const TlbEntry &entry, bool suqashed_update, uint8_t translateMode);
+    TlbEntry *insert(Addr vpn, const TlbEntry &entry, bool squashed_update,
+                     uint8_t translateMode,
+                     BaseMMU::Mode mode = BaseMMU::Read);
     TlbEntry *insertForwardPre(Addr vpn, const TlbEntry &entry);
     TlbEntry *insertBackPre(Addr vpn, const TlbEntry &entry);
     void configL2Tlb(EntryList *List_choose, TlbEntryTrie *Trie_l2_choose, std::vector<TlbEntry> &l2Tlb_choose,
@@ -304,9 +340,10 @@ class TLB : public BaseTLB
                               uint8_t translateMode) const;
     TlbEntry *lookupL1CompressedFallback(Addr vaddr, uint16_t asid,
                                          uint8_t translateMode,
-                                         const TlbEntry *missed_entry);
+                                         const TlbEntry *missed_entry,
+                                         L1Bank &bank);
     TlbEntry *prepareL1CompressedInsert(const TlbEntry &entry,
-                                        uint8_t translateMode);
+                                        uint8_t translateMode, L1Bank &bank);
     bool buildL1CompressedEntry(Addr vaddr, const TlbEntry &base_entry,
                                 const std::array<PTE, l2tlbLineSize> &ptes,
                                 uint8_t translateMode, int level,
@@ -400,6 +437,32 @@ class TLB : public BaseTLB
     std::vector<EntryList *> l2Freelist;
 
   private:
+    struct CrossFill
+    {
+        TlbEntry entry;
+        ThreadContext *tc;
+        RequestPtr req;
+        TranslationContext context;
+        RefillSource source;
+        Tick ready = 0;
+    };
+    std::deque<CrossFill> pendingCrossFills;
+    uint64_t lastDemandLoadRefillCycle = UINT64_MAX;
+    std::unordered_map<const Request *, Addr> pendingLoads;
+    std::unordered_map<Addr, size_t> pendingLoadPages;
+
+    L1Bank &l1Bank(BaseMMU::Mode mode, uint8_t translate_mode);
+    TlbEntry *findL1Entry(L1Bank &bank, Addr addr, uint16_t asid,
+                          uint8_t translate_mode);
+    void updateShadowLoad(Addr vaddr, const TlbEntry &entry);
+    bool acceptCrossFill(const CrossFill &fill);
+    TlbEntry *insertL1(Addr vpn, const TlbEntry &entry, bool squashed_update,
+                      uint8_t translateMode, BaseMMU::Mode mode,
+                      bool cross_insert);
+    void remove(L1Bank &bank, size_t idx, bool eviction = false);
+    void serializeBank(CheckpointOut &cp, const L1Bank &bank) const;
+    void unserializeBank(CheckpointIn &cp, L1Bank &bank);
+
     uint64_t nextSeq() { return ++lruSeq; }
     /** The L2 TLB this TLB's walkers share (ourselves when isStage2). */
     TLB *sharedL2() { return isStage2 ? this : static_cast<TLB *>(nextLevel()); }
@@ -408,13 +471,11 @@ class TLB : public BaseTLB
                         unsigned prefix_width);
 
 
-    void evictLRU();
     void evictForwardPre();
     void evictBackPre();
 
     void l2TLBEvictLRU(int l2TLBlevel, Addr vaddr);
 
-    void remove(size_t idx);
     void removeForwardPre(size_t idx);
     void removeBackPre(size_t idx);
     void l2tlbRemoveIn(EntryList *List, TlbEntryTrie *Trie_l2,std::vector<TlbEntry>&tlb,size_t idx, int choose);
@@ -426,7 +487,8 @@ class TLB : public BaseTLB
 
     Fault translate(const RequestPtr &req, ThreadContext *tc,
                     BaseMMU::Translation *translation, BaseMMU::Mode mode,
-                    bool &delayed, bool from_miss_queue = false);
+                    bool &delayed, bool from_miss_queue = false,
+                    bool first_lookup = false);
     Fault doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
                       BaseMMU::Translation *translation, BaseMMU::Mode mode,
                       bool &delayed, bool from_miss_queue = false);
@@ -437,7 +499,8 @@ class TLB : public BaseTLB
                                              BaseMMU::Mode mode);
     Fault doTranslate(const RequestPtr &req, ThreadContext *tc,
                       BaseMMU::Translation *translation, BaseMMU::Mode mode,
-                      bool &delayed, bool from_miss_queue = false);
+                      bool &delayed, bool from_miss_queue = false,
+                      bool first_lookup = false);
 
 };
 

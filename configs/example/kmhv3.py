@@ -53,11 +53,29 @@ def setKmhV3Params(args, system):
     if hybrid and args.smt:
         fatal("Hybrid ROB compression requires numThreads=1")
 
+    load_size = args.l1_load_tlb_size
+    store_size = args.l1_store_tlb_size
+    if (load_size is None) != (store_size is None):
+        fatal("Specify both --l1-load-tlb-size and --l1-store-tlb-size")
+    if load_size is not None:
+        if min(load_size, store_size) <= 0:
+            fatal("Split DTLB sizes must be positive")
+        if args.num_cpus != 1 or args.smt or args.enable_trace_mode:
+            fatal("Split DTLB requires single-core, single-thread FS timing")
+    elif args.l1_store_to_load_refill != "off":
+        fatal("Store-to-load refill requires a split DTLB")
+
     for cpu in system.cpu:
 
         # fetch (idealfetch not care)
         cpu.mmu.itb.enable_l1_direct_compression = args.enable_l1_direct_compression
         cpu.mmu.dtb.enable_l1_direct_compression = args.enable_l1_direct_compression
+        if load_size is not None:
+            cpu.mmu.dtb.size = load_size
+            cpu.mmu.dtb.store_size = store_size
+            cpu.mmu.dtb.store_to_load_refill = args.l1_store_to_load_refill
+            cpu.mmu.dtb.store_to_load_source = args.l1_store_to_load_source
+            cpu.mmu.dtb.store_to_load_timing = args.l1_store_to_load_timing
         setPtwLevelLimitParams(args, cpu.mmu.itb)
         setPtwLevelLimitParams(args, cpu.mmu.dtb)
         cpu.fetchWidth = 32
@@ -265,10 +283,27 @@ def setKmhV3Params(args, system):
         system.l3.prefetch_can_offload = False
         system.l3.num_slices = 4
 
+def add_split_dtlb_options(parser):
+    parser.add_argument("--l1-load-tlb-size", type=int)
+    parser.add_argument("--l1-store-tlb-size", type=int)
+    parser.add_argument(
+        "--l1-store-to-load-refill",
+        choices=("off", "always", "selective"), default="off",
+    )
+    parser.add_argument(
+        "--l1-store-to-load-source",
+        choices=("both", "l2", "ptw"), default="both",
+    )
+    parser.add_argument(
+        "--l1-store-to-load-timing",
+        choices=("limited", "immediate"), default="limited",
+    )
+
+
 if __name__ == '__m5_main__':
     FutureClass = None
 
-    args = xiangshan_system_init()
+    args = xiangshan_system_init(add_options=add_split_dtlb_options)
 
     assert not args.external_memory_system
 
