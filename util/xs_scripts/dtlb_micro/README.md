@@ -70,3 +70,27 @@ using cycles per committed instruction from the measurement window. Compare
 this benefit at fixed load size to isolate the store-size effect, and at fixed
 store size to isolate the load-size effect. Only 48/48 and 64/32 have the same
 total capacity.
+
+### Isolating the source of the store translation
+
+Keep the load bank at 48 entries. For each store size (48, 32), run once with
+only L2 leaf returns eligible for the extra write, and once with only completed
+page walks eligible. Both types of return still serve ordinary demand misses.
+Generate the exact manual-perf JSON for a single run from the repo root:
+
+```sh
+python3 util/xs_scripts/dtlb_micro/source_ablation.py "$(git rev-parse HEAD)" 48 l2
+```
+
+The generator only prints inputs. To dispatch, pass that JSON on stdin to
+`gh workflow run manual-perf.yml --repo OpenXiangShan/GEM5 --ref codex/dtlb-refill-factorial --json`.
+In the measured stats dump verify that the disabled source installed zero
+entries (`crossFillFromPtw` for L2-only, `crossFillFromL2` for PTW-only).
+Use the prior model commit `0004f86f8c` controls, CI runs 2448/2449
+(48/48 off/both) and 2450/2451 (48/32 off/both), after checking the simulator
+and KMHV3 configuration sources match. For each source compute CPI benefit
+against its own store size's off run. Subtract benefit at 48 from benefit at
+32 and compare that difference with the both-source result (+0.686 percentage
+points). The L2-opportunity hypothesis predicts that L2-only retains most of
+that positive difference and PTW-only retains less. The two source-only
+benefits are not additive: extra writes compete for a port and for capacity.
