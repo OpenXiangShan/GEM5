@@ -131,6 +131,8 @@ class Sequencer : public RubyPort
 
     void TBEFullCancel(Addr address);
 
+    void localAtomicCallback(Addr address, DataBlock& old_data);
+
     void atomicCallback(Addr address,
                         DataBlock& data,
                         const bool externalHit = false,
@@ -224,7 +226,7 @@ class Sequencer : public RubyPort
                      const Cycles initialRequestTime,
                      const Cycles forwardRequestTime,
                      const Cycles firstResponseTime,
-                     const bool was_coalesced);
+                     const bool was_coalesced, bool local_write = false);
 
     void recordMissLatency(SequencerRequest* srequest, bool llscSuccess,
                            const MachineType respondingMach,
@@ -237,6 +239,8 @@ class Sequencer : public RubyPort
     Sequencer& operator=(const Sequencer& obj);
 
   protected:
+    virtual void notifyLocalWrite(PacketPtr pkt) {}
+
     // RequestTable contains both read and write requests, handles aliasing
     std::unordered_map<Addr, std::list<SequencerRequest>> m_RequestTable;
     // UnadressedRequestTable contains "unaddressed" requests,

@@ -3670,7 +3670,7 @@ action(Callback_AtomicHit, desc="") {
   tbe.dataBlk.atomicPartial(tbe.dataBlk, tbe.atomic_op);
   tbe.dataBlk.clearAtomicLogEntries();
 
-  sequencer.atomicCallback(tbe.addr, oldDataBlk, false);
+  sequencer.localAtomicCallback(tbe.addr, oldDataBlk);
   DPRINTF(RubySlicc, "Atomic after %s\n", tbe.dataBlk);
   tbe.dataDirty := true;
 }
@@ -3738,7 +3738,7 @@ action(Callback_Miss, desc="") {
     tbe.dataBlk.atomicPartial(tbe.dataBlk, tbe.atomic_op);
     tbe.dataBlk.clearAtomicLogEntries();
 
-    sequencer.atomicCallback(tbe.addr, oldDataBlk, false);
+    sequencer.localAtomicCallback(tbe.addr, oldDataBlk);
     DPRINTF(RubySlicc, "Atomic after %s\n", tbe.dataBlk);
     tbe.dataDirty := true;
   } else if (tbe.dataValid && tbe.dataAMOValid && (tbe.reqType == CHIRequestType:AtomicLoad)) {

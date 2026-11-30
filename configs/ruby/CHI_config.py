@@ -501,7 +501,8 @@ class CHI_RNF(CHI_Node):
             cpu.inst_sequencer = RubySequencer(
                 version=Versions.getSeqId(), ruby_system=ruby_system
             )
-            cpu.data_sequencer = RubySequencer(
+            data_seq = XSSequencer if isinstance(cpu, getattr(m5.objects, "BaseO3CPU", ())) else RubySequencer
+            cpu.data_sequencer = data_seq(
                 version=Versions.getSeqId(), ruby_system=ruby_system, is_data_sequencer=True
             )
 

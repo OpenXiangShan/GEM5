@@ -145,6 +145,12 @@ class RubySequencer(RubyPort):
         self.pio_response_port = piobus.mem_side_ports
 
 
+class XSSequencer(RubySequencer):
+    type = "XSSequencer"
+    cxx_class = "gem5::ruby::XSSequencer"
+    cxx_header = "mem/ruby/system/XSSequencer.hh"
+
+
 class RubyHTMSequencer(RubySequencer):
     type = "RubyHTMSequencer"
     cxx_class = "gem5::ruby::HTMSequencer"

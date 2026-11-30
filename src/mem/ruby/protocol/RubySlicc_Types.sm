@@ -133,6 +133,7 @@ structure (Sequencer, external = "yes") {
                      Cycles, Cycles, Cycles);
   void writeUniqueCallback(Addr, DataBlock);
 
+  void localAtomicCallback(Addr, DataBlock);
   void atomicCallback(Addr, DataBlock);
   void atomicCallback(Addr, DataBlock, bool);
   void atomicCallback(Addr, DataBlock, bool, MachineType);

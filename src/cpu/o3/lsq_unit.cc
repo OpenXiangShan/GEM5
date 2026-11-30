@@ -983,13 +983,13 @@ LSQUnit::checkSnoop(PacketPtr pkt)
 
     DPRINTF(LSQUnit, "Got snoop for address %#x\n", pkt->getAddr());
 
-    for (int x = 0; x < cpu->numContexts(); x++) {
-        gem5::ThreadContext *tc = cpu->getContext(x);
-        bool no_squash = cpu->thread[x]->noSquashFromTC;
-        cpu->thread[x]->noSquashFromTC = true;
-        tc->getIsaPtr()->handleLockedSnoop(pkt, cacheBlockMask);
-        cpu->thread[x]->noSquashFromTC = no_squash;
-    }
+    // LSQ dispatches a snoop to each affected hart's unit. A sibling's
+    // local-write snoop must not clear the originating hart's reservation.
+    auto *tc = cpu->getContext(lsqID);
+    bool no_squash = cpu->thread[lsqID]->noSquashFromTC;
+    cpu->thread[lsqID]->noSquashFromTC = true;
+    tc->getIsaPtr()->handleLockedSnoop(pkt, cacheBlockMask);
+    cpu->thread[lsqID]->noSquashFromTC = no_squash;
 
     if (loadQueue.empty())
         return;
