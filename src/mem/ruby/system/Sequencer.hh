@@ -240,6 +240,9 @@ class Sequencer : public RubyPort
 
   protected:
     virtual void notifyLocalWrite(PacketPtr pkt) {}
+    virtual void llscLoadLinked(Addr address, ContextID context);
+    virtual bool llscStoreConditional(Addr address, ContextID context);
+    void llscClearMonitor(Addr address);
 
     // RequestTable contains both read and write requests, handles aliasing
     std::unordered_map<Addr, std::list<SequencerRequest>> m_RequestTable;
@@ -327,31 +330,6 @@ class Sequencer : public RubyPort
     EventFunctionWrapper deadlockCheckEvent;
 
     bool isDataSequencer;
-
-    // support for LL/SC
-
-    /**
-     * Places the cache line address into the global monitor
-     * tagged with this Sequencer object's version id.
-     */
-    void llscLoadLinked(const Addr);
-
-    /**
-     * Removes the cache line address from the global monitor.
-     * This is independent of this Sequencer object's version id.
-     */
-    void llscClearMonitor(const Addr);
-
-    /**
-     * Searches for cache line address in the global monitor
-     * tagged with this Sequencer object's version id.
-     * If a match is found, the entry is is erased from
-     * the global monitor.
-     *
-     * @return a boolean indicating if the line address was found.
-     */
-    bool llscStoreConditional(const Addr);
-
 
     /**
      * Increment the unaddressed transaction counter

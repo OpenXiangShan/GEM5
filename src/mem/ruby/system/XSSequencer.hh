@@ -15,8 +15,15 @@ class XSSequencer : public Sequencer
 
   protected:
     void notifyLocalWrite(PacketPtr pkt) override;
+    void llscLoadLinked(Addr address, ContextID context) override;
+    bool llscStoreConditional(Addr address, ContextID context) override;
 
   private:
+    // A cache entry carries the shared monitor bit. These records identify
+    // which harts reserved that incarnation of the line.
+    std::unordered_map<ContextID, Addr> reservations;
+    void releaseReservation(ContextID context);
+
     struct WriteStats : public statistics::Group
     {
         explicit WriteStats(statistics::Group *parent);

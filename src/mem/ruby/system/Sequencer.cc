@@ -164,7 +164,7 @@ Sequencer::~Sequencer()
 }
 
 void
-Sequencer::llscLoadLinked(const Addr claddr)
+Sequencer::llscLoadLinked(const Addr claddr, ContextID context)
 {
     fatal_if(m_dataCache_ptr == NULL,
         "%s must have a dcache object to support LLSC requests.", name());
@@ -191,7 +191,7 @@ Sequencer::llscClearMonitor(const Addr claddr)
 }
 
 bool
-Sequencer::llscStoreConditional(const Addr claddr)
+Sequencer::llscStoreConditional(const Addr claddr, ContextID context)
 {
     fatal_if(m_dataCache_ptr == NULL,
         "%s must have a dcache object to support LLSC requests.", name());
@@ -535,7 +535,9 @@ Sequencer::writeCallback(Addr address, DataBlock& data,
             } else {
                 // Store conditionals must first check the monitor
                 // if they will succeed or not
-                success = llscStoreConditional(address);
+                const auto &req = seq_req.pkt->req;
+                success = llscStoreConditional(address, req->hasContextId() ?
+                                               req->contextId() : InvalidContextID);
                 seq_req.pkt->req->setExtraData(success ? 1 : 0);
             }
 
@@ -800,7 +802,8 @@ Sequencer::hitCallback(SequencerRequest* srequest, DataBlock& data,
     // Load-linked handling
     if (type == RubyRequestType_Load_Linked) {
         Addr line_addr = makeLineAddress(request_address);
-        llscLoadLinked(line_addr);
+        llscLoadLinked(line_addr, pkt->req->hasContextId() ?
+                       pkt->req->contextId() : InvalidContextID);
     }
 
     DPRINTF(RubyHitMiss, "Cache %s at %#x\n",

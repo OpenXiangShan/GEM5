@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "mem/ruby/system/XSSequencer.hh"
 
+#include <algorithm>
+
 #include "cpu/base.hh"
 #include "debug/RubySequencer.hh"
 #include "mem/ruby/system/RubySystem.hh"
@@ -21,6 +23,52 @@ XSSequencer::WriteStats::WriteStats(statistics::Group *parent)
       ADD_STAT(atomics, statistics::units::Count::get(),
                "Locally executed atomics published to sibling harts")
 {}
+
+void
+XSSequencer::releaseReservation(ContextID context)
+{
+    auto it = reservations.find(context);
+    if (it == reservations.end())
+        return;
+    const Addr line = it->second;
+    reservations.erase(it);
+    if (std::none_of(reservations.begin(), reservations.end(),
+                     [line](const auto &r) { return r.second == line; })) {
+        llscClearMonitor(line);
+    }
+}
+
+void
+XSSequencer::llscLoadLinked(Addr line, ContextID context)
+{
+    releaseReservation(context);
+    if (!llscCheckMonitor(line)) {
+        // Eviction, a write, or a permission change invalidated the old
+        // monitor. Its holders must not inherit the reservation below.
+        for (auto it = reservations.begin(); it != reservations.end();) {
+            if (it->second == line)
+                it = reservations.erase(it);
+            else
+                ++it;
+        }
+    }
+    Sequencer::llscLoadLinked(line, context);
+    if (llscCheckMonitor(line))
+        reservations.emplace(context, line);
+}
+
+bool
+XSSequencer::llscStoreConditional(Addr line, ContextID context)
+{
+    const auto it = reservations.find(context);
+    if (it == reservations.end() || it->second != line) {
+        releaseReservation(context);
+        return false;
+    }
+    reservations.erase(it);
+    // Success invalidates every other holder via the cache entry's bit.
+    return Sequencer::llscStoreConditional(line, context);
+}
 
 void
 XSSequencer::notifyLocalWrite(PacketPtr pkt)
