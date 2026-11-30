@@ -363,6 +363,9 @@ action(Initiate_Snoop_Hazard, desc="") {
 
 action(RestoreFromHazard, desc="") {
   TBE hazard_tbe := getHazardTBE(tbe);
+  bool invalidating_snoop := (tbe.reqType == CHIRequestType:SnpCleanInvalid) ||
+                             (tbe.reqType == CHIRequestType:SnpUnique) ||
+                             (tbe.reqType == CHIRequestType:SnpUniqueFwd);
 
   // update
   setDataToBeStates(tbe);
@@ -377,16 +380,15 @@ action(RestoreFromHazard, desc="") {
 
   // if the pending request is a WB or Evict then it becomes a stale request
   // if data is no longer in the expected state
-  if (tbe.pendReqType == CHIRequestType:WriteBackFull) {
-    tbe.is_stale := (tbe.dataValid && tbe.dataDirty) == false;
-  } else if (tbe.pendReqType == CHIRequestType:WriteCleanFull) {
-    tbe.is_stale := (tbe.dataValid && tbe.dataDirty) == false;
-  } else if (hazard_tbe.pendReqType == CHIRequestType:WriteEvictFull) {
-    tbe.is_stale := (tbe.dataValid && tbe.dataUnique) == false;
-  } else if (hazard_tbe.pendReqType == CHIRequestType:Evict) {
-    tbe.is_stale := tbe.dataValid == false;
-  } else if (hazard_tbe.pendReqType == CHIRequestType:CleanUnique) {
-    tbe.is_stale := tbe.dataValid == false;
+  if ((tbe.pendReqType == CHIRequestType:WriteBackFull) ||
+      (tbe.pendReqType == CHIRequestType:WriteCleanFull)) {
+    tbe.is_stale := tbe.is_stale || !(tbe.dataValid && tbe.dataDirty);
+  } else if (tbe.pendReqType == CHIRequestType:WriteEvictFull) {
+    tbe.is_stale := tbe.is_stale || !(tbe.dataValid && tbe.dataUnique);
+  } else if ((tbe.pendReqType == CHIRequestType:Evict) ||
+             (tbe.pendReqType == CHIRequestType:CleanUnique)) {
+    // A directory-only requester may already lack local data before the snoop.
+    tbe.is_stale := tbe.is_stale || invalidating_snoop;
   }
 
   // a pending action from the original request may have been stalled during
@@ -1485,7 +1487,12 @@ action(Initiate_Replacement_JustDrop, desc="") {
 
 action(Initiate_Replacement_WB_BackInvalidate, desc="") {
   assert(tbe.dataDirty || tbe.dataUnique || tbe.dataMaybeDirtyUpstream);
-  tbe.actions.push(Event:SendSnpCleanInvalid);
+  if (!tbe.dataValid && tbe.dir_ownerExists && tbe.dir_ownerIsExcl) {
+    // Even a clean owner must return the bytes for the pending copyback.
+    tbe.actions.push(Event:SendSnpUniqueRetToSrc);
+  } else {
+    tbe.actions.push(Event:SendSnpCleanInvalid);
+  }
   tbe.actions.push(Event:WriteFEPipe);
   if (is_HN) {
     if (tbe.dataDirty || tbe.dataMaybeDirtyUpstream) {
@@ -3123,17 +3130,22 @@ action(Send_RespSepData, desc="") {
 action(Send_CompI, desc="") {
   assert(is_valid(tbe));
 
+  bool stale := false;
   if (!isStashReqType(tbe.reqType)) {
-    // Used to ack Evict request
-    assert(tbe.dir_sharers.isElement(tbe.requestor));
-    assert((tbe.dir_ownerExists == false) || (tbe.dir_owner != tbe.requestor));
-
-    tbe.dir_sharers.remove(tbe.requestor);
+    assert(tbe.reqType == CHIRequestType:Evict);
+    assert(!tbe.dir_ownerExists || (tbe.dir_owner != tbe.requestor));
+    // While waiting on our downstream Evict, a snoop can invalidate the
+    // last upstream sharer. Its Evict still needs a completion.
+    stale := !tbe.dir_sharers.isElement(tbe.requestor);
+    if (!stale) {
+      tbe.dir_sharers.remove(tbe.requestor);
+    }
   }
 
   enqueue(rspOutPort, CHIResponseMsg, response_latency) {
     out_msg.addr := address;
     out_msg.type := CHIResponseType:Comp_I;
+    out_msg.stale := stale;
     out_msg.responder := machineID;
     out_msg.Destination.add(tbe.requestor);
     out_msg.txnId := tbe.txnId;
@@ -3198,6 +3210,7 @@ action(Send_CompI_Stale, desc="") {
     out_msg.type := CHIResponseType:Comp_I;
     out_msg.responder := machineID;
     out_msg.Destination.add(tbe.requestor);
+    out_msg.txnId := tbe.txnId;
     out_msg.dbid := tbe.txnId;
     // We don't know if this is a stale writeback or a bug, so flag the
     // reponse so the requestor can make further checks
