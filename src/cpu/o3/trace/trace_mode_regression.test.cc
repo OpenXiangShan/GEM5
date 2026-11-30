@@ -21,6 +21,7 @@
 //       test doubles below model *types* (DynInst / PCState), not logic.
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 
@@ -128,6 +129,53 @@ TEST(RollbackCursorCase1, SquashItselfWithPredecessorNoBonusDecrement)
         m, /*seqNum=*/13, /*squash_itself=*/true);
     ASSERT_TRUE(cursor.has_value());
     EXPECT_EQ(*cursor, 4u);
+}
+
+// 1f: Sorted-sequence variant (used by TraceFetch's traceMetaLog deque) must
+//     match resolveRollbackSeekCursor across direct hits, nearest predecessors,
+//     zero-index skips, missing predecessors, and squash_itself=true.
+TEST(RollbackCursorCase1, SortedSequenceMatchesMapSemantics)
+{
+    struct Entry
+    {
+        SeqNum seq;
+        TraceIndex idx;
+    };
+    const std::deque<Entry> entries = {
+        {5, 3}, {10, 7}, {11, 0}, {20, 15}
+    };
+    auto get_seq = [](const Entry &e) { return e.seq; };
+    auto get_idx = [](const Entry &e) { return e.idx; };
+
+    auto direct =
+        gem5::o3::TraceRecoveryRules::resolveRollbackSeekCursorSorted(
+            entries, 20, /*squash_itself=*/false, get_seq, get_idx);
+    ASSERT_TRUE(direct.has_value());
+    EXPECT_EQ(*direct, 14u);
+
+    auto direct_self =
+        gem5::o3::TraceRecoveryRules::resolveRollbackSeekCursorSorted(
+            entries, 20, /*squash_itself=*/true, get_seq, get_idx);
+    ASSERT_TRUE(direct_self.has_value());
+    EXPECT_EQ(*direct_self, 13u);
+
+    // seqNum 13 skips the 0-index entry at seqNum 11 and picks seqNum 10 -> 7.
+    auto pred =
+        gem5::o3::TraceRecoveryRules::resolveRollbackSeekCursorSorted(
+            entries, 13, /*squash_itself=*/false, get_seq, get_idx);
+    ASSERT_TRUE(pred.has_value());
+    EXPECT_EQ(*pred, 7u);
+
+    auto pred_self =
+        gem5::o3::TraceRecoveryRules::resolveRollbackSeekCursorSorted(
+            entries, 13, /*squash_itself=*/true, get_seq, get_idx);
+    ASSERT_TRUE(pred_self.has_value());
+    EXPECT_EQ(*pred_self, 6u);
+
+    auto missing =
+        gem5::o3::TraceRecoveryRules::resolveRollbackSeekCursorSorted(
+            entries, 4, /*squash_itself=*/false, get_seq, get_idx);
+    EXPECT_FALSE(missing.has_value());
 }
 
 // ---------------------------------------------------------------------------

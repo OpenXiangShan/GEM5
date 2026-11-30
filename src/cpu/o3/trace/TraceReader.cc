@@ -362,13 +362,16 @@ uint64_t
 TraceReader::mapAddressHash(uint64_t trace_addr, const AddrMapConfig &cfg)
 {
     uint64_t hash = (trace_addr ^ (trace_addr >> 16)) & 0x3FFFFFFFUL;
-    uint64_t mapped_addr = cfg.base + (hash % cfg.size);
+    const bool pow2_size = (cfg.size & (cfg.size - 1)) == 0;
+    uint64_t mapped_addr = cfg.base + (pow2_size ? (hash & (cfg.size - 1))
+                                                 : (hash % cfg.size));
 
     if (cfg.pageAlign) {
         const uint64_t PageSz = TheISA::PageBytes;
         mapped_addr = (mapped_addr / PageSz) * PageSz + (trace_addr % PageSz);
         if ((mapped_addr - cfg.base) >= cfg.size) {
-            mapped_addr = cfg.base + (trace_addr % cfg.size);
+            mapped_addr = cfg.base + (pow2_size ? (trace_addr & (cfg.size - 1))
+                                                : (trace_addr % cfg.size));
         }
     }
 
@@ -390,10 +393,17 @@ TraceReader::mapAddressLinear(uint64_t trace_addr, const AddrMapConfig &cfg)
         const uint64_t page_offset = trace_addr % PageSz;
         const uint64_t trace_page = trace_addr / PageSz;
         const uint64_t pages_in_region = (cfg.size / PageSz);
-        const uint64_t mapped_page = (pages_in_region ? (trace_page % pages_in_region) : 0);
+        uint64_t mapped_page = 0;
+        if (pages_in_region) {
+            mapped_page = ((pages_in_region & (pages_in_region - 1)) == 0)
+                ? (trace_page & (pages_in_region - 1))
+                : (trace_page % pages_in_region);
+        }
         mapped_addr = cfg.base + (mapped_page * PageSz) + page_offset;
     } else {
-        mapped_addr = cfg.base + (trace_addr % cfg.size);
+        const bool pow2_size = (cfg.size & (cfg.size - 1)) == 0;
+        mapped_addr = cfg.base + (pow2_size ? (trace_addr & (cfg.size - 1))
+                                            : (trace_addr % cfg.size));
     }
 
     return mapped_addr;
@@ -481,15 +491,15 @@ TraceReader::drainPendingToBuffer(size_t max_instructions,
                                   bool markLastInTrace)
 {
     size_t pushed = 0;
+    TraceInstruction current;
     while (pushed < max_instructions && !eofReached) {
-        TraceInstruction current;
         if (parseInstruction(current)) {
             if (hasPendingInstr) {
                 reconcilePendingWithNext(pendingInstr, current, resolveCfg);
-                addToBuffer(pendingInstr);
+                addToBuffer(std::move(pendingInstr));
                 pushed++;
             }
-            pendingInstr = current;
+            pendingInstr = std::move(current);
             hasPendingInstr = true;
         } else {
             eofReached = true;
@@ -499,7 +509,7 @@ TraceReader::drainPendingToBuffer(size_t max_instructions,
 
     if (markLastInTrace && eofReached && hasPendingInstr && pushed < max_instructions) {
         pendingInstr.setLastInTrace(true);
-        addToBuffer(pendingInstr);
+        addToBuffer(std::move(pendingInstr));
         pushed++;
         hasPendingInstr = false;
     }
@@ -770,7 +780,9 @@ TraceReader::getNextInstruction()
     }
 
     // 3) Pop next and append to history window
-    dumpInstrBuffer("before_pop");
+    if (GEM5_UNLIKELY(TRACING_ON && debug::TraceReader)) {
+        dumpInstrBuffer("before_pop");
+    }
     TraceInstruction instr = std::move(instrBuffer.front());
     instrBuffer.pop();
 
@@ -789,7 +801,9 @@ TraceReader::getNextInstruction()
             "getNextInstruction: RETURN pc=0x%llx sn=%llu\n",
             (unsigned long long)instr.getPC(),
             (unsigned long long)instr.getSeqNum());
-    dumpInstrBuffer("after_pop");
+    if (GEM5_UNLIKELY(TRACING_ON && debug::TraceReader)) {
+        dumpInstrBuffer("after_pop");
+    }
 
     return instr;
 }
@@ -797,8 +811,9 @@ TraceReader::getNextInstruction()
 void
 TraceReader::addToBuffer(const TraceInstruction &instr)
 {
-    // Dump before modification
-    dumpInstrBuffer("before_push");
+    if (GEM5_UNLIKELY(TRACING_ON && debug::TraceReader)) {
+        dumpInstrBuffer("before_push");
+    }
 
     if (instrBuffer.size() >= MAX_BUFFER_SIZE) {
         panic("TraceReader::addToBuffer: buffer overflow (MAX_BUFFER_SIZE=%lu) at "
@@ -811,10 +826,35 @@ TraceReader::addToBuffer(const TraceInstruction &instr)
     instrBuffer.push(instr);
     DPRINTF(TraceReader, "addToBuffer: Added instruction PC=0x%lx (sn:%llu) to buffer\n",
             instr.getPC(), (unsigned long long)instr.getSeqNum());
-    // Debug: Added instruction to buffer
 
-    // Dump after modification
-    dumpInstrBuffer("after_push");
+    if (GEM5_UNLIKELY(TRACING_ON && debug::TraceReader)) {
+        dumpInstrBuffer("after_push");
+    }
+}
+
+void
+TraceReader::addToBuffer(TraceInstruction &&instr)
+{
+    if (GEM5_UNLIKELY(TRACING_ON && debug::TraceReader)) {
+        dumpInstrBuffer("before_push");
+    }
+
+    if (instrBuffer.size() >= MAX_BUFFER_SIZE) {
+        panic("TraceReader::addToBuffer: buffer overflow (MAX_BUFFER_SIZE=%lu) at "
+              "PC=0x%lx (sn:%llu)",
+              (unsigned long)MAX_BUFFER_SIZE,
+              instr.getPC(),
+              (unsigned long long)instr.getSeqNum());
+    }
+
+    instrBuffer.push(std::move(instr));
+    DPRINTF(TraceReader, "addToBuffer: Added instruction PC=0x%lx (sn:%llu) to buffer\n",
+            instrBuffer.back().getPC(),
+            (unsigned long long)instrBuffer.back().getSeqNum());
+
+    if (GEM5_UNLIKELY(TRACING_ON && debug::TraceReader)) {
+        dumpInstrBuffer("after_push");
+    }
 }
 
 void

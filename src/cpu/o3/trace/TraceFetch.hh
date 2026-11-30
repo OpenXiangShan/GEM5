@@ -31,10 +31,8 @@
 
 #include <cstdint>
 #include <deque>
-#include <map>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "arch/riscv/types.hh"
@@ -96,14 +94,16 @@ class TraceFetch
     /** Trace-mode checkMemoryNeeds fast path (called from Fetch::checkMemoryNeeds). */
     StallReason checkMemoryNeeds(ThreadID tid, PCStateBase &this_pc);
 
-    /** Bind pending trace metadata to a built DynInst (called from Fetch). */
-    void bindPendingTraceMetadata(ThreadID tid, const DynInstPtr &instruction,
-                                  const PCStateBase &pc,
-                                  o3::TraceInstruction &traceForThisInst);
+    /** Bind pending trace metadata to a built DynInst (called from Fetch).
+     *  Returns pointer to the bound pending TraceInstruction (valid until
+     *  postBranchPredict), or nullptr if none was bound. */
+    const o3::TraceInstruction* bindPendingTraceMetadata(
+        ThreadID tid, const DynInstPtr &instruction,
+        const PCStateBase &pc);
 
     /** Called after Fetch branch prediction to perform wrong-path control/validation. */
     void postBranchPredict(ThreadID tid, const DynInstPtr &instruction,
-                           const o3::TraceInstruction &traceForThisInst,
+                           const o3::TraceInstruction *traceForThisInst,
                            PCStateBase &pc, PCStateBase &next_pc,
                            bool predictedBranch);
 
@@ -241,13 +241,17 @@ class TraceFetch
     /** Whether trace mode should honor decoupled frontend semantics */
     bool traceDecoupledFrontend = false;
 
-    /** Map to store trace instruction metadata for cache hierarchy integration.
-     * Ordered by seqNum: cleanup erases a contiguous key prefix (commit side,
-     * key < threshold) or suffix (squash side, key > seqNum), so an ordered
-     * map turns the former per-commit full scans into range-erases. */
-    std::map<InstSeqNum, std::shared_ptr<const o3::TraceInstruction>> traceInstMap;
-    /** Map sequence numbers to trace instruction indices for rollback capability */
-    std::map<InstSeqNum, uint64_t> seqNumToTraceIndex;
+    /** Unified seqNum-ordered metadata ring (replaces dual std::map + shared_ptr).
+     *  Appends in O(1) at the back; commit-side cleanup pops from the front;
+     *  squash-side cleanup pops from the back; rare recovery queries binary-search. */
+    struct TraceMetaEntry
+    {
+        InstSeqNum seqNum;
+        uint64_t traceIndex;
+        o3::TraceInstruction instr;
+    };
+    std::deque<TraceMetaEntry> traceMetaLog;
+    const TraceMetaEntry* findTraceMetaEntry(InstSeqNum seqNum) const;
 
     uint64_t traceInstrConsumed = 1;
 
