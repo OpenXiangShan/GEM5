@@ -73,6 +73,7 @@
 #include "mem/cache/queue_entry.hh"
 #include "mem/cache/tags/compressed_tags.hh"
 #include "mem/cache/tags/super_blk.hh"
+#include "mem/mem_checker_monitor.hh"
 #include "mem/packet.hh"
 #include "mem/request.hh"
 #include "params/BaseCache.hh"
@@ -231,10 +232,6 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
         assert(popCount(sliceNum) == 1);
     }
 
-    for (int i = 0; i < getActualSliceNum(); i++) {
-        prevReqCycles.emplace_back(system->maxRequestors(), Cycles{0});
-    }
-
     if (dumpMissPC && cacheLevel) {
         registerExitCallback([this]() {
             if (pcMissCount.empty())
@@ -318,6 +315,9 @@ BaseCache::regenerateBlkAddr(CacheBlk* blk)
 void
 BaseCache::init()
 {
+    // Include requestors from CPUs that may take over this cache later.
+    prevReqCycles.assign(getActualSliceNum(),
+                         std::vector<Cycles>(system->maxRequestors()));
     if (!cpuSidePort.isConnected() || !memSidePort.isConnected())
         fatal("Cache ports on %s are not connected\n", name());
     cpuSidePort.sendRangeChange();
@@ -710,8 +710,6 @@ BaseCache::recvTimingReq(PacketPtr pkt)
             name(), cacheLevel, pkt->req ? pkt->req->getAccessDepth() : -1,
             pkt->req, pkt->getAddr());
 
-    registerDcacheMainPipeLSQ(pkt->getLSQPtr());
-
     calReqInterval(pkt);
 
     if (pkt->isStorePFTrain()) {
@@ -725,11 +723,14 @@ BaseCache::recvTimingReq(PacketPtr pkt)
     if (pkt->cmd == MemCmd::HardPFReq) {
         if (prefetcher) {
             prefetcher->recvPrefetchFromCache(pkt);
-            // schedule a prefetch
             Tick next_pf_time = std::max(prefetcher->nextPrefetchReadyTime(),
                                          curTick() + cyclesToTicks(Cycles(lookupLatency)));
             if (next_pf_time != MaxTick) {
-                schedMemSideSendEvent(next_pf_time);
+                // A forwarded request can arrive while O3 is idle.
+                if (usesDcachePrefetchMainPipe())
+                    notifyPrefetchReady(next_pf_time);
+                else
+                    schedMemSideSendEvent(next_pf_time);
             }
         }
         return;
@@ -965,20 +966,29 @@ BaseCache::hasMSHRCapacityForPrefetch() const
         dcacheMainPipeHeldMSHRCredits);
 }
 
-void
-BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
+BaseCache *
+BaseCache::fromRequestPort(Port &port)
 {
-    if (!lsq || dcacheMainPipeLSQ == lsq || cacheLevel != 1 ||
-        !(simulateDcacheRefill || (prefetcher && usesDcachePrefetchMainPipe()))) {
-        return;
+    for (Port *request = &port; request && request->isConnected();) {
+        Port &peer = request->getPeer();
+        if (auto *cache_port = dynamic_cast<CpuSidePort *>(&peer))
+            return &cache_port->getCache();
+        request = MemCheckerMonitor::downstreamPort(peer);
     }
+    return nullptr;
+}
 
-    panic_if(dcacheMainPipeLSQ && dcacheMainPipeLSQ != lsq,
-             "%s: DCache fake mainpipe LSQ owner already set\n",
-             name().c_str());
-    dcacheMainPipeLSQ = lsq;
-    if (prefetcher && usesDcachePrefetchMainPipe()) {
-        lsq->setDcachePrefetchSource(
+void
+BaseCache::bindDcacheMainPipe(o3::LSQ &lsq)
+{
+    if (cacheLevel != 1 || isReadOnly || !(simulateDcacheRefill || prefetcher))
+        return;
+
+    panic_if(dcacheMainPipeLSQ, "%s: DCache MainPipe already connected", name());
+    dcacheMainPipeLSQ = &lsq;
+    if (prefetcher) {
+        DPRINTF(HWPrefetch, "Connected L1D prefetch source to MainPipe\n");
+        lsq.setDcachePrefetchSource(
             [this] {
                 return prefetcher->nextPrefetchReadyTime() <= curTick();
             },
@@ -1005,17 +1015,44 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
     }
 }
 
+bool
+BaseCache::dcacheMainPipeMissesDrained(const o3::LSQ &lsq) const
+{
+    // A pending response can still enqueue a refill on this LSQ.
+    return dcacheMainPipeLSQ != &lsq ||
+        (mshrQueue.isEmpty() && dcacheMainPipeHeldMSHRCredits == 0);
+}
+
+void
+BaseCache::unbindDcacheMainPipe(o3::LSQ &lsq)
+{
+    if (dcacheMainPipeLSQ != &lsq)
+        return;
+
+    assert(dcacheMainPipeMissesDrained(lsq));
+    if (prefetcher)
+        lsq.clearDcachePrefetchSource();
+    if (dcachePrefetchReadyEvent.scheduled())
+        deschedule(dcachePrefetchReadyEvent);
+    dcacheMainPipeLSQ = nullptr;
+}
+
 void
 BaseCache::drainResume()
 {
-    if (prefetcher)
-        notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
+    if (!prefetcher)
+        return;
+    const Tick ready = prefetcher->nextPrefetchReadyTime();
+    if (usesDcachePrefetchMainPipe())
+        notifyPrefetchReady(ready);
+    else if (ready != MaxTick)
+        schedMemSideSendEvent(std::max(ready, clockEdge()));
 }
 
 void
 BaseCache::notifyPrefetchReady(Tick ready)
 {
-    if (!usesDcachePrefetchMainPipe() || !dcacheMainPipeLSQ || ready == MaxTick)
+    if (!usesDcachePrefetchMainPipe() || ready == MaxTick)
         return;
 
     // O3 can stop ticking when idle. Notify it when a queued packet is ready.
@@ -1219,11 +1256,10 @@ BaseCache::recvTimingResp(PacketPtr pkt)
             allocate && (mshr->hasFromCPU() || mshr->hasFromPref());
         // Send allocated L1D fill/update traffic into the fake mainpipe.
         // Demand responses carry the LSQ pointer in the packet; prefetch-only
-        // responses use the LSQ owner learned from earlier demand traffic.
+        // responses use the LSQ connected to this cache.
         if (simulateDcacheRefill && cacheLevel == 1 &&
             is_dcache_mainpipe_refill) {
             o3::LSQ *packet_lsq = pkt->getLSQPtr();
-            registerDcacheMainPipeLSQ(packet_lsq);
             dcache_refill_lsq = packet_lsq ? packet_lsq : dcacheMainPipeLSQ;
 
             if (dcache_refill_lsq) {
@@ -1674,6 +1710,10 @@ BaseCache::getNextQueueEntry()
     assert(!miss_mshr && !wq_entry);
     if (prefetcher && !usesDcachePrefetchMainPipe() &&
         hasMSHRCapacityForPrefetch() && !isBlocked()) {
+        if (cacheLevel == 1 &&
+            prefetcher->nextPrefetchReadyTime() > curTick()) {
+            return nullptr;
+        }
         if (auto *pkt = prefetcher->getPacket()) {
             bool hit = false;
             if (auto *mshr = handlePrefetch(pkt, hit))

@@ -964,6 +964,8 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
     // Squash queued prefetches if demand miss to same line
     if (queueSquash) {
         PrefetchInfo blk_pfi(pfi, blk_addr);
+        const bool squash_head =
+            !pfq.empty() && pfq.front().pfInfo.sameAddr(blk_pfi);
         auto itr = pfq.begin();
         while (itr != pfq.end()) {
             if (itr->pfInfo.sameAddr(blk_pfi)) {
@@ -980,6 +982,8 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
                 ++itr;
             }
         }
+        if (squash_head && !pfq.empty() && cache)
+            cache->notifyPrefetchReady(pfq.front().tick);
     }
 
     PrefetchSourceType pf_source = PrefetchSourceType::PF_NONE;

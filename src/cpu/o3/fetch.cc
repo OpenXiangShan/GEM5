@@ -796,6 +796,7 @@ Fetch::clearStates(ThreadID tid)
 void
 Fetch::resetStage()
 {
+    drainStalled.fill(false);
     numInst = 0;
     interruptPending = false;
     for (auto *pkt : retryPkt) {
@@ -894,6 +895,7 @@ Fetch::handleMultiCacheLineFetch(Addr vaddr, ThreadID tid, Addr pc)
     // Initiate translation for first request
     updateCacheRequestStatusByRequest(tid, first_mem_req, TlbWait);
     setAllFetchStalls(tid, StallReason::ITlbStall);
+    ++pendingTranslations;
     FetchTranslation *trans = new FetchTranslation(this);
     cpu->mmu->translateTiming(first_mem_req, cpu->thread[tid]->getTC(),
                               trans, BaseMMU::Execute);
@@ -923,6 +925,7 @@ Fetch::handleMultiCacheLineFetch(Addr vaddr, ThreadID tid, Addr pc)
     // Always initiate translation for second request, regardless of first request status
     updateCacheRequestStatusByRequest(tid, second_mem_req, TlbWait);
     setAllFetchStalls(tid, StallReason::ITlbStall);
+    ++pendingTranslations;
     FetchTranslation *trans2 = new FetchTranslation(this);
     cpu->mmu->translateTiming(second_mem_req, cpu->thread[tid]->getTC(),
                               trans2, BaseMMU::Execute);
@@ -977,7 +980,7 @@ Fetch::processMultiCacheLineCompletion(ThreadID tid, PacketPtr pkt)
             const bool sameThreadRetry = queuedTid == tid &&
                 threads[tid].cacheReq.findRequestIndex(queuedPkt->req) != SIZE_MAX;
 
-            if (sameThreadRetry && icachePort.sendTimingReq(queuedPkt)) {
+            if (sameThreadRetry && sendIcacheRequest(queuedPkt)) {
                 DPRINTF(Fetch,
                         "[tid:%i] Retrying matching queued I-cache packet %#lx "
                         "after sibling response\n",
@@ -1029,6 +1032,8 @@ Fetch::processMultiCacheLineCompletion(ThreadID tid, PacketPtr pkt)
 void
 Fetch::processCacheCompletion(PacketPtr pkt)
 {
+    assert(pendingIcacheResponses > 0);
+    --pendingIcacheResponses;
     ThreadID tid = cpu->contextToThread(pkt->req->contextId());
     assert(pkt->req->isMisalignedFetch() && "Only multi-cacheline fetch is supported");
 
@@ -1083,6 +1088,13 @@ Fetch::processCacheCompletion(PacketPtr pkt)
 void
 Fetch::drainResume()
 {
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        if (!drainStalled[tid])
+            continue;
+        drainStalled[tid] = false;
+        setThreadStatus(tid, Running);
+    }
+    _status = updateFetchStatus();
 }
 
 void
@@ -1104,12 +1116,11 @@ Fetch::drainSanityCheck() const
 bool
 Fetch::isDrained() const
 {
-    /* Make sure that threads are either idle of that the commit stage
-     * has signaled that draining has completed by setting the drain
-     * stall flag. This effectively forces the pipeline to be disabled
-     * until the whole system is drained (simulation may continue to
-     * drain other components).
-     */
+    if (pendingTranslations || pendingIcacheResponses ||
+        !retryPkt.empty() || cacheBlocked || interruptPending)
+        return false;
+
+    // Wait for Fetch to consume the Commit squash at the drain boundary.
     for (ThreadID i = 0; i < numThreads; ++i) {
         // Verify fetch queues are drained
         if (!fetchQueue[i].empty())
@@ -1141,6 +1152,7 @@ Fetch::takeOverFrom()
 void
 Fetch::drainStall(ThreadID tid)
 {
+    drainStalled[tid] = true;
 }
 
 void
@@ -1407,7 +1419,7 @@ Fetch::handleSuccessfulTranslation(ThreadID tid, const RequestPtr &mem_req, Addr
     }
 
     // Access the cache.
-    if (!icachePort.sendTimingReq(data_pkt)) {
+    if (!sendIcacheRequest(data_pkt)) {
         DPRINTF(Fetch, "[tid:%i] Out of MSHRs!\n", tid);
 
         // Update cache request status using new interface
@@ -2266,8 +2278,15 @@ Fetch::checkSignalsAndUpdate(ThreadID tid)
     bool commitSquashed = handleCommitSignals(tid);
 
     if (commitSquashed) {
+        if (drainStalled[tid]) {
+            setThreadStatus(tid, Idle);
+            interruptPending = false;
+        }
         return true;
     }
+
+    if (drainStalled[tid])
+        return false;
 
     if (handleDecodeSquash(tid)) {
         return true;
@@ -3302,7 +3321,8 @@ Fetch::getEligibleFetchTargetTid(
     std::array<bool, MaxThreads> eligible;
     eligible.fill(true);
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        eligible[tid] = !redirectPending[tid] && !excluded[tid];
+        eligible[tid] = !drainStalled[tid] && !redirectPending[tid] &&
+            !excluded[tid];
         if (fetchStatus[tid] == Idle || fetchStatus[tid] == Blocked ||
             fetchStatus[tid] == TrapPending ||
             fetchStatus[tid] == WaitingCache) {
@@ -3769,6 +3789,16 @@ Fetch::sendNextCacheRequest(ThreadID tid, const PCStateBase &pc_state) {
     return fetchCacheLine(start_pc, tid, pc_state.instAddr());
 }
 
+bool
+Fetch::sendIcacheRequest(PacketPtr pkt)
+{
+    if (!icachePort.sendTimingReq(pkt))
+        return false;
+
+    ++pendingIcacheResponses;
+    return true;
+}
+
 void
 Fetch::recvReqRetry()
 {
@@ -3787,7 +3817,7 @@ Fetch::retryPendingIcacheRequests()
 {
     while (!retryPkt.empty()) {
         PacketPtr pkt = retryPkt.front();
-        if (!icachePort.sendTimingReq(pkt)) {
+        if (!sendIcacheRequest(pkt)) {
             return;
         }
 
@@ -3877,7 +3907,7 @@ bool
 Fetch::canFetchInstructions(ThreadID tid) const
 {
     // Thread must be in Running state
-    if (fetchStatus[tid] != Running) {
+    if (drainStalled[tid] || fetchStatus[tid] != Running) {
         return false;  // Covers Idle, Squashing, Blocked, TrapPending
     }
 

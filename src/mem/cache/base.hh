@@ -350,6 +350,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
       public:
 
+        BaseCache &getCache() const { return cache; }
+
         CpuSidePort(const std::string &_name, BaseCache& _cache,
                     const std::string &_label);
 
@@ -650,7 +652,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     bool dcacheMainPipeEffectiveMSHRFull() const;
     bool hasMSHRCapacityForPrefetch() const;
-    void registerDcacheMainPipeLSQ(o3::LSQ *lsq);
     void holdDcacheMainPipeMSHRCredit();
     void scheduleDcacheMainPipeMSHRCreditRelease(Tick tick);
     void releaseDcacheMainPipeMSHRCredit();
@@ -1372,6 +1373,11 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     void drainResume() override;
 
+    static BaseCache *fromRequestPort(Port &port);
+    void bindDcacheMainPipe(o3::LSQ &lsq);
+    void unbindDcacheMainPipe(o3::LSQ &lsq);
+    bool dcacheMainPipeMissesDrained(const o3::LSQ &lsq) const;
+
     Port &getPort(const std::string &if_name,
                   PortID idx=InvalidPortID) override;
 
@@ -1618,7 +1624,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     EventFunctionWrapper dcachePrefetchReadyEvent;
     bool usesDcachePrefetchMainPipe() const
     {
-        return cacheLevel == 1 && !isReadOnly;
+        return dcacheMainPipeLSQ != nullptr;
     }
     void notifyPrefetchReady(Tick ready) override;
     void wakeDcacheMainPipePrefetch();
