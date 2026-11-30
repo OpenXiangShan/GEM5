@@ -29,7 +29,7 @@
 - ✅ 冒烟测试 (Difftest Check)
 
 **说明**:
-- 遵循 DRY 原则，这些测试不会在 Post-Merge 阶段重复运行
+- 合入 `xs-dev` 后，Quick Check 会运行 Coremark 和常规 SPEC06，供后续 PR 比较 IPC
 - 使用本地 DRAMSim3 缓存，避免网络IO
 
 ---
@@ -280,7 +280,9 @@ python actions_gem5.py --token <github-token> --always-on
 ## 💡 常见问题
 
 **Q: 哪些 PR 会自动收到 SPEC IPC 对比？**
-A: 同仓库、目标为 `xs-dev` 的 PR 改动模型源码、KMHv3 配置或相关 CI 路径时，Quick Check 会在 Coremark 评论中附上 SPEC06 IPC。CI 复用固定版本的 RTL 选片脚本，在预计耗时低于 30,000 秒的 GCC16 SPEC06 切片中，为每个 benchmark 选权重最高的一片。PR 和 base 共用一次生成的常规切片清单，每片预热 100 万条、测量 400 万条。报告列出逐片 IPC、变化率和几何平均。SPEC 失败时附 CI 日志入口。
+A: 同仓库、目标为 `xs-dev` 的 PR 改动模型源码、KMHv3 配置或相关 CI 路径时，Quick Check 会在 Coremark 评论中附上 SPEC06 IPC。每次 push 到 `xs-dev`，CI 用固定版本的 RTL 选片脚本，在预计耗时低于 30,000 秒的 GCC16 SPEC06 切片中，为每个 benchmark 选权重最高的一片。CI 按主线提交 SHA 保存切片清单和结果。两边都用 `gem5.opt`，每片预热 100 万条、测量 400 万条，并发数取 runner 的 `xsgem5_para_jobs`，未设置时为 63。
+
+PR 每次只测本次测试合并提交，用它的第一个父提交（`HEAD^1`）查主线基线。基线就绪时，PR 沿用归档的切片清单，评论列出逐片 IPC、变化率和几何平均。若主线还没发布结果，PR 照常测量，并在评论中给出本次 IPC 和基线缺失提示。SPEC 测量失败时，评论附上对应的 CI 日志入口。
 
 **Q: 如何触发性能测试？**
 A: 在 PR 上添加 `perf` 或 `perf-align` 标签；需要自定义配置时使用 `manual-perf.yml`。

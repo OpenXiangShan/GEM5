@@ -35,8 +35,15 @@ if __name__ == "__main__":
     slices = [row.split()[0] for row in listing]
     if not slices:
         raise ValueError("No SPEC slices to report")
+    pr, current = read_sample(Path(sys.argv[-1]), slices)
+    if len(sys.argv) == 2:
+        print(f"### SPEC06 IPC\n\nTested `{pr['commit'][:12]}`\n")
+        print("| Slice | IPC |\n| --- | ---: |")
+        for name, ipc in zip(slices, current):
+            print(f"| {name} | {ipc:.6f} |")
+        print(f"| Geometric mean | {geometric_mean(current):.6f} |")
+        sys.exit(0)
     base, baseline = read_sample(Path(sys.argv[1]), slices)
-    pr, current = read_sample(Path(sys.argv[2]), slices)
     for key in ("ref_so", "checkpoint_root", "config_path", "extra_args"):
         if pr[key] != base[key]:
             raise ValueError(f"Different {key} for PR and base")
