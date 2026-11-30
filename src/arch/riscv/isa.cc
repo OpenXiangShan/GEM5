@@ -1055,13 +1055,35 @@ ISA::serialize(CheckpointOut &cp) const
 {
     DPRINTF(Checkpoint, "Serializing Riscv Misc Registers\n");
 #if GEM5_ENABLE_MATRIX
-    serializeMatrixState(cp);
+    const auto nonzero = [](RegVal value) { return value != 0; };
+    const auto hasNonzeroReg = [&](int first, int last) {
+        return std::any_of(miscRegFile.begin() + first,
+                           miscRegFile.begin() + last + 1, nonzero);
+    };
+    const bool matrixStatusSet = STATUS(miscRegFile[MISCREG_STATUS]).ms ||
+                                 STATUS(miscRegFile[MISCREG_VSSTATUS]).ms;
+    // A restore can leave Matrix state even when the extension is disabled.
+    if (matrixEnabled || matrixStatusSet ||
+        hasNonzeroReg(MISCREG_XMXRM, MISCREG_XMSATEN) ||
+        hasNonzeroReg(MISCREG_MTILEM, MISCREG_MTILEK) ||
+        hasNonzeroReg(MISCREG_MCFG0, MISCREG_MCFG7) ||
+        std::any_of(matrixTokens.begin(), matrixTokens.end(), nonzero)) {
+        serializeMatrixState(cp);
+        return;
+    }
+
+    auto ordinaryRegs = miscRegFile;
+    ordinaryRegs.erase(ordinaryRegs.begin() + MISCREG_MCFG0,
+                       ordinaryRegs.begin() + MISCREG_MCFG7 + 1);
+    ordinaryRegs.erase(ordinaryRegs.begin() + MISCREG_XMCSR,
+                       ordinaryRegs.begin() + MISCREG_HSTATUS);
+    arrayParamOut(cp, "miscRegFile", ordinaryRegs);
 #else
     SERIALIZE_CONTAINER(miscRegFile);
+#endif
     for (const auto &field : legacyMatrixFields) {
         arrayParamOut(cp, field.name, std::vector<int>(field.count, 0));
     }
-#endif
 }
 
 void
