@@ -132,6 +132,7 @@ jobs:
             tar -czf "$tmp" checkpoints.lst metadata.txt passed.lst spec_all/*/m5out/stats.txt
             chmod 644 "$tmp"
             mv -T "$tmp" "$BASELINE_DIR/spec.tar.gz"
+            python3 "$GITHUB_WORKSPACE/util/xs_scripts/ci/perf_archive.py" --prune-baselines "$BASELINE_ROOT"
           elif [[ -f "$BASELINE_DIR/spec.tar.gz" ]]; then
             base=$(mktemp -d "$RUNNER_TEMP/base.XXXXXX")
             tar -xzf "$BASELINE_DIR/spec.tar.gz" -C "$base"

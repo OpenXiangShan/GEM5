@@ -1,10 +1,12 @@
 """Create performance archives and admit completed workloads to scoring."""
+import argparse
 from datetime import datetime
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import time
 
@@ -142,16 +144,24 @@ def verify_results(directory, results, trace_format, strict, timeout=60):
     return 0 if scorable else 1
 
 
-def prune(parent):
-    runs = sorted(
-        p
-        for p in parent.glob("*_run[0-9]*")
-        if p.is_dir()
-        and not p.is_symlink()
-        and re.fullmatch(r"\d{8}_\d{6}_[0-9a-f]+_.*run\d+", p.name)
+def prune(parent, *, baselines=False):
+    pattern = (
+        r"[0-9a-f]{40}" if baselines else r"\d{8}_\d{6}_[0-9a-f]+_.*run\d+"
     )
+    runs = []
+    for path in parent.glob("*" if baselines else "*_run[0-9]*"):
+        if not re.fullmatch(pattern, path.name):
+            continue
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            # Run names start with a timestamp; SHA names have no time ordering.
+            order = info.st_mtime_ns if baselines else path.name
+            runs.append((order, path))
     cutoff = time.time() - 86400
-    for old in runs[:-200]:
+    for _, old in sorted(runs)[:-200]:
         try:
             if old.stat().st_mtime < cutoff:
                 shutil.rmtree(old)
@@ -159,3 +169,13 @@ def prune(parent):
             pass
         except OSError as error:
             print(f"Could not prune {old}: {error}", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Prune old Quick Check baselines."
+    )
+    parser.add_argument(
+        "--prune-baselines", required=True, type=Path, metavar="DIR"
+    )
+    prune(parser.parse_args().prune_baselines, baselines=True)
