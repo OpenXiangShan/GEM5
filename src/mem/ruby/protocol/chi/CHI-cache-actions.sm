@@ -2164,11 +2164,13 @@ action(Receive_ReqDataResp, desc="") {
         tbe.dataBlkValid.clear();
       }
       tbe.dataBlk.copyPartial(in_msg.dataBlk, in_msg.bitMask);
-      if (is_dcache && enable_difftest) {
-        sequencer.checkL1DRefill(tbe.addr, in_msg.dataBlk, in_msg.bitMask);
-      }
       assert(tbe.dataBlkValid.isOverlap(in_msg.bitMask) == false);
       tbe.dataBlkValid.orMask(in_msg.bitMask);
+      // The refill checker compares one complete line, before the CPU
+      // callback can modify it. A data message can contain just one beat.
+      if (is_dcache && enable_difftest && tbe.dataBlkValid.isFull()) {
+        sequencer.checkL1DRefill(tbe.addr, tbe.dataBlk, tbe.dataBlkValid);
+      }
     }
   }
 }
