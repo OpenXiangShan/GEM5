@@ -221,6 +221,11 @@ def setKmhV3Params(args, system):
             cpu.dcache.simulate_dcache_refill = True
             cpu.dcache.prefetch_can_offload = False
             set_lsq_bank_conflict_cache_params(cpu, system)
+            prefetcher = cpu.dcache.prefetcher
+            if args.l3cache and isinstance(prefetcher, XSCompositePrefetcher):
+                stream = prefetcher.xsstream
+                stream.enable_l3_stream_pre = True
+                stream.xs_stream_l3_depth = 960
 
     # l2 caches
     if args.l2cache:
