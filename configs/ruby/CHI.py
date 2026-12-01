@@ -53,6 +53,8 @@ def define_options(parser):
                         default="off", help="XS private L2 array observation or demand issue timing")
     parser.add_argument("--chi-l2-replacement", choices=("tree-plru", "xs-drrip"),
                         help="Private L2 replacement policy (kmhv3 uses xs-drrip)")
+    parser.add_argument("--chi-kmhv3-timing", action="store_true",
+                        help="Use the single-core 3 GHz SimpleNetwork/DDR4 calibration")
     parser.add_argument("--chi-l2-back-invalidate", action="store_true",
                         help="Invalidate upstream copies on private L2 replacement")
     parser.add_argument("--enable-dvm", default=False, action="store_true")
@@ -118,7 +120,7 @@ def create_system(
     # data and tag lookups
     class L1ICache(RubyCache):
         level = 1
-        dataAccessLatency = 1
+        dataAccessLatency = 0 if options.chi_kmhv3_timing else 1
         tagAccessLatency = 1
         size = options.l1i_size
         assoc = options.l1i_assoc
@@ -132,7 +134,7 @@ def create_system(
 
     class L2Cache(RubyCache):
         level = 2
-        dataAccessLatency = 13
+        dataAccessLatency = 2 if options.chi_kmhv3_timing else 13
         tagAccessLatency = 2
         size = options.l2_size
         assoc = options.l2_assoc
@@ -230,6 +232,9 @@ def create_system(
         for i in range(options.num_dirs)
     ]
     for snf in ruby_system.snf:
+        if options.chi_kmhv3_timing:
+            for controller in snf.getAllControllers():
+                controller.data_latency = 65
         network_nodes.append(snf)
         network_cntrls.extend(snf.getNetworkSideControllers())
         assert snf.getAllControllers() == snf.getNetworkSideControllers()
