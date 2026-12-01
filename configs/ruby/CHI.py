@@ -53,6 +53,8 @@ def define_options(parser):
                         default="off", help="XS private L2 array observation or demand issue timing")
     parser.add_argument("--chi-l2-replacement", choices=("tree-plru", "xs-drrip"),
                         help="Private L2 replacement policy (kmhv3 uses xs-drrip)")
+    parser.add_argument("--chi-l1d-refill-hint", action="store_true",
+                        help="Wake the head O3 load one CPU cycle before a full-line L1D refill")
     parser.add_argument("--chi-kmhv3-timing", action="store_true",
                         help="Use the single-core 3 GHz SimpleNetwork/DDR4 calibration")
     parser.add_argument("--chi-l2-back-invalidate", action="store_true",
