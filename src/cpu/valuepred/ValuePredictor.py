@@ -23,13 +23,15 @@ class EStride(ValuePredictor):
     cxx_header = "cpu/valuepred/enhanced_stride.hh"
     abstract = False
 
-    # default params reference 1st cvp paper
+    # Table and stride/tag defaults reference the 1st CVP paper. The
+    # confidence bar is the SPEC setting explored on composite-vp-explore:
+    # 0.25 * 2^10 = 256 consistent strides.
     ways = Param.Int(3, "ways of the EStride")
     strideWidth = Param.Int(20, "Indicates the number of bits used for stride"
                             "must <= 32")
     tagWidth = Param.Int(16, "tag-width")
     logESTBEntrys = Param.Int(7, "log 2 of ES table entry counts")
-    logMaxConfidence = Param.Int(5, "log 2 of max confidence number")
+    logMaxConfidence = Param.Int(10, "log 2 of max confidence number")
     thresholdPercent = Param.Float(0.25, "threshold percent of confidence")
 
     # inflight window configuration
