@@ -79,6 +79,24 @@ SnoopFilter::lookupSnoop(Packet *cpkt)
     return lookupSnoop(largeState, cpkt);
 }
 
+std::pair<bool, Cycles>
+SnoopFilter::lookupVictimProbe(const Packet *pkt, const ResponsePort &port) const
+{
+    if (smallPorts) {
+        return lookupVictimProbe(smallState, pkt, port);
+    }
+    return lookupVictimProbe(largeState, pkt, port);
+}
+
+void
+SnoopFilter::finishVictimProbe(const Packet *pkt, const ResponsePort &port)
+{
+    if (smallPorts) {
+        return finishVictimProbe(smallState, pkt, port);
+    }
+    return finishVictimProbe(largeState, pkt, port);
+}
+
 void
 SnoopFilter::updateSnoopResponse(const Packet *cpkt, const ResponsePort &rsp_port, const ResponsePort &req_port)
 {
@@ -320,6 +338,36 @@ SnoopFilter::lookupSnoop(SnoopState<Bits> &state, Packet *cpkt)
     }
 
     return snoopSelected(maskToPortList(interested), lookupLatency);
+}
+
+template<size_t Bits>
+std::pair<bool, Cycles>
+SnoopFilter::lookupVictimProbe(const SnoopState<Bits> &state,
+                               const Packet *pkt,
+                               const ResponsePort &port) const
+{
+    const Addr addr = pkt->getBlockAddr(linesize) |
+        (pkt->isSecure() ? LineSecure : 0);
+    auto it = state.cachedLocations.find(addr);
+    return {it != state.cachedLocations.end() &&
+        (it->second.holder & portToMask<Bits>(port)).any(),
+        lookupLatency};
+}
+
+template<size_t Bits>
+void
+SnoopFilter::finishVictimProbe(SnoopState<Bits> &state,
+                               const Packet *pkt,
+                               const ResponsePort &port)
+{
+    const Addr addr = pkt->getBlockAddr(linesize) |
+        (pkt->isSecure() ? LineSecure : 0);
+    auto it = state.cachedLocations.find(addr);
+    assert(it != state.cachedLocations.end());
+    const auto mask = portToMask<Bits>(port);
+    assert((it->second.holder & mask).any());
+    it->second.holder &= ~mask;
+    eraseIfNullEntry(state, it);
 }
 
 template<size_t Bits>

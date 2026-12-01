@@ -166,6 +166,13 @@ class SnoopFilter : public SimObject
      */
     std::pair<SnoopList, Cycles> lookupSnoop(Packet* cpkt);
 
+    /** Look up the single DCache client of an inclusive replacement. */
+    std::pair<bool, Cycles> lookupVictimProbe(
+        const Packet *pkt, const ResponsePort &port) const;
+
+    /** Forget the DCache copy after the probe completes. */
+    void finishVictimProbe(const Packet *pkt, const ResponsePort &port);
+
     /**
      * Let the snoop filter see any snoop responses that turn into
      * request responses and indicate cache to cache transfers. These
@@ -331,6 +338,13 @@ class SnoopFilter : public SimObject
     void finishRequest(SnoopState<Bits> &state, bool will_retry, Addr addr, bool is_secure);
     template<size_t Bits>
     std::pair<SnoopList, Cycles> lookupSnoop(SnoopState<Bits> &state, Packet *cpkt);
+    template<size_t Bits>
+    std::pair<bool, Cycles> lookupVictimProbe(const SnoopState<Bits> &state,
+                                              const Packet *pkt,
+                                              const ResponsePort &port) const;
+    template<size_t Bits>
+    void finishVictimProbe(SnoopState<Bits> &state, const Packet *pkt,
+                           const ResponsePort &port);
     template<size_t Bits>
     void updateSnoopResponse(SnoopState<Bits> &state, const Packet *cpkt, const ResponsePort &rsp_port,
                              const ResponsePort &req_port);
