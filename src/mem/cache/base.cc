@@ -2037,6 +2037,13 @@ BaseCache::updateCompressionData(CacheBlk *&blk, const uint64_t* data,
     return true;
 }
 
+bool
+BaseCache::isWholeLineWriteAcquire(const PacketPtr pkt) const
+{
+    return inclusiveVictimProbe && pkt->cmd == MemCmd::InvalidateReq &&
+        pkt->isWriteLineAcquire() && system->isTimingMode();
+}
+
 void
 BaseCache::notifyLocalWrite(PacketPtr pkt)
 {
@@ -2172,8 +2179,9 @@ BaseCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk, bool, bool)
         // all read responses have a data payload
         assert(pkt->hasRespData());
         pkt->setDataFromBlock(blk->data, blkSize);
-    } else if (pkt->isUpgrade()) {
-        // sanity check
+    } else if (pkt->isUpgrade() || isWholeLineWriteAcquire(pkt)) {
+        // A whole-line write grants ownership to the upstream cache while
+        // keeping the inclusive copy in the tags.
         assert(!pkt->hasSharers());
 
         if (blk->isSet(CacheBlk::DirtyBit)) {

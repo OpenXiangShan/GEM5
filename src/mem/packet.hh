@@ -394,6 +394,9 @@ class Packet : public Printable
 
         L2_VICTIM_PROBE        = 0x20000000,
         L2_VICTIM_PROBE_RETRY  = 0x04000000,
+
+        // Permission request issued for a whole-line write.
+        WRITE_LINE_ACQUIRE    = 0x08000000,
         FROM_STRICT_L1D       = 0x10000000
     };
 
@@ -773,6 +776,9 @@ class Packet : public Printable
     {
         return flags.isSet(L2_VICTIM_PROBE_RETRY);
     }
+
+    void setWriteLineAcquire() { flags.set(WRITE_LINE_ACQUIRE); }
+    bool isWriteLineAcquire() const { return flags.isSet(WRITE_LINE_ACQUIRE); }
     void setFromStrictL1D() { flags.set(FROM_STRICT_L1D); }
     bool isFromStrictL1D() const { return flags.isSet(FROM_STRICT_L1D); }
 
@@ -1104,7 +1110,7 @@ class Packet : public Printable
         if (!clear_flags)
             flags.set(pkt->flags & COPY_FLAGS);
 
-        flags.set(pkt->flags & (VALID_ADDR|VALID_SIZE));
+        flags.set(pkt->flags & (VALID_ADDR | VALID_SIZE | WRITE_LINE_ACQUIRE));
 
         if (pkt->isHtmTransactional())
             setHtmTransactional(pkt->getHtmTransactionUid());
