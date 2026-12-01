@@ -735,16 +735,20 @@ CPU::checkMatrixResults()
                                 int(av) - 256 : int(av);
                             const int rhs = event.types2 & 4 && bv >= 128 ?
                                 int(bv) - 256 : int(bv);
+                            // XSAI INT8 MMA wraps at 32 bits for both MSATEN
+                            // settings. amu_ctrl checks the command's sat bit.
                             expected += static_cast<uint32_t>(lhs * rhs);
                         }
                         std::memcpy(&actual, bytes.data() + offset, 4);
                         panic_if(actual != expected,
                                  "Matrix MMA mismatch [tid:%u] [sn:%llu] "
                                  "pc=%#llx md=%u ms1=%u ms2=%u M/N/K=%u/%u/%u "
-                                 "element=(%u,%u) expected=%#x actual=%#x",
+                                 "sat=%u element=(%u,%u) "
+                                 "expected=%#x actual=%#x",
                                  tid, seq, request.pc, event.md, event.ms1,
                                  event.ms2, event.mtilem, event.mtilen,
-                                 event.mtilek, row, col, expected, actual);
+                                 event.mtilek, unsigned(event.sat), row, col,
+                                 expected, actual);
                     }
                 }
                 state.verified[{tid, event.md}] = bytes;
