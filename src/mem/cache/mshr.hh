@@ -472,7 +472,10 @@ class MSHR : public QueueEntry, public Printable
      */
     void allocateTarget(PacketPtr target, Tick when, Counter order,
                         bool alloc_on_fill);
-    bool handleSnoop(PacketPtr target, Counter order);
+    bool handleSnoop(PacketPtr target, Counter order,
+                     bool buffered_downstream = false);
+    static void replaceUpgrade(PacketPtr pkt, const Named *owner);
+    bool hasStrictL1DTarget() const;
 
     /** A simple constructor. */
     MSHR(const std::string &name);
