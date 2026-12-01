@@ -42,6 +42,7 @@
 #ifndef __CPU_O3_RENAME_HH__
 #define __CPU_O3_RENAME_HH__
 
+#include <array>
 #include <list>
 #include <utility>
 #include <vector>
@@ -224,13 +225,19 @@ class Rename
     /** Reset this pipeline stage */
     void resetStage();
 
-    /** Renames instructions for the given thread. Also handles serializing
-     * instructions.
-     */
-    unsigned renameInsts(ThreadID tid, unsigned max_insts, bool hold_output);
+    /** Candidate input lanes and their RAB demand before renaming. */
+    struct RABGroup
+    {
+        unsigned slots;
+        unsigned mappings = 0;
+    };
+
+    RABGroup planRABGroup() const;
+    /** Rename and send the admitted group for this thread. */
+    unsigned renameInsts(ThreadID tid, const RABGroup &group);
 
     /** Check physical register space for this rename bundle. */
-    bool canRename(ThreadID tid);
+    bool canRename(ThreadID tid, unsigned slots);
 
     /** Whether any non-squashed, buffered instruction for this thread still
      *  needs a new physical register this cycle. Used to decide whether the
@@ -425,10 +432,8 @@ class Rename
     /** The number of threads active in rename. */
     ThreadID numThreads;
 
-    /** Single-thread capacity; history records own the charged entries. */
+    /** ROB-resident and reserved destination mappings for single-thread runs. */
     RenameRAB rab;
-    /** One renamed group waiting for the single-thread RAB dispatch grant. */
-    std::vector<DynInstPtr> heldRenameGroup;
 
     /** Whether a thread stalled on ROB/dispatch-queue-bandwidth backpressure
      *  (a resource other than Preg itself) should also be treated as a Preg

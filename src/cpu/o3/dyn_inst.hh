@@ -1074,7 +1074,8 @@ class DynInst : public ExecContext, public RefCounted
     /** Returns the number of destination registers. */
     size_t numDestRegs() const { return numDests(); }
 
-    // Computed at rename; charged only if the ROB accepts this instruction.
+    // Destination mappings cached at Rename input, or counted during renaming
+    // when the single-thread RAB has unlimited capacity.
     unsigned rabMappings = 0;
 
     size_t

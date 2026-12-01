@@ -100,21 +100,23 @@ SMT runs do not track RAB mappings.
 Each integer, floating-point, or vector destination mapping consumes one
 entry, including move elimination, repeated physical mappings, and internal
 temporaries. Zero/invalid, Misc, RMisc (including VL/VTYPE), and CC destinations
-keep their existing history records without consuming RAB capacity. With a
-positive capacity, as in Kunminghu-v3 `Rab.scala`, the ROB needs at least
-`renameWidth` free entries and upstream dispatch needs `2 * renameWidth`.
-Both grants use occupancy sampled after ROB enqueue and before release in the
-previous cycle. Equality passes. A closed gate also stops zero-write bundles. A
-positive capacity smaller than two rename widths is a configuration error.
+keep their existing history records without consuming RAB capacity.
 
-Rename counts destinations but only ROB insertion charges them. In gem5,
-Rename's output feeds both ROB and IEW; the dispatch grant gates that output,
-not older work already accepted by the ROB. Rename can hold one renamed group
-while waiting for this grant and sends it before a replacement group; held
-mappings are charged only when the ROB accepts them. With a positive capacity,
-the ROB splits a multi-mapping batch at instruction boundaries to respect its
-write width; an indivisible instruction wider than the port group goes alone
-if its mappings fit.
+For a positive capacity, Rename caches each instruction's mapping count when
+it enters the input buffer and checks it against the actual destinations
+during renaming. On each admission attempt it takes the oldest consecutive
+instructions that fit both the lane count and the mapping write width (each
+`renameWidth`). A single instruction that needs more writes is a
+configuration error. The minimum supported positive capacity is two rename
+widths.
+
+Rename reserves all mappings in the group when it sends the group to ROB
+and IEW. It checks available capacity after processing squash and register
+release that cycle, subtracting both ROB occupancy and outstanding
+reservations. A group waits at Rename until it fits in full. A zero-write
+group can pass a full RAB. At ROB insertion, the whole surviving group
+converts its reservations to occupancy in one cycle. ROB backpressure keeps
+the reservations live, and squash discards younger reservations and entries.
 Rename releases committed mappings through the youngest retired sequence
 number, even if a younger load triggers an MDP squash in the same cycle.
 The squash boundary discards younger mappings. ROB recovery inhibits
@@ -127,7 +129,9 @@ measurement window. `rename.stallEvents::RABFull` counts cycles with waiting
 Rename input whose selected stall reason is `RABFull`, at most once per cycle.
 `rename.smtStallEvents_RABFull::0` records the same events for thread 0.
 These stalls include RAB admission and mapping write-width backpressure.
-Rename debug traces report the mapping count and occupancy at ROB enqueue.
+Rename debug traces report the admitted group, its mapping demand and the
+reserved and occupied counts. They also report each actual RAB write count
+at ROB insertion.
 
 ## Build
 

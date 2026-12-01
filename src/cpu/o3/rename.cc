@@ -328,8 +328,7 @@ Rename::resetStage()
 {
     // Stage reset is only valid at startup or after a complete drain.
     assert(rab.occupancy() == 0);
-    assert(heldRenameGroup.empty());
-    rab.latchAdmission();
+    assert(rab.reserved() == 0);
     _status = Inactive;
     resumeUnblocking = false;
 
@@ -374,7 +373,7 @@ Rename::setScoreboard(Scoreboard *_scoreboard)
 bool
 Rename::isDrained() const
 {
-    if (rab.occupancy() || !heldRenameGroup.empty())
+    if (rab.occupancy() || rab.reserved())
         return false;
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         if (!historyBuffer[tid].empty() ||
@@ -395,7 +394,7 @@ void
 Rename::drainSanityCheck() const
 {
     assert(rab.occupancy() == 0);
-    assert(heldRenameGroup.empty());
+    assert(rab.reserved() == 0);
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         assert(historyBuffer[tid].empty());
         assert(fixedbuffer[tid].empty());
@@ -419,22 +418,12 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
         }
     }
 
-    while (!heldRenameGroup.empty() &&
-           heldRenameGroup.back()->seqNum > squash_seq_num) {
-        heldRenameGroup.pop_back();
-    }
     doSquash(squash_seq_num, tid);
 }
 
 void
 Rename::tick()
 {
-    // Commit has enqueued into the ROB. Use the old dispatch grant this tick;
-    // latch the next grants before checkSquash/releasePhysRegs return space.
-    const bool rab_dispatch_ready = rab.canDispatch();
-    DPRINTF(Rename, "RAB grants enq=%u dispatch=%u sampledOccupancy=%u\n",
-            rab.canEnqueue(), rab_dispatch_ready, rab.occupancy());
-    rab.latchAdmission();
     toIEW->fetchStallReason = fromDecode->fetchStallReason;
     toIEW->decodeStallReason = fromDecode->decodeStallReason;
 
@@ -450,19 +439,7 @@ Rename::tick()
 
     releasePhysRegs();
 
-    // Publish the old group before accepting a replacement, even on an input bubble.
-    const bool send_held = !heldRenameGroup.empty() && rab_dispatch_ready &&
-                           !stallSig->blockRename[0];
-    if (send_held) {
-        assert(toIEW->size == 0);
-        DPRINTF(Rename, "Sending held rename group [sn:%llu..%llu]\n",
-                heldRenameGroup.front()->seqNum, heldRenameGroup.back()->seqNum);
-        for (auto &inst : heldRenameGroup)
-            toIEW->insts[toIEW->size++] = std::move(inst);
-        heldRenameGroup.clear();
-        cpu->activityThisCycle();
-    }
-    const bool hold_output = !rab_dispatch_ready || send_held;
+    const auto group = planRABGroup();
 
     // Establish this cycle's Preg SMT-DynamicBorrowing donor eligibility for
     // every thread up front, before any thread's canRename() consumes it via
@@ -498,8 +475,8 @@ Rename::tick()
     };
     regFullThisCycle = false;
     for (int i = 0; i < numThreads; i++) {
-        bool can_rename = canRename(i);
-        const bool rab_full = !heldRenameGroup.empty() && !fixedbuffer[i].empty();
+        bool can_rename = canRename(i, group.slots);
+        const bool rab_full = !rab.canReserve(group.mappings);
         bool block = stallSig->blockRename[i] || !can_rename || rab_full;
         bool active = !block && !fixedbuffer[i].empty();
         StallReason block_reason = StallReason::NoStall;
@@ -525,6 +502,10 @@ Rename::tick()
             block_reason = StallReason::RABFull;
         }
 
+        if (rab_full) {
+            DPRINTF(Rename, "RAB wait need=%u occupied=%u reserved=%u\n",
+                    group.mappings, rab.occupancy(), rab.reserved());
+        }
         if (block_reason == StallReason::RABFull && !fixedbuffer[i].empty()) {
             ++stats.stallEvents[RABFull];
             stats.smtStallEvents[RABFull].sample(i);
@@ -606,14 +587,14 @@ Rename::tick()
     unsigned threads_renamed = 0;
     for (const ThreadID tid : selected_tids) {
         setAllStalls(tid, StallReason::NoStall);
-        if (!hold_output && toIEW->size >= aggregateRenameWidth) {
+        if (toIEW->size >= aggregateRenameWidth) {
             freezeActiveThread(tid);
             continue;
         }
 
         // The first thread may consume shared physical registers, so recheck
         // the next thread against the updated free-list state.
-        if (!canRename(tid)) {
+        if (!canRename(tid, group.slots)) {
             stallSig->blockDecode[tid] = true;
             stallSig->decodeBlockReason[tid] = StallReason::RegFull;
             toDecode->renameInfo[tid].blockReason = StallReason::RegFull;
@@ -622,7 +603,7 @@ Rename::tick()
         }
 
         DPRINTF(Rename, "Processing [tid:%i]\n", tid);
-        const unsigned renamed = renameInsts(tid, renameWidth, hold_output);
+        const unsigned renamed = renameInsts(tid, group);
         renamed_this_cycle += renamed;
         threads_renamed += renamed != 0;
 
@@ -692,12 +673,39 @@ Rename::releasePhysRegs()
     }
 }
 
+Rename::RABGroup
+Rename::planRABGroup() const
+{
+    RABGroup group{renameWidth};
+    if (!rab.capacity())
+        return group;
+
+    const auto &input = fixedbuffer[0]; // RAB admission is single-threaded.
+    for (unsigned i = 0; i < renameWidth && i < input.size(); ++i) {
+        const auto &inst = input[i];
+        if (inst->isSquashed())
+            continue;
+
+        const unsigned cost = inst->rabMappings;
+        fatal_if(!rab.fitsWritePorts(cost),
+                 "Instruction [sn:%llu] at %s needs %u RAB writes, "
+                 "but renameWidth is %u", inst->seqNum, inst->pcState(),
+                 cost, renameWidth);
+        if (!rab.fitsWritePorts(group.mappings + cost)) {
+            group.slots = i;
+            break;
+        }
+        group.mappings += cost;
+    }
+    return group;
+}
+
 bool
-Rename::canRename(ThreadID tid)
+Rename::canRename(ThreadID tid, unsigned slots)
 {
     std::vector<int> demand_phy_regs(RMiscRegClass + 1, 0);
     auto& insts_to_rename = fixedbuffer[tid];
-    int num_insts = std::min<unsigned>(insts_to_rename.size(), renameWidth);
+    int num_insts = std::min<unsigned>(insts_to_rename.size(), slots);
 
     // calculate physical registers needed by these `num_insts` instructions
     for (int i = 0; i < num_insts; i++) {
@@ -794,7 +802,7 @@ Rename::hasBackendQuotaFullStall(ThreadID tid)
 }
 
 unsigned
-Rename::renameInsts(ThreadID tid, unsigned max_insts, bool hold_output)
+Rename::renameInsts(ThreadID tid, const RABGroup &group)
 {
     // Instructions can be either in the skid buffer or the queue of
     // instructions coming from decode, depending on the status.
@@ -802,14 +810,14 @@ Rename::renameInsts(ThreadID tid, unsigned max_insts, bool hold_output)
     int insts_available = insts_to_rename.size();
 
     int renamed_insts = 0;
-    assert(!hold_output || (numThreads == 1 && heldRenameGroup.empty()));
+    assert(rab.canReserve(group.mappings));
 
     std::queue<StallReason> rename_stalls;
 
     StallReason breakRename = StallReason::NoStall;
     unsigned processed_insts = 0;
-    while (insts_available > 0 && processed_insts < max_insts &&
-           (hold_output || toIEW->size < aggregateRenameWidth)) {
+    while (insts_available > 0 && processed_insts < group.slots &&
+           toIEW->size < aggregateRenameWidth) {
 
         assert(!insts_to_rename.empty());
 
@@ -857,10 +865,9 @@ Rename::renameInsts(ThreadID tid, unsigned max_insts, bool hold_output)
         // this instruction have been renamed.
         ppRename->notify(inst);
 
-        if (hold_output)
-            heldRenameGroup.push_back(inst);
-        else
-            toIEW->insts[toIEW->size++] = inst;
+        if (rab.capacity())
+            rab.reserve(inst->seqNum, inst->rabMappings);
+        toIEW->insts[toIEW->size++] = inst;
 
         // Decrement how many instructions are available.
         --insts_available;
@@ -871,7 +878,11 @@ Rename::renameInsts(ThreadID tid, unsigned max_insts, bool hold_output)
     if (!fixedbuffer[tid].empty()) {
         stallSig->blockDecode[tid] = true;
         if (breakRename == StallReason::NoStall) {
-            if (processed_insts >= max_insts) {
+            if (group.slots < renameWidth) {
+                breakRename = StallReason::RABFull;
+                ++stats.stallEvents[RABFull];
+                stats.smtStallEvents[RABFull].sample(tid);
+            } else if (processed_insts >= group.slots) {
                 breakRename = StallReason::OtherFragStall;
             } else {
                 breakRename = checkRenameStallFromIEW(tid);
@@ -919,7 +930,13 @@ Rename::renameInsts(ThreadID tid, unsigned max_insts, bool hold_output)
     }
 
     // If we wrote to the time buffer, record this.
-    if (renamed_insts && !hold_output) {
+    if (renamed_insts) {
+        if (rab.capacity()) {
+            DPRINTF(Rename, "RAB dispatch [sn:%llu..%llu] insts=%u "
+                    "mappings=%u occupied=%u reserved=%u\n",
+                    toIEW->insts[0]->seqNum, toIEW->insts[toIEW->size - 1]->seqNum,
+                    renamed_insts, group.mappings, rab.occupancy(), rab.reserved());
+        }
         wroteToTimeBuffer = true;
     }
 
@@ -941,6 +958,16 @@ Rename::moveInstsToBuffer()
         } else {
             panic_if(fixedbuffer[tid].full(),
                      "Rename input buffer overflow for SMT thread %u", tid);
+            if (rab.capacity() && !inst->isSquashed()) {
+                // Cache the demand once so a stalled group can retry admission.
+                auto *tc = inst->tcBase();
+                unsigned mappings = 0;
+                for (unsigned d = 0; d < inst->numDestRegs(); ++d) {
+                    const auto reg = tc->flattenRegId(inst->destRegIdx(d));
+                    mappings += RenameRAB::counts(reg);
+                }
+                inst->rabMappings = mappings;
+            }
             fixedbuffer[tid].push_back(inst);
         }
 
@@ -1234,6 +1261,7 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
     gem5::ThreadContext *tc = inst->tcBase();
     UnifiedRenameMap *map = renameMap[tid];
     unsigned num_dest_regs = inst->numDestRegs();
+    unsigned actualMappings = 0;
 
     // Rename the destination registers.
     for (int dest_idx = 0; dest_idx < num_dest_regs; dest_idx++) {
@@ -1294,9 +1322,10 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
                 rename_result.second.toString(),
                 rename_result.first.toString());
 
-        // Record the rename information so that a history can be kept.
         if (numThreads == 1 && RenameRAB::counts(flat_dest_regid))
-            ++inst->rabMappings;
+            ++actualMappings;
+
+        // Record the rename information so that a history can be kept.
         RenameHistory hb_entry(inst->seqNum, flat_dest_regid,
                                rename_result.first,
                                rename_result.second);
@@ -1349,6 +1378,12 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
                 inst->vpApplied = false;
             }
         }
+    }
+
+    if (rab.capacity()) {
+        assert(actualMappings == inst->rabMappings);
+    } else {
+        inst->rabMappings = actualMappings;
     }
 }
 

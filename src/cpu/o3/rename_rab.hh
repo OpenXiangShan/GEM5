@@ -16,7 +16,7 @@ namespace gem5
 namespace o3
 {
 
-/** Single-thread RAB: ROB enqueue order and registered capacity grants. */
+/** Single-thread RAB. Enqueued mappings precede reservations in program order. */
 class RenameRAB
 {
   public:
@@ -41,57 +41,61 @@ class RenameRAB
         }
     }
 
-    /** Sample after ROB enqueue, before this cycle's commit/squash releases. */
-    void
-    latchAdmission()
+    bool fitsWritePorts(unsigned writes) const
     {
-        enqueueGrant = !numEntries || occupancy() <= numEntries - renameWidth;
-        dispatchGrant = !numEntries ||
-            occupancy() <= numEntries - 2 * renameWidth;
+        return !numEntries || writes <= renameWidth;
     }
 
-    bool canEnqueue() const { return enqueueGrant; }
-    bool canDispatch() const { return dispatchGrant; }
-
-    bool
-    fitsWritePorts(unsigned preceding, unsigned mappings, bool first) const
+    bool canReserve(unsigned mappings) const
     {
-        const unsigned total = preceding + mappings;
-        return !numEntries || ((first || total <= renameWidth) &&
-                               total <= numEntries - occupancy());
+        return !numEntries || mappings <= numEntries - entries.size();
     }
 
-    void
-    enqueue(InstSeqNum seq, unsigned mappings)
+    void reserve(InstSeqNum seq, unsigned mappings)
     {
+        assert(numEntries && canReserve(mappings));
         assert(entries.empty() || entries.back() <= seq);
-        assert(!numEntries || mappings <= numEntries - occupancy());
         entries.insert(entries.end(), mappings, seq);
     }
 
-    void
-    commitThrough(InstSeqNum seq)
+    void enqueue(InstSeqNum seq, unsigned mappings)
     {
-        while (!entries.empty() && entries.front() <= seq)
-            entries.pop_front();
+        if (!numEntries) {
+            // Unlimited mode tracks occupancy starting at ROB insertion.
+            entries.insert(entries.end(), mappings, seq);
+        } else if (mappings) {
+            assert(mappings <= reserved());
+            assert(entries[occupiedMappings] == seq);
+            assert(entries[occupiedMappings + mappings - 1] == seq);
+        }
+        occupiedMappings += mappings;
     }
 
-    void
-    squashAfter(InstSeqNum seq)
+    void commitThrough(InstSeqNum seq)
+    {
+        while (occupiedMappings && entries.front() <= seq) {
+            entries.pop_front();
+            --occupiedMappings;
+        }
+    }
+
+    void squashAfter(InstSeqNum seq)
     {
         while (!entries.empty() && entries.back() > seq)
             entries.pop_back();
+        if (occupiedMappings > entries.size())
+            occupiedMappings = entries.size();
     }
 
-    unsigned occupancy() const { return entries.size(); }
+    unsigned occupancy() const { return occupiedMappings; }
+    unsigned reserved() const { return entries.size() - occupiedMappings; }
     unsigned capacity() const { return numEntries; }
 
   private:
     const unsigned numEntries;
     const unsigned renameWidth;
     std::deque<InstSeqNum> entries;
-    bool enqueueGrant = true;
-    bool dispatchGrant = true;
+    unsigned occupiedMappings = 0;
 };
 
 } // namespace o3
