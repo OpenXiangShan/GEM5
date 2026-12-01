@@ -2524,9 +2524,15 @@ IEW::executeInsts()
             continue;
         }
 
-        // Notify potential listeners that this instruction has started
-        // executing
-        ppExecute->notify(inst);
+#if GEM5_ENABLE_MATRIX
+        const bool matrix_mem = matrixMem && inst->opClass() == MatrixMemOp;
+#else
+        constexpr bool matrix_mem = false;
+#endif
+        // A Matrix memory replay reaches this point again through the IQ.
+        if (!matrix_mem || inst->isSquashed()) {
+            ppExecute->notify(inst);
+        }
 
         if (inst->isSplitStoreData() &&
             ldstQueue.splitStoreAddrSquashed(inst)) {
@@ -2598,14 +2604,16 @@ IEW::executeInsts()
             }
 
 #if GEM5_ENABLE_MATRIX
-        } else if (matrixMem && inst->opClass() == MatrixMemOp) {
-            if (!matrixMem->issue(inst)) {
-                if (inst->getFault() == NoFault) {
-                    notifyExecuted(inst);
-                }
-                inst->setExecuted();
-                readyToFinish(inst);
+        } else if (matrix_mem) {
+            if (matrixMem->issue(inst)) {
+                continue;
             }
+            ppExecute->notify(inst);
+            if (inst->getFault() == NoFault) {
+                notifyExecuted(inst);
+            }
+            inst->setExecuted();
+            readyToFinish(inst);
 #endif
         } else {
             // If the instruction has already faulted, then skip executing it.
