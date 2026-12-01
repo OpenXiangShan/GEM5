@@ -3405,6 +3405,9 @@ action(Finalize_UpdateCacheFromTBE, desc="") {
       unset_cache_entry();
     }
   }
+  if (is_dcache && tbe.is_from_cpu && tbe.reqType == CHIRequestType:Load) {
+    sequencer.finishReadRefill(address, tbe.seqReq);
+  }
 }
 
 action(Finalize_UpdateDirectoryFromTBE, desc="") {

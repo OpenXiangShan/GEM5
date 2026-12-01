@@ -149,6 +149,7 @@ class XSSequencer(RubySequencer):
     type = "XSSequencer"
     cxx_class = "gem5::ruby::XSSequencer"
     cxx_header = "mem/ruby/system/XSSequencer.hh"
+    refill_hint_queue = Param.MessageBuffer(NULL, "L1D inbound data queue for early wakeup")
 
 
 class RubyHTMSequencer(RubySequencer):
