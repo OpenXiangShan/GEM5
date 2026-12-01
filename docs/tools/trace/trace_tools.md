@@ -6,12 +6,12 @@
 
 **常用流程（ChampSim / CBP2025 / TRACERTL）**
 
-1) 单条 trace 计数（可选）：`TRACE_FORMAT=cbp2025 python3 util/trace/count_champsim_trace_insts.py --trace <trace_file>`。
+1) 单条 trace 计数（仅 ChampSim / CBP2025，可选）：`python3 util/trace/count_champsim_trace_insts.py --format cbp2025 --trace <trace_file>`（通过 `--format` 指定 `champsim` 或 `cbp2025`；该脚本不读取 `TRACE_FORMAT` 环境变量，也不支持 TRACERTL）。
 2) 生成 workload 列表（默认 warmup=sample=50M）：`bash util/xs_scripts/gen_champsim_workloads.sh <trace_root> <out.lst>`（支持 champsim/cbp；TRACERTL 使用 `util/xs_scripts/trace/gen_tracertl_workloads.sh`）。
 3) 批量并行跑 trace：`python3 -m util.xs_scripts.ci.run_batch --trace-format cbp2025 configs/example/kmhv3.py <workload.lst> <trace_root> <output_dir>`。
 4) 查看运行状态与收集错误：`bash util/xs_scripts/check_parallel_runs.sh <output_dir> [--details]` 与 `bash util/xs_scripts/collect_parallel_errors.sh <output_dir> <out.tsv>`。
-5) 回归与调试：微语料回归使用 `util/xs_scripts/trace/gen_micro_corpus.py` + `run_micro_corpus.sh`；定位 panic/PC mismatch 时，通过 `XS_DEBUG_FLAGS`/`XS_DEBUG_START`/`XS_DEBUG_END` 复现单条 trace，并配合 `util/trace/dump_champsim_trace.py` 检查对应指令窗口。
-   - `TRACE_FORMAT` 贯穿计数与单条运行，默认 `champsim`，CBP 时显式设置 `TRACE_FORMAT=cbp2025`，TRACERTL 时设为 `tracertl`。
+5) 回归与调试：微语料回归使用 `util/xs_scripts/trace/gen_micro_corpus.py` + `run_micro_corpus.sh`（合成 ChampSim trace）；定位 panic/PC mismatch 时，通过 `XS_DEBUG_FLAGS`/`XS_DEBUG_START`/`XS_DEBUG_END` 配合原运行的 warmup 与总指令数复现单条 trace；ChampSim / CBP2025 可进一步用 `util/trace/dump_champsim_trace.py` 检查对应指令窗口（该工具不支持 TRACERTL，TRACERTL 请直接查看单条 debug 日志）。
+   - `TRACE_FORMAT` 仅作用于单条运行封装脚本（`run_trace_champsim.sh` 默认 `champsim`，CBP 时设为 `cbp2025`；`run_trace_tracertl.sh` 默认 `tracertl`，两者均原样转发）；批量运行通过 `--trace-format` 指定，离线计数/导出脚本仅支持 `champsim`/`cbp2025` 且须通过 `--format` 指定。
 
 ---
 
@@ -22,8 +22,8 @@
   - 自动并行（`util/xs_scripts/ci/run_batch.py` / `runner.py`）、单个 workload 输出隔离。
 - 发现并定位 trace-mode 中的异常与性能问题：
   - 使用 `check_parallel_runs.sh` 与 `collect_parallel_errors.sh` 快速收集状态和错误摘要。
-  - 通过单条封装脚本或直接调用 `gem5.opt configs/example/kmhv3.py` 传入 `--debug-flags/--debug-start/--debug-end` 复现。
-  - 使用 `util/trace/dump_champsim_trace.py` 与 `util/trace/count_champsim_trace_insts.py` 检查原始 trace 记录。
+  - 通过单条封装脚本，或直接调用 `build/RISCV/gem5.opt --debug-flags=... --debug-start=... --debug-end=... configs/example/kmhv3.py ...` 复现（gem5 自身调试参数须放在 `configs/example/kmhv3.py` 之前，trace 参数放在其后）。
+  - 对 ChampSim / CBP2025 trace，可使用 `util/trace/dump_champsim_trace.py` 与 `util/trace/count_champsim_trace_insts.py` 检查原始记录（两者不支持 TRACERTL）。
 
 ---
 
@@ -218,7 +218,7 @@ bash util/xs_scripts/check_parallel_runs.sh "$WORK_ROOT" --details
 
 **作用**
 
-- 统计 trace 内记录条数（指令数），支持 champsim/cbp2025（`--format` 或环境变量 `TRACE_FORMAT`）。
+- 统计 trace 内记录条数（指令数），通过 `--format` 指定 `champsim`（默认）或 `cbp2025`（不读取 `TRACE_FORMAT` 环境变量，不支持 TRACERTL）。
 
 **单个 trace**
 
@@ -227,7 +227,8 @@ python3 util/trace/count_champsim_trace_insts.py \
   --trace /nfs/home/share/glr/champsim_traces/ipc1_public/ipc_client_002.champsimtrace.xz \
   --format champsim
 
-TRACE_FORMAT=cbp2025 python3 util/trace/count_champsim_trace_insts.py \
+python3 util/trace/count_champsim_trace_insts.py \
+  --format cbp2025 \
   --trace /nfs/home/share/glr/cbp_traces/compress/compress_0_trace.gz
 ```
 
@@ -235,7 +236,7 @@ TRACE_FORMAT=cbp2025 python3 util/trace/count_champsim_trace_insts.py \
 
 ---
 
-### 2.3 trace 内容窗口查看：`util/trace/dump_champsim_trace.py`
+### 2.3 trace 内容窗口查看：`util/trace/dump_champsim_trace.py`（仅 ChampSim / CBP2025）
 
 **新增参数**
 
@@ -287,23 +288,28 @@ workload_name\tabort_tick\treason_line
 
 ### 3.2 单条 debug 窗口复现
 
-针对失败的 workload，直接使用 `run_trace_champsim.sh` / `run_trace_tracertl.sh`（或直接调用 `build/RISCV/gem5.opt configs/example/kmhv3.py`）并打开局部 debug 窗口即可：
+针对失败的 workload，使用 `run_trace_champsim.sh` / `run_trace_tracertl.sh`，或直接调用 `build/RISCV/gem5.opt --debug-flags=... --debug-start=... --debug-end=... configs/example/kmhv3.py ...`（注意 gem5 调试选项须位于配置脚本之前），并保持与原失败运行一致的 warmup 和总指令数上限（`run_trace_champsim.sh` 默认 `XS_WARMUP_INSTS_NO_SWITCH=0`、`XS_MAX_INSTS=1000000`，省略上限会在到达较晚的失败窗口前提前退出；例如 50M warmup + 50M sample 对应 `XS_MAX_INSTS=100000000`，也可用 `--maxinsts` 覆盖；TRACERTL 使用 `run_trace_tracertl.sh` 时默认自动读取同名 `.trace.log`，亦可传 `-w`/`-n` 覆盖）：
 
 ```bash
+abort_tick=123456789000
+trace=/path/to/trace.champsimtrace.xz
+
+XS_WARMUP_INSTS_NO_SWITCH=50000000 \
+XS_MAX_INSTS=100000000 \
 XS_DEBUG_FLAGS="IEW,Fetch,Commit,CommitTrace,DecoupleBP,TraceReader,Decode" \
-XS_DEBUG_START=<abort_tick-100000> \
-XS_DEBUG_END=<abort_tick> \
+XS_DEBUG_START="$((abort_tick > 100000 ? abort_tick - 100000 : 0))" \
+XS_DEBUG_END="$abort_tick" \
 TRACE_FORMAT=champsim \
-bash util/xs_scripts/trace/run_trace_champsim.sh /path/to/trace.champsimtrace.xz
+bash util/xs_scripts/trace/run_trace_champsim.sh "$trace"
 ```
 
-随后可配合 `util/trace/dump_champsim_trace.py --start-index <N> --count <K>` 核对对应指令窗口的原始 trace 内容。
+对 ChampSim / CBP2025 trace，随后可配合 `python3 util/trace/dump_champsim_trace.py --trace "$trace" --format champsim --start-index "$start" --count "$count"` 核对对应指令窗口的原始记录（该工具不支持 TRACERTL，TRACERTL 排查请直接查看单条 debug 日志）。
 
 ---
 
 ## 4. 微语料回归测试（L4）：`gen_micro_corpus.py` + `run_micro_corpus.sh`
 
-用于本地和 CI（`.github/workflows/gem5.yml`）快速验证 trace 模式核心路径（顺序执行、条件/间接分支、访存、回滚与异常控制流等）：
+用于本地和 CI（`.github/workflows/gem5.yml`）快速验证 trace 模式核心路径（基于合成 ChampSim 记录，覆盖顺序执行、条件分支、寄存器依赖、访存、回滚与非分支控制流跳变等场景）：
 
 ```bash
 python3 util/xs_scripts/trace/gen_micro_corpus.py --out-dir /tmp/trace_micro_corpus
