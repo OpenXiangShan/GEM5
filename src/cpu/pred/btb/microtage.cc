@@ -546,6 +546,11 @@ MicroTAGE::updatePredictorStateAndCheckAllocation(const BranchPrediction &entry,
         }
     }
 
+    // A fresh table lookup makes allocation depend only on provider presence.
+    if (updateOnRead) {
+        return !main_info.found;
+    }
+
     // Check if misprediction occurred
     bool this_fb_mispred = control_mispred;
     // A control redirect can also come from a target/BTB miss.  Allocate
@@ -624,11 +629,17 @@ MicroTAGE::updatePredictorStateAndCheckAllocationS3(const BranchPrediction &entr
     }
 
     bool teacher_mismatch = pred.taken != actual_taken;
+    if (teacher_mismatch) {
+        tageStats.s3UpdateMispred++;
+    }
+
+    if (updateOnRead) {
+        return !main_info.found;
+    }
+
     if (!teacher_mismatch) {
         return false;
     }
-
-    tageStats.s3UpdateMispred++;
 
     if (main_info.found && main_info.table == numPredictors - 1) {
         return false;

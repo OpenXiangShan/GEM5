@@ -145,6 +145,63 @@ TEST_F(MicroTAGES3UpdateTest, S3NoHitStatsMirrorPredictionAccounting)
     EXPECT_EQ(tage->tageStats.updateUseAlt, 0ULL);
 }
 
+TEST_F(MicroTAGES3UpdateTest, S3UpdateOnReadAllocatesOnlyOnMiss)
+{
+    tage->updateOnRead = true;
+    const auto entry = makeCondEntry(0x1800, -1);
+    const auto seed = makeStagePred(0x1800, {entry}, {});
+    primePrediction(tage.get(), seed);
+    const auto meta = tage->threadMeta[0];
+    ASSERT_FALSE(meta->preds.at(entry.branch.pc).mainInfo.found);
+
+    auto teacher = seed;
+    tage->updateUsingS3Pred(teacher);
+    ASSERT_EQ(tage->tageStats.s3UpdateAllocSuccess, 1ULL);
+    EXPECT_EQ(tage->tageStats.s3UpdateMispred, 0ULL);
+    const auto provider = tage->generateSinglePrediction(entry, seed.bbStart, meta).mainInfo;
+    ASSERT_TRUE(provider.found);
+    EXPECT_EQ(provider.table, 0);
+    EXPECT_EQ(provider.entry.counter, -1);
+
+    // Keep the original prediction snapshot so only a reread sees the new provider.
+    teacher = makeStagePred(seed.bbStart, {entry}, {{entry.branch.pc, true}});
+    tage->updateUsingS3Pred(teacher);
+    EXPECT_EQ(tage->tageStats.s3UpdateMispred, 1ULL);
+    EXPECT_EQ(tage->tageStats.s3UpdateAllocSuccess, 1ULL);
+    EXPECT_EQ(tage->tageTable[provider.table][provider.index][provider.way].counter, 0);
+}
+
+TEST_F(MicroTAGES3UpdateTest, ResolvedUpdateOnReadAllocatesOnlyOnMiss)
+{
+    tage->usingS3Pred = false;
+    tage->updateOnRead = true;
+    tage->setTrainingStage(PredictorTrainingStage::Resolve);
+    const auto entry = makeCondEntry(0x1800, -1);
+    const auto seed = makeStagePred(0x1800, {entry}, {});
+    primePrediction(tage.get(), seed);
+    const auto meta = tage->threadMeta[0];
+    ASSERT_FALSE(meta->preds.at(entry.branch.pc).mainInfo.found);
+
+    FetchTarget stream;
+    stream.startPC = seed.bbStart;
+    stream.predMetas[tage->getComponentIdx()] = meta;
+    const PredictionUpdateContext context(stream);
+    const PreparedUpdate correct(
+        std::vector<BranchOutcome>{makeBranchOutcome(entry, false, false)});
+    tage->doResolveUpdate(context, correct);
+    ASSERT_EQ(tage->tageStats.updateAllocSuccess, 1ULL);
+    const auto provider = tage->generateSinglePrediction(entry, seed.bbStart, meta).mainInfo;
+    ASSERT_TRUE(provider.found);
+    EXPECT_EQ(provider.table, 0);
+    EXPECT_EQ(provider.entry.counter, -1);
+
+    const PreparedUpdate wrong(
+        std::vector<BranchOutcome>{makeBranchOutcome(entry, true, true)});
+    tage->doResolveUpdate(context, wrong);
+    EXPECT_EQ(tage->tageStats.updateAllocSuccess, 1ULL);
+    EXPECT_EQ(tage->tageTable[provider.table][provider.index][provider.way].counter, 0);
+}
+
 TEST_F(MicroTAGES3UpdateTest, StopsTrainingAfterFirstTakenControl)
 {
     BTBEntry first = makeCondEntry(0x1000, -1);
