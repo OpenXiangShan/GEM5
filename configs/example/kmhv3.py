@@ -233,7 +233,7 @@ def setKmhV3Params(args, system):
 if __name__ == '__m5_main__':
     FutureClass = None
 
-    args = xiangshan_system_init()
+    args = xiangshan_system_init(default_smt_rob_entries=352)
 
     assert not args.external_memory_system
 

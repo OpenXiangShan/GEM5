@@ -918,7 +918,7 @@ def build_xiangshan_system(args):
     return _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby)
 
 
-def xiangshan_system_init(*, smt=False):
+def xiangshan_system_init(*, smt=False, default_smt_rob_entries=160):
     _warn_if_deprecated_xiangshan_entrypoint()
     # Add args
     parser = argparse.ArgumentParser()
@@ -1057,8 +1057,8 @@ def xiangshan_system_init(*, smt=False):
     parser.add_argument(
         "--rob-total-entry",
         type=int,
-        default=160,
-        help="Number of reorder buffer entries",
+        help="Number of reorder buffer entries (default: 160 for a single "
+             f"thread, {default_smt_rob_entries} for SMT)",
     )
     parser.add_argument(
         "--standalone-sc",
@@ -1240,6 +1240,9 @@ def xiangshan_system_init(*, smt=False):
     if '--ruby' in sys.argv:
         Ruby.define_options(parser)
     args = parser.parse_args()
+
+    if args.rob_total_entry is None:
+        args.rob_total_entry = default_smt_rob_entries if args.smt else 160
 
     if args.enable_dip is None:
         args.enable_dip = not args.smt
