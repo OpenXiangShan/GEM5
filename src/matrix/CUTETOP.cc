@@ -48,8 +48,8 @@ namespace matrix
 namespace
 {
 
-constexpr unsigned MatrixTileMn = 8;
-constexpr unsigned Int8KGroup = 32;
+// A vector accepted by the PE produces a result six cycles later.
+constexpr unsigned FReducePePipelineTailCycles = 6;
 
 MatrixBankKind
 lsuMatrixBank(const AmuLsuDesc &desc)
@@ -84,23 +84,6 @@ makeCompletion(uint64_t seq, CuteRequestKind kind, CuteCompletionStatus status)
     completion.kind = kind;
     completion.status = status;
     return completion;
-}
-
-bool
-isInt8TileWritebackMma(const AmuMmaDesc &desc)
-{
-    const bool int8_tags =
-        desc.lhsElemType == MatrixElemType::Int8 &&
-        desc.rhsElemType == MatrixElemType::Int8 &&
-        desc.dstElemType == MatrixElemType::Int32;
-    const bool int8_encodings =
-        (desc.types1 == 0 || desc.types1 == 0x4) &&
-        (desc.types2 == 0 || desc.types2 == 0x4) &&
-        (desc.typed == 0 || desc.typed == 0x2);
-    return !desc.isFp && int8_tags && int8_encodings &&
-           desc.mtilem % MatrixTileMn == 0 &&
-           desc.mtilen % MatrixTileMn == 0 &&
-           desc.mtilek % Int8KGroup == 0;
 }
 
 CuteCompletion
@@ -197,28 +180,31 @@ DetailedCuteBackend::recordMatrixL2FillOccupancy()
 }
 
 CuteCompletion
-DetailedCuteBackend::executeTaskSlot(const TaskSlot &task)
+DetailedCuteBackend::executeZero(const TaskSlot &task)
 {
     const auto &entry = task.entry;
-    if (entry.isZeroAcc) {
-        const auto &desc = entry.request.arith;
-        MatrixTensor zeros{desc.rows, desc.cols, desc.elemType, {}};
-        zeros.elements.resize(size_t(desc.rows) * desc.cols);
-        if (desc.rows && desc.cols) {
-            regFile.write(MatrixBankKind::C, desc.reg, zeros);
-        }
-        return makeCompletion(entry.request.seq, CuteRequestKind::Arith,
-                              CuteCompletionStatus::Success);
+    assert(entry.isZero);
+    const auto &desc = entry.request.arith;
+    MatrixTensor zeros{desc.rows, desc.cols, desc.elemType, {}};
+    zeros.elements.resize(size_t(desc.rows) * desc.cols);
+    if (desc.rows && desc.cols) {
+        regFile.write(desc.bank, desc.reg, zeros);
     }
-
-    assert(entry.isRelease);
-    return execRelease(entry.request.seq, entry.request.release);
+    return makeCompletion(entry.request.seq, CuteRequestKind::Arith,
+                          CuteCompletionStatus::Success);
 }
 
 bool
-DetailedCuteBackend::advanceZeroAccDelay(TaskSlot &task)
+DetailedCuteBackend::advanceZeroDelay(TaskSlot &task)
 {
-    assert(task.entry.isZeroAcc);
+    assert(task.entry.isZero);
+    if (destBank(task.entry) == MatrixBankKind::A) {
+        const auto write = MatrixRegResource::makeWrite(
+            MatrixBankKind::A, MatrixRegResource::Client::MemoryLoader);
+        if (!matrixRegResource.arbitrate({write}).front().granted) {
+            return false;
+        }
+    }
     if (task.zeroCyclesRemaining > 1) {
         --task.zeroCyclesRemaining;
         return false;
@@ -449,6 +435,13 @@ DetailedCuteBackend::issueLocalMmuTimingRequest()
 
     recordLocalMmuOutstanding();
 
+    if (blockedRequest) {
+        if (timingMemory->sendTimingRequest(*blockedRequest)) {
+            blockedRequest.reset();
+        }
+        return;
+    }
+
     LocalMmuModel::IssuedRequest issued;
     if (!localMmu.issueExternal(issued)) {
         return;
@@ -509,9 +502,8 @@ DetailedCuteBackend::issueLocalMmuTimingRequest()
     }
 
     if (!timingMemory->sendTimingRequest(request)) {
-        return;
+        blockedRequest = request;
     }
-
 }
 
 bool
@@ -619,21 +611,17 @@ DetailedCuteBackend::serviceLsuMatrixRegWriteChunks()
         write_request.bankMask = 1U << candidate->targetBank;
 
         if (candidate->destBank == MatrixBankKind::C) {
-            retire_candidate(*candidate);
-        } else {
-            const auto grants = matrixRegResource.arbitrate({write_request});
-            assert(grants.size() == 1);
-            if (!grants[0].granted) {
-                if (isAmlClient(candidate->client)) {
-                    ++cutePhaseStats.matrixCuteALoadMatrixRegWriteBlocked;
-                } else if (isBmlClient(candidate->client)) {
-                    ++cutePhaseStats.matrixCuteBLoadMatrixRegWriteBlocked;
-                }
-                continue;
-            }
-            retire_candidate(*candidate);
+            write_request.reg = cmlTask->entry.request.lsu.ms;
         }
-
+        if (!matrixRegResource.arbitrate({write_request}).front().granted) {
+            if (isAmlClient(candidate->client)) {
+                ++cutePhaseStats.matrixCuteALoadMatrixRegWriteBlocked;
+            } else if (isBmlClient(candidate->client)) {
+                ++cutePhaseStats.matrixCuteBLoadMatrixRegWriteBlocked;
+            }
+            continue;
+        }
+        retire_candidate(*candidate);
     }
 
     if (drained_chunks != 0) {
@@ -714,7 +702,7 @@ DetailedCuteBackend::applyWriteFinish(const DecodedFifoEntry &entry)
         scoreboard.onLoadFinish(entry);
     } else if (entry.isMma) {
         scoreboard.onComputeWriteFinishC(entry);
-    } else if (entry.isZeroAcc) {
+    } else if (entry.isZero) {
         scoreboard.onArithFinish(entry);
     }
 
@@ -754,8 +742,7 @@ DetailedCuteBackend::retireTaskSlot(MicroTaskKind kind, uint64_t seq)
         slot = &cmlTask;
         break;
       case MicroTaskKind::Release:
-        slot = &releaseTask;
-        break;
+        return;
       case MicroTaskKind::Compute:
       case MicroTaskKind::Count:
         assert(false && "retireTaskSlot called with unexpected kind");
@@ -766,16 +753,6 @@ DetailedCuteBackend::retireTaskSlot(MicroTaskKind kind, uint64_t seq)
     assert(slot->has_value());
     assert(slot->value().entry.request.seq == seq);
     slot->reset();
-}
-
-void
-DetailedCuteBackend::retireComputeTask(uint64_t seq)
-{
-    assert(!computeTasks.empty());
-    assert(computeTasks.front().entry.request.seq == seq);
-    assert(computeTasks.front().terminalIssued);
-    assert(computeTasks.front().unitWorkDone);
-    computeTasks.pop_front();
 }
 
 void
@@ -811,14 +788,23 @@ DetailedCuteBackend::processTaskEvents()
           case TaskEventKind::TerminalCompletion:
             completions.push_back(event.completion);
             if (event.entry.isMma) {
-                retireComputeTask(event.entry.request.seq);
+                assert(computeTask && computeTask->terminalIssued);
+                computeTask.reset();
             } else {
                 retireTaskSlot(microTaskKindForEntry(event.entry),
                                event.entry.request.seq);
             }
-            continue;
+            const auto slot = std::find_if(issueWindow.begin(), issueWindow.end(),
+                [&](const IssueSlot &s) {
+                    return s.entry.request.seq == event.entry.request.seq;
+                });
+            assert(slot != issueWindow.end() && slot->issued);
+            slot->completed = true;
+            while (!issueWindow.empty() && issueWindow.front().completed) {
+                issueWindow.pop_front();
+            }
+            break;
         }
-
     }
 }
 
@@ -831,205 +817,94 @@ DetailedCuteBackend::finishTaskSlot(std::optional<TaskSlot> &slot)
     const auto completion = entry.isLoad ?
         executeLoadWrite(task) :
         (entry.isStore ? executeStoreWrite(task) :
-         executeTaskSlot(task));
+         executeZero(task));
 
-    if (entry.isLoad || entry.isStore ||
-        entry.isZeroAcc) {
+    if (entry.isLoad || entry.isZero) {
         enqueueTaskEvent(task.entry, TaskEventKind::WriteFinish, completion);
     }
     enqueueTaskEvent(task.entry, TaskEventKind::TerminalCompletion, completion);
     task.stage = TaskStage::TerminalPending;
 }
 
-void
-DetailedCuteBackend::beginComputeUnit(ComputeTaskState &task,
-                                      ComputeUnitKind kind)
+// Ready responses can wait on one port while the other is blocked. A/B/C
+// advance together only when the PE accepts a complete set of vectors.
+bool
+DetailedCuteBackend::acceptComputeInputs(ComputeTaskState &task)
 {
-    task.activeUnit = kind;
-    task.unitWorkDone = false;
-    task.terminalIssued = false;
-    task.unitIssueStep = backendStep;
-
-    switch (kind) {
-      case ComputeUnitKind::ADC:
-        break;
-      case ComputeUnitKind::BDC:
-        break;
-      case ComputeUnitKind::MTE:
-        {
-            const auto timing = computeMteTiming(task.entry.request.mma);
-            task.executeCyclesRemaining = computeExecuteLatency(task.entry);
-            task.cdcWritebackBeatsRemaining =
-                std::max(1U, timing.cdcWriteCycles);
-        }
-        break;
-      case ComputeUnitKind::CDC:
-        break;
-      case ComputeUnitKind::None:
-      case ComputeUnitKind::Count:
-        break;
-    }
-}
-
-void
-DetailedCuteBackend::finishComputeTerminal(ComputeTaskState &task,
-                                           CuteCompletion completion,
-                                           bool grant_all_cdc_beats)
-{
-    if (grant_all_cdc_beats) {
-        task.cdcWritebackBeatsRemaining = 0;
-    }
-
-    enqueueTaskEvent(task.entry, TaskEventKind::WriteFinish, completion);
-    enqueueTaskEvent(task.entry, TaskEventKind::TerminalCompletion, completion);
-    task.unitWorkDone = true;
-    task.terminalIssued = true;
-    task.activeUnit = ComputeUnitKind::None;
-}
-
-void
-DetailedCuteBackend::issueComputeReadFrontend(ComputeTaskState &task)
-{
-    assert(task.entry.isMma);
-    const auto client = MatrixRegResource::Client::DataController;
-    std::vector<MatrixRegResource::Request> requests;
-    requests.reserve(2);
-    if (task.reads[ComputeReadAIdx] == ReadState::NotIssued) {
-        requests.push_back(MatrixRegResource::makeRead(MatrixBankKind::A,
-                                                       client));
-    }
-    if (task.reads[ComputeReadBIdx] == ReadState::NotIssued) {
-        requests.push_back(MatrixRegResource::makeRead(MatrixBankKind::B,
-                                                       client));
-    }
-
-    const auto grants = matrixRegResource.arbitrate(requests);
-    for (size_t i = 0; i < requests.size(); ++i) {
-        if (grants[i].granted) {
-            const auto idx = requests[i].bank == MatrixBankKind::A ?
-                ComputeReadAIdx : ComputeReadBIdx;
-            task.reads[idx] = ReadState::Pending;
-        }
-    }
-
-    if (task.reads[ComputeReadAIdx] != ReadState::NotIssued &&
-        task.reads[ComputeReadBIdx] != ReadState::NotIssued) {
-        task.reads[ComputeReadCIdx] = ReadState::Pending;
-        task.unitIssueStep = backendStep;
-    }
-}
-
-void
-DetailedCuteBackend::advanceComputeRead(ComputeTaskState &task,
-                                        size_t read_idx)
-{
-    assert(task.entry.isMma);
-    assert(read_idx < ComputeReadCount);
-
     static constexpr std::array<MatrixBankKind, ComputeReadCount> banks = {
         MatrixBankKind::A, MatrixBankKind::B, MatrixBankKind::C};
-    static constexpr std::array<TaskEventKind, ComputeReadCount> events = {
-        TaskEventKind::ComputeReadAFinish,
-        TaskEventKind::ComputeReadBFinish,
-        TaskEventKind::ComputeReadCFinish};
-
-    const auto &desc = task.entry.request.mma;
-    const uint8_t reg = task.entry.readRegs[read_idx];
-    const auto bank = banks[read_idx];
-    const auto rows = bank == MatrixBankKind::B ? desc.mtilek : desc.mtilem;
-    const auto cols = bank == MatrixBankKind::A ? desc.mtilek : desc.mtilen;
-    const auto type = bank == MatrixBankKind::C ? desc.dstElemType :
-        (bank == MatrixBankKind::A ? desc.lhsElemType : desc.rhsElemType);
-    if (!regFile.read(bank, reg, rows, cols, type, task.readTensors[read_idx])) {
-        task.bufferedCompletion.status = CuteCompletionStatus::Unsupported;
-    }
-
-    task.reads[read_idx] = ReadState::Complete;
-    enqueueTaskEvent(task.entry, events[read_idx]);
-}
-
-void
-DetailedCuteBackend::advanceComputeExecute(ComputeTaskState &task)
-{
-    assert(task.entry.isMma);
-
-    const auto finish_streaming_writeback = [&]() {
-        const auto completion =
-            task.bufferedCompletion.status == CuteCompletionStatus::Success ?
-                executeComputeWrite(task) : task.bufferedCompletion;
-        finishComputeTerminal(task, completion, true);
-    };
-
-    task.hasBufferedTensor = false;
-    if (!computeDatatypeSupported(task.entry.request.mma) ||
-        task.bufferedCompletion.status != CuteCompletionStatus::Success) {
-        task.bufferedCompletion = makeCompletion(
-            task.entry.request.seq, CuteRequestKind::Mma,
-            CuteCompletionStatus::Unsupported);
-        task.unitWorkDone = true;
-        return;
-    }
-
-    if (isInt8TileWritebackMma(task.entry.request.mma)) {
-        const auto &desc = task.entry.request.mma;
-        task.bufferedCompletion = makeCompletion(
-            task.entry.request.seq, CuteRequestKind::Mma,
-            CuteCompletionStatus::Success);
-        const auto &a_tensor = task.readTensors[ComputeReadAIdx];
-        const auto &b_tensor = task.readTensors[ComputeReadBIdx];
-        const auto &c_tensor = task.readTensors[ComputeReadCIdx];
-        MatrixTensor tensor;
-        tensor.rows = desc.mtilem;
-        tensor.cols = desc.mtilen;
-        tensor.elemType = MatrixElemType::Int32;
-        tensor.elements.assign(
-            static_cast<size_t>(desc.mtilem) * desc.mtilen, 0);
-        for (uint32_t m = 0; m < desc.mtilem; ++m) {
-            for (uint32_t n = 0; n < desc.mtilen; ++n) {
-                uint32_t acc = c_tensor.elements[size_t(m) * c_tensor.cols + n];
-                for (uint32_t k = 0; k < desc.mtilek; ++k) {
-                    const auto a = a_tensor.elements[
-                        static_cast<size_t>(m) * a_tensor.cols + k];
-                    const auto b = b_tensor.elements[
-                        static_cast<size_t>(k) * b_tensor.cols + n];
-                    const int32_t lhs = desc.types1 & 4 ?
-                        static_cast<int8_t>(a) : static_cast<uint8_t>(a);
-                    const int32_t rhs = desc.types2 & 4 ?
-                        static_cast<int8_t>(b) : static_cast<uint8_t>(b);
-                    acc += static_cast<uint32_t>(lhs * rhs);
-                }
-                tensor.elements[
-                    static_cast<size_t>(m) * desc.mtilen + n] = acc;
-            }
+    const auto client = MatrixRegResource::Client::DataController;
+    for (size_t i = 0; i < banks.size(); ++i) {
+        if (task.reads[i] == ReadState::Pending &&
+            matrixRegResource.consumeReadResponse(banks[i], client)) {
+            task.reads[i] = ReadState::Ready;
         }
-        task.bufferedTensor = std::move(tensor);
-        task.hasBufferedTensor = true;
-        task.unitWorkDone = true;
-        finish_streaming_writeback();
-        return;
     }
 
-    task.bufferedCompletion.status = CuteCompletionStatus::Unsupported;
-    task.unitWorkDone = true;
-    finish_streaming_writeback();
+    const bool accepted = std::all_of(task.reads.begin(), task.reads.end(),
+        [](ReadState state) { return state == ReadState::Ready; });
+    if (accepted) {
+        task.reads.fill(ReadState::NotIssued);
+        --task.inputsRemaining;
+        if (!task.inputsRemaining) {
+            enqueueTaskEvent(task.entry, TaskEventKind::ComputeReadAFinish);
+            enqueueTaskEvent(task.entry, TaskEventKind::ComputeReadBFinish);
+            enqueueTaskEvent(task.entry, TaskEventKind::ComputeReadCFinish);
+            return true;
+        }
+    }
+    for (size_t i = 0; i < banks.size(); ++i) {
+        if (task.reads[i] != ReadState::NotIssued) {
+            continue;
+        }
+        const auto read = MatrixRegResource::makeRead(banks[i], client);
+        if (matrixRegResource.arbitrate({read}).front().granted) {
+            task.reads[i] = ReadState::Pending;
+        }
+    }
+    return accepted;
 }
 
 void
-DetailedCuteBackend::advanceComputeWriteback(ComputeTaskState &task)
+DetailedCuteBackend::calculateMma(ComputeTaskState &task)
 {
-    assert(task.entry.isMma);
-    assert(task.activeUnit == ComputeUnitKind::CDC);
-    assert(task.cdcWritebackBeatsRemaining != 0);
-
-    --task.cdcWritebackBeatsRemaining;
-    if (task.cdcWritebackBeatsRemaining != 0) {
+    const auto &desc = task.entry.request.mma;
+    MatrixTensor a_tensor, b_tensor, c_tensor;
+    if (!regFile.read(MatrixBankKind::A, desc.ms1, desc.mtilem, desc.mtilek,
+                      desc.lhsElemType, a_tensor) ||
+        !regFile.read(MatrixBankKind::B, desc.ms2, desc.mtilek, desc.mtilen,
+                      desc.rhsElemType, b_tensor) ||
+        !regFile.read(MatrixBankKind::C, desc.md, desc.mtilem, desc.mtilen,
+                      desc.dstElemType, c_tensor)) {
+        task.bufferedCompletion.status = CuteCompletionStatus::Unsupported;
         return;
     }
-
-    const auto completion =
-        task.bufferedCompletion.status == CuteCompletionStatus::Success ?
-            executeComputeWrite(task) : task.bufferedCompletion;
-    finishComputeTerminal(task, completion, false);
+    MatrixTensor tensor;
+    tensor.rows = desc.mtilem;
+    tensor.cols = desc.mtilen;
+    tensor.elemType = MatrixElemType::Int32;
+    tensor.elements.assign(
+        static_cast<size_t>(desc.mtilem) * desc.mtilen, 0);
+    for (uint32_t m = 0; m < desc.mtilem; ++m) {
+        for (uint32_t n = 0; n < desc.mtilen; ++n) {
+            uint32_t acc = c_tensor.elements[size_t(m) * c_tensor.cols + n];
+            for (uint32_t k = 0; k < desc.mtilek; ++k) {
+                const auto a = a_tensor.elements[
+                    static_cast<size_t>(m) * a_tensor.cols + k];
+                const auto b = b_tensor.elements[
+                    static_cast<size_t>(k) * b_tensor.cols + n];
+                const int32_t lhs = desc.types1 & 4 ?
+                    static_cast<int8_t>(a) : static_cast<uint8_t>(a);
+                const int32_t rhs = desc.types2 & 4 ?
+                    static_cast<int8_t>(b) : static_cast<uint8_t>(b);
+                acc += static_cast<uint32_t>(lhs * rhs);
+            }
+            tensor.elements[size_t(m) * desc.mtilen + n] =
+                static_cast<int32_t>(acc);
+        }
+    }
+    task.bufferedTensor = std::move(tensor);
+    task.hasBufferedTensor = true;
 }
 
 void
@@ -1044,9 +919,7 @@ DetailedCuteBackend::advanceTaskSlot(std::optional<TaskSlot> &slot)
       case TaskStage::Accepted:
         if (task.entry.isStore) {
             task.stage = TaskStage::RegRead;
-        } else if (task.entry.isRelease) {
-            task.stage = TaskStage::WaitPendingStoreClear;
-        } else if (task.entry.isZeroAcc) {
+        } else if (task.entry.isZero) {
             task.stage = TaskStage::RegWrite;
         } else {
             enqueueLocalMmuBeats(task);
@@ -1073,8 +946,7 @@ DetailedCuteBackend::advanceTaskSlot(std::optional<TaskSlot> &slot)
         task.stage = TaskStage::RegWrite;
         break;
       case TaskStage::RegWrite:
-      case TaskStage::WaitPendingStoreClear:
-        if (task.entry.isZeroAcc && !advanceZeroAccDelay(task)) {
+        if (task.entry.isZero && !advanceZeroDelay(task)) {
             break;
         }
         finishTaskSlot(slot);
@@ -1232,93 +1104,31 @@ DetailedCuteBackend::completeTimingMemoryResponse(
 void
 DetailedCuteBackend::advanceComputeTask()
 {
-    if (computeTasks.empty()) {
+    if (!computeTask || computeTask->terminalIssued) {
         return;
     }
 
-    serviceActiveComputeUnits();
-    dispatchReadyComputeUnits();
-}
-
-void
-DetailedCuteBackend::serviceActiveComputeUnits()
-{
-    for (auto &task : computeTasks) {
-        if (task.reads[ComputeReadAIdx] == ReadState::Pending &&
-            matrixRegResource.consumeReadResponse(
-                MatrixBankKind::A,
-                MatrixRegResource::Client::DataController)) {
-            advanceComputeRead(task, ComputeReadAIdx);
-        }
-        if (task.reads[ComputeReadBIdx] == ReadState::Pending &&
-            matrixRegResource.consumeReadResponse(
-                MatrixBankKind::B,
-                MatrixRegResource::Client::DataController)) {
-            advanceComputeRead(task, ComputeReadBIdx);
-        }
-        if (task.reads[ComputeReadCIdx] == ReadState::Pending &&
-            backendStep > task.unitIssueStep) {
-            advanceComputeRead(task, ComputeReadCIdx);
-        }
-        if (task.activeUnit == ComputeUnitKind::MTE) {
-            if (task.unitWorkDone) {
-                continue;
-            }
-            if (backendStep <= task.unitIssueStep) {
-                continue;
-            }
-            if (task.executeCyclesRemaining > 1) {
-                --task.executeCyclesRemaining;
-            } else if (task.executeCyclesRemaining == 1) {
-                task.executeCyclesRemaining = 0;
-                advanceComputeExecute(task);
-            }
-        }
-        if (task.activeUnit == ComputeUnitKind::CDC &&
-            !task.unitWorkDone) {
-            advanceComputeWriteback(task);
-        }
-    }
-}
-
-void
-DetailedCuteBackend::dispatchReadyComputeUnits()
-{
-    for (auto &task : computeTasks) {
-        if (task.terminalIssued) {
-            continue;
-        }
-        if (task.activeUnit == ComputeUnitKind::None &&
-            task.reads[ComputeReadCIdx] == ReadState::NotIssued &&
-            computeUnitAvailable(ComputeUnitKind::ADC) &&
-            computeUnitAvailable(ComputeUnitKind::BDC) &&
-            computeUnitAvailable(ComputeUnitKind::CDC)) {
-            issueComputeReadFrontend(task);
+    auto &task = *computeTask;
+    auto &results = task.resultReadySteps;
+    if (!results.empty() && results.front() <= backendStep) {
+        auto write = MatrixRegResource::makeWrite(MatrixBankKind::C,
+            MatrixRegResource::Client::DataController);
+        write.reg = task.entry.request.mma.md;
+        if (matrixRegResource.arbitrate({write}).front().granted) {
+            results.pop_front();
         }
     }
 
-    for (auto &task : computeTasks) {
-        if (task.terminalIssued) {
-            continue;
-        }
-        if (task.activeUnit == ComputeUnitKind::None &&
-            task.reads[ComputeReadAIdx] == ReadState::Complete &&
-            task.reads[ComputeReadBIdx] == ReadState::Complete &&
-            task.reads[ComputeReadCIdx] == ReadState::Complete &&
-            computeUnitAvailable(ComputeUnitKind::MTE)) {
-            beginComputeUnit(task, ComputeUnitKind::MTE);
-        }
+    if (task.inputsRemaining && results.size() < FReducePePipelineTailCycles &&
+        acceptComputeInputs(task)) {
+        results.push_back(backendStep + FReducePePipelineTailCycles);
     }
-
-    for (auto &task : computeTasks) {
-        if (task.terminalIssued) {
-            continue;
-        }
-        if (task.activeUnit == ComputeUnitKind::MTE &&
-            task.unitWorkDone &&
-            computeUnitAvailable(ComputeUnitKind::CDC)) {
-            beginComputeUnit(task, ComputeUnitKind::CDC);
-        }
+    if (!task.inputsRemaining && results.empty()) {
+        const auto completion = executeComputeWrite(task);
+        enqueueTaskEvent(task.entry, TaskEventKind::WriteFinish, completion);
+        enqueueTaskEvent(task.entry, TaskEventKind::TerminalCompletion,
+                         completion);
+        task.terminalIssued = true;
     }
 }
 
@@ -1329,21 +1139,39 @@ DetailedCuteBackend::advanceTaskSlots()
     advanceTaskSlot(bmlTask);
     advanceTaskSlot(cmlTask);
     advanceComputeTask();
-    advanceTaskSlot(releaseTask);
 }
 
 void
-DetailedCuteBackend::processFifoHead()
+DetailedCuteBackend::issueOldestReady()
 {
-    if (fifo.empty()) {
-        return;
+    for (auto slot = issueWindow.begin(); slot != issueWindow.end(); ++slot) {
+        const auto &entry = slot->entry;
+        if (slot->issued || !issuePathReady(entry) ||
+            scoreboard.blockReason(entry) !=
+                DetailedCuteScoreboard::BlockReason::None) {
+            continue;
+        }
+        const bool blocked = std::any_of(issueWindow.begin(), slot,
+            [&](const IssueSlot &older) {
+                if (older.completed) {
+                    return false;
+                }
+                if (entry.isRelease) {
+                    return older.entry.isStore;
+                }
+                return (!older.issued || older.entry.isStore) &&
+                       DetailedCuteScoreboard::conflicts(older.entry, entry);
+            });
+        if (!blocked) {
+            slot->issued = true;
+            scoreboard.onIssue(entry);
+            dispatchTask(entry);
+            break;
+        }
     }
-
-    const auto &head = fifo.front();
-    if (issuePathReady(head) &&
-        scoreboard.blockReason(head) == DetailedCuteScoreboard::BlockReason::None) {
-        scoreboard.onIssue(head);
-        dispatchTask(head);
+    // RTL has a command FIFO feeding a separate, in-order retiring window.
+    if (!fifo.empty() && issueWindow.size() < (fifoDepth ? fifoDepth : 8)) {
+        issueWindow.push_back({std::move(fifo.front())});
         fifo.pop_front();
     }
 }
@@ -1358,7 +1186,7 @@ DetailedCuteBackend::step()
     }
     serviceLocalMmuResponses();
     serviceLsuMatrixRegWriteChunks();
-    processFifoHead();
+    issueOldestReady();
     advanceTaskSlots();
     processTaskEvents();
 }
@@ -1408,6 +1236,15 @@ void
 DetailedCuteBackend::submit(const CuteRequest &req)
 {
     assert(canAccept(req));
+    if (validateMatrixRequest(req, regFile.regCount(MatrixBankKind::A),
+                              regFile.regCount(MatrixBankKind::C)) !=
+        MatrixRequestError::None) {
+        auto result = makeCompletion(req.seq, req.kind,
+                                     CuteCompletionStatus::Unsupported);
+        result.tid = req.tid;
+        completions.push_back(result);
+        return;
+    }
     fifo.push_back(decodeCuteRequest(req));
 }
 
@@ -1430,37 +1267,17 @@ DetailedCuteBackend::microTaskKindForEntry(const DecodedFifoEntry &entry) const
         return MicroTaskKind::Compute;
     }
 
-    if (entry.isZeroAcc) {
-        return MicroTaskKind::CML;
+    if (entry.isZero) {
+        return destBank(entry) == MatrixBankKind::C ? MicroTaskKind::CML :
+                                                      MicroTaskKind::AML;
     }
 
     return MicroTaskKind::Release;
 }
 
-size_t
-DetailedCuteBackend::activeTaskCount() const
-{
-    size_t active = 0;
-    active += amlTask.has_value() ? 1 : 0;
-    active += bmlTask.has_value() ? 1 : 0;
-    active += cmlTask.has_value() ? 1 : 0;
-    active += computeTasks.size();
-    active += releaseTask.has_value() ? 1 : 0;
-    return active;
-}
-
 bool
 DetailedCuteBackend::issuePathReady(const DecodedFifoEntry &entry) const
 {
-    if (entry.isMma) {
-        return computeUnitAvailable(ComputeUnitKind::ADC) &&
-               computeUnitAvailable(ComputeUnitKind::BDC) &&
-               computeUnitAvailable(ComputeUnitKind::CDC);
-    }
-    if (entry.isRelease) {
-        return releaseReady() && !releaseTask.has_value();
-    }
-
     switch (microTaskKindForEntry(entry)) {
       case MicroTaskKind::AML:
         return !amlTask.has_value();
@@ -1469,9 +1286,9 @@ DetailedCuteBackend::issuePathReady(const DecodedFifoEntry &entry) const
       case MicroTaskKind::CML:
         return !cmlTask.has_value();
       case MicroTaskKind::Compute:
-        return true;
+        return !computeTask;
       case MicroTaskKind::Release:
-        return !releaseTask.has_value();
+        return true;
       case MicroTaskKind::Count:
         return false;
     }
@@ -1484,9 +1301,12 @@ DetailedCuteBackend::dispatchTask(const DecodedFifoEntry &entry)
     const auto kind = microTaskKindForEntry(entry);
     TaskSlot task;
     task.entry = entry;
-    if (entry.isZeroAcc) {
-        task.zeroCyclesRemaining =
-            timingConfig.matrixCZeroLoadLatencyCycles;
+    if (entry.isZero) {
+        const unsigned bytes_per_beat =
+            MatrixRegResource::NumBanks * MatrixRegResource::EntryBytes;
+        task.zeroCyclesRemaining = destBank(entry) == MatrixBankKind::C ?
+            timingConfig.matrixCZeroLoadLatencyCycles :
+            MatrixRegisterRows * TileRowBytes / bytes_per_beat;
     }
 
     switch (kind) {
@@ -1500,177 +1320,25 @@ DetailedCuteBackend::dispatchTask(const DecodedFifoEntry &entry)
         cmlTask = task;
         break;
       case MicroTaskKind::Compute: {
-        auto &compute = computeTasks.emplace_back();
+        auto &compute = computeTask.emplace();
         compute.entry = entry;
         compute.bufferedCompletion = makeCompletion(
             entry.request.seq, CuteRequestKind::Mma,
             CuteCompletionStatus::Success);
+        // Each 8 x 8 PE group consumes 32 INT8 values per dot product.
+        const auto &mma = entry.request.mma;
+        compute.inputsRemaining =
+            (mma.mtilem / 8) * (mma.mtilen / 8) * (mma.mtilek / 32);
+        calculateMma(compute);
         break;
       }
       case MicroTaskKind::Release:
-        releaseTask = task;
+        enqueueTaskEvent(entry, TaskEventKind::TerminalCompletion,
+                         execRelease(entry.request.seq, entry.request.release));
         break;
       case MicroTaskKind::Count:
         assert(false && "dispatchTask called with unexpected compute/count task");
     }
-}
-
-bool
-DetailedCuteBackend::computeUnitBusy(ComputeUnitKind kind) const
-{
-    if (kind == ComputeUnitKind::None || kind == ComputeUnitKind::Count) {
-        return false;
-    }
-
-    for (const auto &task : computeTasks) {
-        if (kind == ComputeUnitKind::ADC &&
-            task.reads[ComputeReadAIdx] == ReadState::Pending) {
-            return true;
-        }
-        if (kind == ComputeUnitKind::BDC &&
-            task.reads[ComputeReadBIdx] == ReadState::Pending) {
-            return true;
-        }
-        if (kind == ComputeUnitKind::CDC &&
-            (task.reads[ComputeReadCIdx] == ReadState::Pending ||
-             task.activeUnit == ComputeUnitKind::CDC)) {
-            return true;
-        }
-        if (task.activeUnit == kind) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool
-DetailedCuteBackend::computeUnitAvailable(ComputeUnitKind kind) const
-{
-    return !computeUnitBusy(kind);
-}
-
-namespace
-{
-
-constexpr unsigned RtlTensorMn = 128;
-constexpr unsigned RtlTensorK = 64;
-constexpr unsigned RtlMatrixMn = 8;
-constexpr unsigned RtlReduceWidthBytes = 32;
-constexpr unsigned FReducePePipelineTailCycles = 6;
-
-bool
-isSupportedInt8Mma(const AmuMmaDesc &desc)
-{
-    return !desc.isFp &&
-           desc.lhsElemType == MatrixElemType::Int8 &&
-           desc.rhsElemType == MatrixElemType::Int8 &&
-           desc.dstElemType == MatrixElemType::Int32 &&
-           (desc.types1 == 0 || desc.types1 == 0x4) &&
-           (desc.types2 == 0 || desc.types2 == 0x4) &&
-           (desc.typed == 0 || desc.typed == 0x2);
-}
-
-std::pair<unsigned, unsigned>
-kScaleForMmaEncoding(uint8_t type_encoding)
-{
-    switch (type_encoding & 0x3) {
-      case 0x0:
-        return {1, 1};
-      case 0x1:
-        return {2, 1};
-      case 0x2:
-        return {4, 1};
-      default:
-        return {1, 2};
-    }
-}
-
-std::pair<unsigned, unsigned>
-kScaleForElemType(MatrixElemType elem_type)
-{
-    switch (elem_type) {
-      case MatrixElemType::Int8:
-        return {1, 1};
-      case MatrixElemType::Int16:
-      case MatrixElemType::Fp16:
-      case MatrixElemType::Bf16:
-        return {2, 1};
-      case MatrixElemType::Int32:
-      case MatrixElemType::Tf32:
-        return {4, 1};
-      case MatrixElemType::Int64:
-        return {8, 1};
-    }
-
-    return {1, 1};
-}
-
-unsigned
-ceilDiv(unsigned lhs, unsigned rhs)
-{
-    return (lhs + rhs - 1) / rhs;
-}
-
-std::pair<unsigned, unsigned>
-kScaleForMmaDesc(const AmuMmaDesc &desc)
-{
-    if (desc.types1 != 0) {
-        return kScaleForMmaEncoding(desc.types1);
-    }
-
-    return kScaleForElemType(desc.lhsElemType);
-}
-
-} // anonymous namespace
-
-// Active compute path: datatype gating and MMA latency progression.
-bool
-DetailedCuteBackend::computeDatatypeSupported(const AmuMmaDesc &desc) const
-{
-    return computeMteTiming(desc).supported && isSupportedInt8Mma(desc);
-}
-
-MteTiming
-DetailedCuteBackend::computeMteTiming(const AmuMmaDesc &desc) const
-{
-    MteTiming timing;
-
-    if (desc.mtilem == 0 || desc.mtilen == 0 || desc.mtilek == 0 ||
-        desc.mtilem > RtlTensorMn ||
-        desc.mtilen > RtlTensorMn ||
-        desc.mtilek > RtlTensorK ||
-        desc.mtilen != RtlTensorMn) {
-        return timing;
-    }
-
-    const auto [k_scale_num, k_scale_den] = kScaleForMmaDesc(desc);
-    const unsigned scaled_k_bytes =
-        (desc.mtilek * k_scale_num) / k_scale_den;
-    const unsigned m_iters = ceilDiv(desc.mtilem, RtlMatrixMn);
-    const unsigned n_iters = desc.mtilen / RtlMatrixMn;
-    const unsigned k_iters = scaled_k_bytes / RtlReduceWidthBytes;
-    if (k_iters == 0) {
-        return timing;
-    }
-
-    timing.acceptedInputBeats = m_iters * n_iters * k_iters;
-    timing.cdcWriteCycles = timing.acceptedInputBeats;
-    timing.supported = true;
-    return timing;
-}
-
-unsigned
-DetailedCuteBackend::computeExecuteLatency(const DecodedFifoEntry &entry) const
-{
-    assert(entry.isMma);
-
-    const auto timing = computeMteTiming(entry.request.mma);
-    if (!timing.supported) {
-        return 1;
-    }
-
-    return std::max(1U, timing.acceptedInputBeats +
-                        FReducePePipelineTailCycles);
 }
 
 } // namespace matrix

@@ -69,6 +69,7 @@ class MatrixRegResource
         Client client = Client::DataController;
         Access access = Access::Read;
         uint16_t bankMask = FullBankMask;
+        uint8_t reg = 0;
     };
 
     struct Grant
@@ -103,14 +104,15 @@ class MatrixRegResource
 
     uint64_t cycle = 0;
     std::array<uint16_t, 2> abBusyBanks = {};
+    std::vector<Request> cWrites;
     std::deque<ReadResponse> readResponses;
 };
 
 class MatrixRegFile
 {
   public:
-    static constexpr size_t DefaultAbRegCount = 8;
-    static constexpr size_t DefaultCRegCount = 8;
+    static constexpr size_t DefaultAbRegCount = MatrixRegisterCount;
+    static constexpr size_t DefaultCRegCount = MatrixRegisterCount;
 
     explicit MatrixRegFile(size_t ab_reg_count = DefaultAbRegCount,
                            size_t c_reg_count = DefaultCRegCount);
@@ -119,6 +121,10 @@ class MatrixRegFile
               uint32_t cols, MatrixElemType type, MatrixTensor &tensor) const;
     void write(MatrixBankKind bank, size_t reg_idx, const MatrixTensor &tensor);
 
+    size_t regCount(MatrixBankKind bank) const
+    {
+        return bank == MatrixBankKind::C ? accRegs.size() : tileRegs.size();
+    }
     bool hasAllocatedState() const;
 
   private:

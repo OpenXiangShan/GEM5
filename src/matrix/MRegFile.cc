@@ -40,14 +40,6 @@ namespace matrix
 namespace
 {
 
-constexpr unsigned RegisterRows = 128;
-
-size_t
-rowBytes(MatrixBankKind bank)
-{
-    return bank == MatrixBankKind::C ? 512 : 64;
-}
-
 size_t
 registerOffset(MatrixBankKind bank, size_t row, size_t col, size_t width)
 {
@@ -115,22 +107,29 @@ MatrixRegResource::advanceCycle()
 {
     ++cycle;
     abBusyBanks.fill(0);
+    cWrites.clear();
 }
 
 bool
 MatrixRegResource::currentCycleGrantBlocks(const Request &request) const
 {
-    if (!isAbBank(request.bank)) {
-        return false;
+    if (request.bank == MatrixBankKind::C) {
+        return request.access == Access::Write &&
+            std::any_of(cWrites.begin(), cWrites.end(), [&](const auto &write) {
+                return write.reg == request.reg &&
+                       (write.bankMask & request.bankMask);
+            });
     }
-
     return (abBusyBanks[abBankIndex(request.bank)] & request.bankMask) != 0;
 }
 
 void
 MatrixRegResource::markCycleGrant(const Request &request)
 {
-    if (!isAbBank(request.bank)) {
+    if (request.bank == MatrixBankKind::C) {
+        if (request.access == Access::Write) {
+            cWrites.push_back(request);
+        }
         return;
     }
 
@@ -245,7 +244,7 @@ MatrixRegFile::read(MatrixBankKind bank, size_t reg_idx, uint32_t rows,
     const size_t width = elemBytes(type);
     const size_t physical_rows = bank == MatrixBankKind::B ? cols : rows;
     const size_t used_bytes = (bank == MatrixBankKind::B ? rows : cols) * width;
-    if (physical_rows > RegisterRows || used_bytes > rowBytes(bank))
+    if (!fitsMatrixRegister(bank, rows, cols, type))
         return false;
 
     // Unwritten accumulator bytes read as zero, including after a partial load.
@@ -287,11 +286,11 @@ MatrixRegFile::write(MatrixBankKind bank, size_t reg_idx,
         tensor.cols : tensor.rows;
     const size_t used_bytes = (bank == MatrixBankKind::B ?
         tensor.rows : tensor.cols) * width;
-    assert(physical_rows <= RegisterRows && used_bytes <= rowBytes(bank));
+    assert(fitsMatrixRegister(bank, tensor.rows, tensor.cols, tensor.elemType));
     assert(tensor.elements.size() == size_t(tensor.rows) * tensor.cols);
     if (reg.bytes.empty()) {
-        reg.bytes.resize(RegisterRows * rowBytes(bank));
-        reg.validRowBytes.resize(RegisterRows);
+        reg.bytes.resize(MatrixRegisterRows * rowBytes(bank));
+        reg.validRowBytes.resize(MatrixRegisterRows);
     }
     for (unsigned row = 0; row < physical_rows; ++row) {
         reg.validRowBytes[row] = std::max(reg.validRowBytes[row],
