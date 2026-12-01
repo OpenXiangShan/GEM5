@@ -468,7 +468,7 @@ class Scheduler : public SimObject
     std::vector<std::tuple<DynInstPtr, int, uint32_t>> wrRfPortOccupancy;
 
     using RegCache = o3::RegCache;
-    static constexpr unsigned RegCacheEntries = 28;
+    static constexpr unsigned RegCacheEntries = RegCache::MaxEntries;
 
     // Legacy SMT shares one cache. Strict SpMT statically splits its total
     // capacity between the two threads.
