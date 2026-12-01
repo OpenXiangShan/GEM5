@@ -649,6 +649,12 @@ Cache::handleTimingReqMiss(PacketPtr pkt, CacheBlk *blk, Tick forward_time,
         return;
     }
 
+    if (inclusiveVictimProbe &&
+        (pkt->isWriteback() || pkt->cmd == MemCmd::WriteClean)) {
+        allocateWriteBuffer(pkt, forward_time);
+        return;
+    }
+
     Addr blk_addr = pkt->getBlockAddr(blkSize);
 
     MSHR *mshr = mshrQueue.findMatch(blk_addr, pkt->isSecure());
