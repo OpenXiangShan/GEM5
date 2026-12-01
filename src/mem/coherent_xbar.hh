@@ -459,14 +459,14 @@ class CoherentXBar : public BaseXBar
 
   public:
 
-    virtual void init();
+    void init() override;
     void startup() override;
 
     CoherentXBar(const CoherentXBarParams &p);
 
     virtual ~CoherentXBar();
 
-    virtual void regStats();
+    void regStats() override;
 
     QueuedResponsePort * getCpuSidePort(PortID id) { return cpuSidePorts[id]; }
 };
