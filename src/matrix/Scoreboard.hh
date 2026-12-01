@@ -70,6 +70,8 @@ class DetailedCuteScoreboard
     {
     }
 
+    static bool conflicts(const DecodedFifoEntry &older,
+                          const DecodedFifoEntry &younger);
     BlockReason blockReason(const DecodedFifoEntry &entry) const;
     void onLoadFinish(const DecodedFifoEntry &entry);
     void onStoreReadFinish(const DecodedFifoEntry &entry);
@@ -97,7 +99,8 @@ class DetailedCuteScoreboard
 
     RegState &regStatus(uint8_t reg, MatrixBankKind bank);
     const RegState &regStatus(uint8_t reg, MatrixBankKind bank) const;
-    MatrixBankKind bankForSource(const DecodedFifoEntry &entry, size_t src_idx) const;
+    static MatrixBankKind bankForSource(const DecodedFifoEntry &entry,
+                                        size_t src_idx);
     FuKind loadFu(const DecodedFifoEntry &entry) const;
     bool sourceReady(const DecodedFifoEntry &entry, size_t src_idx) const;
     bool destBusy(const DecodedFifoEntry &entry) const;

@@ -259,6 +259,27 @@ elemBytes(MatrixElemType elem_type)
     return 0;
 }
 
+inline constexpr size_t MatrixRegisterCount = 8;
+inline constexpr size_t MatrixRegisterRows = 128;
+inline constexpr size_t TileRowBytes = 64;
+inline constexpr size_t AccRowBytes = 512;
+
+inline constexpr size_t
+rowBytes(MatrixBankKind bank)
+{
+    return bank == MatrixBankKind::C ? AccRowBytes : TileRowBytes;
+}
+
+inline bool
+fitsMatrixRegister(MatrixBankKind bank, uint32_t rows, uint32_t cols,
+                   MatrixElemType type)
+{
+    const size_t width = elemBytes(type);
+    const bool transposed = bank == MatrixBankKind::B;
+    return width && (transposed ? cols : rows) <= MatrixRegisterRows &&
+           (transposed ? rows : cols) <= rowBytes(bank) / width;
+}
+
 // Decoded FIFO normalizes request fields for issue gating and tracing.
 struct DecodedFifoEntry
 {
@@ -272,15 +293,15 @@ struct DecodedFifoEntry
     bool isLoad = false;
     bool isStore = false;
     bool isMma = false;
-    bool isZeroAcc = false;
+    bool isZero = false;
     bool isRelease = false;
 };
 
 inline MatrixBankKind
 destBank(const DecodedFifoEntry &entry)
 {
-    if (entry.isMma || entry.isZeroAcc) {
-        return MatrixBankKind::C;
+    if (entry.isZero) {
+        return entry.request.arith.bank;
     }
     if (entry.isLoad) {
         if (entry.request.lsu.isAcc) {
@@ -317,9 +338,7 @@ decodeCuteRequest(const CuteRequest &req)
         entry.writeValid[0] = true;
         break;
       case CuteRequestKind::Arith:
-        entry.isZeroAcc = true;
-        entry.readRegs[0] = req.arith.reg;
-        entry.readValid[0] = true;
+        entry.isZero = true;
         entry.writeRegs[0] = req.arith.reg;
         entry.writeValid[0] = true;
         break;
@@ -348,14 +367,18 @@ supportedInt8MmaShape(uint32_t m, uint32_t n, uint32_t k)
 }
 
 inline MatrixRequestError
-validateMatrixRequest(const CuteRequest &req)
+validateMatrixRequest(const CuteRequest &req,
+                      size_t tile_regs = MatrixRegisterCount,
+                      size_t acc_regs = MatrixRegisterCount)
 {
     switch (req.kind) {
       case CuteRequestKind::Mma:
       {
         const auto &mma = req.mma;
         if (!supportedInt8MmaShape(mma.mtilem, mma.mtilen, mma.mtilek) ||
-            mma.isFp || mma.sat || mma.lhsElemType != MatrixElemType::Int8 ||
+            mma.md >= acc_regs || mma.ms1 >= tile_regs ||
+            mma.ms2 >= tile_regs ||
+            mma.isFp || mma.lhsElemType != MatrixElemType::Int8 ||
             mma.rhsElemType != MatrixElemType::Int8 ||
             mma.dstElemType != MatrixElemType::Int32 ||
             (mma.types1 != 0 && mma.types1 != 0x4) ||
@@ -375,8 +398,11 @@ validateMatrixRequest(const CuteRequest &req)
             (lsu.widths == 1 && lsu.elemType == MatrixElemType::Fp16);
         const bool acc_width = lsu.widths == 2 &&
             lsu.elemType == MatrixElemType::Int32;
-        if (lsu.row == 0 || lsu.column == 0 ||
-            lsu.row > 128 || lsu.column > 128 ||
+        const auto bank = acc ? MatrixBankKind::C :
+                          (lsu.isB ? MatrixBankKind::B : MatrixBankKind::A);
+        if (lsu.ms >= (acc ? acc_regs : tile_regs) ||
+            lsu.row == 0 || lsu.column == 0 ||
+            !fitsMatrixRegister(bank, lsu.row, lsu.column, lsu.elemType) ||
             (!(ab && ab_width) && !(acc && acc_width)) ||
             (lsu.isStore && !acc)) {
             return MatrixRequestError::UnsupportedLsu;
@@ -384,13 +410,20 @@ validateMatrixRequest(const CuteRequest &req)
         return MatrixRequestError::None;
       }
       case CuteRequestKind::Arith:
-        return req.op == 0x06 &&
-               req.arith.op == MatrixArithOpcode::Zero &&
-               req.arith.reg < 8 &&
-               req.arith.bank == MatrixBankKind::C &&
-               req.arith.rows <= 128 && req.arith.cols <= 128 &&
-               req.arith.elemType == MatrixElemType::Int32 ?
+      {
+        const auto &zero = req.arith;
+        const bool acc = zero.bank == MatrixBankKind::C;
+        const bool tile = zero.bank == MatrixBankKind::A;
+        if (req.op != 0x06 || zero.op != MatrixArithOpcode::Zero ||
+            zero.reg >= (acc ? acc_regs : tile_regs) ||
+            (!(acc && zero.elemType == MatrixElemType::Int32) &&
+             !(tile && zero.elemType == MatrixElemType::Int8))) {
+            return MatrixRequestError::UnsupportedArith;
+        }
+        return fitsMatrixRegister(zero.bank, zero.rows, zero.cols,
+                                  zero.elemType) ?
             MatrixRequestError::None : MatrixRequestError::UnsupportedArith;
+      }
       case CuteRequestKind::Release:
         return req.release.tokenIndex < 32 ?
             MatrixRequestError::None :
@@ -418,6 +451,8 @@ class MatrixTimingMemoryAdapter
     virtual ~MatrixTimingMemoryAdapter() = default;
 
     virtual bool connected() const = 0;
+    // A true return transfers ownership. On false the caller retains the
+    // request and retries it with the same source ID.
     virtual bool sendTimingRequest(const Request &request) = 0;
 };
 

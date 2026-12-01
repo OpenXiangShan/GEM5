@@ -34,6 +34,34 @@ namespace gem5
 namespace matrix
 {
 
+// The scoreboard owns issued instructions. Also check hazards against older
+// window entries that have not reached their execution unit yet.
+bool
+DetailedCuteScoreboard::conflicts(const DecodedFifoEntry &older,
+                                  const DecodedFifoEntry &younger)
+{
+    const auto readsDest = [](const auto &reader, const auto &writer) {
+        if (!writer.writeValid[0]) {
+            return false;
+        }
+        const bool acc = destBank(writer) == MatrixBankKind::C;
+        for (size_t i = 0; i < reader.readValid.size(); ++i) {
+            if (reader.readValid[i] &&
+                reader.readRegs[i] == writer.writeRegs[0] &&
+                (bankForSource(reader, i) == MatrixBankKind::C) == acc) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    return readsDest(younger, older) || readsDest(older, younger) ||
+        (older.writeValid[0] && younger.writeValid[0] &&
+         older.writeRegs[0] == younger.writeRegs[0] &&
+         (destBank(older) == MatrixBankKind::C) ==
+         (destBank(younger) == MatrixBankKind::C));
+}
+
 DetailedCuteScoreboard::BlockReason
 DetailedCuteScoreboard::blockReason(const DecodedFifoEntry &entry) const
 {
@@ -76,7 +104,7 @@ DetailedCuteScoreboard::blockReason(const DecodedFifoEntry &entry) const
         return BlockReason::None;
     }
 
-    if (entry.isZeroAcc) {
+    if (entry.isZero) {
         if (destBusy(entry)) {
             return BlockReason::DestBusy;
         }
@@ -150,14 +178,16 @@ DetailedCuteScoreboard::onComputeWriteFinishC(const DecodedFifoEntry &entry)
 void
 DetailedCuteScoreboard::onArithIssue(const DecodedFifoEntry &entry)
 {
-    const auto fu_kind = entry.isZeroAcc ? FuKind::CML : FuKind::AML;
+    const auto fu_kind = destBank(entry) == MatrixBankKind::C ?
+        FuKind::CML : FuKind::AML;
     reserveDest(entry, fu_kind);
 }
 
 void
 DetailedCuteScoreboard::onArithFinish(const DecodedFifoEntry &entry)
 {
-    const auto fu_kind = entry.isZeroAcc ? FuKind::CML : FuKind::AML;
+    const auto fu_kind = destBank(entry) == MatrixBankKind::C ?
+        FuKind::CML : FuKind::AML;
     releaseDest(entry, fu_kind);
 }
 
@@ -183,7 +213,7 @@ DetailedCuteScoreboard::onIssue(const DecodedFifoEntry &entry)
         return;
     }
 
-    if (entry.isZeroAcc) {
+    if (entry.isZero) {
         onArithIssue(entry);
     }
 }
@@ -202,7 +232,7 @@ DetailedCuteScoreboard::regStatus(uint8_t reg, MatrixBankKind bank) const
 
 MatrixBankKind
 DetailedCuteScoreboard::bankForSource(const DecodedFifoEntry &entry,
-                                      size_t src_idx) const
+                                      size_t src_idx)
 {
     if (entry.isStore) {
         return MatrixBankKind::C;
@@ -211,7 +241,7 @@ DetailedCuteScoreboard::bankForSource(const DecodedFifoEntry &entry,
         return src_idx == SrcAIdx ? MatrixBankKind::A :
                (src_idx == SrcBIdx ? MatrixBankKind::B : MatrixBankKind::C);
     }
-    if (entry.isZeroAcc) {
+    if (entry.isZero) {
         return MatrixBankKind::C;
     }
     return MatrixBankKind::A;

@@ -49,14 +49,6 @@ namespace gem5
 namespace matrix
 {
 
-struct MteTiming
-{
-    unsigned acceptedInputBeats = 0;
-    unsigned cdcWriteCycles = 0;
-    bool supported = false;
-};
-
-// Detailed CUTE active state: keep this header lean and direct.
 class DetailedCuteBackend
 {
   public:
@@ -67,16 +59,6 @@ class DetailedCuteBackend
         CML,
         Compute,
         Release,
-        Count
-    };
-
-    enum class ComputeUnitKind : uint8_t
-    {
-        None = 0,
-        ADC,
-        BDC,
-        MTE,
-        CDC,
         Count
     };
 
@@ -103,7 +85,7 @@ class DetailedCuteBackend
     void submit(const CuteRequest &req);
     bool hasWork() const
     {
-        return !fifo.empty() || !taskEvents.empty() || activeTaskCount() != 0;
+        return !fifo.empty() || !issueWindow.empty();
     }
     void step();
 
@@ -130,7 +112,6 @@ class DetailedCuteBackend
         RegWrite,
         RegRead,
         StorePending,
-        WaitPendingStoreClear,
         TerminalPending
     };
 
@@ -151,9 +132,6 @@ class DetailedCuteBackend
         Serviced
     };
 
-    static constexpr size_t ComputeReadAIdx = 0;
-    static constexpr size_t ComputeReadBIdx = 1;
-    static constexpr size_t ComputeReadCIdx = 2;
     static constexpr size_t ComputeReadCount = 3;
 
     struct TaskSlot
@@ -195,21 +173,25 @@ class DetailedCuteBackend
         statistics::Scalar matrixCuteBLoadMatrixRegWriteBlocked;
     };
 
-    enum class ReadState : uint8_t { NotIssued, Pending, Complete };
+    struct IssueSlot
+    {
+        DecodedFifoEntry entry;
+        bool issued = false;
+        bool completed = false;
+    };
+
+    enum class ReadState : uint8_t { NotIssued, Pending, Ready };
 
     struct ComputeTaskState
     {
         DecodedFifoEntry entry = {};
         CuteCompletion bufferedCompletion = {};
         MatrixTensor bufferedTensor = {};
-        std::array<MatrixTensor, ComputeReadCount> readTensors = {};
         bool hasBufferedTensor = false;
         std::array<ReadState, ComputeReadCount> reads = {};
-        ComputeUnitKind activeUnit = ComputeUnitKind::None;
-        bool unitWorkDone = false;
-        unsigned executeCyclesRemaining = 0;
-        unsigned cdcWritebackBeatsRemaining = 0;
-        uint64_t unitIssueStep = 0;
+        unsigned inputsRemaining = 0;
+        // Each accepted A/B/C vector produces one result after the PE latency.
+        std::deque<uint64_t> resultReadySteps;
         bool terminalIssued = false;
     };
 
@@ -228,25 +210,13 @@ class DetailedCuteBackend
     };
 
     bool issuePathReady(const DecodedFifoEntry &entry) const;
-    bool computeUnitBusy(ComputeUnitKind kind) const;
-    bool computeUnitAvailable(ComputeUnitKind kind) const;
-    bool releaseReady() const
-    {
-        return !amlTask.has_value() &&
-               !bmlTask.has_value() &&
-               !cmlTask.has_value() &&
-               computeTasks.empty() &&
-               taskEvents.empty();
-    }
-    void processFifoHead();
+    void issueOldestReady();
     void advanceTaskSlots();
     void advanceTaskSlot(std::optional<TaskSlot> &slot);
     void advanceComputeTask();
     void serviceLocalMmuResponses();
     void issueLocalMmuTimingRequest();
     bool useTimingMemory() const;
-    void serviceActiveComputeUnits();
-    void dispatchReadyComputeUnits();
     void advanceLoadFill(TaskSlot &task);
     void advanceStoreRead(TaskSlot &task);
     void initializeTimingLoadBuffer(TaskSlot &task);
@@ -261,46 +231,35 @@ class DetailedCuteBackend
         std::optional<TaskSlot> &slot, PendingLocalMmuResponse &pending);
     bool enqueueLocalMmuBeats(TaskSlot &task);
     void serviceLsuMatrixRegWriteChunks();
-    void issueComputeReadFrontend(ComputeTaskState &task);
-    void advanceComputeRead(ComputeTaskState &task, size_t read_idx);
-    void advanceComputeExecute(ComputeTaskState &task);
-    void advanceComputeWriteback(ComputeTaskState &task);
+    bool acceptComputeInputs(ComputeTaskState &task);
+    void calculateMma(ComputeTaskState &task);
     void enqueueTaskEvent(const DecodedFifoEntry &entry,
                           TaskEventKind event_kind,
                           CuteCompletion completion = {});
     void applyWriteFinish(const DecodedFifoEntry &entry);
     void retireTaskSlot(MicroTaskKind kind, uint64_t seq);
-    void retireComputeTask(uint64_t seq);
     void processTaskEvents();
     void dispatchTask(const DecodedFifoEntry &entry);
-    CuteCompletion executeTaskSlot(const TaskSlot &task);
-    bool advanceZeroAccDelay(TaskSlot &task);
+    CuteCompletion executeZero(const TaskSlot &task);
+    bool advanceZeroDelay(TaskSlot &task);
     CuteCompletion executeLoadWrite(TaskSlot &task);
     CuteCompletion executeStoreWrite(const TaskSlot &task);
     CuteCompletion executeComputeWrite(ComputeTaskState &task);
-    MteTiming computeMteTiming(const AmuMmaDesc &desc) const;
-    unsigned computeExecuteLatency(const DecodedFifoEntry &entry) const;
-    bool computeDatatypeSupported(const AmuMmaDesc &desc) const;
     void finishTaskSlot(std::optional<TaskSlot> &slot);
-    void beginComputeUnit(ComputeTaskState &task, ComputeUnitKind kind);
-    void finishComputeTerminal(ComputeTaskState &task,
-                               CuteCompletion completion,
-                               bool grant_all_cdc_beats = false);
     void recordLocalMmuOutstanding();
     void recordMatrixL2FillOccupancy();
     MicroTaskKind microTaskKindForEntry(const DecodedFifoEntry &entry) const;
-    size_t activeTaskCount() const;
 
   private:
     size_t fifoDepth;
     std::deque<DecodedFifoEntry> fifo;
+    std::deque<IssueSlot> issueWindow;
     MatrixRegFile regFile;
     DetailedCuteScoreboard scoreboard;
     std::optional<TaskSlot> amlTask;
     std::optional<TaskSlot> bmlTask;
     std::optional<TaskSlot> cmlTask;
-    std::deque<ComputeTaskState> computeTasks;
-    std::optional<TaskSlot> releaseTask;
+    std::optional<ComputeTaskState> computeTask;
     std::deque<TaskEvent> taskEvents;
     std::deque<CuteCompletion> completions;
     MatrixRegResource matrixRegResource;
@@ -308,6 +267,7 @@ class DetailedCuteBackend
     LocalMmuModel localMmu;
     MatrixL2FillTable matrixL2FillTable;
     MatrixTimingMemoryAdapter *timingMemory = nullptr;
+    std::optional<MatrixTimingMemoryAdapter::Request> blockedRequest;
     std::deque<PendingLocalMmuResponse> pendingLocalMmuResponses;
     uint64_t backendStep = 0;
     CutePhaseStats cutePhaseStats;
