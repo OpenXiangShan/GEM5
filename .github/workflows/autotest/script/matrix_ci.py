@@ -73,9 +73,14 @@ def evaluate(log, case, returncode, timed_out):
     if not diff_initialized:
         failures.append("compatible NEMU difftest initialization missing")
     diff_failed = bool(
-        re.search(r"Difftest failed|Matrix difftest ended with", log)
+        re.search(
+            r"Difftest failed|Matrix difftest ended with|"
+            r"Matrix reference has (?:an )?unconsumed\b",
+            log,
+        )
     )
-    if diff_failed or re.search(r"panic:|fatal:|BAD TRAP", log):
+    simulator_error = re.search(r"panic:|fatal:", log)
+    if diff_failed or simulator_error or "BAD TRAP" in log:
         failures.append("simulator/difftest failure reported")
     dispatch = re.findall(
         r"\[matrix-ci-dispatch\] reference=0 "
@@ -133,13 +138,14 @@ def evaluate(log, case, returncode, timed_out):
     if not any(s.get("memorySent", 0) > 0 for s in summaries):
         failures.append("no Matrix memory request was sent")
     divergence = re.search(r".*NEMU PC:.*GEM5 PC:.*inst:.*", log)
-    difftest = (
-        "failed"
-        if diff_failed
-        else "passed"
-        if diff_initialized and guest_completed and checks_complete
-        else "incomplete"
-    )
+    difftest = "incomplete"
+    if diff_failed:
+        difftest = "failed"
+    elif (
+        diff_initialized and guest_completed and checks_complete
+        and returncode == 0 and not timed_out and not simulator_error
+    ):
+        difftest = "passed"
     return {
         "passed": not failures,
         "failures": failures,

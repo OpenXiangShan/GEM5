@@ -34,11 +34,14 @@ VALID = (
 
 class MatrixCiAcceptanceTest(unittest.TestCase):
     def check_failed(self, log, returncode=0, timed_out=False):
-        self.assertFalse(evaluate(log, CASE, returncode, timed_out)["passed"])
+        result = evaluate(log, CASE, returncode, timed_out)
+        self.assertFalse(result["passed"])
+        return result
 
     def test_matrix_success(self):
         result = evaluate(VALID, CASE, 0, False)
         self.assertTrue(result["passed"])
+        self.assertEqual(result["instruction_difftest"], "passed")
         self.assertEqual(
             result["performance"], {"cycles": 3240, "instret": 519}
         )
@@ -93,10 +96,27 @@ class MatrixCiAcceptanceTest(unittest.TestCase):
         )
 
     def test_timeout_rejected(self):
-        self.check_failed(VALID, timed_out=True)
+        result = self.check_failed(VALID, timed_out=True)
+        self.assertEqual(result["instruction_difftest"], "incomplete")
 
     def test_nonzero_simulator_status_rejected(self):
-        self.check_failed(VALID, returncode=-6)
+        result = self.check_failed(VALID, returncode=-6)
+        self.assertEqual(result["instruction_difftest"], "incomplete")
+
+    def test_simulator_panic_after_balanced_counts(self):
+        result = self.check_failed(VALID + "panic: unexpected simulator error\n")
+        self.assertEqual(result["instruction_difftest"], "incomplete")
+
+    def test_exit_reference_failure_after_balanced_counts(self):
+        for message in (
+            "unconsumed control/sync events",
+            "an unconsumed store or inactive store checking API",
+        ):
+            with self.subTest(message=message):
+                log = VALID + f"panic: Matrix reference has {message}\n"
+                result = self.check_failed(log, returncode=-6)
+                self.assertEqual(result["instruction_difftest"], "failed")
+                self.assertTrue(result["application_correctness"])
 
     def test_exactly_one_sample_from_requested_shape(self):
         for replacement in (
@@ -117,7 +137,7 @@ class MatrixCiAcceptanceTest(unittest.TestCase):
 
     def test_numeric_failure_does_not_imply_difftest_failure(self):
         result = evaluate(
-            VALID.replace("result=PASS", "result=FAIL"),
+            VALID.replace("result=PASS", "result=FAIL") + "HIT BAD TRAP\n",
             CASE,
             0,
             False,
