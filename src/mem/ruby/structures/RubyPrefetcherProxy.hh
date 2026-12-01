@@ -87,7 +87,7 @@ class RubyPrefetcherProxy : public CacheAccessor, public Named
 
     void pfHitInCache(const XsPFMetaData& pfmeta);
 
-    void notifyHitToDownStream(const RequestPtr& req);
+    void notifyHitToDownStream(const RequestPtr& req, const DataBlock& data);
 
     void offloadToDownStream();
 
@@ -126,6 +126,10 @@ class RubyPrefetcherProxy : public CacheAccessor, public Named
     /** Prefetch event */
     EventFunctionWrapper pfEvent;
 
+    // Profile_Fill runs before CHI installs the transaction data in the tag.
+    const DataBlock *fillData = nullptr;
+    Addr fillAddress = 0;
+
     /** To probe when a cache hit occurs */
     ProbePointArg<PacketPtr> *ppHit;
 
@@ -148,6 +152,8 @@ class RubyPrefetcherProxy : public CacheAccessor, public Named
   public:
 
     /** Accessor functions */
+    void prefetchQueueReady(Tick ready) override;
+
 
     bool inCache(Addr addr, bool is_secure) const override
     {
@@ -190,7 +196,11 @@ class RubyPrefetcherProxy : public CacheAccessor, public Named
 
     const uint8_t* findBlock(Addr addr, bool is_secure) const override
     {
-      return cacheCntrl->findBlock(addr, is_secure)->getDataBlk().getData(0, RubySystem::getBlockSizeBytes());
+        const unsigned size = RubySystem::getBlockSizeBytes();
+        if (fillData && makeLineAddress(addr) == fillAddress)
+            return fillData->getData(0, size);
+        auto *entry = cacheCntrl->findBlock(addr, is_secure);
+        return entry ? entry->getDataBlk().getData(0, size) : nullptr;
     }
 
 };
