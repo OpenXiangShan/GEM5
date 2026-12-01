@@ -1343,6 +1343,7 @@ BTBMGSC::recoverBwHist(const boost::dynamic_bitset<> &history,
     std::shared_ptr<MgscMeta> predMeta =
         std::static_pointer_cast<MgscMeta>(
             context.predMetas[getComponentIdx()]);
+    assert(predMeta->indexBwFoldedHist.size() == bwTableNum);
     for (int i = 0; i < bwTableNum; i++) {
         state.indexBwFoldedHist[i].recover(predMeta->indexBwFoldedHist[i]);
     }
