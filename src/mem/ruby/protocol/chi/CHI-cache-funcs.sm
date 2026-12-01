@@ -47,6 +47,7 @@ Tick clockEdge();
 Tick curTick();
 Tick cyclesToTicks(Cycles c);
 Cycles ticksToCycles(Tick t);
+void recordCoherentWrite(RequestPtr, DataBlock, bool);
 void set_cache_entry(AbstractCacheEntry b);
 void unset_cache_entry();
 void set_tbe(TBE b);

@@ -396,7 +396,7 @@ LSQUnit::completeDataAccess(PacketPtr pkt)
             assert(inst->effSize <= sizeof(cpu->diffInfo.amoOldGoldenValue));
             if (system->params().golden_mem_at_write) {
                 panic_if(!inst->xsMeta->difftestAmo,
-                         "Missing Classic AMO observation at %#x", pkt->getAddr());
+                         "Missing write-time AMO observation at %#x", pkt->getAddr());
             } else {
                 // Response-accounted protocols update golden memory in completeStore.
                 std::memcpy(inst->getAmoOldGoldenValuePtr(),

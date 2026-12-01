@@ -403,6 +403,7 @@ AbstractMemory::access(PacketPtr pkt)
     // overwrite a newer golden-memory value.
     const bool update_golden =
         pmemAddr && pkt->isWrite() && !pkt->fromCache() &&
+        !pkt->req->getFlags().isSet(Request::RUBY_CACHE_WRITEBACK) &&
         system()->multiContextDifftest() &&
         system()->params().golden_mem_at_write &&
         system()->getGoldenMemManager()->inPmem(
@@ -498,8 +499,8 @@ AbstractMemory::access(PacketPtr pkt)
                         pkt->getAddr(), host_addr,
                         pkt->req->getByteEnable(), pkt->getSize());
                 }
-                DPRINTF(MemoryAccess, "%s write due to %s\n",
-                        __func__, pkt->print());
+                DPRINTF(MemoryAccess, "%s write due to %s, golden update %d\n",
+                        __func__, pkt->print(), update_golden);
             }
             assert(!pkt->req->isInstFetch());
             TRACE_PACKET("Write");

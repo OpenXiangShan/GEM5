@@ -2126,6 +2126,7 @@ action(ExpectComp, desc="") {
 action(WriteZero, desc="") {
   tbe.dataBlkValid.fillMask();
   tbe.dataBlk.clear();
+  recordCoherentWrite(tbe.seqReq, tbe.dataBlk, false);
 }
 
 action(Receive_ReqDataResp, desc="") {
@@ -2457,6 +2458,10 @@ action(UpdateDataState_FromWUDataResp, desc="") {
     peek(datInPort, CHIDataMsg) {
       assert(in_msg.type == CHIDataType:NCBWrData);
       tbe.dataDirty := true;
+      // A forwarding cache only stages the payload for the next level.
+      if (is_HN || !tbe.dataToBeInvalid) {
+        recordCoherentWrite(tbe.seqReq, tbe.dataBlk, false);
+      }
       if (tbe.reqType == CHIRequestType:WriteUniquePtl) {
         // we are just updating any valid data we already had
         tbe.dataValid := tbe.dataValid || (tbe.accSize == blockSize);
@@ -2477,6 +2482,7 @@ action(UpdateDataState_FromADataResp, desc="") {
 
     tbe.oldDataBlk := tbe.dataBlk;
     tbe.dataBlk.atomicPartial(tbe.dataBlk, tbe.atomic_op);
+    recordCoherentWrite(tbe.seqReq, tbe.dataBlk, true);
     tbe.dataBlk.clearAtomicLogEntries();
     tbe.dataDirty := true;
 
@@ -3670,6 +3676,7 @@ action(Callback_AtomicHit, desc="") {
   DataBlock oldDataBlk;
   oldDataBlk := tbe.dataBlk;
   tbe.dataBlk.atomicPartial(tbe.dataBlk, tbe.atomic_op);
+  recordCoherentWrite(tbe.seqReq, tbe.dataBlk, true);
   tbe.dataBlk.clearAtomicLogEntries();
 
   sequencer.localAtomicCallback(tbe.addr, oldDataBlk);
@@ -3738,6 +3745,7 @@ action(Callback_Miss, desc="") {
     DataBlock oldDataBlk;
     oldDataBlk := tbe.dataBlk;
     tbe.dataBlk.atomicPartial(tbe.dataBlk, tbe.atomic_op);
+    recordCoherentWrite(tbe.seqReq, tbe.dataBlk, true);
     tbe.dataBlk.clearAtomicLogEntries();
 
     sequencer.localAtomicCallback(tbe.addr, oldDataBlk);

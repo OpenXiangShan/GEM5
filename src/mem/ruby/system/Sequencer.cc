@@ -810,6 +810,8 @@ Sequencer::hitCallback(SequencerRequest* srequest, DataBlock& data,
                          externalHit ? "miss" : "hit",
                          printAddress(request_address));
 
+    const bool observe = system->multiContextDifftest() &&
+        system->params().golden_mem_at_write && !pkt->fromCache();
     // update the data unless it is a non-data-carrying flush
     if (RubySystem::getWarmupEnabled()) {
         data.setData(pkt);
@@ -822,6 +824,9 @@ Sequencer::hitCallback(SequencerRequest* srequest, DataBlock& data,
             (type == RubyRequestType_ATOMIC_RETURN)) {
             pkt->setData(
                 data.getData(getOffset(request_address), pkt->getSize()));
+
+           if (observe && !pkt->isWrite())
+               system->getGoldenMemManager()->recordScalarRead(pkt);
 
            if (type == RubyRequestType_ATOMIC_RETURN) {
                DPRINTF(RubySequencer, "ATOMIC RETURN data %s\n", data);
@@ -848,11 +853,21 @@ Sequencer::hitCallback(SequencerRequest* srequest, DataBlock& data,
                     write = pkt->getRaw<uint32_t>() == static_cast<uint32_t>(expected);
                 }
             }
+            auto *golden = system->getGoldenMemManager();
+            auto *amo = observe && local_write &&
+                golden->inPmem(request_address, pkt->getSize()) ?
+                golden->beginAtomic(pkt) : nullptr;
             if (write) {
                 data.setData(overwrite_val.data(), getOffset(request_address), pkt->getSize());
-                if (local_write)
+                if (local_write) {
+                    if (observe)
+                        m_controller->recordCoherentWrite(pkt->req, data, false);
                     notifyLocalWrite(pkt);
+                }
             }
+            if (amo)
+                std::memcpy(amo->after.data(), data.getData(
+                    getOffset(request_address), pkt->getSize()), pkt->getSize());
             DPRINTF(RubySequencer, "swap data %s\n", data);
         } else if (pkt->isAtomicOp()) {
             // Set the data in the packet to the old value in the cache
@@ -867,8 +882,11 @@ Sequencer::hitCallback(SequencerRequest* srequest, DataBlock& data,
             // Types of stores set the actual data here, apart from
             // failed Store Conditional requests
             data.setData(pkt);
-            if (local_write && pkt->isWrite())
+            if (local_write && pkt->isWrite()) {
+                if (observe)
+                    m_controller->recordCoherentWrite(pkt->req, data, false);
                 notifyLocalWrite(pkt);
+            }
             DPRINTF(RubySequencer, "set data %s\n", data);
         }
     }

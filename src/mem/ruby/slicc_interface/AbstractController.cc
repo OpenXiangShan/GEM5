@@ -40,6 +40,7 @@
 
 #include "mem/ruby/slicc_interface/AbstractController.hh"
 
+#include "base/atomic_compare_exchange.hh"
 #include "debug/RubyQueue.hh"
 #include "mem/ruby/network/Network.hh"
 #include "mem/ruby/protocol/MemoryMsg.hh"
@@ -258,6 +259,39 @@ AbstractController::wakeUpAllBuffers()
     }
 }
 
+void
+AbstractController::recordCoherentWrite(const RequestPtr &req, DataBlock &data,
+                                        bool atomic)
+{
+    auto *sys = params().system;
+    if (!req || !sys->multiContextDifftest() ||
+        !sys->params().golden_mem_at_write)
+        return;
+
+    const Addr addr = req->getPaddr();
+    const unsigned size = req->getSize();
+    auto *golden = sys->getGoldenMemManager();
+    if (!golden->inPmem(addr, size))
+        return;
+
+    auto *bytes = data.getDataMod(getOffset(addr));
+    auto *observation = atomic ? golden->beginAtomic(*req, addr, size) : nullptr;
+    // CHI executes the CPU request's functor in DataBlock::atomicPartial.
+    const auto *cas = atomic && req->hasAtomicOpFunctor() ?
+        dynamic_cast<const AtomicCompareExchange *>(req->getAtomicOpFunctor()) :
+        nullptr;
+    if (observation)
+        std::memcpy(observation->after.data(), bytes, size);
+    if (cas && !cas->didExchange()) {
+        DPRINTF(RubyQueue, "Golden skipped failed CAS at %#x size %u\n",
+                addr, size);
+        return;
+    }
+    golden->updateGoldenMem(addr, bytes, req->getByteEnable(), size);
+    DPRINTF(RubyQueue, "Golden coherent %s at %#x size %u\n",
+            atomic ? "atomic" : "write", addr, size);
+}
+
 bool
 AbstractController::serviceMemoryQueue()
 {
@@ -277,6 +311,7 @@ AbstractController::serviceMemoryQueue()
         = std::make_shared<Request>(mem_msg->m_addr, req_size, 0, m_id);
     PacketPtr pkt;
     if (mem_msg->getType() == MemoryRequestType_MEMORY_WB) {
+        req->setFlags(Request::RUBY_CACHE_WRITEBACK);
         pkt = Packet::createWrite(req);
         pkt->allocate();
         pkt->setData(mem_msg->m_DataBlk.getData(getOffset(mem_msg->m_addr),

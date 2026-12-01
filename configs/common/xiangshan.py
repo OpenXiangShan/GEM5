@@ -893,8 +893,9 @@ def build_xiangshan_system(args):
     test_sys.num_cpus = np
     test_sys.xiangshan_system = True
     test_sys.enable_difftest = args.enable_difftest
-    # Ruby/CHI executes writes inside its protocol and retains the legacy path.
-    test_sys.golden_mem_at_write = not ruby
+    # With a separate backing store Ruby supplies timing only.
+    test_sys.golden_mem_at_write = not ruby or (
+        buildEnv["PROTOCOL"] == "CHI" and not args.access_backing_store)
 
     if hasattr(args, 'enable_trace_mode') and args.enable_trace_mode:
         args.difftest_ref_so = None
