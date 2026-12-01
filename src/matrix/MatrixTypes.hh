@@ -450,6 +450,8 @@ class MatrixTimingMemoryAdapter
 
     virtual ~MatrixTimingMemoryAdapter() = default;
 
+    // Controls new sends. The adapter must deliver every accepted response
+    // even if it stops accepting requests, and stay alive until CUTE drains.
     virtual bool connected() const = 0;
     // A true return transfers ownership. On false the caller retains the
     // request and retries it with the same source ID.
