@@ -2729,6 +2729,13 @@ BaseCache::allocateBlock(
     PrefetchSourceType prefetch_fill_source, bool *evicted_dirty,
     CacheBlk *victim)
 {
+    // Releases to a missing line pass through the inclusive L2. Only a
+    // refill can allocate a way, including while a victim probe is pending.
+    if (inclusiveVictimProbe && system->isTimingMode() && pkt->isRequest()) {
+        assert(pkt->isWriteback() || pkt->cmd == MemCmd::WriteClean);
+        return nullptr;
+    }
+
     // Get address
     const Addr addr = pkt->getAddr();
 
@@ -3882,6 +3889,19 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
                                       pkt->isSecure());
         if (!MSHRPartitionPolicy::canService(is_hit, has_mshr, false)) {
             scheduleRetryNextCycle();
+            return false;
+        }
+    }
+    if (cache.inclusiveVictimProbe &&
+        (pkt->cmd == MemCmd::WritebackDirty || pkt->cmd == MemCmd::WriteClean)) {
+        auto *mshr = cache.mshrQueue.findMatch(
+            pkt->getBlockAddr(cache.blkSize), pkt->isSecure());
+        const bool companion = mshr && mshr->inService &&
+            mshr->isCleaning() && pkt->cmd == MemCmd::WriteClean &&
+            mshr->getTarget()->pkt->id == pkt->id;
+        if (mshr && !companion) {
+            mustSendRetry = true;
+            cache.reschedule(sendRetryEvent, cache.nextCycle(), true);
             return false;
         }
     }
