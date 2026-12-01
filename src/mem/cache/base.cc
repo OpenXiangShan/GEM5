@@ -86,6 +86,12 @@
 namespace gem5
 {
 
+namespace
+{
+constexpr bool pfWaitCacheBlocked = true;
+constexpr bool pfWaitLegacySender = true;
+} // anonymous namespace
+
 BaseCache::SendTimingRespEvent::SendTimingRespEvent(BaseCache* cache, PacketPtr pkt)
     : Event(Delayed_Writeback_Pri, AutoDelete),
       cache(cache),
@@ -286,6 +292,8 @@ BaseCache::CacheResponsePort::clearBlocked()
     assert(blocked);
     DPRINTF(CachePort, "Port is accepting new requests\n");
     blocked = false;
+    if (pfWaitCacheBlocked && cache.usesDcachePrefetchMainPipe())
+        cache.notifyPrefetchReady(cache.prefetcher->nextPrefetchReadyTime());
     if (mustSendRetry) {
         // @TODO: need to find a better time (next cycle?)
         cache.schedule(sendRetryEvent, curTick() + 1);
@@ -990,7 +998,13 @@ BaseCache::bindDcacheMainPipe(o3::LSQ &lsq)
         DPRINTF(HWPrefetch, "Connected L1D prefetch source to MainPipe\n");
         lsq.setDcachePrefetchSource(
             [this] {
-                return prefetcher->nextPrefetchReadyTime() <= curTick();
+                if (prefetcher->nextPrefetchReadyTime() > curTick() ||
+                    !hasMSHRCapacityForPrefetch())
+                    return false;
+                const bool blocked = pfWaitCacheBlocked && isBlocked();
+                const bool ready_mshr = pfWaitLegacySender && mshrQueue.getNext();
+                const bool ready_wb = pfWaitLegacySender && writeBuffer.getNext();
+                return !blocked && !ready_mshr && !ready_wb;
             },
             [this] {
                 PacketPtr pkt = prefetcher->getPacket();
@@ -1105,11 +1119,13 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
 
     if (main_pipe) {
         if (!hasMSHRCapacityForPrefetch()) {
+            ++stats.mainPipePfCapacityRejects;
             DPRINTF(HWPrefetch,
                     "MainPipe prefetch %#x rejected: MSHR capacity\n", addr);
             return nullptr;
         }
         if (!tryAcquireMSHRCycle()) {
+            ++stats.mainPipePfBandwidthRejects;
             DPRINTF(HWPrefetch,
                     "MainPipe prefetch %#x rejected: MSHR bandwidth\n", addr);
             return nullptr;
@@ -3328,6 +3344,10 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "number of demand requests that merged into prefetch MSHR"),
     ADD_STAT(squashedDemandHits, statistics::units::Count::get(),
              "number of squashed inst block demand hits"),
+    ADD_STAT(mainPipePfCapacityRejects, statistics::units::Count::get(),
+             "MainPipe prefetch capacity rejects"),
+    ADD_STAT(mainPipePfBandwidthRejects, statistics::units::Count::get(),
+             "MainPipe prefetch bandwidth rejects"),
     ADD_STAT(MSHRArbFails,statistics::units::Count::get(),
              "number of MSHR arbitration fails (one miss per cycle)"),
     ADD_STAT(DcacheRefillTimes, statistics::units::Count::get(),
@@ -3865,6 +3885,10 @@ BaseCache::CacheReqPacketQueue::sendDeferredPacket()
     if (!waitingOnRetry) {
         to_schedule = to_schedule ? to_schedule : cache.nextQueueReadyTime();
         schedSendEvent(to_schedule);
+        if (pfWaitLegacySender && cache.usesDcachePrefetchMainPipe() &&
+            !cache.mshrQueue.getNext() && !cache.writeBuffer.getNext()) {
+            cache.notifyPrefetchReady(cache.prefetcher->nextPrefetchReadyTime());
+        }
     }
 }
 
