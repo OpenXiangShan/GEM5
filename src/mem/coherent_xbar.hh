@@ -57,6 +57,8 @@
 namespace gem5
 {
 
+class Cache;
+
 /**
  * A coherent crossbar connects a number of (potentially) snooping
  * requestors and responders, and routes the request and response packets
@@ -298,6 +300,8 @@ class CoherentXBar : public BaseXBar
     /** A snoop filter that tracks cache line residency and can restrict the
       * broadcast needed for probes.  NULL denotes an absent filter. */
     SnoopFilter *snoopFilter;
+    Cache *const victimProbeDcache;
+    ResponsePort *victimProbePort = nullptr;
 
     /** Cycles of snoop response latency.*/
     const Cycles snoopResponseLatency;
@@ -323,7 +327,8 @@ class CoherentXBar : public BaseXBar
      */
     std::unique_ptr<Packet> pendingDelete;
 
-    bool recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id);
+    bool recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id,
+                       Cache *victim_clean_receiver = nullptr);
     bool recvTimingResp(PacketPtr pkt, PortID mem_side_port_id);
     void recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id);
     bool recvTimingSnoopResp(PacketPtr pkt, PortID cpu_side_port_id);
@@ -455,6 +460,7 @@ class CoherentXBar : public BaseXBar
   public:
 
     virtual void init();
+    void startup() override;
 
     CoherentXBar(const CoherentXBarParams &p);
 
