@@ -1001,11 +1001,20 @@ TEST(TraceInstructionContainers, FixedAndSmallVecInlineAndOverflow)
     EXPECT_EQ(addrs_moved, expected_overflow);
     EXPECT_EQ(expected_overflow, addrs_moved);
 
-    // Copy/assign from overflow and reset back to inline via clear().
+    // Copy/assign from overflow, self-assign, move-assign, and reset via clear.
     gem5::o3::TraceSmallVec<uint64_t, 2> overflow_copy(addrs_moved);
     EXPECT_EQ(overflow_copy, expected_overflow);
-    overflow_copy = addrs;
-    EXPECT_EQ(overflow_copy, expected_inline);
+    const auto &self_ref = overflow_copy;
+    overflow_copy = self_ref;
+    EXPECT_EQ(overflow_copy, expected_overflow);
+
+    gem5::o3::TraceSmallVec<uint64_t, 2> overflow_moved;
+    overflow_moved = std::move(overflow_copy);
+    EXPECT_EQ(overflow_moved, expected_overflow);
+    EXPECT_TRUE(overflow_copy.empty());
+
+    overflow_moved = addrs;
+    EXPECT_EQ(overflow_moved, expected_inline);
     addrs_moved.clear();
     EXPECT_TRUE(addrs_moved.empty());
     addrs_moved.push_back(0x5000);

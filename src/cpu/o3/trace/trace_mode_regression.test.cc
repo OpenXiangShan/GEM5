@@ -133,7 +133,9 @@ TEST(RollbackCursorCase1, SquashItselfWithPredecessorNoBonusDecrement)
 
 // 1f: Sorted-sequence variant (used by TraceFetch's traceMetaLog deque) must
 //     match resolveRollbackSeekCursor across direct hits, nearest predecessors,
-//     zero-index skips, missing predecessors, and squash_itself=true.
+//     missing predecessors, and squash_itself=true. Production bindings always
+//     store 1-based indices (>= 1); the synthetic 0-index entry below pins the
+//     shared defensive skip-zero behavior of both lower_bound helpers.
 TEST(RollbackCursorCase1, SortedSequenceMatchesMapSemantics)
 {
     struct Entry

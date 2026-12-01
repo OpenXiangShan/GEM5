@@ -32,6 +32,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -50,6 +51,9 @@ namespace o3
 template <typename T, size_t Cap>
 class TraceFixedVec
 {
+    static_assert(Cap <= std::numeric_limits<uint8_t>::max(),
+                  "TraceFixedVec capacity exceeds uint8_t count");
+
   private:
     std::array<T, Cap> inlineData;
     uint8_t count = 0;
@@ -153,7 +157,8 @@ class TraceSmallVec
 
     TraceSmallVec() = default;
 
-    TraceSmallVec(const TraceSmallVec &other) : count(other.count)
+    TraceSmallVec(const TraceSmallVec &other)
+        : count(other.overflow ? 0 : other.count)
     {
         if (__builtin_expect(other.overflow != nullptr, 0)) {
             overflow = std::make_unique<std::vector<T>>(*other.overflow);
@@ -169,17 +174,18 @@ class TraceSmallVec
         if (this == &other) {
             return *this;
         }
-        count = other.count;
         if (__builtin_expect(other.overflow != nullptr, 0)) {
             if (overflow) {
                 *overflow = *other.overflow;
             } else {
                 overflow = std::make_unique<std::vector<T>>(*other.overflow);
             }
+            count = 0;
         } else {
             if (__builtin_expect(overflow != nullptr, 0)) {
                 overflow.reset();
             }
+            count = other.count;
             if (count != 0) {
                 for (uint32_t i = 0; i < count; ++i) {
                     inlineData[i] = other.inlineData[i];
@@ -237,6 +243,7 @@ class TraceSmallVec
             overflow = std::make_unique<std::vector<T>>(
                 inlineData.begin(), inlineData.end());
             overflow->push_back(val);
+            count = 0;
         }
     }
 
