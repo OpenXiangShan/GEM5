@@ -20,12 +20,13 @@ class RequestBuffer
 
     explicit RequestBuffer(unsigned size);
 
-    bool isFull() const;
+    bool canBuffer(const Packet *pkt) const;
     bool empty() const;
     unsigned size() const;
     void push(PacketPtr pkt, TaskSource source);
     void pop();
     Entry front() const;
+    PacketPtr findL1DRequest(const Packet *probe) const;
 
   private:
     const unsigned _size;

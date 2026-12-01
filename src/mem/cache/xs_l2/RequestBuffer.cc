@@ -11,9 +11,9 @@ RequestBuffer::RequestBuffer(unsigned size)
 
 
 bool
-RequestBuffer::isFull() const
+RequestBuffer::canBuffer(const Packet *pkt) const
 {
-    return buffer.size() >= _size;
+    return buffer.size() < _size || (empty() && pkt->isClean());
 }
 
 bool
@@ -31,7 +31,7 @@ RequestBuffer::size() const
 void
 RequestBuffer::push(PacketPtr pkt, TaskSource source)
 {
-    fatal_if(isFull(), "RequestBuffer is full");
+    fatal_if(!canBuffer(pkt), "RequestBuffer is full");
     buffer.push_back({pkt, source});
 }
 
@@ -47,6 +47,18 @@ RequestBuffer::front() const
 {
     fatal_if(empty(), "RequestBuffer is empty");
     return buffer.front();
+}
+
+PacketPtr
+RequestBuffer::findL1DRequest(const Packet *probe) const
+{
+    for (const auto &entry : buffer) {
+        if (entry.pkt->isFromStrictL1D() &&
+            entry.pkt->matchAddr(probe->getAddr(), probe->isSecure())) {
+            return entry.pkt;
+        }
+    }
+    return nullptr;
 }
 
 } // namespace gem5

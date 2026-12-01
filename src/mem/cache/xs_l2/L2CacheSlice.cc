@@ -146,6 +146,18 @@ L2CacheSlice::innerMemPortRecvRespRetry()
 
 /* CPU-Side internal logic */
 bool
+L2CacheSlice::cpuSidePortTryTiming(PacketPtr pkt)
+{
+    assert(pkt->isClean() && !pending_l1_retry);
+    if (!requestBuffer.canBuffer(pkt)) {
+        DPRINTF(L2CacheSlice, "Buffer full before snooping %s\n", pkt->print());
+        pending_l1_retry = true;
+        return false;
+    }
+    return true;
+}
+
+bool
 L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
 {
     assert(!pending_l1_retry);
@@ -185,7 +197,7 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
     if (inner_cache_blocked || !requestBuffer.empty()) {
         // If the Wrapper is waiting for inner cache's retry or some pending requestes
         // are in the buffer, we cannot forward it directly to inner cache
-        if (requestBuffer.isFull()) {
+        if (!requestBuffer.canBuffer(pkt)) {
             DPRINTF(L2CacheSlice, "Buffer full, rejecting request from CPU side\n");
             pending_l1_retry = true;
             return false;
@@ -200,7 +212,7 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
     if (!innerCpuPortSendTimingReq(pkt, source)) {
         inner_cache_blocked = true;
         DPRINTF(L2CacheSlice, "Inner cache busy, try buffering request and blocking\n");
-        if (requestBuffer.isFull()) {
+        if (!requestBuffer.canBuffer(pkt)) {
             DPRINTF(L2CacheSlice, "Buffer full, rejecting request from CPU side\n");
             pending_l1_retry = true;
             return false;
@@ -211,6 +223,17 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
     }
     DPRINTF(L2CacheSlice, "Request forwarded directly to inner cache\n");
     return true;
+}
+
+void
+L2CacheSlice::innerCpuPortRecvTimingSnoopReq(PacketPtr pkt)
+{
+    if (pkt->isVictimProbe()) {
+        auto *state = pkt->findNextSenderState<Cache::VictimProbeState>();
+        assert(state);
+        state->bufferedRequest = requestBuffer.findL1DRequest(pkt);
+    }
+    CacheWrapper::innerCpuPortRecvTimingSnoopReq(pkt);
 }
 
 void
