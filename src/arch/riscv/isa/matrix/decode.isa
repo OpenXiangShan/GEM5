@@ -85,15 +85,19 @@
                     xc->stageMatrixRequest(request);
                 }}, MatrixMmaOp);
                 0x3: MatrixConfOp::mzero_rtl({{
-                    if (RD < 4 || RD >= 8 || RS1 != 0 || RS2 != 0) {
+                    if (RD >= 8 || RS1 != 0 || RS2 != 0) {
                         return std::make_shared<IllegalInstFault>(
                             "unsupported mzero register or reserved fields", machInst);
                     }
+                    const bool acc = RD >= 4;
                     const auto request = matrix::CuteRequest::makeArithZero(
-                        0, matrix::MatrixBankKind::C, RD & 7,
+                        0, acc ? matrix::MatrixBankKind::C :
+                                 matrix::MatrixBankKind::A, RD,
                         RiscvISA::MatrixRowNum,
-                        RiscvISA::MatrixAccE32Max,
-                        matrix::MatrixElemType::Int32);
+                        acc ? RiscvISA::MatrixAccE32Max :
+                              RiscvISA::MatrixTrLenE8Max,
+                        acc ? matrix::MatrixElemType::Int32 :
+                              matrix::MatrixElemType::Int8);
                     xc->stageMatrixRequest(request);
                 }}, MatrixArithOp);
             }
