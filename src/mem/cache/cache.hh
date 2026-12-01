@@ -47,18 +47,22 @@
 #define __MEM_CACHE_CACHE_HH__
 
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <unordered_set>
 
 #include "base/compiler.hh"
 #include "base/types.hh"
 #include "mem/cache/base.hh"
 #include "mem/packet.hh"
+#include "sim/eventq.hh"
 
 namespace gem5
 {
 
 class CacheBlk;
 struct CacheParams;
+class CoherentXBar;
 class MSHR;
 
 /**
@@ -66,6 +70,8 @@ class MSHR;
  */
 class Cache : public BaseCache
 {
+    friend class CoherentXBar;
+
   protected:
 
     /**
@@ -92,6 +98,8 @@ class Cache : public BaseCache
 
     void recvTimingReq(PacketPtr pkt) override;
 
+    void recvTimingResp(PacketPtr pkt) override;
+
     void doWritebacks(PacketList& writebacks, Tick forward_time) override;
 
     void doWritebacksAtomic(PacketList& writebacks) override;
@@ -104,6 +112,28 @@ class Cache : public BaseCache
     void recvTimingSnoopReq(PacketPtr pkt) override;
 
     void recvTimingSnoopResp(PacketPtr pkt) override;
+
+    struct DeferredFill
+    {
+        std::unique_ptr<Packet> pkt;
+        CacheBlk *victim = nullptr;
+        Tick victimInserted = 0;
+    };
+
+    /** Try to finish a response or start the probe needed for its fill. */
+    bool tryTimingResp(DeferredFill &fill);
+    bool handleBusyVictim(DeferredFill &fill, const MSHR &mshr);
+    void retryDeferredFills();
+    void recvVictimProbe(PacketPtr pkt);
+    PacketPtr takeVictimWriteClean(const PacketPtr probe,
+                                   const Packet *clean_request);
+    void recvVictimWriteClean(PacketPtr pkt);
+    bool trySatisfyFunctionalFill(PacketPtr pkt) override;
+
+    std::deque<DeferredFill> deferredFills;
+    std::unique_ptr<Packet> victimProbeFill;
+    CacheBlk *victimProbeBlock = nullptr;
+    EventFunctionWrapper victimProbeEvent;
 
     Cycles handleAtomicReqMiss(PacketPtr pkt, CacheBlk *&blk,
                                PacketList &writebacks) override;
@@ -155,6 +185,15 @@ class Cache : public BaseCache
     bool isCachedAbove(PacketPtr pkt, bool is_timing = true);
 
   public:
+    bool supportsVictimProbes() const { return level() == 1 && !isReadOnly; }
+
+    struct VictimProbeState : Packet::SenderState
+    {
+        PacketPtr bufferedRequest = nullptr;
+        Cache *cleanReceiver = nullptr;
+        const Packet *cleanRequest = nullptr;
+    };
+
     /** Instantiates a basic cache object. */
     Cache(const CacheParams &p);
 

@@ -173,6 +173,7 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
       sequentialAccess(p.sequential_access),
       numTarget(p.tgts_per_mshr),
       forwardSnoops(true),
+      inclusiveVictimProbe(p.inclusive_victim_probe),
       clusivity(p.clusivity),
       isReadOnly(p.is_read_only),
       replaceExpansions(p.replace_expansions),
@@ -1017,6 +1018,23 @@ BaseCache::releaseDcacheMainPipeMSHRCredit()
 void
 BaseCache::recvTimingResp(PacketPtr pkt)
 {
+    completeTimingResp(pkt, nullptr);
+}
+
+bool
+BaseCache::shouldAllocateFill(const MSHR &mshr) const
+{
+    if (inclusiveVictimProbe && mshr.hasStrictL1DTarget()) {
+        return true;
+    }
+    return (writeAllocator && mshr.wasWholeLineWrite) ?
+        writeAllocator->allocate() : mshr.allocOnFill();
+}
+
+void
+BaseCache::completeTimingResp(PacketPtr pkt, CacheBlk *victim,
+                              bool can_allocate)
+{
     assert(pkt->isResponse());
 
     stats.bytesRecv += pkt->getSize();
@@ -1112,8 +1130,7 @@ BaseCache::recvTimingResp(PacketPtr pkt)
         DPRINTF(Cache, "Block for addr %#llx being updated in Cache\n",
                 pkt->getAddr());
 
-        const bool allocate = (writeAllocator && mshr->wasWholeLineWrite) ?
-            writeAllocator->allocate() : mshr->allocOnFill();
+        const bool allocate = can_allocate && shouldAllocateFill(*mshr);
         const bool is_dcache_mainpipe_refill =
             allocate && (mshr->hasFromCPU() || mshr->hasFromPref());
         // Send allocated L1D fill/update traffic into the fake mainpipe.
@@ -1143,8 +1160,11 @@ BaseCache::recvTimingResp(PacketPtr pkt)
             pkt, blk, writebacks, allocate,
             pure_prefetch_fill ? mshr->getPFSource() :
                 PrefetchSourceType::PF_NONE,
-            &dcache_refill_need_data_read);
+            &dcache_refill_need_data_read, victim);
         assert(blk != nullptr);
+        panic_if(blk == tempBlock && inclusiveVictimProbe &&
+                 mshr->hasStrictL1DTarget(), "%s: L1D response without an "
+                 "L2 way for %#llx", name(), pkt->getAddr());
         if (prefetcher) {
             prefetcher->notifyCachelineRefill(pkt->getAddr(), pkt->isSecure());
         }
@@ -1395,6 +1415,7 @@ BaseCache::functionalAccess(PacketPtr pkt, bool from_cpu_side)
         cpuSidePort.trySatisfyFunctional(pkt) ||
         mshrQueue.trySatisfyFunctional(pkt) ||
         writeBuffer.trySatisfyFunctional(pkt) ||
+        trySatisfyFunctionalFill(pkt) ||
         memSidePort.trySatisfyFunctional(pkt);
 
     DPRINTF(CacheVerbose, "%s: %s %s%s%s\n", __func__,  pkt->print(),
@@ -2364,7 +2385,8 @@ BaseCache::maintainClusivity(bool from_cache, CacheBlk *blk)
 CacheBlk*
 BaseCache::handleFill(
     PacketPtr pkt, CacheBlk *blk, PacketList &writebacks, bool allocate,
-    PrefetchSourceType prefetch_fill_source, bool *refill_need_data_read)
+    PrefetchSourceType prefetch_fill_source, bool *refill_need_data_read,
+    CacheBlk *victim)
 {
     assert(pkt->isResponse());
     Addr addr = pkt->getAddr();
@@ -2389,7 +2411,7 @@ BaseCache::handleFill(
         blk = allocate ?
             allocateBlock(
                 pkt, writebacks, prefetch_fill_source,
-                refill_need_data_read) : nullptr;
+                refill_need_data_read, victim) : nullptr;
 
         if (!blk) {
             // No replaceable block or a mostly exclusive
@@ -2499,7 +2521,8 @@ BaseCache::handleFill(
 CacheBlk*
 BaseCache::allocateBlock(
     const PacketPtr pkt, PacketList &writebacks,
-    PrefetchSourceType prefetch_fill_source, bool *evicted_dirty)
+    PrefetchSourceType prefetch_fill_source, bool *evicted_dirty,
+    CacheBlk *victim)
 {
     // Get address
     const Addr addr = pkt->getAddr();
@@ -2527,8 +2550,11 @@ BaseCache::allocateBlock(
 
     // Find replacement victim
     std::vector<CacheBlk*> evict_blks;
-    CacheBlk *victim = tags->findVictim(pkt, is_secure, blk_size_bits,
-                                        evict_blks);
+    if (victim) {
+        evict_blks.push_back(victim);
+    } else {
+        victim = tags->findVictim(pkt, is_secure, blk_size_bits, evict_blks);
+    }
 
     // It is valid to return nullptr if there is no victim
     if (!victim)
@@ -3237,6 +3263,16 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "average bandwidth receiving data from lower cache."),
     ADD_STAT(replacements, statistics::units::Count::get(),
              "number of replacements"),
+    ADD_STAT(victimProbeAcks, statistics::units::Count::get(),
+             "L2 replacement probes acknowledged by L1D"),
+    ADD_STAT(victimProbeDirtyAcks, statistics::units::Count::get(),
+             "L2 replacement probes that returned dirty L1D data"),
+    ADD_STAT(victimProbeRetries, statistics::units::Count::get(),
+             "L2 replacements deferred due to a transient victim"),
+    ADD_STAT(victimProbeTempFills, statistics::units::Count::get(),
+             "L2 fills using a temporary block to avoid a victim probe stall"),
+    ADD_STAT(victimProbeWaitTicks, statistics::units::Tick::get(),
+             "ticks spent waiting for L2 replacement probe acknowledgements"),
     ADD_STAT(bytesRecv, statistics::units::Count::get(),
              "number of bytes received from lower cache."),
     ADD_STAT(multimshr, statistics::units::Count::get(),
@@ -3427,6 +3463,7 @@ BaseCache::CacheStats::regStats()
     blockedCycles
         .subname(Blocked_NoMSHRs, "no_mshrs")
         .subname(Blocked_NoTargets, "no_targets")
+        .subname(Blocked_VictimProbe, "victim_probe")
         ;
 
 
@@ -3435,11 +3472,13 @@ BaseCache::CacheStats::regStats()
         .subname(Blocked_NoMSHRs, "no_mshrs")
         .subname(Blocked_NoWBBuffers, "no_WriteBuffer")
         .subname(Blocked_NoTargets, "no_targets")
+        .subname(Blocked_VictimProbe, "victim_probe")
         ;
 
     avgBlocked
         .subname(Blocked_NoMSHRs, "no_mshrs")
         .subname(Blocked_NoTargets, "no_targets")
+        .subname(Blocked_VictimProbe, "victim_probe")
         ;
     avgBlocked = blockedCycles / blockedCauses;
 
