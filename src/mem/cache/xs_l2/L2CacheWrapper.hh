@@ -114,6 +114,7 @@ class L2CacheWrapper : public ClockedObject
         CPUSidePort(const std::string &name, L2CacheWrapper &owner);
 
       protected:
+        bool tryTiming(PacketPtr pkt) override;
         bool recvTimingReq(PacketPtr pkt) override;
         bool recvTimingSnoopResp(PacketPtr pkt) override;
         void recvFunctional(PacketPtr pkt) override;
