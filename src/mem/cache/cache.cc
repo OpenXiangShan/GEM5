@@ -549,11 +549,24 @@ Cache::recvVictimProbe(PacketPtr pkt)
 bool
 Cache::trySatisfyFunctionalFill(PacketPtr pkt)
 {
-    if (victimProbeFill && pkt->trySatisfyFunctional(victimProbeFill.get())) {
+    const auto satisfy = [&pkt](PacketPtr fill) {
+        if (pkt->isPrint()) {
+            // A PrintReq only walks the in-flight objects; it must not
+            // consume the fill's data (see Packet::trySatisfyFunctional).
+            // Mirror the MSHR/write-buffer handling and pass no data.
+            pkt->trySatisfyFunctional(fill, fill->getAddr(),
+                                      fill->isSecure(), fill->getSize(),
+                                      nullptr);
+            return false;
+        }
+        return pkt->trySatisfyFunctional(fill);
+    };
+
+    if (victimProbeFill && satisfy(victimProbeFill.get())) {
         return true;
     }
     for (const auto &fill : deferredFills) {
-        if (pkt->trySatisfyFunctional(fill.pkt.get())) {
+        if (satisfy(fill.pkt.get())) {
             return true;
         }
     }
