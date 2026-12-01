@@ -52,6 +52,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <numeric>
 
@@ -468,32 +469,56 @@ Walker::recvTimingResp(PacketPtr pkt)
         assert(outstandingPtwMemReqs > 0);
         outstandingPtwMemReqs--;
     }
-    WalkerState * senderWalk = senderState->senderWalk;
-    bool walkComplete = senderWalk->recvPacket(pkt);
-    delete senderState;
-    if (walkComplete) {
+
+    std::vector<PacketPtr> waiterResponses;
+    waiterResponses.reserve(senderState->coalescedReads.size());
+    for (const auto &waiter : senderState->coalescedReads) {
+        PacketPtr waiterPkt = waiter.second;
+        waiterPkt->makeResponse();
+        if (pkt->isError()) {
+            waiterPkt->copyError(pkt);
+        } else {
+            assert(waiterPkt->getSize() == pkt->getSize());
+            std::memcpy(waiterPkt->getPtr<uint8_t>(), pkt->getPtr<uint8_t>(),
+                        pkt->getSize());
+        }
+        waiterPkt->headerDelay = pkt->headerDelay;
+        waiterPkt->payloadDelay = pkt->payloadDelay;
+        waiterResponses.push_back(waiterPkt);
+    }
+    l0ReadGroups.remove(senderState);
+
+    auto finishState = [this](WalkerState *senderWalk, PacketPtr response) {
+        bool walkComplete = senderWalk->recvPacket(response);
+        if (!walkComplete)
+            return;
         std::list<WalkerState::RequestorState> staleRequestors;
         const bool stale = senderWalk->resultStale;
         const auto retryMode = senderWalk->mode;
         if (stale)
             staleRequestors.splice(staleRequestors.end(), senderWalk->requestors);
-        std::list<WalkerState *>::iterator iter;
-        for (iter = currStates.begin(); iter != currStates.end(); iter++) {
-            WalkerState * walkerState = *(iter);
-            if (walkerState == senderWalk) {
+        for (auto iter = currStates.begin(); iter != currStates.end(); ++iter) {
+            if (*iter == senderWalk) {
                 DPRINTF(PageTableWalker,
                         "Walk complete for %#lx (pc=%#lx), erase it\n",
-                        senderWalk->mainReq->getVaddr(), senderWalk->mainReq->getPC());
-                iter = currStates.erase(iter);
+                        senderWalk->mainReq->getVaddr(),
+                        senderWalk->mainReq->getPC());
+                currStates.erase(iter);
                 break;
             }
         }
         releasePtwLevel(senderWalk);
         delete senderWalk;
-        for (auto &r : staleRequestors) {
-            tlb->retryTimingPtwMiss(r.tc, r.translation, r.req, retryMode, true);
+        for (auto &requestor : staleRequestors) {
+            tlb->retryTimingPtwMiss(requestor.tc, requestor.translation,
+                                    requestor.req, retryMode, true);
         }
-    }
+    };
+
+    finishState(senderState->senderWalk, pkt);
+    for (size_t i = 0; i < senderState->coalescedReads.size(); ++i)
+        finishState(senderState->coalescedReads[i].first, waiterResponses[i]);
+    delete senderState;
     retryPtwLevelBlockedStates();
     retryPtwMissQueue();
     return true;
@@ -519,7 +544,31 @@ Walker::recvReqRetry()
 
 bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
 {
+    const bool l0Read = pkt->isRead() && pkt->getSize() == 64 &&
+        (pkt->getAddr() & 63) == 0 &&
+        sendingState->currentPtwResourceLevel() == 0;
+
+    if (l0Read) {
+        for (auto *group : l0ReadGroups) {
+            WalkerState *leader = group->senderWalk;
+            const bool sameContext =
+                group->readAddr == pkt->getAddr() &&
+                group->readSize == pkt->getSize() &&
+                leader->walkContext == sendingState->walkContext &&
+                leader->translateMode == sendingState->translateMode &&
+                leader->isVsatp0Mode == sendingState->isVsatp0Mode;
+            if (sameContext && leader != sendingState) {
+                group->coalescedReads.emplace_back(sendingState, pkt);
+                return true;
+            }
+        }
+    }
+
     WalkerSenderState* walker_state = new WalkerSenderState(sendingState);
+    if (l0Read) {
+        walker_state->readAddr = pkt->getAddr();
+        walker_state->readSize = pkt->getSize();
+    }
     DPRINTF(PageTableWalker, "Sending packet %#x with sender state: %lx\n",
             pkt->getAddr(), walker_state);
     pkt->pushSenderState(walker_state);
@@ -529,15 +578,13 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
             outstandingPtwMemReqs++;
             stats.ptwMemCount++;
         }
+        if (l0Read)
+            l0ReadGroups.push_back(walker_state);
         return true;
-    } else {
-        // undo the adding of the sender state and delete it, as we
-        // will do it again the next time we attempt to send it
-        pkt->popSenderState();
-        delete walker_state;
-        return false;
     }
-
+    pkt->popSenderState();
+    delete walker_state;
+    return false;
 }
 
 Port &
@@ -614,6 +661,7 @@ Walker::WalkerState::initState(ThreadContext *_tc, const RequestPtr &_req, BaseM
         fromBackPre = _from_back_pre_req;
         translateMode = defaultmode;
         hgatp = _tc->readMiscReg(MISCREG_HGATP);
+        walkContext = walker->tlb->captureTranslationContext(_tc, _req, _mode);
         isHInst = false;
         isVsatp0Mode = false;
         GstageFault = false;
