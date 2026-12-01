@@ -63,6 +63,7 @@
 #include "cpu/o3/trace/TraceFetch.hh"
 #include "cpu/pred/btb/decoupled_bpred.hh"
 #include "cpu/valuepred/example_value_predictor_metadata.hh"
+#include "cpu/valuepred/vtage_metadata.hh"
 #include "debug/Activity.hh"
 #include "debug/Drain.hh"
 #include "debug/Fetch.hh"
@@ -2968,6 +2969,15 @@ Fetch::handleCommitSignals(ThreadID tid)
     squash(*fromCommit->commitInfo[tid].pc, squash_seq,
            squash_inst, tid);
 
+    if (valuePred && commit_info.squashCause == SquashCause::ValuePrediction) {
+        gem5_assert(squash_inst && squash_inst->vpRecord,
+                "Value prediction recovery requires the retained load record");
+        valuepred::VPRecoveryInfo recovery_info;
+        recovery_info.tid = tid;
+        recovery_info.seqNo = squash_inst->seqNum;
+        valuePred->recoveryApplied(recovery_info, squash_inst->vpRecord.get());
+    }
+
     localSquashVer[tid].update(
         fromCommit->commitInfo[tid].squashVersion.getVersion());
     DPRINTF(Fetch, "Updating squash version to %u\n",
@@ -3117,6 +3127,13 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
     assert(numInst < fetchWidth);
     fetchQueue[tid].push_back(instruction);
     assert(fetchQueue[tid].size() <= fetchQueueSize);
+
+    if (valuePred) {
+        valuepred::VPFetchInfo fetch_info;
+        fetch_info.tid = tid;
+        fetch_info.seqNo = seq;
+        valuePred->fetchInstruction(fetch_info);
+    }
     DPRINTF(Fetch, "[tid:%i] Fetch queue entry created (%i/%i).\n",
             tid, fetchQueue[tid].size(), fetchQueueSize);
     //toDecode->insts[toDecode->size++] = instruction;
@@ -3560,6 +3577,10 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
         // request with extra fetch-time inputs without changing core fields.
         predictRequest.emplaceExt<valuepred::ExamplePredictRequestExt>(
                 curTick(), instruction->opClass());
+        if (dbpbtb && dbpbtb->ftqHasFetching(tid)) {
+            predictRequest.emplaceExt<valuepred::VPHistoryRequestExt>(
+                    &dbpbtb->ftqFetchingTarget(tid));
+        }
         instruction->vpResult =
             valuePred->valuePredict(predictRequest, instruction->vpRecord);
     }
