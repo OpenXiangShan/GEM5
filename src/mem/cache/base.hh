@@ -1336,6 +1336,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
          * Number of times MSHR arbitration failed due to the
          * one-miss-per-cycle limit.
          */
+        statistics::Scalar mainPipePfCapacityRejects;
+        statistics::Scalar mainPipePfBandwidthRejects;
         statistics::Scalar MSHRArbFails;
 
         statistics::Scalar DcacheRefillTimes;
