@@ -529,6 +529,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
             cmd.isLLSC();
     }
 
+    bool isWholeLineWriteAcquire(const PacketPtr pkt) const;
+
     /**
      * Regenerate block address using tags.
      * Block address regeneration depends on whether we're using a temporary

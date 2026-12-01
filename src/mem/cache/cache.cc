@@ -837,9 +837,12 @@ Cache::createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
 
     if (cpu_pkt->req->isUncacheable() ||
         (!blkValid && cpu_pkt->isUpgrade()) ||
-        cpu_pkt->cmd == MemCmd::InvalidateReq || cpu_pkt->isClean()) {
+        (cpu_pkt->cmd == MemCmd::InvalidateReq &&
+         !isWholeLineWriteAcquire(cpu_pkt)) ||
+        cpu_pkt->isClean()) {
         // uncacheable requests and upgrades from upper-level caches
-        // that missed completely just go through as is
+        // that missed completely just go through as is. An inclusive L2
+        // acquires ownership and fills before granting a whole-line write.
         return nullptr;
     }
 
@@ -888,6 +891,9 @@ Cache::createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
     }
     PacketPtr pkt = new Packet(cpu_pkt->req, cmd, blkSize);
     pkt->setLSQPtr(cpu_pkt->getLSQPtr());
+    if (is_whole_line_write) {
+        pkt->setWriteLineAcquire();
+    }
 
     // if there are upstream caches that have already marked the
     // packet as having sharers (not passing writable), pass that info
