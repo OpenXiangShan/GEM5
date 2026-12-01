@@ -95,15 +95,12 @@ jobs:
         id: slices
         if: steps.spec.outputs.requested == 'true'
         continue-on-error: ${{ github.event_name == 'pull_request' }}
-        working-directory: ${{ runner.temp }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == pull_request && -f "$BASELINE_DIR/spec.tar.gz" ]]; then
-            tar -xOzf "$BASELINE_DIR/spec.tar.gz" checkpoints.lst > spec06.lst
+            tar -xOzf "$BASELINE_DIR/spec.tar.gz" checkpoints.lst > "$RUNNER_TEMP/spec06.lst"
             exit 0
           fi
-          curl -fsSL --retry 2 --max-time 30 -o ckpt_select.py \
-            https://raw.githubusercontent.com/OpenXiangShan/XiangShan/158bf78383df43c5ef1eae1047409af593d40272/.github/workflows/ckpt_select.py
-          PYTHONPATH="$GITHUB_WORKSPACE/util/xs_scripts" python3 -m ci.pr_slices > spec06.lst
+          python3 -m util.xs_scripts.ci.pr_slices > "$RUNNER_TEMP/spec06.lst"
 
       - name: Run SPEC slices
         id: perf

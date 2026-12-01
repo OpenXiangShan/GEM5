@@ -280,7 +280,7 @@ python actions_gem5.py --token <github-token> --always-on
 ## 💡 常见问题
 
 **Q: 哪些 PR 会自动收到 SPEC IPC 对比？**
-A: 同仓库、目标为 `xs-dev` 的 PR 改动模型源码、KMHv3 配置或相关 CI 路径时，Quick Check 会在 Coremark 评论中附上 SPEC06 IPC。每次 push 到 `xs-dev`，CI 用固定版本的 RTL 选片脚本，在预计耗时低于 30,000 秒的 GCC16 SPEC06 切片中，为每个 benchmark 选权重最高的一片。CI 按主线提交 SHA 保存切片清单和结果。两边都用 `gem5.opt`，每片预热 100 万条、测量 400 万条，并发数取 runner 的 `xsgem5_para_jobs`，未设置时为 63。
+A: 同仓库、目标为 `xs-dev` 的 PR 改动模型源码、KMHv3 配置或相关 CI 路径时，Quick Check 会在 Coremark 评论中附上 SPEC06 IPC。每次 push 到 `xs-dev`，CI 用仓库内的 `pr_slices.py` 读取共享盘上的权重和预计耗时，按 RTL 的常规选片规则，在预计耗时低于 30,000 秒的 GCC16 SPEC06 切片中为每个 benchmark 选权重最高的一片。CI 按主线提交 SHA 保存切片清单和结果。两边都用 `gem5.opt`，每片预热 100 万条、测量 400 万条，并发数取 runner 的 `xsgem5_para_jobs`，未设置时为 63。
 
 PR 每次只测本次测试合并提交，用它的第一个父提交（`HEAD^1`）查主线基线。基线就绪时，PR 沿用归档的切片清单，评论列出逐片 IPC、变化率和几何平均。若主线还没发布结果，PR 照常测量，并在评论中给出本次 IPC 和基线缺失提示。SPEC 测量失败时，评论附上对应的 CI 日志入口。
 
