@@ -109,10 +109,7 @@ def setKmhV3Params(args, system):
         cpu.commitWidth = 8
         cpu.squashWidth = 8
         cpu.phyregReleaseWidth = 8
-        # Hybrid supports one thread per core.
-        cpu.RobCompressPolicy = 'none' if args.smt else 'hybrid'
-        cpu.numROBEntries = args.rob_total_entry
-        cpu.CROB_instPerGroup = 2 if args.smt else 8
+        configure_kmhv3_rob(cpu, args)
         cpu.robWalkPolicy = args.rob_walk_policy
 
         if args.enable_value_prediction:
@@ -233,7 +230,7 @@ def setKmhV3Params(args, system):
 if __name__ == '__m5_main__':
     FutureClass = None
 
-    args = xiangshan_system_init(default_smt_rob_entries=352)
+    args = xiangshan_system_init()
 
     assert not args.external_memory_system
 

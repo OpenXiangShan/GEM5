@@ -71,10 +71,7 @@ def setKmhV3IdealParams(args, system):
         cpu.commitWidth = 8
         cpu.squashWidth = 8
         cpu.phyregReleaseWidth = 8
-        # Hybrid supports one thread per core.
-        cpu.RobCompressPolicy = 'kmhv3' if args.smt else 'hybrid'
-        cpu.numROBEntries = args.rob_total_entry
-        cpu.CROB_instPerGroup = 2 if args.smt else 8
+        configure_kmhv3_rob(cpu, args)
         cpu.smtBorrowDonorReserveEntries = args.smt_rob_donor_entry
         cpu.smtBorrowBaseReserveEntries = args.smt_rob_base_entry
         cpu.smtBorrowDonorHoldCycles = args.smt_rob_donor_hold_cycles
