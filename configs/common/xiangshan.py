@@ -918,6 +918,20 @@ def build_xiangshan_system(args):
     return _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby)
 
 
+def configure_kmhv3_rob(cpu, args):
+    if args.smt:
+        cpu.RobCompressPolicy = 'none'
+        cpu.CROB_instPerGroup = 1
+        default_entries = 352
+    else:
+        cpu.RobCompressPolicy = 'hybrid'
+        cpu.CROB_instPerGroup = 8
+        default_entries = 160
+
+    cpu.numROBEntries = (default_entries if args.rob_total_entry is None
+                         else args.rob_total_entry)
+
+
 def xiangshan_system_init(*, smt=False):
     _warn_if_deprecated_xiangshan_entrypoint()
     # Add args
@@ -1057,8 +1071,8 @@ def xiangshan_system_init(*, smt=False):
     parser.add_argument(
         "--rob-total-entry",
         type=int,
-        default=160,
-        help="Number of reorder buffer entries",
+        help="Override the KMHV3 ROB capacity (default: 352 entries with SMT, "
+             "160 with a single thread)",
     )
     parser.add_argument(
         "--standalone-sc",
