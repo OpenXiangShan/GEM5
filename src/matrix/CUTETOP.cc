@@ -33,6 +33,7 @@
 #include <optional>
 #include <utility>
 
+#include "base/logging.hh"
 #include "cpu/thread_context.hh"
 #include "matrix/MemoryLoader.hh"
 #include "mem/request.hh"
@@ -153,18 +154,6 @@ DetailedCuteBackend::CutePhaseStats::CutePhaseStats(statistics::Group *parent)
 }
 
 void
-DetailedCuteBackend::recordLocalMmuOutstanding()
-{
-    const auto occupancy = localMmu.outstandingCount();
-    if (occupancy > cutePhaseStats.matrixLocalMmuOutstandingMax.value()) {
-        cutePhaseStats.matrixLocalMmuOutstandingMax = occupancy;
-    }
-    if (localMmu.outstandingFull()) {
-        ++cutePhaseStats.matrixLocalMmuOutstandingFullCycles;
-    }
-}
-
-void
 DetailedCuteBackend::recordMatrixL2FillOccupancy()
 {
     const auto reserved = matrixL2FillTable.reservedCount();
@@ -231,24 +220,6 @@ DetailedCuteBackend::executeLoadWrite(TaskSlot &task)
 
     regFile.write(destBank(task.entry), task.entry.writeRegs[0],
                   task.bufferedTensor);
-    return makeCompletion(task.entry.request.seq, CuteRequestKind::Lsu,
-                          CuteCompletionStatus::Success);
-}
-
-CuteCompletion
-DetailedCuteBackend::executeStoreWrite(const TaskSlot &task)
-{
-    assert(task.entry.isStore);
-
-    if (task.bufferedCompletion.status != CuteCompletionStatus::Success) {
-        return task.bufferedCompletion;
-    }
-
-    if (!useTimingMemory()) {
-        return makeCompletion(task.entry.request.seq, CuteRequestKind::Lsu,
-                              CuteCompletionStatus::Unsupported);
-    }
-
     return makeCompletion(task.entry.request.seq, CuteRequestKind::Lsu,
                           CuteCompletionStatus::Success);
 }
@@ -391,7 +362,6 @@ DetailedCuteBackend::buildTensorFromTimingLoadData(TaskSlot &task)
     task.bufferedCompletion = makeCompletion(
         task.entry.request.seq, CuteRequestKind::Lsu,
         CuteCompletionStatus::Success);
-    task.lsuLoadFinalized = true;
     return true;
 }
 
@@ -421,6 +391,14 @@ DetailedCuteBackend::matrixL2FillChunksForResponse(uint32_t byte_size) const
     return std::max(1U, (byte_size + entry_bytes - 1) / entry_bytes);
 }
 
+void
+DetailedCuteBackend::setTimingMemoryAdapter(MatrixTimingMemoryAdapter *adapter)
+{
+    panic_if(timingMemory != adapter && hasWork(),
+             "Drain CUTE before changing its timing memory adapter");
+    timingMemory = adapter;
+}
+
 bool
 DetailedCuteBackend::useTimingMemory() const
 {
@@ -434,7 +412,9 @@ DetailedCuteBackend::issueLocalMmuTimingRequest()
         return;
     }
 
-    recordLocalMmuOutstanding();
+    if (localMmu.outstandingFull()) {
+        ++cutePhaseStats.matrixLocalMmuOutstandingFullCycles;
+    }
 
     if (blockedRequest) {
         if (timingMemory->sendTimingRequest(*blockedRequest)) {
@@ -446,6 +426,11 @@ DetailedCuteBackend::issueLocalMmuTimingRequest()
     LocalMmuModel::IssuedRequest issued;
     if (!localMmu.issueExternal(issued)) {
         return;
+    }
+
+    const auto occupancy = localMmu.outstandingCount();
+    if (occupancy > cutePhaseStats.matrixLocalMmuOutstandingMax.value()) {
+        cutePhaseStats.matrixLocalMmuOutstandingMax = occupancy;
     }
 
     MatrixTimingMemoryAdapter::Request request;
@@ -560,9 +545,9 @@ DetailedCuteBackend::enqueueLocalMmuBeats(TaskSlot &task)
             task.lsuBeatsEnqueued = true;
             return false;
         }
+        ++task.lsuTotalBeats;
     }
 
-    task.lsuTotalBeats = timing_beats;
     task.lsuBeatsEnqueued = true;
     return true;
 }
@@ -587,10 +572,6 @@ isBmlClient(LocalMmuModel::Client client)
 void
 DetailedCuteBackend::serviceLsuMatrixRegWriteChunks()
 {
-    if (!useTimingMemory()) {
-        return;
-    }
-
     unsigned drained_chunks = 0;
     const auto retire_candidate =
         [&](const MatrixL2FillTable::DrainCandidate &candidate) {
@@ -632,43 +613,6 @@ DetailedCuteBackend::serviceLsuMatrixRegWriteChunks()
             cutePhaseStats.matrixL2FillDrainChunksPerCycleMax =
                 drained_chunks;
         }
-    }
-}
-
-void
-DetailedCuteBackend::advanceLoadFill(TaskSlot &task)
-{
-    assert(task.entry.isLoad);
-
-    if (!task.lsuBeatsEnqueued && !enqueueLocalMmuBeats(task)) {
-        return;
-    }
-
-    if (task.bufferedCompletion.status != CuteCompletionStatus::Success) {
-        return;
-    }
-
-    if (matrixL2FillTable.hasPendingFillChunks(localMmuClient(task))) {
-        return;
-    }
-
-    if (task.lsuResponsesReceived < task.lsuTotalBeats) {
-        return;
-    }
-
-    if (!task.lsuLoadFinalized) {
-        task.hasBufferedTensor = false;
-        task.bufferedCompletion = makeCompletion(
-            task.entry.request.seq, CuteRequestKind::Lsu,
-            CuteCompletionStatus::Success);
-
-        if (buildTensorFromTimingLoadData(task)) {
-            return;
-        }
-
-        task.bufferedCompletion.status =
-            CuteCompletionStatus::Unsupported;
-        task.lsuLoadFinalized = true;
     }
 }
 
@@ -814,7 +758,7 @@ DetailedCuteBackend::finishTaskSlot(std::optional<TaskSlot> &slot)
     const auto &entry = task.entry;
     const auto completion = entry.isLoad ?
         executeLoadWrite(task) :
-        (entry.isStore ? executeStoreWrite(task) :
+        (entry.isStore ? task.bufferedCompletion :
          executeZero(task));
 
     if (entry.isLoad || entry.isZero) {
@@ -925,23 +869,18 @@ DetailedCuteBackend::advanceTaskSlot(std::optional<TaskSlot> &slot)
         }
         break;
       case TaskStage::FillPending:
-        if (task.entry.isLoad) {
-            advanceLoadFill(task);
+        assert(task.entry.isLoad);
+        if (task.lsuResponsesReceived == task.lsuTotalBeats &&
+            !matrixL2FillTable.hasPendingFillChunks(localMmuClient(task))) {
             if (task.bufferedCompletion.status ==
                     CuteCompletionStatus::Success &&
-                !task.lsuLoadFinalized) {
-                break;
+                !buildTensorFromTimingLoadData(task)) {
+                task.bufferedCompletion = makeCompletion(
+                    task.entry.request.seq, CuteRequestKind::Lsu,
+                    CuteCompletionStatus::Unsupported);
             }
-            if (task.bufferedCompletion.status !=
-                CuteCompletionStatus::Success) {
-                task.stage = TaskStage::RegWrite;
-                break;
-            }
+            task.stage = TaskStage::RegWrite;
         }
-        if (task.entry.isLoad && !task.lsuLoadFinalized) {
-            break;
-        }
-        task.stage = TaskStage::RegWrite;
         break;
       case TaskStage::RegWrite:
         if (task.entry.isZero && !advanceZeroDelay(task)) {
@@ -964,15 +903,6 @@ DetailedCuteBackend::advanceTaskSlot(std::optional<TaskSlot> &slot)
     }
 }
 
-void
-DetailedCuteBackend::releaseLocalMmuSource(
-    const LocalMmuModel::Response &response)
-{
-    if (useTimingMemory()) {
-        localMmu.releaseExternalSource(response.sourceId);
-    }
-}
-
 DetailedCuteBackend::LocalMmuResponseResult
 DetailedCuteBackend::serviceLocalMmuResponse(
     std::optional<TaskSlot> &slot, PendingLocalMmuResponse &pending)
@@ -990,7 +920,7 @@ DetailedCuteBackend::serviceLocalMmuResponse(
 
     if (response.isStore) {
         ++task.lsuResponsesReceived;
-        releaseLocalMmuSource(response);
+        localMmu.releaseExternalSource(response.sourceId);
         return LocalMmuResponseResult::Serviced;
     }
 
@@ -999,49 +929,47 @@ DetailedCuteBackend::serviceLocalMmuResponse(
             task.bufferedCompletion = makeCompletion(
                 task.entry.request.seq, CuteRequestKind::Lsu,
                 CuteCompletionStatus::Unsupported);
-            releaseLocalMmuSource(response);
+            localMmu.releaseExternalSource(response.sourceId);
             ++task.lsuResponsesReceived;
             return LocalMmuResponseResult::Serviced;
         }
         pending.timingLoadRecorded = true;
     }
 
-    if (useTimingMemory()) {
-        const auto fill_request = fillTableRequestForResponse(
-            response, matrixL2FillChunksForResponse(response.byteSize));
-        if (!matrixL2FillTable.canAccept(fill_request)) {
-            if (isAmlClient(response.client)) {
-                ++cutePhaseStats.matrixCuteALoadFillTableFullBlocked;
-            } else if (isBmlClient(response.client)) {
-                ++cutePhaseStats.matrixCuteBLoadFillTableFullBlocked;
-            }
-            return LocalMmuResponseResult::Blocked;
+    const auto fill_request = fillTableRequestForResponse(
+        response, matrixL2FillChunksForResponse(response.byteSize));
+    if (!matrixL2FillTable.canAccept(fill_request)) {
+        if (isAmlClient(response.client)) {
+            ++cutePhaseStats.matrixCuteALoadFillTableFullBlocked;
+        } else if (isBmlClient(response.client)) {
+            ++cutePhaseStats.matrixCuteBLoadFillTableFullBlocked;
         }
-        if (!matrixL2FillTable.canAcceptResponse(fill_request)) {
-            if (isAmlClient(response.client)) {
-                ++cutePhaseStats.matrixCuteALoadFillBankFifoFullBlocked;
-            } else if (isBmlClient(response.client)) {
-                ++cutePhaseStats.matrixCuteBLoadFillBankFifoFullBlocked;
-            }
-            return LocalMmuResponseResult::Blocked;
-        }
-
-        const auto fill_handle =
-            matrixL2FillTable.acceptResponseToBank(fill_request);
-        if (!fill_handle.has_value()) {
-            task.bufferedCompletion = makeCompletion(
-                task.entry.request.seq, CuteRequestKind::Lsu,
-                CuteCompletionStatus::Unsupported);
-            releaseLocalMmuSource(response);
-            ++task.lsuResponsesReceived;
-            return LocalMmuResponseResult::Serviced;
-        }
-
-        releaseLocalMmuSource(response);
-        ++cutePhaseStats.matrixL2FillAcceptedResponses;
-        cutePhaseStats.matrixL2FillAcceptedChunks += fill_request.fillChunks;
-        recordMatrixL2FillOccupancy();
+        return LocalMmuResponseResult::Blocked;
     }
+    if (!matrixL2FillTable.canAcceptResponse(fill_request)) {
+        if (isAmlClient(response.client)) {
+            ++cutePhaseStats.matrixCuteALoadFillBankFifoFullBlocked;
+        } else if (isBmlClient(response.client)) {
+            ++cutePhaseStats.matrixCuteBLoadFillBankFifoFullBlocked;
+        }
+        return LocalMmuResponseResult::Blocked;
+    }
+
+    const auto fill_handle =
+        matrixL2FillTable.acceptResponseToBank(fill_request);
+    if (!fill_handle.has_value()) {
+        task.bufferedCompletion = makeCompletion(
+            task.entry.request.seq, CuteRequestKind::Lsu,
+            CuteCompletionStatus::Unsupported);
+        localMmu.releaseExternalSource(response.sourceId);
+        ++task.lsuResponsesReceived;
+        return LocalMmuResponseResult::Serviced;
+    }
+
+    localMmu.releaseExternalSource(response.sourceId);
+    ++cutePhaseStats.matrixL2FillAcceptedResponses;
+    cutePhaseStats.matrixL2FillAcceptedChunks += fill_request.fillChunks;
+    recordMatrixL2FillOccupancy();
 
     ++task.lsuResponsesReceived;
     return LocalMmuResponseResult::Serviced;
@@ -1076,7 +1004,7 @@ DetailedCuteBackend::serviceLocalMmuResponses()
             continue;
         }
 
-        releaseLocalMmuSource(response);
+        localMmu.releaseExternalSource(response.sourceId);
         pendingLocalMmuResponses.pop_front();
     }
 }
@@ -1085,10 +1013,6 @@ bool
 DetailedCuteBackend::completeTimingMemoryResponse(
     uint32_t source_id, const uint8_t *data, uint32_t size)
 {
-    if (!useTimingMemory()) {
-        return false;
-    }
-
     const bool completed =
         localMmu.completeExternalResponse(source_id, data, size);
     if (!completed) {
@@ -1174,9 +1098,7 @@ DetailedCuteBackend::step()
 {
     ++backendStep;
     matrixRegResource.advanceCycle();
-    if (useTimingMemory()) {
-        issueLocalMmuTimingRequest();
-    }
+    issueLocalMmuTimingRequest();
     serviceLocalMmuResponses();
     serviceLsuMatrixRegWriteChunks();
     issueOldestReady();

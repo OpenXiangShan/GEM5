@@ -96,10 +96,7 @@ class DetailedCuteBackend
         return regFile.hasAllocatedState();
     }
 
-    void setTimingMemoryAdapter(MatrixTimingMemoryAdapter *adapter)
-    {
-        timingMemory = adapter;
-    }
+    void setTimingMemoryAdapter(MatrixTimingMemoryAdapter *adapter);
     bool completeTimingMemoryResponse(
         uint32_t source_id, const uint8_t *data = nullptr,
         uint32_t size = 0);
@@ -140,7 +137,6 @@ class DetailedCuteBackend
         TaskStage stage = TaskStage::Accepted;
         CuteCompletion bufferedCompletion = {};
         bool lsuBeatsEnqueued = false;
-        bool lsuLoadFinalized = false;
         unsigned lsuTotalBeats = 0;
         unsigned lsuResponsesReceived = 0;
         TimingLoadPlan lsuLoadPlan;
@@ -217,7 +213,6 @@ class DetailedCuteBackend
     void serviceLocalMmuResponses();
     void issueLocalMmuTimingRequest();
     bool useTimingMemory() const;
-    void advanceLoadFill(TaskSlot &task);
     void advanceStoreRead(TaskSlot &task);
     void initializeTimingLoadBuffer(TaskSlot &task);
     void initializeTimingStoreBuffer(TaskSlot &task);
@@ -225,7 +220,6 @@ class DetailedCuteBackend
         TaskSlot &task, const LocalMmuModel::Response &response);
     bool buildTensorFromTimingLoadData(TaskSlot &task);
     LocalMmuModel::Client localMmuClient(const TaskSlot &task) const;
-    void releaseLocalMmuSource(const LocalMmuModel::Response &response);
     unsigned matrixL2FillChunksForResponse(uint32_t byte_size) const;
     LocalMmuResponseResult serviceLocalMmuResponse(
         std::optional<TaskSlot> &slot, PendingLocalMmuResponse &pending);
@@ -243,10 +237,8 @@ class DetailedCuteBackend
     CuteCompletion executeZero(const TaskSlot &task);
     bool advanceZeroDelay(TaskSlot &task);
     CuteCompletion executeLoadWrite(TaskSlot &task);
-    CuteCompletion executeStoreWrite(const TaskSlot &task);
     CuteCompletion executeComputeWrite(ComputeTaskState &task);
     void finishTaskSlot(std::optional<TaskSlot> &slot);
-    void recordLocalMmuOutstanding();
     void recordMatrixL2FillOccupancy();
     MicroTaskKind microTaskKindForEntry(const DecodedFifoEntry &entry) const;
 
