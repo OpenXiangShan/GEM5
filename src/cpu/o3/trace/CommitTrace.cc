@@ -112,11 +112,12 @@ Commit::traceMaybeInjectCtrlFlowChangeFault(ThreadID tid, const DynInstPtr &head
         return;
     }
 
-    const o3::TraceInstruction *ti_meta =
-        cpu->getTraceInstMetadata(head_inst->seqNum);
-    if (!ti_meta || !ti_meta->isCtrlFlowChange()) {
+    if (!head_inst->hasTraceMetadata() ||
+        !head_inst->hasTraceMetaCtrlFlowChange()) {
         return;
     }
+
+    const Addr target = head_inst->getTraceCtrlFlowTarget();
 
     // commitHead() can retry a fault while older stores drain. Keep the
     // injected fault stable across retries, but let trace control-flow truth
@@ -133,19 +134,18 @@ Commit::traceMaybeInjectCtrlFlowChangeFault(ThreadID tid, const DynInstPtr &head
                 "trace ctrl-flow target 0x%lx\n",
                 tid, (unsigned long long)traceCommitIndex[tid],
                 head_inst->seqNum, previous_fault->name(),
-                (unsigned long)ti_meta->getCtrlFlowTarget());
+                (unsigned long)target);
     }
 
     head_inst->setTraceCtrlFlowChange(true);
     traceCtrlFaultPending[tid] = true;
     traceCtrlFaultSeqNum[tid] = head_inst->seqNum;
-    head_inst->getFault() =
-        std::make_shared<TraceCtrlFlowFault>(ti_meta->getCtrlFlowTarget());
+    head_inst->getFault() = std::make_shared<TraceCtrlFlowFault>(target);
     DPRINTF(CommitTrace,
             "[tid:%d idx:%llu sn:%llu] Trace ctrl-flow change -> inject fault "
             "to target 0x%lx\n",
             tid, (unsigned long long)traceCommitIndex[tid], head_inst->seqNum,
-            (unsigned long)ti_meta->getCtrlFlowTarget());
+            (unsigned long)target);
 }
 
 bool
@@ -158,7 +158,7 @@ Commit::traceAccountInjectedCtrlFlowRecord(
         return false;
     }
 
-    panic_if(!cpu->isTraceInstruction(head_inst->seqNum),
+    panic_if(!head_inst->hasTraceMetadata(),
              "Trace control-flow fault [sn:%llu] has no trace metadata",
              head_inst->seqNum);
     panic_if(head_inst->isMicroop() && !head_inst->isLastMicroop(),
@@ -174,7 +174,7 @@ Commit::traceAccountInjectedCtrlFlowRecord(
 
     DPRINTF(CommitTrace,
             "[tid:%d idx:%llu sn:%llu] Logically retired trace control-flow record\n",
-            tid, (unsigned long long)cpu->getTraceIndexForSeqNum(head_inst->seqNum),
+            tid, (unsigned long long)head_inst->getTraceRecordIndex(),
             (unsigned long long)head_inst->seqNum);
     return true;
 }
@@ -204,7 +204,7 @@ Commit::traceOnCommit(ThreadID tid, const DynInstPtr &head_inst)
     // In trace mode, release per-instruction trace metadata on commit to prevent
     // unbounded growth of fetch-side metadata structures. The actual cleanup uses
     // a sliding window based on the oldest in-flight seqNum and a guard distance.
-    if (cpu->isTraceInstruction(head_inst->seqNum)) {
+    if (head_inst->hasTraceMetadata()) {
         cpu->cleanupTraceMetadataOnCommit(head_inst->seqNum);
     }
 
@@ -274,24 +274,22 @@ Commit::traceLogCommitBlockedCycles(const DynInstPtr &head_inst, uint64_t delta)
 void
 Commit::traceCommitDifftest(ThreadID tid, const DynInstPtr &head_inst)
 {
-    // Initialize/align expected trace index from fetch mapping on first use
-    uint64_t mapped_idx = cpu->getTraceIndexForSeqNum(head_inst->seqNum);
+    // Initialize/align expected trace index from cached metadata on first use
+    const uint64_t mapped_idx = head_inst->getTraceRecordIndex();
     if (traceCommitIndex[tid] == 0 && mapped_idx != 0) {
         traceCommitIndex[tid] = mapped_idx;
         DPRINTF(CommitTrace, "[tid:%d] Init traceCommitIndex -> %llu (sn:%llu)\n",
                 tid, (unsigned long long)traceCommitIndex[tid], head_inst->seqNum);
     }
 
-    // 1) Resolve expected trace PC
-    // Prefer O(1) metadata lookup (seqNum -> TraceInstruction) to avoid
-    // expensive checkpoint/seek on each diff. Fallback to index-based
-    // lookup only when metadata is unavailable.
+    // 1) Resolve expected trace PC from cached DynInst metadata (fallback to
+    // index-based lookup only when metadata is unavailable).
     Addr expected_trace_pc = 0;
     bool have_expected = false;
-    if (const o3::TraceInstruction *ti_cur =
-            cpu->getTraceInstMetadata(head_inst->seqNum)) {
-        expected_trace_pc = ti_cur->getPC();
-        have_expected = ti_cur->isValid();
+    const bool has_meta = head_inst->hasTraceMetadata();
+    if (has_meta) {
+        expected_trace_pc = head_inst->getTraceMetaPC();
+        have_expected = head_inst->hasTraceMetaValid();
     } else {
         expected_trace_pc = cpu->getTracePCByIndex(traceCommitIndex[tid]);
         have_expected = (expected_trace_pc != 0);
@@ -312,17 +310,37 @@ Commit::traceCommitDifftest(ThreadID tid, const DynInstPtr &head_inst)
             (unsigned long)commit_pc, (unsigned long)expected_trace_pc);
     }
 
-    // 2.1) Strong check on instruction type (if metadata available)
-    // metadata must be available for this check
-    if (!cpu->isTraceInstruction(head_inst->seqNum)) {
+    // 2.1) Strong check on instruction type (metadata must be available)
+    if (!has_meta) {
         panic(
             "[Commit][tid:%d idx:%llu sn:%llu] Missing trace metadata for instruction "
             "type difftest (pc=0x%lx)",
             tid, (unsigned long long)traceCommitIndex[tid], head_inst->seqNum,
             (unsigned long)commit_pc);
     }
-    if (const o3::TraceInstruction *ti_meta =
-            cpu->getTraceInstMetadata(head_inst->seqNum)) {
+    {
+        auto instTypeToStr = [](o3::TraceInstruction::InstType t) -> const char * {
+            switch (t) {
+                case o3::TraceInstruction::InstType::ALU: return "ALU";
+                case o3::TraceInstruction::InstType::LOAD: return "LOAD";
+                case o3::TraceInstruction::InstType::STORE: return "STORE";
+                case o3::TraceInstruction::InstType::COND_BRANCH:
+                    return "COND_BRANCH";
+                case o3::TraceInstruction::InstType::UNCOND_DIRECT_BRANCH:
+                    return "UNCOND_DIRECT_BRANCH";
+                case o3::TraceInstruction::InstType::UNCOND_INDIRECT_BRANCH:
+                    return "UNCOND_INDIRECT_BRANCH";
+                case o3::TraceInstruction::InstType::FP: return "FP";
+                case o3::TraceInstruction::InstType::SLOW_ALU: return "SLOW_ALU";
+                case o3::TraceInstruction::InstType::CALL_DIRECT:
+                    return "CALL_DIRECT";
+                case o3::TraceInstruction::InstType::CALL_INDIRECT:
+                    return "CALL_INDIRECT";
+                case o3::TraceInstruction::InstType::RETURN: return "RETURN";
+                default: return "UNDEFINED";
+            }
+        };
+
         auto classifyInstType = [](const StaticInstPtr &si) -> o3::TraceInstruction::InstType {
             if (!si) return o3::TraceInstruction::InstType::UNDEFINED;
             if (si->isLoad()) return o3::TraceInstruction::InstType::LOAD;
@@ -361,149 +379,113 @@ Commit::traceCommitDifftest(ThreadID tid, const DynInstPtr &head_inst)
                     : o3::TraceInstruction::InstType::UNCOND_DIRECT_BRANCH;
             }
         }
-        auto trace_type = ti_meta->getInstType();
+        const auto trace_type = static_cast<o3::TraceInstruction::InstType>(
+            head_inst->getTraceInstTypeRaw());
         const bool skip_type_check =
-            (ti_meta->getInstSizeBytes() == 2 &&
-             ti_meta->getInstType() == o3::TraceInstruction::InstType::FP);
+            (head_inst->getTraceInstSizeBytes() == 2 &&
+             trace_type == o3::TraceInstruction::InstType::FP);
         DPRINTF(CommitTrace, "[tid:%d idx:%llu sn:%llu] InstType: commit=%s, trace=%s\n",
                 tid, (unsigned long long)traceCommitIndex[tid], head_inst->seqNum,
-                ([&]() {
-                    switch (commit_type) {
-                        case o3::TraceInstruction::InstType::ALU: return "ALU";
-                        case o3::TraceInstruction::InstType::LOAD: return "LOAD";
-                        case o3::TraceInstruction::InstType::STORE: return "STORE";
-                        case o3::TraceInstruction::InstType::COND_BRANCH:
-                            return "COND_BRANCH";
-                        case o3::TraceInstruction::InstType::UNCOND_DIRECT_BRANCH:
-                            return "UNCOND_DIRECT_BRANCH";
-                        case o3::TraceInstruction::InstType::UNCOND_INDIRECT_BRANCH:
-                            return "UNCOND_INDIRECT_BRANCH";
-                        case o3::TraceInstruction::InstType::FP: return "FP";
-                        case o3::TraceInstruction::InstType::SLOW_ALU: return "SLOW_ALU";
-                        case o3::TraceInstruction::InstType::CALL_DIRECT:
-                            return "CALL_DIRECT";
-                        case o3::TraceInstruction::InstType::CALL_INDIRECT:
-                            return "CALL_INDIRECT";
-                        case o3::TraceInstruction::InstType::RETURN: return "RETURN";
-                        default: return "UNDEFINED";
-                    }
-                })(),
-                ti_meta->getInstTypeStr());
+                instTypeToStr(commit_type),
+                instTypeToStr(trace_type));
 
         if (!skip_type_check && commit_type != trace_type) {
             panic(
                 "[Commit][tid:%d idx:%llu sn:%llu] InstType mismatch: commit=%s, "
                 "trace=%s (pc=0x%lx)",
                 tid, (unsigned long long)traceCommitIndex[tid], head_inst->seqNum,
-                ([&]() {
-                    switch (commit_type) {
-                        case o3::TraceInstruction::InstType::ALU: return "ALU";
-                        case o3::TraceInstruction::InstType::LOAD: return "LOAD";
-                        case o3::TraceInstruction::InstType::STORE: return "STORE";
-                        case o3::TraceInstruction::InstType::COND_BRANCH:
-                            return "COND_BRANCH";
-                        case o3::TraceInstruction::InstType::UNCOND_DIRECT_BRANCH:
-                            return "UNCOND_DIRECT_BRANCH";
-                        case o3::TraceInstruction::InstType::UNCOND_INDIRECT_BRANCH:
-                            return "UNCOND_INDIRECT_BRANCH";
-                        case o3::TraceInstruction::InstType::FP: return "FP";
-                        case o3::TraceInstruction::InstType::SLOW_ALU: return "SLOW_ALU";
-                        case o3::TraceInstruction::InstType::CALL_DIRECT:
-                            return "CALL_DIRECT";
-                        case o3::TraceInstruction::InstType::CALL_INDIRECT:
-                            return "CALL_INDIRECT";
-                        case o3::TraceInstruction::InstType::RETURN: return "RETURN";
-                        default: return "UNDEFINED";
-                    }
-                })(),
-                ti_meta->getInstTypeStr(), (unsigned long)commit_pc);
-        }
-
-        // 2.2) Optional memory diffs (non-fatal)
-        if (ti_meta->isMemoryOp()) {
-            if (!ti_meta->getLoadAddresses().empty() ||
-                !ti_meta->getStoreAddresses().empty()) {
-                Addr trace_addr = 0;
-                if (ti_meta->getLoad()) {
-                    trace_addr = ti_meta->getLoadAddresses().empty()
-                        ? 0
-                        : ti_meta->getLoadAddresses()[0];
-                } else if (ti_meta->getStore()) {
-                    trace_addr = ti_meta->getStoreAddresses().empty()
-                        ? 0
-                        : ti_meta->getStoreAddresses()[0];
-                }
-                if (head_inst->effAddrValid()) {
-                    Addr commit_addr = head_inst->effAddr;
-                    if (trace_addr != 0 && commit_addr != trace_addr) {
-                        DPRINTF(
-                            CommitTrace,
-                            "[tid:%d idx:%llu sn:%llu] Mem addr mismatch: commit=0x%lx "
-                            "trace=0x%lx (pc=0x%lx)\n",
-                            tid, (unsigned long long)traceCommitIndex[tid],
-                            head_inst->seqNum, (unsigned long)commit_addr,
-                            (unsigned long)trace_addr, (unsigned long)commit_pc);
-                    }
-                }
-            }
-
-            if (!ti_meta->getMemSizes().empty()) {
-                uint32_t trace_size = ti_meta->getMemSizes()[0];
-                if (head_inst->effSize != 0 && head_inst->effSize != trace_size) {
-                    DPRINTF(
-                        CommitTrace,
-                        "[tid:%d idx:%llu sn:%llu] Mem size mismatch: commit=%uB trace=%uB "
-                        "(pc=0x%lx)\n",
-                        tid, (unsigned long long)traceCommitIndex[tid], head_inst->seqNum,
-                        head_inst->effSize, trace_size, (unsigned long)commit_pc);
-                }
-            }
+                instTypeToStr(commit_type),
+                instTypeToStr(trace_type), (unsigned long)commit_pc);
         }
     }
 
-    // 3) Branch info (non-fatal)
-    if (const o3::TraceInstruction *ti_br = cpu->getTraceInstMetadata(head_inst->seqNum)) {
-        if (ti_br->getBranch()) {
-            auto &rvpc = head_inst->pcState().as<RiscvISA::PCState>();
-            const Addr actual_next = rvpc.npc();
-            const Addr fall_through = rvpc.getFallThruPC();
-            const bool actual_taken = (actual_next != fall_through);
-            const bool expect_taken = ti_br->getBranchTaken();
-            const bool expect_has_tgt = ti_br->getHasBranchTarget();
-            const Addr expect_tgt = expect_has_tgt ? ti_br->getBranchTarget() : fall_through;
-
-            DPRINTF(
-                CommitTrace,
-                "[tid:%d idx:%llu sn:%llu] Branch: actual_taken=%d expect_taken=%d next=0x%lx "
-                "tgt=0x%lx ft=0x%lx\n",
-                tid, (unsigned long long)traceCommitIndex[tid], head_inst->seqNum,
-                actual_taken, expect_taken, (unsigned long)actual_next,
-                (unsigned long)expect_tgt, (unsigned long)fall_through);
-
-            if (actual_taken != expect_taken) {
-                DPRINTF(CommitTrace,
-                        "[tid:%d idx:%llu sn:%llu] Branch taken mismatch: actual=%d "
-                        "expect=%d\n",
-                        tid, (unsigned long long)traceCommitIndex[tid], head_inst->seqNum,
-                        actual_taken, expect_taken);
-            }
-            if (expect_taken) {
-                if (actual_next != expect_tgt) {
-                    DPRINTF(CommitTrace,
-                            "[tid:%d idx:%llu sn:%llu] Branch target mismatch: actual=0x%lx "
-                            "expect=0x%lx\n",
-                            tid, (unsigned long long)traceCommitIndex[tid],
-                            head_inst->seqNum, (unsigned long)actual_next,
-                            (unsigned long)expect_tgt);
+    // 2.2) Optional memory diffs & 3) Branch info (debug-only, non-fatal)
+    if (GEM5_UNLIKELY(TRACING_ON && debug::CommitTrace)) {
+        if (const o3::TraceInstruction *ti_meta =
+                cpu->getTraceInstMetadata(head_inst->seqNum)) {
+            if (ti_meta->isMemoryOp()) {
+                if (!ti_meta->getLoadAddresses().empty() ||
+                    !ti_meta->getStoreAddresses().empty()) {
+                    Addr trace_addr = 0;
+                    if (ti_meta->getLoad()) {
+                        trace_addr = ti_meta->getLoadAddresses().empty()
+                            ? 0
+                            : ti_meta->getLoadAddresses()[0];
+                    } else if (ti_meta->getStore()) {
+                        trace_addr = ti_meta->getStoreAddresses().empty()
+                            ? 0
+                            : ti_meta->getStoreAddresses()[0];
+                    }
+                    if (head_inst->effAddrValid()) {
+                        Addr commit_addr = head_inst->effAddr;
+                        if (trace_addr != 0 && commit_addr != trace_addr) {
+                            DPRINTF(
+                                CommitTrace,
+                                "[tid:%d idx:%llu sn:%llu] Mem addr mismatch: commit=0x%lx "
+                                "trace=0x%lx (pc=0x%lx)\n",
+                                tid, (unsigned long long)traceCommitIndex[tid],
+                                head_inst->seqNum, (unsigned long)commit_addr,
+                                (unsigned long)trace_addr, (unsigned long)commit_pc);
+                        }
+                    }
                 }
-            } else {
-                if (actual_next != fall_through) {
+
+                if (!ti_meta->getMemSizes().empty()) {
+                    uint32_t trace_size = ti_meta->getMemSizes()[0];
+                    if (head_inst->effSize != 0 && head_inst->effSize != trace_size) {
+                        DPRINTF(
+                            CommitTrace,
+                            "[tid:%d idx:%llu sn:%llu] Mem size mismatch: commit=%uB trace=%uB "
+                            "(pc=0x%lx)\n",
+                            tid, (unsigned long long)traceCommitIndex[tid], head_inst->seqNum,
+                            head_inst->effSize, trace_size, (unsigned long)commit_pc);
+                    }
+                }
+            }
+
+            if (ti_meta->getBranch()) {
+                auto &rvpc = head_inst->pcState().as<RiscvISA::PCState>();
+                const Addr actual_next = rvpc.npc();
+                const Addr fall_through = rvpc.getFallThruPC();
+                const bool actual_taken = (actual_next != fall_through);
+                const bool expect_taken = ti_meta->getBranchTaken();
+                const bool expect_has_tgt = ti_meta->getHasBranchTarget();
+                const Addr expect_tgt =
+                    expect_has_tgt ? ti_meta->getBranchTarget() : fall_through;
+
+                DPRINTF(
+                    CommitTrace,
+                    "[tid:%d idx:%llu sn:%llu] Branch: actual_taken=%d expect_taken=%d next=0x%lx "
+                    "tgt=0x%lx ft=0x%lx\n",
+                    tid, (unsigned long long)traceCommitIndex[tid], head_inst->seqNum,
+                    actual_taken, expect_taken, (unsigned long)actual_next,
+                    (unsigned long)expect_tgt, (unsigned long)fall_through);
+
+                if (actual_taken != expect_taken) {
                     DPRINTF(CommitTrace,
-                            "[tid:%d idx:%llu sn:%llu] Branch fall-through mismatch: actual=0x%lx "
-                            "fall=0x%lx\n",
-                            tid, (unsigned long long)traceCommitIndex[tid],
-                            head_inst->seqNum, (unsigned long)actual_next,
-                            (unsigned long)fall_through);
+                            "[tid:%d idx:%llu sn:%llu] Branch taken mismatch: actual=%d "
+                            "expect=%d\n",
+                            tid, (unsigned long long)traceCommitIndex[tid], head_inst->seqNum,
+                            actual_taken, expect_taken);
+                }
+                if (expect_taken) {
+                    if (actual_next != expect_tgt) {
+                        DPRINTF(CommitTrace,
+                                "[tid:%d idx:%llu sn:%llu] Branch target mismatch: actual=0x%lx "
+                                "expect=0x%lx\n",
+                                tid, (unsigned long long)traceCommitIndex[tid],
+                                head_inst->seqNum, (unsigned long)actual_next,
+                                (unsigned long)expect_tgt);
+                    }
+                } else {
+                    if (actual_next != fall_through) {
+                        DPRINTF(CommitTrace,
+                                "[tid:%d idx:%llu sn:%llu] Branch fall-through mismatch: actual=0x%lx "
+                                "fall=0x%lx\n",
+                                tid, (unsigned long long)traceCommitIndex[tid],
+                                head_inst->seqNum, (unsigned long)actual_next,
+                                (unsigned long)fall_through);
+                    }
                 }
             }
         }

@@ -963,3 +963,61 @@ TEST(TraceReaderCapacity, MetaGuardMatchesReaderHistoryCapacity)
         << "TRACE_META_GUARD must equal HISTORY_CAPACITY: retention must "
            "cover exactly the soft-replayable range (see e87d6b5db4)";
 }
+
+TEST(TraceInstructionContainers, FixedAndSmallVecInlineAndOverflow)
+{
+    gem5::o3::TraceFixedVec<uint8_t, 4> regs;
+    EXPECT_TRUE(regs.empty());
+    for (uint8_t r = 1; r <= 6; ++r) {
+        regs.push_back(r);
+    }
+    EXPECT_EQ(regs.size(), 4u);
+    const std::vector<uint8_t> expected_regs = {1, 2, 3, 4};
+    EXPECT_EQ(regs, expected_regs);
+    EXPECT_EQ(expected_regs, regs);
+    regs.clear();
+    EXPECT_TRUE(regs.empty());
+
+    gem5::o3::TraceSmallVec<uint64_t, 2> addrs;
+    addrs.push_back(0x1000);
+    addrs.push_back(0x2000);
+    const std::vector<uint64_t> expected_inline = {0x1000, 0x2000};
+    EXPECT_EQ(addrs, expected_inline);
+
+    // Copy and move while inline.
+    auto addrs_copy = addrs;
+    EXPECT_EQ(addrs_copy, expected_inline);
+    auto addrs_moved = std::move(addrs_copy);
+    EXPECT_EQ(addrs_moved, expected_inline);
+    EXPECT_TRUE(addrs_copy.empty());
+
+    // Spill to overflow storage beyond InlineCap=2.
+    addrs_moved.push_back(0x3000);
+    addrs_moved.push_back(0x4000);
+    const std::vector<uint64_t> expected_overflow = {
+        0x1000, 0x2000, 0x3000, 0x4000
+    };
+    EXPECT_EQ(addrs_moved.size(), 4u);
+    EXPECT_EQ(addrs_moved, expected_overflow);
+    EXPECT_EQ(expected_overflow, addrs_moved);
+
+    // Copy/assign from overflow, self-assign, move-assign, and reset via clear.
+    gem5::o3::TraceSmallVec<uint64_t, 2> overflow_copy(addrs_moved);
+    EXPECT_EQ(overflow_copy, expected_overflow);
+    const auto &self_ref = overflow_copy;
+    overflow_copy = self_ref;
+    EXPECT_EQ(overflow_copy, expected_overflow);
+
+    gem5::o3::TraceSmallVec<uint64_t, 2> overflow_moved;
+    overflow_moved = std::move(overflow_copy);
+    EXPECT_EQ(overflow_moved, expected_overflow);
+    EXPECT_TRUE(overflow_copy.empty());
+
+    overflow_moved = addrs;
+    EXPECT_EQ(overflow_moved, expected_inline);
+    addrs_moved.clear();
+    EXPECT_TRUE(addrs_moved.empty());
+    addrs_moved.push_back(0x5000);
+    EXPECT_EQ(addrs_moved.size(), 1u);
+    EXPECT_EQ(addrs_moved.front(), 0x5000u);
+}

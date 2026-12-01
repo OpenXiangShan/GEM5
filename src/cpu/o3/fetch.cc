@@ -1012,9 +1012,12 @@ Fetch::processMultiCacheLineCompletion(ThreadID tid, PacketPtr pkt)
 
     assert(firstPkt && secondPkt);
 
-    // Copy merged data directly into fetchBuffer
-    memcpy(threads[tid].data, firstPkt->getConstPtr<uint8_t>(), firstPkt->getSize());
-    memcpy(threads[tid].data + firstPkt->getSize(), secondPkt->getConstPtr<uint8_t>(), secondPkt->getSize());
+    // Copy merged data directly into fetchBuffer (unused in trace mode, where
+    // TraceFetch supplies instructions directly to the decoder).
+    if (!isTraceMode()) {
+        memcpy(threads[tid].data, firstPkt->getConstPtr<uint8_t>(), firstPkt->getSize());
+        memcpy(threads[tid].data + firstPkt->getSize(), secondPkt->getConstPtr<uint8_t>(), secondPkt->getSize());
+    }
     threads[tid].usedForTwoFetch = false;
     threads[tid].valid = true;
 
@@ -3513,10 +3516,11 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
     DynInstPtr instruction =
         buildInst(tid, staticInst, curMacroop, pc, *next_pc, true);
 
-    o3::TraceInstruction traceForThisInst;
+    const o3::TraceInstruction *traceForThisInst = nullptr;
     if (isTraceMode()) {
         assert(traceFetch);
-        traceFetch->bindPendingTraceMetadata(tid, instruction, pc, traceForThisInst);
+        traceForThisInst =
+            traceFetch->bindPendingTraceMetadata(tid, instruction, pc);
     }
 
     // Special handling for RISC-V vector configuration instructions.
@@ -3642,9 +3646,11 @@ Fetch::performInstructionFetch(ThreadID tid)
     }
 
     // Debug output for fetch queue contents
-    DPRINTF(FetchVerbose, "FetchQue start dumping\n");
-    for (auto it : fetchQueue[tid]) {
-        DPRINTF(FetchVerbose, "inst: %s\n", it->staticInst->disassemble(it->pcState().instAddr()));
+    if (GEM5_UNLIKELY(TRACING_ON && debug::FetchVerbose)) {
+        DPRINTF(FetchVerbose, "FetchQue start dumping\n");
+        for (auto it : fetchQueue[tid]) {
+            DPRINTF(FetchVerbose, "inst: %s\n", it->staticInst->disassemble(it->pcState().instAddr()));
+        }
     }
 
     // Handle stall conditions and update statistics
@@ -3695,8 +3701,25 @@ Fetch::traceInstructionBytesReady(
         return false;
     }
 
-    // Require completed demand responses for every instruction byte, including
-    // an instruction spanning two cache lines. Synthetic decoder bytes carry
+    // Fast path: a single completed demand request covers the entire
+    // instruction range [instruction_pc, instruction_pc + instruction_size).
+    for (size_t index = 0; index < cache_req.requests.size(); ++index) {
+        const auto &req = cache_req.requests[index];
+        if (!req || !req->hasVaddr() ||
+            index >= cache_req.requestStatus.size() ||
+            cache_req.requestStatus[index] != AccessComplete) {
+            continue;
+        }
+        const Addr begin = req->getVaddr();
+        if (instruction_pc >= begin &&
+            instruction_pc - begin <= req->getSize() &&
+            req->getSize() - (instruction_pc - begin) >= instruction_size) {
+            return true;
+        }
+    }
+
+    // Slow path: instruction spans two cache lines. Require completed demand
+    // responses for every instruction byte; synthetic decoder bytes carry
     // instruction semantics, but must not manufacture cache supply readiness.
     for (unsigned offset = 0; offset < instruction_size; ++offset) {
         const Addr byte = instruction_pc + offset;

@@ -267,7 +267,7 @@ CBP2025TraceReader::parseInstruction(TraceInstruction &instr)
 
     instr.reset();
     const CBPInstClass cls = static_cast<CBPInstClass>(raw.type);
-    const auto cfg = getAddrMapConfig();
+    const auto &cfg = getAddrMapConfig();
 
     // Map PC/nextPc through VA mapping to keep FS happy.
     const Addr mapped_pc = mapTracePcToVirtual(raw.pc, cfg);

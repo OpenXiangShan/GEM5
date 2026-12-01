@@ -249,6 +249,7 @@ protected:
     virtual bool parseInstruction(TraceInstruction &instr) = 0;
     virtual bool validateTraceFile() = 0;
     void addToBuffer(const TraceInstruction &instr);
+    void addToBuffer(TraceInstruction &&instr);
     void updateStats(const TraceInstruction &instr);
     uint64_t getNextSeqNum() { return currentSeqNum++; }
 };

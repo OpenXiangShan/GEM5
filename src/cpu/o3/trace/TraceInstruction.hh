@@ -29,7 +29,12 @@
 #ifndef __CPU_O3_TRACE_TRACE_INSTRUCTION_HH__
 #define __CPU_O3_TRACE_TRACE_INSTRUCTION_HH__
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "base/types.hh"
@@ -38,6 +43,275 @@ namespace gem5
 {
 namespace o3
 {
+
+/**
+ * Trivially-copyable fixed-capacity inline vector for bounded register arrays
+ * (srcRegs / dstRegs are capped at MAX_SRC_REGS / MAX_DST_REGS = 4).
+ */
+template <typename T, size_t Cap>
+class TraceFixedVec
+{
+    static_assert(Cap <= std::numeric_limits<uint8_t>::max(),
+                  "TraceFixedVec capacity exceeds uint8_t count");
+
+  private:
+    std::array<T, Cap> inlineData;
+    uint8_t count = 0;
+
+  public:
+    using value_type = T;
+    using size_type = size_t;
+    using iterator = T*;
+    using const_iterator = const T*;
+
+    TraceFixedVec() = default;
+    TraceFixedVec(const TraceFixedVec &) = default;
+    TraceFixedVec &operator=(const TraceFixedVec &) = default;
+    TraceFixedVec(TraceFixedVec &&) noexcept = default;
+    TraceFixedVec &operator=(TraceFixedVec &&) noexcept = default;
+
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+    void clear() { count = 0; }
+
+    void push_back(const T &val)
+    {
+        if (count < Cap) {
+            inlineData[count++] = val;
+        }
+    }
+
+    const T *data() const { return inlineData.data(); }
+    T *data() { return inlineData.data(); }
+
+    const T &operator[](size_t idx) const { return inlineData[idx]; }
+    T &operator[](size_t idx) { return inlineData[idx]; }
+
+    const T &front() const { return inlineData[0]; }
+    const T &back() const { return inlineData[count - 1]; }
+
+    iterator begin() { return inlineData.data(); }
+    iterator end() { return inlineData.data() + count; }
+    const_iterator begin() const { return inlineData.data(); }
+    const_iterator end() const { return inlineData.data() + count; }
+
+    bool operator==(const TraceFixedVec &rhs) const
+    {
+        if (count != rhs.count) {
+            return false;
+        }
+        for (uint8_t i = 0; i < count; ++i) {
+            if (inlineData[i] != rhs.inlineData[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool operator!=(const TraceFixedVec &rhs) const { return !(*this == rhs); }
+
+    bool operator==(const std::vector<T> &rhs) const
+    {
+        if (count != rhs.size()) {
+            return false;
+        }
+        for (uint8_t i = 0; i < count; ++i) {
+            if (inlineData[i] != rhs[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool operator!=(const std::vector<T> &rhs) const { return !(*this == rhs); }
+
+    friend bool operator==(const std::vector<T> &lhs, const TraceFixedVec &rhs)
+    {
+        return rhs == lhs;
+    }
+
+    friend bool operator!=(const std::vector<T> &lhs, const TraceFixedVec &rhs)
+    {
+        return !(rhs == lhs);
+    }
+};
+
+/**
+ * Compact inline-buffered vector for per-instruction trace metadata arrays.
+ * Avoids heap allocations in the common case (size <= InlineCap) while keeping
+ * full std::vector compatibility and unbounded fallback overflow storage.
+ */
+template <typename T, size_t InlineCap>
+class TraceSmallVec
+{
+  private:
+    std::array<T, InlineCap> inlineData;
+    uint32_t count = 0;
+    std::unique_ptr<std::vector<T>> overflow;
+
+  public:
+    using value_type = T;
+    using size_type = size_t;
+    using iterator = T*;
+    using const_iterator = const T*;
+
+    TraceSmallVec() = default;
+
+    TraceSmallVec(const TraceSmallVec &other)
+        : count(other.overflow ? 0 : other.count)
+    {
+        if (__builtin_expect(other.overflow != nullptr, 0)) {
+            overflow = std::make_unique<std::vector<T>>(*other.overflow);
+        } else if (count != 0) {
+            for (uint32_t i = 0; i < count; ++i) {
+                inlineData[i] = other.inlineData[i];
+            }
+        }
+    }
+
+    TraceSmallVec &operator=(const TraceSmallVec &other)
+    {
+        if (this == &other) {
+            return *this;
+        }
+        if (__builtin_expect(other.overflow != nullptr, 0)) {
+            if (overflow) {
+                *overflow = *other.overflow;
+            } else {
+                overflow = std::make_unique<std::vector<T>>(*other.overflow);
+            }
+            count = 0;
+        } else {
+            if (__builtin_expect(overflow != nullptr, 0)) {
+                overflow.reset();
+            }
+            count = other.count;
+            if (count != 0) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    inlineData[i] = other.inlineData[i];
+                }
+            }
+        }
+        return *this;
+    }
+
+    TraceSmallVec(TraceSmallVec &&other) noexcept
+        : count(other.count), overflow(std::move(other.overflow))
+    {
+        if (__builtin_expect(!overflow, 1) && count != 0) {
+            for (uint32_t i = 0; i < count; ++i) {
+                inlineData[i] = other.inlineData[i];
+            }
+        }
+        other.count = 0;
+    }
+
+    TraceSmallVec &operator=(TraceSmallVec &&other) noexcept
+    {
+        if (this == &other) {
+            return *this;
+        }
+        count = other.count;
+        overflow = std::move(other.overflow);
+        if (__builtin_expect(!overflow, 1) && count != 0) {
+            for (uint32_t i = 0; i < count; ++i) {
+                inlineData[i] = other.inlineData[i];
+            }
+        }
+        other.count = 0;
+        return *this;
+    }
+
+    size_t size() const { return overflow ? overflow->size() : count; }
+    bool empty() const { return size() == 0; }
+
+    void clear()
+    {
+        count = 0;
+        if (overflow) {
+            overflow.reset();
+        }
+    }
+
+    void push_back(const T &val)
+    {
+        if (overflow) {
+            overflow->push_back(val);
+        } else if (count < InlineCap) {
+            inlineData[count++] = val;
+        } else {
+            overflow = std::make_unique<std::vector<T>>(
+                inlineData.begin(), inlineData.end());
+            overflow->push_back(val);
+            count = 0;
+        }
+    }
+
+    const T *data() const
+    {
+        return overflow ? overflow->data() : inlineData.data();
+    }
+    T *data()
+    {
+        return overflow ? overflow->data() : inlineData.data();
+    }
+
+    const T &operator[](size_t idx) const { return data()[idx]; }
+    T &operator[](size_t idx) { return data()[idx]; }
+
+    const T &front() const { return data()[0]; }
+    const T &back() const { return data()[size() - 1]; }
+
+    iterator begin() { return data(); }
+    iterator end() { return data() + size(); }
+    const_iterator begin() const { return data(); }
+    const_iterator end() const { return data() + size(); }
+
+    bool operator==(const TraceSmallVec &rhs) const
+    {
+        const size_t n = size();
+        if (n != rhs.size()) {
+            return false;
+        }
+        const T *a = data();
+        const T *b = rhs.data();
+        for (size_t i = 0; i < n; ++i) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool operator!=(const TraceSmallVec &rhs) const { return !(*this == rhs); }
+
+    bool operator==(const std::vector<T> &rhs) const
+    {
+        const size_t n = size();
+        if (n != rhs.size()) {
+            return false;
+        }
+        const T *a = data();
+        for (size_t i = 0; i < n; ++i) {
+            if (a[i] != rhs[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool operator!=(const std::vector<T> &rhs) const { return !(*this == rhs); }
+
+    friend bool operator==(const std::vector<T> &lhs, const TraceSmallVec &rhs)
+    {
+        return rhs == lhs;
+    }
+
+    friend bool operator!=(const std::vector<T> &lhs, const TraceSmallVec &rhs)
+    {
+        return !(rhs == lhs);
+    }
+};
 
 /**
  * Unified instruction representation for trace-driven simulation.
@@ -90,17 +364,17 @@ class TraceInstruction
     /** Memory operation information */
     bool isLoad;
     bool isStore;
-    std::vector<Addr> loadAddresses;
-    std::vector<Addr> storeAddresses;
-    std::vector<uint32_t> memSizes;
+    TraceSmallVec<Addr, 4> loadAddresses;
+    TraceSmallVec<Addr, 2> storeAddresses;
+    TraceSmallVec<uint32_t, 4> memSizes;
 
     /** Memory values from trace for cache simulation trick */
-    std::vector<uint64_t> loadValues;    // Values loaded from memory in trace
-    std::vector<uint64_t> storeValues;   // Values stored to memory in trace
+    TraceSmallVec<uint64_t, 2> loadValues;    // Values loaded from memory in trace
+    TraceSmallVec<uint64_t, 2> storeValues;   // Values stored to memory in trace
 
     /** Register dependency information */
-    std::vector<uint8_t> srcRegs;
-    std::vector<uint8_t> dstRegs;
+    TraceFixedVec<uint8_t, MAX_SRC_REGS> srcRegs;
+    TraceFixedVec<uint8_t, MAX_DST_REGS> dstRegs;
 
     /** Unique sequence number for tracking */
     uint64_t seqNum;
@@ -165,13 +439,13 @@ class TraceInstruction
     Addr getBranchTarget() const { return branchTarget; }
     bool getLoad() const { return isLoad; }
     bool getStore() const { return isStore; }
-    const std::vector<Addr>& getLoadAddresses() const { return loadAddresses; }
-    const std::vector<Addr>& getStoreAddresses() const { return storeAddresses; }
-    const std::vector<uint32_t>& getMemSizes() const { return memSizes; }
-    const std::vector<uint64_t>& getLoadValues() const { return loadValues; }
-    const std::vector<uint64_t>& getStoreValues() const { return storeValues; }
-    const std::vector<uint8_t>& getSrcRegs() const { return srcRegs; }
-    const std::vector<uint8_t>& getDstRegs() const { return dstRegs; }
+    const TraceSmallVec<Addr, 4>& getLoadAddresses() const { return loadAddresses; }
+    const TraceSmallVec<Addr, 2>& getStoreAddresses() const { return storeAddresses; }
+    const TraceSmallVec<uint32_t, 4>& getMemSizes() const { return memSizes; }
+    const TraceSmallVec<uint64_t, 2>& getLoadValues() const { return loadValues; }
+    const TraceSmallVec<uint64_t, 2>& getStoreValues() const { return storeValues; }
+    const TraceFixedVec<uint8_t, MAX_SRC_REGS>& getSrcRegs() const { return srcRegs; }
+    const TraceFixedVec<uint8_t, MAX_DST_REGS>& getDstRegs() const { return dstRegs; }
     uint64_t getSeqNum() const { return seqNum; }
     uint8_t getPiece() const { return piece; }
     bool isValid() const { return valid; }

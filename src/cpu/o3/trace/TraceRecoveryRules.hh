@@ -28,6 +28,7 @@
 #ifndef __CPU_O3_TRACE_TRACE_RECOVERY_RULES_HH__
 #define __CPU_O3_TRACE_TRACE_RECOVERY_RULES_HH__
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -151,18 +152,16 @@ resolveRollbackSeekCursor(const std::map<uint64_t, uint64_t> &seqToIndex,
     // A direct lookup miss and a mapped 0-index are indistinguishable here;
     // trace indices are 1-based so a mapped entry is never 0.
     uint64_t index = 0;
-    auto it = seqToIndex.find(seqNum);
-    bool found = (it != seqToIndex.end());
-    if (found) {
+    auto it = seqToIndex.lower_bound(seqNum);
+    if (it != seqToIndex.end() && it->first == seqNum) {
         index = it->second;
     } else {
-        uint64_t prev_seq = 0;
         uint64_t prev_index = 0;
-        for (const auto &entry : seqToIndex) {
-            if (entry.first < seqNum &&
-                (prev_index == 0 || entry.first > prev_seq)) {
-                prev_seq = entry.first;
-                prev_index = entry.second;
+        while (it != seqToIndex.begin()) {
+            --it;
+            if (it->second != 0) {
+                prev_index = it->second;
+                break;
             }
         }
         if (prev_index != 0) {
@@ -172,7 +171,6 @@ resolveRollbackSeekCursor(const std::map<uint64_t, uint64_t> &seqToIndex,
             } else {
                 index = prev_index + 1;
             }
-            found = true;
         } else {
             return std::nullopt;
         }
@@ -188,6 +186,57 @@ resolveRollbackSeekCursor(const std::map<uint64_t, uint64_t> &seqToIndex,
     }
 
     // Soft-seek cursor is 0-based; index is 1-based.
+    const uint64_t seek_cursor = (index > 0) ? (index - 1) : 0;
+    return seek_cursor;
+}
+
+/**
+ * Same rollback-cursor resolution over any ascending-by-seqNum sequence
+ * container (e.g., TraceFetch's sorted deque of TraceMetaEntry).
+ */
+template <typename SortedSeq, typename GetSeq, typename GetIndex>
+inline std::optional<uint64_t>
+resolveRollbackSeekCursorSorted(const SortedSeq &entries, uint64_t seqNum,
+                                bool squash_itself, GetSeq getSeq,
+                                GetIndex getIndex)
+{
+    bool need_to_decrement_index = squash_itself;
+    uint64_t index = 0;
+    auto it = std::lower_bound(
+        entries.begin(), entries.end(), seqNum,
+        [&](const auto &entry, uint64_t sn) { return getSeq(entry) < sn; });
+    if (it != entries.end() && getSeq(*it) == seqNum) {
+        index = getIndex(*it);
+    } else {
+        uint64_t prev_index = 0;
+        while (it != entries.begin()) {
+            --it;
+            const uint64_t cand = getIndex(*it);
+            if (cand != 0) {
+                prev_index = cand;
+                break;
+            }
+        }
+        if (prev_index != 0) {
+            if (squash_itself) {
+                index = prev_index;
+                need_to_decrement_index = false;
+            } else {
+                index = prev_index + 1;
+            }
+        } else {
+            return std::nullopt;
+        }
+    }
+
+    if (need_to_decrement_index) {
+        if (index > 0) {
+            --index;
+        } else {
+            return std::nullopt;
+        }
+    }
+
     const uint64_t seek_cursor = (index > 0) ? (index - 1) : 0;
     return seek_cursor;
 }
