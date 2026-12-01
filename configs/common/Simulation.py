@@ -38,6 +38,7 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import atexit
+import csv
 import subprocess
 import sys
 from pathlib import Path
@@ -267,14 +268,57 @@ def scriptCheckpoints(options, maxtick, cptdir):
 
     return exit_event
 
+def sampleDtlbRoi(cpu, options, maxtick):
+    """Read cumulative ROI counters on absolute retirement boundaries."""
+    dtb = cpu.mmu.dtb
+    dtb.beginRefillRoi()
+    stats = {name: dtb.resolveStat(name) for name in (
+        "l1LoadMisses", "l1StoreMisses", "crossFillFromL2", "crossFillFromPtw",
+        "crossFillUseful", "crossFillLate", "crossFillUnusedEvictions",
+        "crossFillPollutionMisses", "crossFillPortDrops")}
+    for name in ("numCycles", "commit.robHeadDataTlbStallCycles",
+                 "commit.robHeadLoadTlbStallCycles",
+                 "commit.robHeadStoreTlbStallCycles"):
+        stats[name] = cpu.resolveStat(name)
+
+    path = Path(m5.options.outdir) / "dtlb-phase.csv"
+    target = options.warmup_insts_no_switch
+    sample = "DTLB refill ROI sample"
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["event", "target", "retired", "tick", "nextPC", *stats])
+
+        def record(event, goal):
+            writer.writerow([event, goal, cpu.getCurrentInstCount(0),
+                             m5.curTick(), hex(cpu.committedNextPC(0)),
+                             *(int(stat.value) for stat in stats.values())])
+            stream.flush()
+
+        record("boundary", target)
+        while True:
+            target += 100000
+            if not options.maxinsts or target < options.maxinsts:
+                cpu.scheduleInstStop(0, target - cpu.getCurrentInstCount(0),
+                                     sample)
+            exit_event = m5.simulate(maxtick - m5.curTick())
+            if exit_event.getCause() != sample:
+                record("final", options.maxinsts)
+                return exit_event
+            record("sample", target)
+
+
 def benchCheckpoints(testsys, options, maxtick, cptdir):
     exit_event = m5.simulate(maxtick - m5.curTick())
     exit_cause = exit_event.getCause()
-    while exit_cause == "Will trigger stat dump and reset":
+    while exit_cause in ("Will trigger stat dump and reset",
+                         "DTLB refill warmup complete"):
         if options.enable_arch_db:
             print("into start_recording")
             testsys.arch_db.start_recording()
-        exit_event = m5.simulate(maxtick - m5.curTick())
+        if exit_cause == "DTLB refill warmup complete":
+            exit_event = sampleDtlbRoi(testsys.cpu[0], options, maxtick)
+        else:
+            exit_event = m5.simulate(maxtick - m5.curTick())
         exit_cause = exit_event.getCause()
 
     num_checkpoints = 0

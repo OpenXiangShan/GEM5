@@ -47,6 +47,7 @@
 #include <limits>
 
 #include "arch/riscv/regs/misc.hh"
+#include "arch/riscv/tlb.hh"
 #include "config/the_isa.hh"
 #include "cpu/activity.hh"
 #include "cpu/checker/cpu.hh"
@@ -70,6 +71,7 @@
 #include "sim/cur_tick.hh"
 #include "sim/full_system.hh"
 #include "sim/process.hh"
+#include "sim/sim_exit.hh"
 #include "sim/stat_control.hh"
 #include "sim/system.hh"
 
@@ -1497,7 +1499,14 @@ CPU::instDone(ThreadID tid, const DynInstPtr &inst)
                 committedThreadInsts >= this->warmupInstCount) {
             fprintf(stderr, "Will trigger stat dump and reset\n");
             statistics::schedStatEvent(true, true, curTick(), 0);
-            scheduleInstStop(tid,0,"Will trigger stat dump and reset");
+            auto *dtb = dynamic_cast<RiscvISA::TLB *>(mmu->dtb);
+            if (dtb && dtb->hasRefillRoi()) {
+                // Exit after this tick's stats reset, even if no more
+                // instructions retire before the next clock edge.
+                exitSimLoop("DTLB refill warmup complete");
+            } else {
+                scheduleInstStop(tid, 0, "Will trigger stat dump and reset");
+            }
             warmup_done = true;
         }
     }

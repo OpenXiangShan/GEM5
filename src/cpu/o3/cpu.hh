@@ -376,6 +376,7 @@ class CPU : public BaseCPU
     void pcState(const PCStateBase &new_pc_state, ThreadID tid);
 
     /** Reads the commit PC state of a specific thread. */
+    Addr committedNextPC(ThreadID tid) { return pcState(tid).instAddr(); }
     const PCStateBase &pcState(ThreadID tid);
 
     /** Check if the CPU is in trace mode */

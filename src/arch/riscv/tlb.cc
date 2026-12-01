@@ -154,9 +154,14 @@ TLB::TLB(const Params &p) :
     regulationNum(p.regulation_num),
     loadBank(p.is_L1tlb ? l1Size(p.size) : 0),
     storeBank(p.store_size),
-    shadowLoadBank(p.store_to_load_refill != "off" &&
+    shadowLoadBank((p.store_to_load_refill != "off" ||
+                    p.store_to_load_roi_refill != "inherit") &&
                    !p.enable_l1_direct_compression ? l1Size(p.size) : 0),
     splitData(p.store_size != 0),
+    trackCrossFill(p.store_to_load_refill != "off" ||
+                   p.store_to_load_roi_refill != "inherit"),
+    hasRoiRefill(p.store_to_load_roi_refill != "inherit"),
+    roiCrossFill(p.store_to_load_roi_refill == "always"),
     crossFill(p.store_to_load_refill != "off"),
     selectiveCrossFill(p.store_to_load_refill == "selective"),
     crossFillL2(p.store_to_load_source != "ptw"),
@@ -187,6 +192,9 @@ TLB::TLB(const Params &p) :
     fatal_if(crossFill && (!splitData ||
              (!selectiveCrossFill && p.store_to_load_refill != "always")),
              "Invalid store-to-load refill policy for this TLB");
+    fatal_if(hasRoiRefill && (!splitData || selectiveCrossFill ||
+             (p.store_to_load_roi_refill != "off" && !roiCrossFill)),
+             "Phased refill requires split banks and off/always policies");
     fatal_if(p.store_to_load_source != "both" &&
              p.store_to_load_source != "l2" && p.store_to_load_source != "ptw",
              "Invalid store-to-load refill source");
@@ -746,7 +754,7 @@ TLB::insertL1(Addr vpn, const TlbEntry &entry, bool squashed_update,
         translateMode == direct) {
         updateShadowLoad(vpn, entry);
     }
-    if (crossFill && !cross_insert && !squashed_update &&
+    if (trackCrossFill && !cross_insert && !squashed_update &&
         mode == BaseMMU::Read && translateMode == direct &&
         !entry.fromForwardPreReq && !entry.fromBackPreReq) {
         lastDemandLoadRefillCycle = walker->cpuCycle();
@@ -1849,6 +1857,20 @@ TLB::acceptCrossFill(const CrossFill &fill)
 }
 
 void
+TLB::beginRefillRoi()
+{
+    if (!hasRoiRefill)
+        return;
+
+    // A store's completion determines admission. Writes admitted during
+    // warmup still arbitrate for the load-bank port on their original edge.
+    inform("%s: ROI store-to-load refill %s -> %s at tick %llu; "
+           "%u optional writes pending", name(), crossFill ? "on" : "off",
+           roiCrossFill ? "on" : "off", curTick(), pendingCrossFills.size());
+    crossFill = roiCrossFill;
+}
+
+void
 TLB::publishCrossFill()
 {
     assert(!pendingCrossFills.empty());
@@ -1918,7 +1940,7 @@ TLB::finishTiming(BaseMMU::Translation *translation, const Fault &fault,
                   const RequestPtr &req, ThreadContext *tc,
                   BaseMMU::Mode mode)
 {
-    if (crossFill && mode == BaseMMU::Read) {
+    if (trackCrossFill && mode == BaseMMU::Read) {
         const auto pending = pendingLoads.find(req.get());
         if (pending != pendingLoads.end()) {
             const auto page = pendingLoadPages.find(pending->second);
@@ -2649,7 +2671,7 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
     if (first_demand) {
         if (mode == BaseMMU::Read) {
             (initial_hit ? stats.l1LoadHits : stats.l1LoadMisses)++;
-            if (!initial_hit && crossFill) {
+            if (!initial_hit && trackCrossFill) {
                 const Addr page = buildKey(vaddr, satp.asid, direct);
                 if (pendingLoads.emplace(req.get(), page).second)
                     ++pendingLoadPages[page];

@@ -28,6 +28,7 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from m5.SimObject import PyBindMethod
 from m5.params import *
 from m5.proxy import *
 
@@ -65,6 +66,7 @@ class RiscvTLB(BaseTLB):
     type = 'RiscvTLB'
     cxx_class = 'gem5::RiscvISA::TLB'
     cxx_header = 'arch/riscv/tlb.hh'
+    cxx_exports = [PyBindMethod('beginRefillRoi')]
 
     is_dtlb = Param.Bool(False, "the tlb is dtlb")
     is_L1tlb = Param.Bool(True,"the tlb is l1tlb")
@@ -74,6 +76,9 @@ class RiscvTLB(BaseTLB):
     size = Param.Int(48, "TLB size")
     store_size = Param.Unsigned(0, "L1 store bank entries (0: unified DTLB)")
     store_to_load_refill = Param.String("off", "Store-to-load refill policy")
+    store_to_load_roi_refill = Param.String(
+        "inherit", "Store-to-load refill policy after no-switch warmup"
+    )
     store_to_load_source = Param.String("both", "Eligible store refill source")
     store_to_load_timing = Param.String("limited", "Extra load-bank refill timing")
     l2tlb_l1_size = Param.Int(8, "l2TLB_l1 size")

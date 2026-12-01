@@ -97,7 +97,9 @@ class TLB : public BaseTLB
     L1Bank storeBank;
     L1Bank shadowLoadBank;
     const bool splitData;
-    const bool crossFill, selectiveCrossFill, crossFillL2, crossFillPtw;
+    const bool trackCrossFill, hasRoiRefill, roiCrossFill;
+    bool crossFill;
+    const bool selectiveCrossFill, crossFillL2, crossFillPtw;
     const bool immediateCrossFill;
     uint64_t lruSeq;
     bool  hitInSp;
@@ -275,6 +277,8 @@ class TLB : public BaseTLB
     TLB(const Params &p);
 
     enum class RefillSource { L2, Ptw };
+    bool hasRefillRoi() const { return hasRoiRefill; }
+    void beginRefillRoi();
     bool isSplitData() const { return splitData; }
     bool usesStoreBank(BaseMMU::Mode mode, uint8_t translate_mode) const;
     void recordRefillCompletion(ThreadContext *tc, const RequestPtr &req,

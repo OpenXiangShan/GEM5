@@ -55,6 +55,12 @@ def setKmhV3Params(args, system):
 
     load_size = args.l1_load_tlb_size
     store_size = args.l1_store_tlb_size
+    roi_refill = args.l1_store_to_load_roi_refill
+    if roi_refill is not None:
+        if load_size is None or not args.warmup_insts_no_switch or args.warmup_insts_no_switch < 1:
+            fatal("ROI refill requires a split DTLB and a positive no-switch warmup")
+        if args.maxinsts is not None and args.maxinsts <= args.warmup_insts_no_switch:
+            fatal("ROI refill requires an instruction limit beyond warmup")
     if (load_size is None) != (store_size is None):
         fatal("Specify both --l1-load-tlb-size and --l1-store-tlb-size")
     if load_size is not None:
@@ -74,6 +80,8 @@ def setKmhV3Params(args, system):
             cpu.mmu.dtb.size = load_size
             cpu.mmu.dtb.store_size = store_size
             cpu.mmu.dtb.store_to_load_refill = args.l1_store_to_load_refill
+            if roi_refill is not None:
+                cpu.mmu.dtb.store_to_load_roi_refill = roi_refill
             cpu.mmu.dtb.store_to_load_source = args.l1_store_to_load_source
             cpu.mmu.dtb.store_to_load_timing = args.l1_store_to_load_timing
         setPtwLevelLimitParams(args, cpu.mmu.itb)
@@ -289,6 +297,10 @@ def add_split_dtlb_options(parser):
     parser.add_argument(
         "--l1-store-to-load-refill",
         choices=("off", "always", "selective"), default="off",
+    )
+    parser.add_argument(
+        "--l1-store-to-load-roi-refill", choices=("off", "always"),
+        help="Admission policy for new store-to-load refills after warmup",
     )
     parser.add_argument(
         "--l1-store-to-load-source",
