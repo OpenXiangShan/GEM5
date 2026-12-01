@@ -349,8 +349,13 @@ SnoopFilter::lookupVictimProbe(const SnoopState<Bits> &state,
     const Addr addr = pkt->getBlockAddr(linesize) |
         (pkt->isSecure() ? LineSecure : 0);
     auto it = state.cachedLocations.find(addr);
+    const auto mask = portToMask<Bits>(port);
+    // A request in flight can still install the line in this port, so
+    // it is a transient conflict: report it so the replacement is
+    // deferred until the request completes (or the buffered request
+    // refills the line).
     return {it != state.cachedLocations.end() &&
-        (it->second.holder & portToMask<Bits>(port)).any(),
+        ((it->second.holder | it->second.requested) & mask).any(),
         lookupLatency};
 }
 
@@ -365,7 +370,10 @@ SnoopFilter::finishVictimProbe(SnoopState<Bits> &state,
     auto it = state.cachedLocations.find(addr);
     assert(it != state.cachedLocations.end());
     const auto mask = portToMask<Bits>(port);
-    assert((it->second.holder & mask).any());
+    // A probe selected by an in-flight request is acknowledged without
+    // the port holding the line yet. Keep the requested bit for the
+    // response that will install it, and only drop the holder bit.
+    assert(((it->second.holder | it->second.requested) & mask).any());
     it->second.holder &= ~mask;
     eraseIfNullEntry(state, it);
 }
