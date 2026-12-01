@@ -382,7 +382,6 @@ class Packet : public Printable
         // Record whether the fake-mainpipe StoreBuffer access hit in L1D.
         DCACHE_MAINPIPE_SBUFFER_HIT = 0x00200000,
 
-
         FIRST_ISSUE_SCALAR_LOAD = 0x01000000,
 
         // L1-local write notification, delivered only to the owning CPU.
@@ -391,7 +390,11 @@ class Packet : public Printable
 
         // CleanEvict retiring a coherence holder after dropping a stale
         // prefetch fill that was never installed into the cache.
-        PREFETCH_DISCARD_EVICT = 0x02000000
+        PREFETCH_DISCARD_EVICT = 0x02000000,
+
+        L2_VICTIM_PROBE        = 0x20000000,
+        L2_VICTIM_PROBE_RETRY  = 0x04000000,
+        FROM_STRICT_L1D       = 0x10000000
     };
 
     Flags flags;
@@ -762,6 +765,16 @@ class Packet : public Printable
      */
     void setExpressSnoop()      { flags.set(EXPRESS_SNOOP); }
     bool isExpressSnoop() const { return flags.isSet(EXPRESS_SNOOP); }
+
+    void setVictimProbe() { flags.set(L2_VICTIM_PROBE); }
+    bool isVictimProbe() const { return flags.isSet(L2_VICTIM_PROBE); }
+    void setVictimProbeRetry() { flags.set(L2_VICTIM_PROBE_RETRY); }
+    bool needsVictimProbeRetry() const
+    {
+        return flags.isSet(L2_VICTIM_PROBE_RETRY);
+    }
+    void setFromStrictL1D() { flags.set(FROM_STRICT_L1D); }
+    bool isFromStrictL1D() const { return flags.isSet(FROM_STRICT_L1D); }
 
     /**
      * On responding to a snoop request (which only happens for
