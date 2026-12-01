@@ -24,10 +24,23 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from m5.objects.ClockedObject import ClockedObject
 from m5.objects.ReplacementPolicies import *
 from m5.params import *
 from m5.proxy import *
 from m5.SimObject import SimObject
+
+
+class XSMicroArchAdapter(ClockedObject):
+    type = "XSMicroArchAdapter"
+    cxx_class = "gem5::ruby::XSMicroArchAdapter"
+    cxx_header = "mem/ruby/structures/XSMicroArchAdapter.hh"
+
+    slices = Param.Unsigned(4, "Private L2 slices interleaved by line")
+    dir_banks = Param.Unsigned(1, "Directory banks per slice")
+    data_banks = Param.Unsigned(1, "Data banks per slice")
+    time_demand_issue = Param.Bool(
+        False, "Delay new demands for slice issue and directory write conflicts")
 
 
 class RubyCache(SimObject):
@@ -35,6 +48,7 @@ class RubyCache(SimObject):
     cxx_class = "gem5::ruby::CacheMemory"
     cxx_header = "mem/ruby/structures/CacheMemory.hh"
 
+    xs_adapter = Param.XSMicroArchAdapter(NULL, "Optional private L2 timing model")
     level = Param.Int(-1, "the level of cache (l1 is 1, l2 is 2, etc.)")
     size = Param.MemorySize("capacity in bytes")
     assoc = Param.Int("")

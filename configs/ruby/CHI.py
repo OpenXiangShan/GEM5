@@ -49,6 +49,12 @@ def define_options(parser):
         help="NoC config. parameters and bindings. "
         "Required for CustomMesh topology",
     )
+    parser.add_argument("--chi-l2-adapter", choices=("off", "observe", "issue"),
+                        default="off", help="XS private L2 array observation or demand issue timing")
+    parser.add_argument("--chi-l2-replacement", choices=("tree-plru", "xs-drrip"),
+                        help="Private L2 replacement policy (kmhv3 uses xs-drrip)")
+    parser.add_argument("--chi-l2-back-invalidate", action="store_true",
+                        help="Invalidate upstream copies on private L2 replacement")
     parser.add_argument("--enable-dvm", default=False, action="store_true")
 
 

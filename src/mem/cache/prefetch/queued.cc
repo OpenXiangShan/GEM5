@@ -1694,6 +1694,9 @@ Queued::addToQueue(std::list<DeferredPacket> &queue,
         }
     }
 
+    if (cache && &queue == &pfq)
+        cache->prefetchQueueReady(pfq.front().tick);
+
     if (debug::HWPrefetchQueue)
         printQueue(queue);
 }
