@@ -1114,7 +1114,14 @@ CPU::drain()
 bool
 CPU::tryDrain()
 {
-    if (drainState() != DrainState::Draining || !isCpuDrained())
+    if (drainState() != DrainState::Draining)
+        return false;
+
+#if GEM5_ENABLE_MATRIX
+    // A Matrix command may write a register after draining starts.
+    checkMatrixDrain();
+#endif
+    if (!isCpuDrained())
         return false;
 
     if (tickEvent.scheduled())
