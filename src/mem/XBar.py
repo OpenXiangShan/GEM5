@@ -124,6 +124,7 @@ class CoherentXBar(BaseXBar):
 
     # An optional snoop filter
     snoop_filter = Param.SnoopFilter(NULL, "Selected snoop filter")
+    victim_probe_dcache = Param.Cache(NULL, "L1D target of L2 victim probes")
 
     # Maximum number of outstanding snoop requests for sanity checks
     max_outstanding_snoops = Param.Int(512, "Max. outstanding snoops allowed")
