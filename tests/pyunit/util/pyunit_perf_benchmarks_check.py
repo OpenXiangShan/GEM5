@@ -708,6 +708,32 @@ class ArchiveTest(unittest.TestCase):
             self.assertTrue(all(run.exists() for run in runs[2:]))
             self.assertTrue(other.exists())
 
+    def test_baseline_retention_uses_directory_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # The oldest baseline has the largest SHA.
+            baselines = [root / f"{i:040x}" for i in reversed(range(201))]
+            now = int(time.time())
+            for i, directory in enumerate(baselines):
+                directory.mkdir()
+                os.utime(directory, (now - 300 + i,) * 2)
+
+            prune(root, baselines=True)
+            self.assertTrue(all(p.is_dir() for p in baselines))
+
+            for i, directory in enumerate(baselines):
+                os.utime(directory, (now - 90000 + i,) * 2)
+            notes = root / "notes"
+            notes.mkdir()
+            link = root / ("f" * 40)
+            link.symlink_to(notes, target_is_directory=True)
+            os.utime(notes, (0, 0))
+            prune(root, baselines=True)
+            self.assertFalse(baselines[0].exists())
+            self.assertTrue(all(p.is_dir() for p in baselines[1:]))
+            self.assertTrue(notes.is_dir())
+            self.assertTrue(link.is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()
