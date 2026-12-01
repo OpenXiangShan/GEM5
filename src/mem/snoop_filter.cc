@@ -254,6 +254,31 @@ SnoopFilter::lookupSnoop(Packet* cpkt)
 }
 
 void
+SnoopFilter::finishVictimProbe(const Packet *pkt, const ResponsePort &port)
+{
+    const Addr addr = pkt->getBlockAddr(linesize) |
+        (pkt->isSecure() ? LineSecure : 0);
+    auto it = cachedLocations.find(addr);
+    assert(it != cachedLocations.end());
+    const auto mask = portToMask(port);
+    assert((it->second.holder & mask).any());
+    it->second.holder &= ~mask;
+    eraseIfNullEntry(it);
+}
+
+std::pair<bool, Cycles>
+SnoopFilter::lookupVictimProbe(const Packet *pkt,
+                              const ResponsePort &port) const
+{
+    const Addr addr = pkt->getBlockAddr(linesize) |
+        (pkt->isSecure() ? LineSecure : 0);
+    auto it = cachedLocations.find(addr);
+    return {it != cachedLocations.end() &&
+        (it->second.holder & portToMask(port)).any(),
+        lookupLatency};
+}
+
+void
 SnoopFilter::updateSnoopResponse(const Packet* cpkt,
                                  const ResponsePort& rsp_port,
                                  const ResponsePort& req_port)
