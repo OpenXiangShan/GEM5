@@ -244,8 +244,9 @@ MatrixRegFile::read(MatrixBankKind bank, size_t reg_idx, uint32_t rows,
     const size_t width = elemBytes(type);
     const size_t physical_rows = bank == MatrixBankKind::B ? cols : rows;
     const size_t used_bytes = (bank == MatrixBankKind::B ? rows : cols) * width;
-    if (!fitsMatrixRegister(bank, rows, cols, type))
+    if (!fitsMatrixRegister(bank, rows, cols, type)) {
         return false;
+    }
 
     // Unwritten accumulator bytes read as zero, including after a partial load.
     if (bank != MatrixBankKind::C) {

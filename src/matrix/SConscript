@@ -9,3 +9,6 @@ Source('LocalMMUModel.cc')
 Source('CUTETOP.cc')
 Source('Scoreboard.cc')
 Source('MRegFile.cc')
+
+GTest('cute_request.test', 'cute_request.test.cc', 'MRegFile.cc',
+      'Scoreboard.cc')

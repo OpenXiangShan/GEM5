@@ -50,6 +50,7 @@ namespace
 
 // A vector accepted by the PE produces a result six cycles later.
 constexpr unsigned FReducePePipelineTailCycles = 6;
+constexpr size_t IssueWindowDepth = 8;
 
 MatrixBankKind
 lsuMatrixBank(const AmuLsuDesc &desc)
@@ -794,15 +795,12 @@ DetailedCuteBackend::processTaskEvents()
                 retireTaskSlot(microTaskKindForEntry(event.entry),
                                event.entry.request.seq);
             }
-            const auto slot = std::find_if(issueWindow.begin(), issueWindow.end(),
-                [&](const IssueSlot &s) {
-                    return s.entry.request.seq == event.entry.request.seq;
+            const auto slot = std::find_if(
+                issueWindow.begin(), issueWindow.end(), [&](const auto &item) {
+                    return item.entry.request.seq == event.entry.request.seq;
                 });
             assert(slot != issueWindow.end() && slot->issued);
             slot->completed = true;
-            while (!issueWindow.empty() && issueWindow.front().completed) {
-                issueWindow.pop_front();
-            }
             break;
         }
     }
@@ -1169,11 +1167,6 @@ DetailedCuteBackend::issueOldestReady()
             break;
         }
     }
-    // RTL has a command FIFO feeding a separate, in-order retiring window.
-    if (!fifo.empty() && issueWindow.size() < (fifoDepth ? fifoDepth : 8)) {
-        issueWindow.push_back({std::move(fifo.front())});
-        fifo.pop_front();
-    }
 }
 
 void
@@ -1189,6 +1182,15 @@ DetailedCuteBackend::step()
     issueOldestReady();
     advanceTaskSlots();
     processTaskEvents();
+
+    // One entry can retire and return its slot to the FIFO in the same cycle.
+    if (!issueWindow.empty() && issueWindow.front().completed) {
+        issueWindow.pop_front();
+    }
+    if (!fifo.empty() && issueWindow.size() < IssueWindowDepth) {
+        issueWindow.push_back({std::move(fifo.front())});
+        fifo.pop_front();
+    }
 }
 
 CuteCompletion
