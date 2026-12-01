@@ -1251,11 +1251,10 @@ bool isWriteReqType(CHIRequestType type) {
 }
 
 bool isAtomicReqType(CHIRequestType type) {
-  if (type == CHIRequestType:AtomicLoad ||
-      type == CHIRequestType:AtomicStore) {
-    return true;
-  }
-  return false;
+  return type == CHIRequestType:AtomicLoad ||
+         type == CHIRequestType:AtomicStore ||
+         type == CHIRequestType:AtomicReturn ||
+         type == CHIRequestType:AtomicNoReturn;
 }
 
 bool isStashReqType(CHIRequestType type) {
