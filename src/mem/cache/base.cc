@@ -990,7 +990,13 @@ BaseCache::bindDcacheMainPipe(o3::LSQ &lsq)
         DPRINTF(HWPrefetch, "Connected L1D prefetch source to MainPipe\n");
         lsq.setDcachePrefetchSource(
             [this] {
-                return prefetcher->nextPrefetchReadyTime() <= curTick();
+                // Leave the candidate in the PFQ while the sender has
+                // requests ready or MSHR pressure is high. Leave room for
+                // one allocation between dequeue and the S2 capacity check.
+                return prefetcher->nextPrefetchReadyTime() <= curTick() &&
+                    mshrQueue.canPrefetchWithExtraAllocated(
+                        dcacheMainPipeHeldMSHRCredits + 1) &&
+                    !mshrQueue.getNext() && !writeBuffer.getNext();
             },
             [this] {
                 PacketPtr pkt = prefetcher->getPacket();
@@ -3865,6 +3871,11 @@ BaseCache::CacheReqPacketQueue::sendDeferredPacket()
     if (!waitingOnRetry) {
         to_schedule = to_schedule ? to_schedule : cache.nextQueueReadyTime();
         schedSendEvent(to_schedule);
+        // Wake MainPipe when ready miss and writeback traffic clears.
+        if (cache.usesDcachePrefetchMainPipe() &&
+            !cache.mshrQueue.getNext() && !cache.writeBuffer.getNext()) {
+            cache.notifyPrefetchReady(cache.prefetcher->nextPrefetchReadyTime());
+        }
     }
 }
 
