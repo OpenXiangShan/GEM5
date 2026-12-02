@@ -214,7 +214,8 @@ CoherentXBar::startup()
 }
 
 bool
-CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
+CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id,
+                           Cache *victim_clean_receiver)
 {
     // determine the source port based on the id
     ResponsePort *src_port = cpuSidePorts[cpu_side_port_id];
@@ -225,7 +226,7 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     // remember if the packet is an express snoop
     bool is_express_snoop = pkt->isExpressSnoop();
     bool cache_responding = pkt->cacheResponding();
-    const bool use_req_layer = !is_express_snoop;
+    const bool use_req_layer = !is_express_snoop && !victim_clean_receiver;
     // for normal requests, going downstream, the express snoop flag
     // and the cache responding flag should always be the same
     assert(is_express_snoop == cache_responding);
@@ -366,7 +367,11 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
             // since it is a normal request, attempt to send the packet
             DPRINTF(CoherentXBar, "%s: Forwarding %s to port %s\n", __func__,
                     pkt->print(), memSidePorts[mem_side_port_id]->name());
-            success = memSidePorts[mem_side_port_id]->sendTimingReq(pkt);
+            if (victim_clean_receiver) {
+                victim_clean_receiver->recvVictimWriteClean(pkt);
+            } else {
+                success = memSidePorts[mem_side_port_id]->sendTimingReq(pkt);
+            }
         } else {
             // no need to forward, turn this packet around and respond
             // directly
@@ -629,6 +634,22 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
     if (pkt->isVictimProbe()) {
         panic_if(!victimProbePort, "%s: no L2 victim probe port", name());
         auto &port = *victimProbePort;
+        auto *state = pkt->findNextSenderState<Cache::VictimProbeState>();
+        assert(state);
+        if (state->cleanReceiver) {
+            if (auto *release = victimProbeDcache->takeVictimWriteClean(
+                    pkt, state->cleanRequest)) {
+                [[maybe_unused]] bool accepted =
+                    recvTimingReq(release, port.getId(), state->cleanReceiver);
+                assert(accepted);
+                pkt->setVictimProbeRetry();
+                return;
+            }
+            if (state->cleanRequest) {
+                pkt->setVictimProbeRetry();
+                return;
+            }
+        }
         auto [probe, latency] = snoopFilter->lookupVictimProbe(pkt, port);
         pkt->headerDelay += latency * clockPeriod();
         snoopFanout.sample(probe ? 1 : 0);
