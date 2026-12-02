@@ -2195,10 +2195,27 @@ Fetch::sendInstructionsToDecode()
             !cpu->isDraining() && cpu->getDecode()->canStartEmptyFastFetch(tid)) {
             startFastFetch(tid, true);
         }
-        const bool first_fast = fastFetchRouting && !insts.empty() &&
-                                prepareFastFetchMask(insts.front());
-        const bool split_block = first_fast;
+        bool first_fast = fastFetchRouting && !insts.empty() &&
+                          prepareFastFetchMask(insts.front());
         const auto packet_block = insts.empty() ? 0 : insts.front()->getFtqId();
+        if (first_fast) {
+            // Keep a fusible FTQ boundary in the original normal packet.
+            const unsigned packet_size = std::min<size_t>(decodeWidth,
+                                                          insts.size());
+            for (unsigned index = 1; index < packet_size; ++index) {
+                if (insts[index]->getFtqId() != packet_block) {
+                    if (cpu->getDecode()->canFuse(insts[index - 1],
+                                                  insts[index])) {
+                        first_fast = false;
+                        stopFastFetchEpoch(tid, fastFetchEpoch[tid]);
+                        toDecode->fastFetchStopReason =
+                            FastFetchStopReason::Fusion;
+                    }
+                    break;
+                }
+            }
+        }
+        const bool split_block = first_fast;
         if (fastFetchRouting) {
             toDecode->fastFetchEpoch = fastFetchEpoch[tid];
         }

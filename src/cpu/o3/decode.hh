@@ -154,6 +154,10 @@ class Decode
 
     void setIgnoreNextFusion(Addr pc) { ignoreFusionPC = pc; lastSetIgnoreTick = curTick(); }
 
+    /** Probe fusion without changing the ignored-PC state. */
+    bool canFuse(const DynInstPtr &first, const DynInstPtr &second)
+    { return static_cast<bool>(prepareFusion(first, second, false)); }
+
   private:
 
     void checkAndFuseInsts(std::vector<DynInstPtr> &vec, DynInstPtr& cur);
