@@ -165,6 +165,13 @@ class Cache : public BaseCache
         return victimReservation.active() ? victimReservation.blk : nullptr;
     }
 
+    bool isReservedVictimLine(Addr addr, bool secure) const override
+    {
+        return victimReservation.active() &&
+            victimReservation.secure == secure &&
+            (addr & ~(Addr(blkSize - 1))) == victimReservation.addr;
+    }
+
     Cycles handleAtomicReqMiss(PacketPtr pkt, CacheBlk *&blk,
                                PacketList &writebacks) override;
 
