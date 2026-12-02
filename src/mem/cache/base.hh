@@ -720,6 +720,12 @@ class BaseCache : public ClockedObject, public CacheAccessor
                             bool can_allocate = true);
 
     /**
+     * Return the way reserved by an in-flight inclusive victim probe,
+     * or nullptr when no way is reserved.
+     */
+    virtual CacheBlk *victimProbeReservedBlk() const { return nullptr; }
+
+    /**
      * Snoops bus transactions to maintain coherence.
      * @param pkt The current bus transaction.
      */
@@ -1348,6 +1354,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
         statistics::Scalar victimProbeRetries;
         statistics::Scalar victimProbeTempFills;
         statistics::Scalar victimProbeWaitTicks;
+        statistics::Scalar victimProbeReservations;
+        statistics::Scalar victimProbeReservedConflicts;
 
         /** Number of bytes received */
         statistics::Scalar bytesRecv;

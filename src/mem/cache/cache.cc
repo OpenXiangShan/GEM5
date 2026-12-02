@@ -297,7 +297,7 @@ Cache::recvTimingResp(PacketPtr pkt)
         return;
     }
     DeferredFill fill{std::unique_ptr<Packet>(pkt)};
-    if (victimProbeFill || !tryTimingResp(fill)) {
+    if (victimReservation.active() || !tryTimingResp(fill)) {
         deferredFills.push_back(std::move(fill));
         if (!victimProbeEvent.scheduled()) {
             schedule(victimProbeEvent, clockEdge(Cycles(1)));
@@ -329,6 +329,18 @@ Cache::tryTimingResp(DeferredFill &deferred)
                 deferred.victimInserted = curTick() - victim->getAge();
             }
         }
+    }
+
+    if (victim && victimReservation.active() &&
+        victim == victimReservation.blk) {
+        // Another fill owns this way until its probe completes. Drop the
+        // cached selection and retry once the way is released.
+        ++stats.victimProbeReservedConflicts;
+        DPRINTF(CacheRepl, "Victim %s is reserved by a pending probe\n",
+                victim->print());
+        deferred.victim = nullptr;
+        deferred.victimInserted = 0;
+        return false;
     }
 
     if (victim && victim->isValid()) {
@@ -385,8 +397,17 @@ Cache::tryTimingResp(DeferredFill &deferred)
             DPRINTF(CacheRepl, "Victim probe ack for %#lx (dirty %d), "
                     "replacement with %#lx at tick %llu\n", addr,
                     probe.hasData(), pkt->getAddr(), done);
-            victimProbeBlock = victim;
-            victimProbeFill = std::move(deferred.pkt);
+            assert(!victimReservation.active());
+            assert(victim->isValid());
+            assert(addr == regenerateBlkAddr(victim));
+            victimReservation.fill = std::move(deferred.pkt);
+            victimReservation.blk = victim;
+            victimReservation.addr = addr;
+            victimReservation.secure = secure;
+            victimReservation.readyTick = done;
+            ++stats.victimProbeReservations;
+            DPRINTF(CacheRepl, "Reserved victim %s until tick %llu\n",
+                    victim->print(), done);
             setBlocked(Blocked_VictimProbe);
             reschedule(victimProbeEvent, done, true);
             return true;
@@ -413,17 +434,21 @@ Cache::handleBusyVictim(DeferredFill &fill, const MSHR &mshr)
 void
 Cache::retryDeferredFills()
 {
-    if (victimProbeFill) {
+    if (victimReservation.active()) {
         // Port retries are scheduled for a later tick. Make the unblocked
         // state visible to the refill path when it reschedules prefetches.
         clearBlocked(Blocked_VictimProbe);
-        completeTimingResp(victimProbeFill.release(), victimProbeBlock);
-        victimProbeBlock = nullptr;
+        assert(victimReservation.fill);
+        PacketPtr pkt = victimReservation.fill.release();
+        CacheBlk *blk = victimReservation.blk;
+        DPRINTF(CacheRepl, "Releasing reserved victim %s\n", blk->print());
+        victimReservation.clear();
+        completeTimingResp(pkt, blk);
     }
 
     // A busy victim can depend on another response in this queue.
     const size_t count = deferredFills.size();
-    for (size_t i = 0; i < count && !victimProbeFill; ++i) {
+    for (size_t i = 0; i < count && !victimReservation.active(); ++i) {
         auto fill = std::move(deferredFills.front());
         deferredFills.pop_front();
         if (!tryTimingResp(fill)) {
@@ -562,7 +587,7 @@ Cache::trySatisfyFunctionalFill(PacketPtr pkt)
         return pkt->trySatisfyFunctional(fill);
     };
 
-    if (victimProbeFill && satisfy(victimProbeFill.get())) {
+    if (victimReservation.fill && satisfy(victimReservation.fill.get())) {
         return true;
     }
     for (const auto &fill : deferredFills) {
