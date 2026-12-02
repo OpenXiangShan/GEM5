@@ -96,7 +96,7 @@ def create_system(
     if options.chi_config:
         chi_defs = read_config_file(options.chi_config)
     elif options.topology == "CustomMesh":
-        m5.fatal("--noc-config must be provided if topology is CustomMesh")
+        m5.fatal("--chi-config must be provided if topology is CustomMesh")
     else:
         # Use the defaults from CHI_config
         from . import CHI_config as chi_defs
@@ -137,13 +137,13 @@ def create_system(
     class L2Cache(RubyCache):
         level = 2
         dataAccessLatency = 2 if options.chi_kmhv3_timing else 13
-        tagAccessLatency = 2
+        tagAccessLatency = 1 if options.chi_kmhv3_timing else 2
         size = options.l2_size
         assoc = options.l2_assoc
 
     class HNFCache(RubyCache):
         level = 3
-        dataAccessLatency = 17
+        dataAccessLatency = 5 if options.chi_kmhv3_timing else 17
         tagAccessLatency = 2
         size = options.l3_size
         assoc = options.l3_assoc
