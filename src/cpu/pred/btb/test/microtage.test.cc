@@ -171,7 +171,7 @@ TEST_F(MicroTAGES3UpdateTest, S3UpdateOnReadAllocatesOnlyOnMiss)
     EXPECT_EQ(tage->tageTable[provider.table][provider.index][provider.way].counter, 0);
 }
 
-TEST_F(MicroTAGES3UpdateTest, ResolvedUpdateOnReadAllocatesOnlyOnMiss)
+TEST_F(MicroTAGES3UpdateTest, ResolvedUpdateOnReadAllocatesOnMissOrRedirectWithWrongDirection)
 {
     tage->usingS3Pred = false;
     tage->updateOnRead = true;
@@ -180,26 +180,50 @@ TEST_F(MicroTAGES3UpdateTest, ResolvedUpdateOnReadAllocatesOnlyOnMiss)
     const auto seed = makeStagePred(0x1800, {entry}, {});
     primePrediction(tage.get(), seed);
     const auto meta = tage->threadMeta[0];
-    ASSERT_FALSE(meta->preds.at(entry.branch.pc).mainInfo.found);
+    const auto &original_pred = meta->preds.at(entry.branch.pc);
+    ASSERT_FALSE(original_pred.mainInfo.found);
+    ASSERT_FALSE(original_pred.taken);
 
     FetchTarget stream;
     stream.startPC = seed.bbStart;
     stream.predMetas[tage->getComponentIdx()] = meta;
     const PredictionUpdateContext context(stream);
-    const PreparedUpdate correct(
+    const PreparedUpdate correct_base(
         std::vector<BranchOutcome>{makeBranchOutcome(entry, false, false)});
-    tage->doResolveUpdate(context, correct);
+    tage->doResolveUpdate(context, correct_base);
     ASSERT_EQ(tage->tageStats.updateAllocSuccess, 1ULL);
     const auto provider = tage->generateSinglePrediction(entry, seed.bbStart, meta).mainInfo;
     ASSERT_TRUE(provider.found);
-    EXPECT_EQ(provider.table, 0);
+    ASSERT_EQ(provider.table, 0);
     EXPECT_EQ(provider.entry.counter, -1);
+    const auto &provider_way = tage->tageTable[provider.table][provider.index][provider.way];
 
-    const PreparedUpdate wrong(
-        std::vector<BranchOutcome>{makeBranchOutcome(entry, true, true)});
-    tage->doResolveUpdate(context, wrong);
+    // Keep the original miss snapshot so the next updates must use a reread.
+    const PreparedUpdate correct_direction_with_redirect(
+        std::vector<BranchOutcome>{makeBranchOutcome(entry, false, true)});
+    tage->doResolveUpdate(context, correct_direction_with_redirect);
     EXPECT_EQ(tage->tageStats.updateAllocSuccess, 1ULL);
-    EXPECT_EQ(tage->tageTable[provider.table][provider.index][provider.way].counter, 0);
+    EXPECT_EQ(provider_way.counter, -2);
+
+    const PreparedUpdate wrong_direction_without_redirect(
+        std::vector<BranchOutcome>{makeBranchOutcome(entry, true, false)});
+    tage->doResolveUpdate(context, wrong_direction_without_redirect);
+    tage->doResolveUpdate(context, wrong_direction_without_redirect);
+    EXPECT_EQ(tage->tageStats.updateAllocSuccess, 1ULL);
+    ASSERT_EQ(provider_way.counter, 0);
+
+    // Only the reread direction is wrong, and the update flips it back.
+    const PreparedUpdate wrong_direction_with_redirect(
+        std::vector<BranchOutcome>{makeBranchOutcome(entry, false, true)});
+    tage->doResolveUpdate(context, wrong_direction_with_redirect);
+    EXPECT_EQ(provider_way.counter, -1);
+    EXPECT_EQ(tage->tageStats.updateAllocSuccess, 2ULL);
+    const auto longer_provider =
+        tage->generateSinglePrediction(entry, seed.bbStart, meta).mainInfo;
+    ASSERT_TRUE(longer_provider.found);
+    EXPECT_EQ(longer_provider.table, 1);
+    EXPECT_EQ(longer_provider.entry.counter, -1);
+    EXPECT_FALSE(longer_provider.entry.useful);
 }
 
 TEST_F(MicroTAGES3UpdateTest, StopsTrainingAfterFirstTakenControl)
@@ -375,7 +399,6 @@ TEST_F(MicroTAGES3UpdateTest, HighestTableProviderKeepsUsefulWhenWeakened)
 
     tage->usingS3Pred = false;
     tage->setTrainingStage(PredictorTrainingStage::Resolve);
-    provider.counter = 1;
 
     FetchTarget stream;
     stream.startPC = seed.bbStart;
@@ -383,11 +406,16 @@ TEST_F(MicroTAGES3UpdateTest, HighestTableProviderKeepsUsefulWhenWeakened)
     const PredictionUpdateContext context(stream);
     const PreparedUpdate update(
         std::vector<BranchOutcome>{makeBranchOutcome(entry, false, true)});
-    tage->doResolveUpdate(context, update);
-    EXPECT_EQ(provider.counter, 0);
-    EXPECT_TRUE(provider.useful);
-    EXPECT_EQ(tage->tageStats.updateAllocSuccess, 0ULL);
-    EXPECT_EQ(tage->tageStats.updateAllocFailureNoValidTable, 0ULL);
+    for (const bool update_on_read : {false, true}) {
+        SCOPED_TRACE(update_on_read);
+        tage->updateOnRead = update_on_read;
+        provider.counter = 1;
+        tage->doResolveUpdate(context, update);
+        EXPECT_EQ(provider.counter, 0);
+        EXPECT_TRUE(provider.useful);
+        EXPECT_EQ(tage->tageStats.updateAllocSuccess, 0ULL);
+        EXPECT_EQ(tage->tageStats.updateAllocFailureNoValidTable, 0ULL);
+    }
 }
 
 } // namespace test

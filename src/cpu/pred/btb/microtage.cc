@@ -546,9 +546,10 @@ MicroTAGE::updatePredictorStateAndCheckAllocation(const BranchPrediction &entry,
         }
     }
 
-    // A fresh table lookup makes allocation depend only on provider presence.
-    if (updateOnRead) {
-        return !main_info.found;
+    // Allocate from T0 on a training miss, even when the base direction
+    // was correct. A provider hit can still allocate on a direction redirect.
+    if (updateOnRead && !main_info.found) {
+        return true;
     }
 
     // Check if misprediction occurred
@@ -673,7 +674,7 @@ MicroTAGE::handleNewEntryAllocation(const Addr &startPC,
     int &resetCnt = usesTidPartitionedStorage() ?
         usefulResetCntByThread[tid] : usefulResetCnt;
     // Match BTBTAGE's priority within each candidate set:
-    // invalid, then weak and not useful, then any not-useful way.
+    // empty (invalid), then weak and not useful, then any not-useful way.
     const bool isS3Update = mode == TrainingMode::S3Update;
     auto count_alloc_success = [&]() {
         if (isS3Update) {
