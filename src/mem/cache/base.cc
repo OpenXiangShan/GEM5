@@ -999,7 +999,8 @@ BaseCache::bindDcacheMainPipe(o3::LSQ &lsq)
         lsq.setDcachePrefetchSource(
             [this] {
                 if (prefetcher->nextPrefetchReadyTime() > curTick() ||
-                    !hasMSHRCapacityForPrefetch())
+                    !mshrQueue.canPrefetchWithExtraAllocated(
+                        dcacheMainPipeHeldMSHRCredits + 1))
                     return false;
                 const bool blocked = pfWaitCacheBlocked && isBlocked();
                 const bool ready_mshr = pfWaitLegacySender && mshrQueue.getNext();
