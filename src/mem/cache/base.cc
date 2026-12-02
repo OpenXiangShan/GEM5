@@ -2575,6 +2575,16 @@ BaseCache::allocateBlock(
     if (!victim)
         return nullptr;
 
+    // A way reserved by an in-flight inclusive replacement must not be
+    // allocated by another fill. The owner clears the reservation before
+    // completing its own fill, so any match here is a conflict.
+    if (inclusiveVictimProbe && victim == victimProbeReservedBlk()) {
+        ++stats.victimProbeReservedConflicts;
+        DPRINTF(CacheRepl, "Victim %s is reserved by a pending probe\n",
+                victim->print());
+        return nullptr;
+    }
+
     // Print victim block's information
     DPRINTF(CacheRepl, "Replacement victim: %s\n", victim->print());
 
@@ -3288,6 +3298,10 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "L2 fills using a temporary block to avoid a victim probe stall"),
     ADD_STAT(victimProbeWaitTicks, statistics::units::Tick::get(),
              "ticks spent waiting for L2 replacement probe acknowledgements"),
+    ADD_STAT(victimProbeReservations, statistics::units::Count::get(),
+             "ways reserved by in-flight L2 replacement probes"),
+    ADD_STAT(victimProbeReservedConflicts, statistics::units::Count::get(),
+             "victim selections that hit a reserved way"),
     ADD_STAT(bytesRecv, statistics::units::Count::get(),
              "number of bytes received from lower cache."),
     ADD_STAT(multimshr, statistics::units::Count::get(),
