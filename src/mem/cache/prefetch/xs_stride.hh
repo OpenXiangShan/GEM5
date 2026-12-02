@@ -34,6 +34,7 @@ class XSStridePrefetcher : public Queued
   const bool useXsDepth;
   const bool useRedundantTable;
   const bool fuzzyStrideMatching;
+  const bool enableLongStride;
   const unsigned shortStrideThres;
   const bool strideDynDepth{false};
   const bool enableNonStrideFilter;

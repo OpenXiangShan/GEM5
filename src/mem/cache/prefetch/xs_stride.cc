@@ -15,6 +15,7 @@ namespace prefetch
 XSStridePrefetcher::XSStridePrefetcher(const XSStridePrefetcherParams &p)
     : Queued(p),useXsDepth(p.use_xs_depth),useRedundantTable(p.use_redundant_table),
       fuzzyStrideMatching(p.fuzzy_stride_matching),
+      enableLongStride(p.enable_long_stride),
       shortStrideThres(p.short_stride_thres),
       strideDynDepth(p.stride_dyn_depth),
       enableNonStrideFilter(p.enable_non_stride_filter),
@@ -87,7 +88,10 @@ XSStridePrefetcher::strideLookup(AssociativeSet<StrideEntry> &stride, const Pref
         }
         stride.accessEntry(entry);
         int64_t new_stride = lookupAddr - entry->lastAddr;
-        if (new_stride == 0 || (labs(new_stride) < 64 && (miss_repeat || entry->longStride.calcSaturation() >= 0.5))) {
+        const bool ignore_small_stride = labs(new_stride) < 64 &&
+            (miss_repeat || (enableLongStride &&
+                            entry->longStride.calcSaturation() >= 0.5));
+        if (new_stride == 0 || ignore_small_stride) {
             DPRINTF(XSStridePrefetcher, "Stride touch in the same blk, ignore redundant req\n");
             return false;
         }
@@ -96,7 +100,7 @@ XSStridePrefetcher::strideLookup(AssociativeSet<StrideEntry> &stride, const Pref
         DPRINTF(XSStridePrefetcher, "Stride hit, with stride: %ld(%lx), old stride: %ld(%lx), long stride: %.2f\n",
                 new_stride, new_stride, entry->stride, entry->stride, entry->longStride.calcSaturation());
 
-        if (shortStrideThres) {
+        if (enableLongStride && shortStrideThres) {
             if (labs(new_stride) > shortStrideThres) {
                 entry->longStride.saturate();
             } else {
@@ -104,7 +108,9 @@ XSStridePrefetcher::strideLookup(AssociativeSet<StrideEntry> &stride, const Pref
             }
         }
 
-        if (shortStrideThres && entry->longStride.calcSaturation() > 0.5 && labs(new_stride) < shortStrideThres) {
+        if (enableLongStride && shortStrideThres &&
+            entry->longStride.calcSaturation() > 0.5 &&
+            labs(new_stride) < shortStrideThres) {
             DPRINTF(XSStridePrefetcher, "Ignore short stride %li for long stride pattern\n", new_stride);
             return false;
         } else {
@@ -252,6 +258,8 @@ XSStridePrefetcher::strideLookup(AssociativeSet<StrideEntry> &stride, const Pref
         entry->stride = 0;
         entry->depth = 1;
         entry->lateConf.reset();
+        // A new PC starts without the previous occupant's long-stride bias.
+        entry->longStride.reset();
         entry->pc = pfi.getPC();
         entry->contextId = context_id;
         entry->histStrides.clear();

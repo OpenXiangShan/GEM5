@@ -454,6 +454,7 @@ def _configure_xs_composite_default(prefetcher, options):
     prefetcher.enable_bop = False
     prefetcher.enable_temporal = True
     prefetcher.enable_sstride = False
+    prefetcher.sstride.enable_long_stride = False
     prefetcher.enable_xsstream = False
     prefetcher.enable_opt = False
     prefetcher.pht_pf_level = options.pht_pf_level
@@ -465,6 +466,7 @@ def _configure_xs_composite_kmh_align(prefetcher):
     prefetcher.enable_bop = False
     prefetcher.enable_temporal = False
     prefetcher.enable_sstride = True
+    prefetcher.sstride.enable_long_stride = False
     prefetcher.sstride_require_first_issue_tlb_hit = True
     prefetcher.enable_xsstream = True
     prefetcher.enable_opt = False

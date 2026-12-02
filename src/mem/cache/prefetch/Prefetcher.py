@@ -274,6 +274,9 @@ class XSStridePrefetcher(QueuedPrefetcher):
 
     use_xs_depth = Param.Bool(True,"use xs rtl stride depth")
     fuzzy_stride_matching = Param.Bool(False, "Match stride with fuzzy condition")
+    enable_long_stride = Param.Bool(
+        True, "Track long-stride bias and use it to filter shorter strides"
+    )
     short_stride_thres = Param.Unsigned(512, "Ignore short strides when there are long strides (Bytes)")
     stride_dyn_depth = Param.Bool(False, "Dynamic depth of stride table")
     stride_entries = Param.MemorySize("10", "Stride Entries")
