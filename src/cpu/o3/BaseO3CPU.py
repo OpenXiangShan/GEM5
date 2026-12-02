@@ -167,7 +167,7 @@ class BaseO3CPU(BaseCPU):
     enableFastFetch = Param.Bool(False,
         "Enable the IFU fast-fetch bypass")
     enableFastFetchOnEmpty = Param.Bool(
-        False, "Rearm mask-routed fast fetch when IBuffer and normal link are empty"
+        False, "Start fast fetch when IBuffer and the normal link are empty"
     )
     fastFetchBytes = Param.Unsigned(64,
         "Maximum fast-fetch byte window per FTQ block")

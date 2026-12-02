@@ -201,7 +201,6 @@ Decode::resetStage()
             fastFetchClosedEpoch[tid] = 0;
             fastFetchNormalOnly[tid] = false;
             fastFetchBlockInsts[tid] = 0;
-            fastFetchBlockComplete[tid] = false;
         }
     }
     if (compactionEnabled) {
@@ -696,7 +695,6 @@ Decode::routeFastFetchPacket()
         fastFetchNormalOnly[tid] = epoch <= fastFetchClosedEpoch[tid];
         fastFetchContinuing[tid] = false;
         fastFetchBlockInsts[tid] = 0;
-        fastFetchBlockComplete[tid] = false;
     }
     const bool current_epoch = epoch && epoch == fastFetchEpoch[tid] &&
                                epoch > fastFetchClosedEpoch[tid];
@@ -711,7 +709,6 @@ Decode::routeFastFetchPacket()
         }
     }
 
-    const unsigned offered = packet.fastFetchMask.count();
     unsigned count = 0;
     while (count < static_cast<unsigned>(packet.size) &&
            packet.fastFetchMask.test(count) && valid_mask.test(count)) {
@@ -737,16 +734,9 @@ Decode::routeFastFetchPacket()
         reason = FastFetchStopReason::Fusion;
     }
     std::bitset<MaxWidth> fast_mask;
-    bool next_block = false;
-    bool complete = false;
     if (count) {
         const auto block = packet.insts[0]->getFtqId();
         if (fastFetchBlockInsts[tid] && block != fastFetchBlockId[tid]) {
-            next_block = true;
-            if (!fastFetchBlockComplete[tid]) {
-                fetch_ptr->recordFastFetchRouting(0, 0, true, false,
-                                                 FastFetchStopReason::None);
-            }
             fastFetchBlockInsts[tid] = 0;
         }
         fastFetchBlockId[tid] = block;
@@ -757,14 +747,9 @@ Decode::routeFastFetchPacket()
             fast_mask.set(index);
             packet.insts[index]->setFastFetchAccepted();
             fixedbuffer[tid].push_back(packet.insts[index]);
+            fetch_ptr->recordFastFetchAccepted(packet.insts[index]);
         }
-        complete = packet.fastFetchBlockComplete &&
-                   count == static_cast<unsigned>(packet.size);
-        fastFetchBlockComplete[tid] = complete;
         fastFetchContinuing[tid] = true;
-        fetch_ptr->recordFastFetchAccepted(tid, count, continuation);
-    } else if (offered) {
-        fetch_ptr->recordFastFetchDropped();
     }
 
     packet.normalFetchMask &= ~fast_mask;
@@ -781,8 +766,6 @@ Decode::routeFastFetchPacket()
              FastFetchStopReason::Safety);
         fetch_ptr->stopFastFetchEpoch(tid, epoch);
     }
-    fetch_ptr->recordFastFetchRouting(normal, packet.size - valid_mask.count(),
-                                     complete, next_block, stop_reason);
     DPRINTF(FastFetch,
             "route tid=%u epoch=%llu size=%u offered=%#llx valid=%#llx "
             "fast=%#llx normal=%#llx ready=%llu cycle=%llu "

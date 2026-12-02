@@ -283,7 +283,6 @@ class Decode
     bool fastFetchNormalOnly[MaxThreads]{};
     uint64_t fastFetchBlockId[MaxThreads]{};
     unsigned fastFetchBlockInsts[MaxThreads]{};
-    bool fastFetchBlockComplete[MaxThreads]{};
 
     /** Queue of all instructions coming from fetch this cycle. */
     boost::circular_buffer<DynInstPtr> fixedbuffer[MaxThreads];

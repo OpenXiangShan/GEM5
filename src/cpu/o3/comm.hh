@@ -157,7 +157,7 @@ squashCauseToStallReason(SquashCause cause)
 enum class FastFetchStopReason
 {
     None, InstructionLimit, ByteLimit, Safety, Fusion, Blocked,
-    OlderNormal, Stale, NumReasons
+    OlderNormal, Stale
 };
 
 struct FetchStruct
@@ -171,7 +171,6 @@ struct FetchStruct
     uint64_t fastFetchEpoch;
     Cycles normalReadyCycle;
     FastFetchStopReason fastFetchStopReason;
-    bool fastFetchBlockComplete;
     Fault fetchFault;
     InstSeqNum fetchFaultSN;
     bool clearFetchFault;

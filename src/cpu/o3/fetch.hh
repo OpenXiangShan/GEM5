@@ -433,7 +433,7 @@ class Fetch
     void sendInstructionsToDecode();
 
     void clearFastFetchState(ThreadID tid);
-    void armFastFetch(ThreadID tid, bool on_empty = false);
+    void startFastFetch(ThreadID tid, bool on_empty = false);
     bool prepareFastFetchMask(const DynInstPtr &instruction);
 
     /**
@@ -623,14 +623,10 @@ class Fetch
     bool isTraceInstruction(InstSeqNum seqNum) const;
     void cleanupTraceMetadataOnCommit(InstSeqNum seqNum);
 
-    void recordFastFetchAccepted(ThreadID tid, unsigned count, bool continuation);
-    void recordFastFetchDropped();
+    void recordFastFetchAccepted(const DynInstPtr &instruction);
     uint64_t getFastFetchEpoch(ThreadID tid) const
     { return fastFetchEpoch[tid]; }
     void stopFastFetchEpoch(ThreadID tid, uint64_t epoch);
-    void recordFastFetchRouting(unsigned normal, unsigned invalid,
-                               bool complete, bool next_block,
-                               FastFetchStopReason reason);
     uint64_t findTraceIndexForSeqNum(InstSeqNum seqNum) const;
     bool lookupTraceIndexForSeqNum(InstSeqNum seqNum, uint64_t &index) const;
     Addr getTracePCByIndex(uint64_t index);
@@ -1262,22 +1258,10 @@ class Fetch
         statistics::Scalar predictedBranches;
         /** RISC-V predecode-owned recovery events. */
         statistics::Scalar predecodeRedirects;
-        statistics::Scalar fastFetchCandidateInsts;
-        statistics::Scalar fastFetchPublishedInsts;
-        statistics::Scalar fastFetchAcceptedBundles;
-        statistics::Scalar fastFetchContinuedBundles;
         statistics::Scalar fastFetchAcceptedInsts;
-        statistics::Scalar fastFetchEmptyRearms;
-        statistics::Scalar fastFetchEmptyAcceptedBundles;
         statistics::Scalar fastFetchEmptyAcceptedInsts;
-        statistics::Scalar fastFetchDroppedBundles;
         statistics::Scalar fastFetchPredecodeChecked;
         statistics::Scalar fastFetchPredecodeRedirects;
-        statistics::Scalar fastFetchCompleteBlocks;
-        statistics::Scalar fastFetchNextBlocks;
-        statistics::Scalar fastFetchNormalInsts;
-        statistics::Scalar fastFetchInvalidInsts;
-        statistics::Vector fastFetchStopReasons;
         /** Stat for total number of cycles spent fetching. */
         statistics::Scalar cycles;
         /** Stat for total number of cycles spent squashing. */

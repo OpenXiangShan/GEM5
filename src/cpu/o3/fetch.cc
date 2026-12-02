@@ -323,21 +323,17 @@ Fetch::getTraceReaderIndex() const
 std::string Fetch::name() const { return cpu->name() + ".fetch"; }
 
 void
-Fetch::recordFastFetchAccepted(ThreadID tid, unsigned count, bool continuation)
+Fetch::recordFastFetchAccepted(const DynInstPtr &instruction)
 {
-    ++fetchStats.fastFetchAcceptedBundles;
-    fetchStats.fastFetchContinuedBundles += continuation;
-    fetchStats.fastFetchAcceptedInsts += count;
-    if (fastFetchEmptyEpoch[tid]) {
-        ++fetchStats.fastFetchEmptyAcceptedBundles;
-        fetchStats.fastFetchEmptyAcceptedInsts += count;
+    ++fetchStats.fastFetchAcceptedInsts;
+    if (fastFetchEmptyEpoch[instruction->threadNumber]) {
+        ++fetchStats.fastFetchEmptyAcceptedInsts;
     }
-}
-
-void
-Fetch::recordFastFetchDropped()
-{
-    ++fetchStats.fastFetchDroppedBundles;
+    // With a longer fetch link, predecode can finish before fast acceptance.
+    // Count the instruction at whichever of these two events happens last.
+    if (instruction->isPredecodeChecked()) {
+        ++fetchStats.fastFetchPredecodeChecked;
+    }
 }
 
 void
@@ -345,20 +341,6 @@ Fetch::stopFastFetchEpoch(ThreadID tid, uint64_t epoch)
 {
     if (epoch == fastFetchEpoch[tid]) {
         fastFetchPending[tid] = false;
-    }
-}
-
-void
-Fetch::recordFastFetchRouting(unsigned normal, unsigned invalid,
-                             bool complete, bool next_block,
-                             FastFetchStopReason reason)
-{
-    fetchStats.fastFetchNormalInsts += normal;
-    fetchStats.fastFetchInvalidInsts += invalid;
-    fetchStats.fastFetchCompleteBlocks += complete;
-    fetchStats.fastFetchNextBlocks += next_block;
-    if (reason != FastFetchStopReason::None) {
-        ++fetchStats.fastFetchStopReasons[static_cast<unsigned>(reason)];
     }
 }
 
@@ -383,38 +365,14 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
              "Number of branches that fetch has predicted taken"),
     ADD_STAT(predecodeRedirects, statistics::units::Count::get(),
              "Redirects issued by predecode"),
-    ADD_STAT(fastFetchCandidateInsts, statistics::units::Count::get(),
-             "Instructions considered by fast fetch"),
-    ADD_STAT(fastFetchPublishedInsts, statistics::units::Count::get(),
-             "Instructions published on the fast fetch channel"),
-    ADD_STAT(fastFetchAcceptedBundles, statistics::units::Count::get(),
-             "Fast fetch bundles successfully accepted by Decode"),
-    ADD_STAT(fastFetchContinuedBundles, statistics::units::Count::get(),
-             "Fast fetch bundles accepted after the first recovery bundle"),
     ADD_STAT(fastFetchAcceptedInsts, statistics::units::Count::get(),
              "Instructions accepted from the fast fetch channel"),
-    ADD_STAT(fastFetchEmptyRearms, statistics::units::Count::get(),
-             "Fast fetch opportunities rearmed after IBuffer drains"),
-    ADD_STAT(fastFetchEmptyAcceptedBundles, statistics::units::Count::get(),
-             "Fast bundles accepted in IBuffer-empty opportunities"),
     ADD_STAT(fastFetchEmptyAcceptedInsts, statistics::units::Count::get(),
              "Instructions accepted in IBuffer-empty fast opportunities"),
-    ADD_STAT(fastFetchDroppedBundles, statistics::units::Count::get(),
-             "Fast fetch bundles dropped by Decode"),
     ADD_STAT(fastFetchPredecodeChecked, statistics::units::Count::get(),
              "Fast instructions checked by the normal predecode path"),
     ADD_STAT(fastFetchPredecodeRedirects, statistics::units::Count::get(),
              "Fast instructions covered by a predecode redirect"),
-    ADD_STAT(fastFetchCompleteBlocks, statistics::units::Count::get(),
-             "Fetch blocks completely accepted through mask routing"),
-    ADD_STAT(fastFetchNextBlocks, statistics::units::Count::get(),
-             "Later fetch blocks accepted in the same fast recovery epoch"),
-    ADD_STAT(fastFetchNormalInsts, statistics::units::Count::get(),
-             "Instructions routed once into the normal buffer"),
-    ADD_STAT(fastFetchInvalidInsts, statistics::units::Count::get(),
-             "Invalid slots retained for normal-path resource accounting"),
-    ADD_STAT(fastFetchStopReasons, statistics::units::Count::get(),
-             "Reasons mask routing permanently switches an epoch to normal"),
     ADD_STAT(cycles, statistics::units::Cycle::get(),
              "Number of cycles fetch has run and was not squashing or "
              "blocked"),
@@ -613,16 +571,6 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
               /* last value */ fetch->fetchWidth,
               /* bucket size */ 1)
             .flags(statistics::pdf);
-        fastFetchStopReasons
-            .init(static_cast<unsigned>(FastFetchStopReason::NumReasons))
-            .subname(0, "None")
-            .subname(1, "InstructionLimit")
-            .subname(2, "ByteLimit")
-            .subname(3, "Safety")
-            .subname(4, "Fusion")
-            .subname(5, "Blocked")
-            .subname(6, "OlderNormal")
-            .subname(7, "Stale");
         loadFeedbackDist
             .init(0, 4, 1)
             .flags(statistics::pdf);
@@ -2093,7 +2041,6 @@ Fetch::sendInstructionsToDecode()
     toDecode->fastFetchEpoch = 0;
     toDecode->normalReadyCycle = cpu->curCycle() + normalDeliveryDelay;
     toDecode->fastFetchStopReason = FastFetchStopReason::None;
-    toDecode->fastFetchBlockComplete = false;
 
     // Reset the number of instructions we've fetched
     numInst = 0;
@@ -2246,7 +2193,7 @@ Fetch::sendInstructionsToDecode()
             enableFastFetchOnEmpty && !fastFetchPending[tid] && !insts.empty() &&
             fetchStatus[tid] == Running && !redirectPending[tid] &&
             !cpu->isDraining() && cpu->getDecode()->canStartEmptyFastFetch(tid)) {
-            armFastFetch(tid, true);
+            startFastFetch(tid, true);
         }
         const bool first_fast = fastFetchRouting && !insts.empty() &&
                                 prepareFastFetchMask(insts.front());
@@ -2262,7 +2209,6 @@ Fetch::sendInstructionsToDecode()
             if (fastFetchRouting &&
                 (thread_insts == 0 ? first_fast : prepareFastFetchMask(inst))) {
                 toDecode->fastFetchMask.set(toDecode->size);
-                ++fetchStats.fastFetchPublishedInsts;
             }
             toDecode->normalFetchMask.set(toDecode->size);
             toDecode->insts[toDecode->size++] = inst;
@@ -2281,7 +2227,7 @@ Fetch::sendInstructionsToDecode()
         }
         if (fastFetchRouting && thread_insts) {
             const auto &last = toDecode->insts[toDecode->size - 1];
-            toDecode->fastFetchBlockComplete =
+            const bool complete =
                 last->pcState().getFallThruPC() >= last->getFetchBlockEndPC() ||
                 (last->isControl() && last->readPredTaken()) ||
                 (!insts.empty() && insts.front()->getFtqId() != packet_block);
@@ -2291,7 +2237,7 @@ Fetch::sendInstructionsToDecode()
                     tid, toDecode->fastFetchEpoch, packet_block, thread_insts,
                     toDecode->fastFetchMask.to_ullong(),
                     static_cast<uint64_t>(toDecode->normalReadyCycle),
-                    toDecode->fastFetchBlockComplete,
+                    complete,
                     static_cast<unsigned>(toDecode->fastFetchStopReason));
         }
 
@@ -3110,17 +3056,18 @@ Fetch::handleCommitSignals(ThreadID tid)
         return false;
     }
 
-    const bool arm_fast_fetch =
+    const bool is_fast_fetch_recovery =
         commit_info.squashCause == SquashCause::BranchMispredict ||
         commit_info.squashCause == SquashCause::MemOrderViolation ||
         commit_info.squashCause == SquashCause::ValuePrediction ||
         commit_info.squashCause == SquashCause::LongLatencyFlush;
 
     DPRINTF(FastFetch,
-            "recovery tid=%u cause=%u seq=%llu pc=%#lx arm=%u\n",
+            "recovery tid=%u cause=%u seq=%llu pc=%#lx start=%u\n",
             tid, static_cast<unsigned>(commit_info.squashCause),
             commit_info.doneSeqNum, commit_info.pc->instAddr(),
-            enableFastFetch && arm_fast_fetch && !commit_info.isTrapSquash);
+            enableFastFetch && is_fast_fetch_recovery &&
+            !commit_info.isTrapSquash);
 
     // Check squash signals from commit.
     DPRINTF(Fetch,
@@ -3177,8 +3124,8 @@ Fetch::handleCommitSignals(ThreadID tid)
         }
     }
 
-    if (arm_fast_fetch && !commit_info.isTrapSquash) {
-        armFastFetch(tid);
+    if (is_fast_fetch_recovery && !commit_info.isTrapSquash) {
+        startFastFetch(tid);
     }
 
     return true;
@@ -3324,7 +3271,7 @@ Fetch::clearFastFetchState(ThreadID tid)
 }
 
 void
-Fetch::armFastFetch(ThreadID tid, bool on_empty)
+Fetch::startFastFetch(ThreadID tid, bool on_empty)
 {
     if (!on_empty) {
         clearFastFetchState(tid);
@@ -3336,15 +3283,14 @@ Fetch::armFastFetch(ThreadID tid, bool on_empty)
     fastFetchPending[tid] = enableFastFetch;
     fastFetchEmptyEpoch[tid] = on_empty;
     if (on_empty) {
-        ++fetchStats.fastFetchEmptyRearms;
         DPRINTF(FastFetch,
-                "rearm-empty tid=%u epoch=%llu block=%llu block_valid=%u "
+                "start-empty tid=%u epoch=%llu block=%llu block_valid=%u "
                 "block_insts=%u stopped=%u\n",
                 tid, fastFetchEpoch[tid], fastFetchMaskBlockId[tid],
                 fastFetchBlockValid[tid], fastFetchBlockInsts[tid],
                 fastFetchBlockStopped[tid]);
     } else {
-        DPRINTF(FastFetch, "arm tid=%u enabled=%u bytes=%u epoch=%llu\n",
+        DPRINTF(FastFetch, "start tid=%u enabled=%u bytes=%u epoch=%llu\n",
                 tid, fastFetchPending[tid], fastFetchBytes, fastFetchEpoch[tid]);
     }
 }
@@ -3386,7 +3332,6 @@ Fetch::prepareFastFetchMask(const DynInstPtr &instruction)
         return false;
     }
     ++fastFetchBlockInsts[tid];
-    ++fetchStats.fastFetchCandidateInsts;
     fastFetchBlockStopped[tid] =
         (instruction->isDirectCtrl() || instruction->isIndirectCtrl()) &&
         (!instruction->isCondCtrl() || instruction->readPredTaken());
