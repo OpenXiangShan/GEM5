@@ -556,6 +556,7 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
                 group->readSize == pkt->getSize() &&
                 leader->walkContext == sendingState->walkContext &&
                 leader->translateMode == sendingState->translateMode &&
+                leader->inGstage == sendingState->inGstage &&
                 leader->isVsatp0Mode == sendingState->isVsatp0Mode;
             if (sameContext && leader != sendingState) {
                 group->coalescedReads.emplace_back(sendingState, pkt);
