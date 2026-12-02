@@ -297,7 +297,7 @@ Cache::recvTimingResp(PacketPtr pkt)
         return;
     }
     DeferredFill fill{std::unique_ptr<Packet>(pkt)};
-    if (victimReservation.active() || !tryTimingResp(fill)) {
+    if (!tryTimingResp(fill)) {
         deferredFills.push_back(std::move(fill));
         if (!victimProbeEvent.scheduled()) {
             schedule(victimProbeEvent, clockEdge(Cycles(1)));
@@ -315,6 +315,14 @@ Cache::tryTimingResp(DeferredFill &deferred)
         (pkt->isRead() || pkt->cmd == MemCmd::UpgradeResp ||
          mshr->wasWholeLineWrite);
     const bool allocate = fill && shouldAllocateFill(*mshr);
+
+    if (victimReservation.active() &&
+        isReservedVictimLine(pkt->getAddr(), pkt->isSecure())) {
+        // The target line is being replaced; wait for the eviction so
+        // the reserved way's data stays consistent.
+        ++stats.victimProbeDeferred;
+        return false;
+    }
 
     CacheBlk *victim = nullptr;
     if (allocate && !tags->findBlock(pkt->getAddr(), pkt->isSecure())) {
@@ -353,6 +361,12 @@ Cache::tryTimingResp(DeferredFill &deferred)
         if ((victim_mshr && !can_receive_clean) ||
             writeBuffer.findMatch(addr, secure)) {
             return handleBusyVictim(deferred, *mshr);
+        }
+
+        if (victimReservation.active()) {
+            // Only one inclusive victim probe can be in flight.
+            ++stats.victimProbeDeferred;
+            return false;
         }
 
         auto req = std::make_shared<Request>(
@@ -408,7 +422,6 @@ Cache::tryTimingResp(DeferredFill &deferred)
             ++stats.victimProbeReservations;
             DPRINTF(CacheRepl, "Reserved victim %s until tick %llu\n",
                     victim->print(), done);
-            setBlocked(Blocked_VictimProbe);
             reschedule(victimProbeEvent, done, true);
             return true;
         }
@@ -435,9 +448,8 @@ void
 Cache::retryDeferredFills()
 {
     if (victimReservation.active()) {
-        // Port retries are scheduled for a later tick. Make the unblocked
-        // state visible to the refill path when it reschedules prefetches.
-        clearBlocked(Blocked_VictimProbe);
+        // The modeled probe delay has elapsed. Release the reserved way
+        // and complete the fill that was waiting on it.
         assert(victimReservation.fill);
         PacketPtr pkt = victimReservation.fill.release();
         CacheBlk *blk = victimReservation.blk;

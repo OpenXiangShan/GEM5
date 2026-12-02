@@ -3530,6 +3530,8 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "ways reserved by in-flight L2 replacement probes"),
     ADD_STAT(victimProbeReservedConflicts, statistics::units::Count::get(),
              "victim selections that hit a reserved way"),
+    ADD_STAT(victimProbeDeferred, statistics::units::Count::get(),
+             "fills deferred by an in-flight victim probe"),
     ADD_STAT(bytesRecv, statistics::units::Count::get(),
              "number of bytes received from lower cache."),
     ADD_STAT(multimshr, statistics::units::Count::get(),
@@ -3720,7 +3722,6 @@ BaseCache::CacheStats::regStats()
     blockedCycles
         .subname(Blocked_NoMSHRs, "no_mshrs")
         .subname(Blocked_NoTargets, "no_targets")
-        .subname(Blocked_VictimProbe, "victim_probe")
         ;
 
 
@@ -3729,13 +3730,11 @@ BaseCache::CacheStats::regStats()
         .subname(Blocked_NoMSHRs, "no_mshrs")
         .subname(Blocked_NoWBBuffers, "no_WriteBuffer")
         .subname(Blocked_NoTargets, "no_targets")
-        .subname(Blocked_VictimProbe, "victim_probe")
         ;
 
     avgBlocked
         .subname(Blocked_NoMSHRs, "no_mshrs")
         .subname(Blocked_NoTargets, "no_targets")
-        .subname(Blocked_VictimProbe, "victim_probe")
         ;
     avgBlocked = blockedCycles / blockedCauses;
 
@@ -3913,6 +3912,16 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
             scheduleRetryNextCycle();
             return false;
         }
+    }
+    if (cache.inclusiveVictimProbe &&
+        cache.isReservedVictimLine(pkt->getAddr(), pkt->isSecure()) &&
+        !pkt->isEviction() && pkt->cmd != MemCmd::WriteClean) {
+        // The line is being replaced by an in-flight victim probe.
+        // Admit releases so the victim data can still be updated, and
+        // stall ordinary accesses until the replacement completes.
+        mustSendRetry = true;
+        cache.reschedule(sendRetryEvent, cache.nextCycle(), true);
+        return false;
     }
     if (cache.inclusiveVictimProbe &&
         (pkt->cmd == MemCmd::WritebackDirty || pkt->cmd == MemCmd::WriteClean)) {

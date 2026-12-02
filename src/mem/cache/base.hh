@@ -131,7 +131,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
         Blocked_NoMSHRs = MSHRQueue_MSHRs,
         Blocked_NoWBBuffers = MSHRQueue_WriteBuffer,
         Blocked_NoTargets,
-        Blocked_VictimProbe,
         NUM_BLOCKED_CAUSES
     };
 
@@ -724,6 +723,16 @@ class BaseCache : public ClockedObject, public CacheAccessor
      * or nullptr when no way is reserved.
      */
     virtual CacheBlk *victimProbeReservedBlk() const { return nullptr; }
+
+    /**
+     * Return true if the line is reserved by an in-flight inclusive
+     * victim probe. Releases are still admitted; ordinary accesses are
+     * stalled until the replacement completes.
+     */
+    virtual bool isReservedVictimLine(Addr addr, bool secure) const
+    {
+        return false;
+    }
 
     /**
      * Snoops bus transactions to maintain coherence.
@@ -1356,6 +1365,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
         statistics::Scalar victimProbeWaitTicks;
         statistics::Scalar victimProbeReservations;
         statistics::Scalar victimProbeReservedConflicts;
+        statistics::Scalar victimProbeDeferred;
 
         /** Number of bytes received */
         statistics::Scalar bytesRecv;
