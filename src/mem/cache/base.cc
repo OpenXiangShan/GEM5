@@ -669,6 +669,27 @@ BaseCache::tryAccessTag(PacketPtr pkt)
 }
 
 bool
+BaseCache::probeRelease(const PacketPtr pkt) const
+{
+    if (!pkt->isEviction() && pkt->cmd != MemCmd::WriteClean) {
+        return false;
+    }
+
+    CacheBlk *blk = tags->findBlock(pkt->getAddr(), pkt->isSecure());
+    if (!blk || !blk->isValid()) {
+        return false;
+    }
+
+    // A write clean needs a writable copy to be served without an MSHR.
+    if (pkt->cmd == MemCmd::WriteClean &&
+        !blk->isSet(CacheBlk::WritableBit)) {
+        return false;
+    }
+
+    return true;
+}
+
+bool
 BaseCache::probeHit(const PacketPtr pkt) const
 {
     // Read-only hit probe with no side effects (no LRU update, no
@@ -3667,6 +3688,19 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
             cache.tryAccessTag(pkt)) {
             cache.incHitUnderBlockServed();
             return true;
+        }
+        if (cache.inclusiveVictimProbe && cache.probeRelease(pkt)) {
+            auto *mshr = cache.mshrQueue.findMatch(
+                pkt->getBlockAddr(cache.blkSize), pkt->isSecure());
+            const bool companion = mshr && mshr->inService &&
+                mshr->isCleaning() && pkt->cmd == MemCmd::WriteClean &&
+                mshr->getTarget()->pkt->id == pkt->id;
+            // A resident release needs neither an MSHR nor a new write
+            // buffer entry; let it update the line while the cache is
+            // blocked by another cause.
+            if ((!mshr || companion) && cache.tryAccessTag(pkt)) {
+                return true;
+            }
         }
         mustSendRetry = true;
         return false;

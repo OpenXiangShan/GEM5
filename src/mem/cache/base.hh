@@ -1721,6 +1721,12 @@ public:
 
     /** Read-only hit probe (no LRU/writeback side effects) for hit-under-blocked. */
     bool probeHit(const PacketPtr pkt) const;
+
+    /**
+     * Probe whether a release can be served from a resident line while
+     * the cache is blocked, without an MSHR or a new write buffer entry.
+     */
+    bool probeRelease(const PacketPtr pkt) const;
     void incHitUnderBlockServed() { stats.hitUnderBlockServed++; }
 
     // CacheAccessor overrided function
