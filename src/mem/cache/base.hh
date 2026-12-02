@@ -1766,6 +1766,11 @@ public:
     bool icacheDataConflict(const std::array<std::vector<icache_banks::ReadRange>, 2> &ranges) const;
     bool supportsICacheBanks() const { return cacheLevel == 1 && isReadOnly && blkSize == 64; }
 
+    /**
+     * Probe whether a release can be served from a resident line while
+     * the cache is blocked, without an MSHR or a new write buffer entry.
+     */
+    bool probeRelease(const PacketPtr pkt) const;
     void incHitUnderBlockServed() { stats.hitUnderBlockServed++; }
 
     // CacheAccessor overrided function
