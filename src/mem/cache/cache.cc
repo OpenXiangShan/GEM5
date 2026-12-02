@@ -354,7 +354,11 @@ Cache::tryTimingResp(DeferredFill &deferred)
     if (victim && victim->isValid()) {
         const Addr addr = regenerateBlkAddr(victim);
         const bool secure = victim->isSecure();
-        if (mshrQueue.findMatch(addr, secure) ||
+        auto *victim_mshr = mshrQueue.findMatch(addr, secure);
+        const bool can_receive_clean = isBlocked() && !writeBuffer.isFull() &&
+            (!victim_mshr || (victim_mshr->inService &&
+                              victim_mshr->isCleaning()));
+        if ((victim_mshr && !can_receive_clean) ||
             writeBuffer.findMatch(addr, secure)) {
             return handleBusyVictim(deferred, *mshr);
         }
@@ -372,6 +376,12 @@ Cache::tryTimingResp(DeferredFill &deferred)
         }
         Packet probe(req, MemCmd::ReadExReq, blkSize);
         VictimProbeState state;
+        if (can_receive_clean) {
+            state.cleanReceiver = this;
+            if (victim_mshr) {
+                state.cleanRequest = victim_mshr->getTarget()->pkt;
+            }
+        }
         probe.pushSenderState(&state);
         probe.allocate();
         probe.setExpressSnoop();
@@ -460,6 +470,50 @@ Cache::retryDeferredFills()
 
     if (!deferredFills.empty() && !victimProbeEvent.scheduled()) {
         schedule(victimProbeEvent, clockEdge(Cycles(1)));
+    }
+}
+
+PacketPtr
+Cache::takeVictimWriteClean(const PacketPtr probe, const Packet *clean_request)
+{
+    auto *entry = writeBuffer.findMatch(probe->getAddr(), probe->isSecure());
+    if (!entry || memSidePort.hasPendingSnoopResponse(probe)) {
+        return nullptr;
+    }
+
+    auto *target = entry->getTarget();
+    PacketPtr pkt = target->pkt;
+    if (pkt->cmd != MemCmd::WriteClean || !pkt->req->getDest() ||
+        target->readyTime > curTick() ||
+        (clean_request && clean_request->id != pkt->id)) {
+        return nullptr;
+    }
+
+    DPRINTF(CacheRepl, "Releasing queued %s for blocked victim\n", pkt->print());
+    markInService(entry);
+    return pkt;
+}
+
+void
+Cache::recvVictimWriteClean(PacketPtr pkt)
+{
+    assert(inclusiveVictimProbe && isBlocked() && !writeBuffer.isFull());
+    assert(pkt->cmd == MemCmd::WriteClean && pkt->req->getDest());
+
+    const Tick forward_time = clockEdge(forwardLatency) + pkt->headerDelay;
+    Cycles lat = lookupLatency;
+    CacheBlk *blk = nullptr;
+    PacketList writebacks;
+    const bool satisfied = access(pkt, blk, lat, writebacks);
+    assert(blk && writebacks.empty());
+
+    pkt->payloadDelay = 0;
+    if (satisfied) {
+        pkt->headerDelay = blk->getWhenReady() - clockEdge();
+        pendingDelete.reset(pkt);
+    } else {
+        pkt->headerDelay = 0;
+        allocateWriteBuffer(pkt, forward_time);
     }
 }
 
