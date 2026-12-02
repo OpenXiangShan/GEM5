@@ -1609,8 +1609,11 @@ Scheduler::SpecWakeupCompletion::SpecWakeupCompletion(const DynInstPtr& inst, Is
 void
 Scheduler::SpecWakeupCompletion::process()
 {
-    if (to_issue_queue->scheduler->fpAttemptCurrent(inst, attempt))
+    // Reject stale notifications even when FP speculative wakeup is disabled.
+    if (!inst->isSquashed() && !inst->canceled() &&
+        inst->fpWakeAttempt == attempt) {
         to_issue_queue->wakeUpDependents(inst, true);
+    }
     auto it = owner->find(inst->seqNum);
     if (it != owner->end()) {
         it->second.erase(this);
@@ -1676,9 +1679,13 @@ Scheduler::disp_policy::operator()(IssueQue* a, IssueQue* b) const
 }
 
 Scheduler::Scheduler(const SchedulerParams& params)
-    : SimObject(params), old_disp(params.useOldDisp),
-      intRegfileBanks(params.intRegfileBanks), stats(this), issueQues(params.IQs),
-      enableFpSpecWakeup(params.enableFpSpecWakeup)
+    : SimObject(params),
+      old_disp(params.useOldDisp),
+      intRegfileBanks(params.intRegfileBanks),
+      stats(this),
+      issueQues(params.IQs),
+      enableFpSpecWakeup(params.enableFpSpecWakeup),
+      enableFpDivSqrtPipelining(params.enableFpDivSqrtPipelining)
 {
     dispTable.resize(MaxThreads, std::vector<IQGroup>(enums::OpClass::Num_OpClass));
     opExecTimeTable.resize(enums::OpClass::Num_OpClass, 1);
@@ -1950,7 +1957,19 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
                   !opPipelined[FloatMultOp] || !opPipelined[FloatMultAccOp]),
              "FP speculative wakeup requires three-cycle pipelined FMUL and "
              "four-cycle pipelined FMA");
+    if (enableFpDivSqrtPipelining) {
+        opPipelined[FloatDivOp] = true;
+        opPipelined[FloatSqrtOp] = true;
+    }
     for (auto it : issueQues) {
+        if (enableFpDivSqrtPipelining) {
+            // Keep IQ reservations and scheduler wakeups on the same policy.
+            for (auto op : {FloatDivOp, FloatSqrtOp}) {
+                if (it->readyQclassify[op]) {
+                    it->opPipelined[op] = true;
+                }
+            }
+        }
         panic_if(enableFpSpecWakeup && it->getIssueStages() != 2 &&
                      (it->readyQclassify[FloatMultOp] || it->readyQclassify[FloatMultAccOp] ||
                       it->readyQclassify[FloatAddOp] || it->readyQclassify[FloatDivOp] ||
@@ -2307,6 +2326,42 @@ Scheduler::specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_que
 }
 
 void
+Scheduler::specWakeUpFromDiv(const DynInstPtr& inst, uint32_t latency)
+{
+    if ((inst->opClass() != IntDivOp && inst->opClass() != FloatDivOp) ||
+        inst->numDestRegs() == 0 || inst->isSquashed() || inst->canceled()) {
+        return;
+    }
+
+    assert(latency > 0);
+    // FU latency includes the current AtFU cycle.
+    const uint32_t cyclesToBypass = latency - 1;
+    auto from_issue_queue = inst->issueQue;
+    const Tick dataTick = cpu->clockEdge(Cycles(cyclesToBypass));
+    for (auto to : wakeMatrix[from_issue_queue->getId()]) {
+        // Consumers must reach the bypass check no earlier than the result.
+        const uint32_t lead = std::min(2, to->getIssueStages());
+        // Clamp short latencies to this cycle without unsigned underflow.
+        const uint32_t wakeDelay =
+            cyclesToBypass > lead ? cyclesToBypass - lead : 0;
+        const Tick wakeTick = cpu->clockEdge(Cycles(wakeDelay));
+        DPRINTF(Schedule,
+                "[sn:%llu] div wakeup to %s, latency %u, lead %u, "
+                "delay %u, wake %llu, data %llu\n",
+                inst->seqNum, to->getName(), latency, lead, wakeDelay,
+                wakeTick, dataTick);
+        if (wakeDelay == 0) {
+            to->wakeUpDependents(inst, true);
+        } else {
+            auto wakeEvent = new SpecWakeupCompletion(inst, to, &specWakeEvents);
+            specWakeEvents[inst->seqNum].insert(wakeEvent);
+            // Run one tick before the edge so IQ selection sees the wakeup.
+            cpu->schedule(wakeEvent, wakeTick - 1);
+        }
+    }
+}
+
+void
 Scheduler::specWakeUpFromVP(const DynInstPtr& inst)
 {
     DPRINTF(Schedule, "[sn:%llu] VP speculative wakeup dependents\n", inst->seqNum);
@@ -2631,6 +2686,21 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
 uint32_t
 Scheduler::getOpLatency(const DynInstPtr& inst)
 {
+    if (enableFpDivSqrtPipelining && !inst->isVector() &&
+        (inst->opClass() == FloatDivOp || inst->opClass() == FloatSqrtOp)) {
+        // Fixed pipeline timing also applies to special values and subnormals.
+        const bool div = inst->opClass() == FloatDivOp;
+        switch (inst->staticInst->operWid()) {
+            case 16:
+                return div ? 5 : 4;
+            case 32:
+                return 7;
+            case 64:
+                return div ? 12 : 11;
+            default:
+                panic("Pipelined FP DIV/SQRT requires 16-, 32- or 64-bit operands");
+        }
+    }
     if (inst->opClass() == FloatDivOp) [[unlikely]] {
         const auto* format = fdivFormat(inst->staticInst->operWid());
         if (format) {

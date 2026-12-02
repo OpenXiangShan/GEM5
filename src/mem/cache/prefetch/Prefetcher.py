@@ -272,10 +272,8 @@ class XSStridePrefetcher(QueuedPrefetcher):
     on_inst = False
     region_size = Param.Int(1024, "region size")
 
-    use_xs_depth = Param.Bool(True,"use xs rtl stride depth")
-    fuzzy_stride_matching = Param.Bool(False, "Match stride with fuzzy condition")
-    short_stride_thres = Param.Unsigned(512, "Ignore short strides when there are long strides (Bytes)")
-    stride_dyn_depth = Param.Bool(False, "Dynamic depth of stride table")
+    stride_history_bits = Param.Unsigned(
+        25, "Virtual address history width for the KMH stride predictor")
     stride_entries = Param.MemorySize("10", "Stride Entries")
     stride_unique_indexing_policy = Param.BaseIndexingPolicy(
         SetAssociative(
@@ -287,35 +285,6 @@ class XSStridePrefetcher(QueuedPrefetcher):
     stride_unique_replacement_policy = Param.BaseReplacementPolicy(
         TreePLRURP(num_leaves=Parent.stride_entries),
         "Replacement policy of stride table"
-    )
-    stride_redundant_indexing_policy = Param.BaseIndexingPolicy(
-        SetAssociative(
-            entry_size=1,
-            assoc=Parent.stride_entries,
-            size=Parent.stride_entries),
-        "Indexing policy of stride table"
-    )
-    stride_redundant_replacement_policy = Param.BaseReplacementPolicy(
-        TreePLRURP(num_leaves=Parent.stride_entries),
-        "Replacement policy of stride table"
-    )
-    use_redundant_table = Param.Bool(False, "Use redundant stride table")
-    fuzzy_stride_matching = Param.Bool(False, "Match stride with fuzzy condition")
-
-    # stride black list
-    enable_non_stride_filter= Param.Bool(False, "Prevent non-stride PCs to touch stride table")
-    non_stride_entries = Param.MemorySize("256", "Non-Stride Entries")
-    non_stride_assoc = Param.Int(4, "Associativity of the non-stride pc table")
-    non_stride_indexing_policy = Param.BaseIndexingPolicy(
-        SetAssociative(
-            entry_size=1,
-            assoc=Parent.non_stride_assoc,
-            size=Parent.non_stride_entries),
-        "Indexing policy of non-stride PC table"
-    )
-    non_stride_replacement_policy = Param.BaseReplacementPolicy(
-        TreePLRURP(num_leaves=Parent.non_stride_assoc),
-        "Replacement policy of non-stride pc table"
     )
 
 class OptPrefetcher(QueuedPrefetcher):
@@ -848,6 +817,41 @@ class BOPPrefetcher(QueuedPrefetcher):
     enable_adaptoffset = Param.Bool(True, "enable adapt offset")
     victimOffsetsListSize = Param.Int(10, "The size of victimOffsetsList")
     restoreCycle = Param.Int(250000, "Cycles which Restore one offset from victimOffsetsList")
+    enable_student_cover = Param.Bool(False, "Enable teacher-student coverage learner")
+    student_teacher_top_n = Param.Unsigned(1, "Number of teacher winners injected into the student pool")
+    student_pool_size = Param.Unsigned(4, "Maximum number of offsets retained by the student pool")
+    student_conf_alpha = Param.Float(0.0, "Rolling confidence smoothing factor for student offsets")
+    student_cov_threshold = Param.Float(0.0, "Coverage ratio threshold required for student takeover")
+    student_large_offset_priority_enable = Param.Bool(
+        False,
+        "Enable stream-like large-offset priority mode for Student BOP")
+    student_large_offset_priority_coeff = Param.Float(
+        0.99,
+        "Coefficient used by the stream-like large-offset priority detector")
+    student_filter_entries = Param.Unsigned(1024, "Entries in the student direct-mapped coverage filter")
+    student_hash_mode = Param.String(
+        "bop_rr",
+        "Student coverage mode: bop_rr/pairs_low9/lowbits/splitmix "
+        "for DM filter, oracle/exact for collision-free phase-local coverage")
+    student_hash_count = Param.Unsigned(1, "Number of hashes used by the student direct-mapped filter")
+    student_hash_addr_bits = Param.Unsigned(
+        64,
+        "Address width used by the student coverage hash")
+    issue_gate_enable = Param.Bool(
+        False,
+        "Gate BOP requests using phase-level teacher confidence")
+    issue_conf_threshold = Param.Unsigned(
+        14,
+        "Issue gate confidence threshold")
+    student_delay_queue_enable = Param.Bool(
+        False,
+        "Enable delayed coverage update for the student filter")
+    student_delay_queue_size = Param.Unsigned(
+        16,
+        "Maximum number of pending delayed student predictions")
+    student_delay_queue_cycles = Param.Cycles(
+        300,
+        "Cycles before a student predicted address becomes visible in the student filter")
 
 class XSPhysicalSmallBOP(BOPPrefetcher):
     score_max = 31
@@ -860,6 +864,21 @@ class XSPhysicalSmallBOP(BOPPrefetcher):
     delay_queue_size = 16
     delay_queue_cycles = 300
     crossPage = False
+    enable_student_cover = True
+    student_teacher_top_n = 1
+    student_pool_size = 8
+    student_conf_alpha = 0.0
+    student_cov_threshold = 0.05
+    student_large_offset_priority_enable = False
+    student_filter_entries = 2048
+    student_hash_mode = "bop_rr"
+    student_hash_count = 1
+    student_hash_addr_bits = 48
+    issue_gate_enable = True
+    issue_conf_threshold = 14
+    student_delay_queue_enable = False
+    student_delay_queue_size = 16
+    student_delay_queue_cycles = 300
 
     offsets = [x for i in [
         1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 16, 18, 20, 24, 25, 27, 30
@@ -875,6 +894,21 @@ class XSVirtualLargeBOP(BOPPrefetcher):
     delay_queue_enable = True
     delay_queue_size = 16
     delay_queue_cycles = 300
+    enable_student_cover = True
+    student_teacher_top_n = 1
+    student_pool_size = 4
+    student_conf_alpha = 0.0
+    student_cov_threshold = 0.0
+    student_large_offset_priority_enable = False
+    student_filter_entries = 4096
+    student_hash_mode = "pairs_low9"
+    student_hash_count = 1
+    student_hash_addr_bits = 50
+    issue_gate_enable = True
+    issue_conf_threshold = 14
+    student_delay_queue_enable = True
+    student_delay_queue_size = 64
+    student_delay_queue_cycles = 300
 
     offsets = [
           -117, -147, -91, 117, 147, 91,
@@ -882,12 +916,7 @@ class XSVirtualLargeBOP(BOPPrefetcher):
           -192, -180, -162, -160, -150, -144, -135, -128,
           -125, -120, -108, -100, -96, -90, -81, -80,
           -75, -72, -64, -60, -54, -50, -48, -45,
-          -40, -36, -32, -30, -27, -25, -24, -20,
-          -18, -16, -15, -12, -10, -9, -8, -6,
-          -5, -4, -3, -2, -1,
-          1, 2, 3, 4, 5, 6, 8,
-          9, 10, 12, 15, 16, 18, 20, 24,
-          25, 27, 30, 32, 36, 40, 45, 48,
+          -40, -36, 32, 36, 40, 45, 48,
           50, 54, 60, 64, 72, 75, 80, 81,
           90, 96, 100, 108, 120, 125, 128, 135,
           144, 150, 160, 162, 180, 192, 200, 216,
@@ -1355,6 +1384,9 @@ class XSCompositePrefetcher(QueuedPrefetcher):
     enable_activepage = Param.Bool(False,"Enable activepage stream prefetcher")
     enable_xsstream = Param.Bool(False,"Enable xs_stream component")
     enable_sstride = Param.Bool(False,"Enable sms stride component")
+    sstride_require_first_issue_tlb_hit = Param.Bool(
+        False, "Require a first-issue scalar load TLB hit for SStride training; "
+        "train on a cache miss or a hit on an SStride-prefetched line")
     enable_pht = Param.Bool(False,"Enable sms pht prefetcher")
     enable_bop = Param.Bool(False, "Enable BOP")
     enable_temporal = Param.Bool(False, "Enable temporal component")

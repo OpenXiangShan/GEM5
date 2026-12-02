@@ -13,6 +13,35 @@ on:
         default: ''
 
 jobs:
+  rvwmo_litmus:
+    if: ${{ !inputs.jobs || contains(format(',{0},', inputs.jobs), ',rvwmo_litmus,') }}
+    runs-on: [self-hosted, node]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-dramsim
+      - name: Build GEM5 opt
+        run: CC=gcc CXX=g++ scons build/RISCV/gem5.opt --linker=gold -j64
+      - uses: actions/checkout@v7
+        with:
+          repository: OpenXiangShan/litmus-tests-riscv
+          ref: 975a9a66b9d1bc55db30adbe03a7d0ee6c8a313f
+          path: litmus-tests-riscv
+          sparse-checkout: platforms/xs-gem5
+          persist-credentials: false
+      - name: Run RVWMO litmus tests on SMT and SpMT
+        env:
+          PYTHONPATH: litmus-tests-riscv/platforms/xs-gem5
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          corpus=/nfs/home/share/gem5_ci/checkpoints/rvwmo-litmus/rvwmo-975a9a66
+          python3 .github/scripts/weekly_rvwmo.py build/RISCV/gem5.opt "$corpus"
+
   align_test_spec06:
     if: ${{ !inputs.jobs || contains(format(',{0},', inputs.jobs), ',align_test_spec06,') }}
     uses: ./.github/workflows/gem5-perf-template.yml
@@ -20,6 +49,7 @@ jobs:
       timeout_minutes: 720
       config_path: configs/example/kmhv3.py
       benchmark_type: "spec06-rva23-novec-gcc16-1.0c"
+      distributed_servers: "default"
 
   align_test_spec06_xscc:
     if: ${{ !inputs.jobs || contains(format(',{0},', inputs.jobs), ',align_test_spec06_xscc,') }}
@@ -27,10 +57,8 @@ jobs:
     with:
       timeout_minutes: 720
       config_path: configs/example/kmhv3.py
-      benchmark_type: "custom-spec06"
-      checkpoint_path: "/nfs/home/share/checkpoints_profiles/spec06_xscc_rv64gcb_261013/checkpoint-0-0-0"
-      extra_args: "--enable-mem-dedup --mem-size=32GB"
-      gcbv_ref_so: "/nfs/home/share/gem5_ci/ref/releases/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc-single32g/normal-dedup-32g/riscv64-nemu-interpreter-so"
+      benchmark_type: "xscc-spec06-1.0c"
+      distributed_servers: "default"
 
   align_test_spec17:
     if: ${{ !inputs.jobs || contains(format(',{0},', inputs.jobs), ',align_test_spec17,') }}
@@ -39,6 +67,7 @@ jobs:
       timeout_minutes: 720
       config_path: configs/example/kmhv3.py
       benchmark_type: "spec17-1.0c"
+      distributed_servers: "default"
 
   align_test_spec26:
     if: ${{ !inputs.jobs || contains(format(',{0},', inputs.jobs), ',align_test_spec26,') }}
@@ -47,7 +76,6 @@ jobs:
       config_path: configs/example/kmhv3.py
       benchmark_type: "gcc15-spec26-1.0c"
       distributed_servers: "default"
-      distributed_jobs_per_server: 32
       timeout_minutes: 720
 
   perf_test_spec06:
@@ -57,6 +85,7 @@ jobs:
       timeout_minutes: 720
       config_path: configs/example/idealkmhv3.py
       benchmark_type: "spec06-rva23-novec-gcc16-1.0c"
+      distributed_servers: "default"
 
   perf_test_spec06_xscc:
     if: ${{ !inputs.jobs || contains(format(',{0},', inputs.jobs), ',perf_test_spec06_xscc,') }}
@@ -64,10 +93,8 @@ jobs:
     with:
       timeout_minutes: 720
       config_path: configs/example/idealkmhv3.py
-      benchmark_type: "custom-spec06"
-      checkpoint_path: "/nfs/home/share/checkpoints_profiles/spec06_xscc_rv64gcb_261013/checkpoint-0-0-0"
-      extra_args: "--enable-mem-dedup --mem-size=32GB"
-      gcbv_ref_so: "/nfs/home/share/gem5_ci/ref/releases/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc-single32g/normal-dedup-32g/riscv64-nemu-interpreter-so"
+      benchmark_type: "xscc-spec06-1.0c"
+      distributed_servers: "default"
 
   perf_test_spec17:
     if: ${{ !inputs.jobs || contains(format(',{0},', inputs.jobs), ',perf_test_spec17,') }}
@@ -76,6 +103,7 @@ jobs:
       timeout_minutes: 720
       config_path: configs/example/idealkmhv3.py
       benchmark_type: "spec17-1.0c"
+      distributed_servers: "default"
 
   perf_test_spec26:
     if: ${{ !inputs.jobs || contains(format(',{0},', inputs.jobs), ',perf_test_spec26,') }}
@@ -84,7 +112,6 @@ jobs:
       config_path: configs/example/idealkmhv3.py
       benchmark_type: "gcc15-spec26-1.0c"
       distributed_servers: "default"
-      distributed_jobs_per_server: 32
       timeout_minutes: 720
 
   smt_test_spec06:
@@ -94,7 +121,6 @@ jobs:
       config_path: configs/example/smt_idealkmhv3.py
       benchmark_type: "gcc12-spec06-smt-1.0c"
       distributed_servers: "default"
-      distributed_jobs_per_server: 32
       check_result: false
       timeout_minutes: 720
 
@@ -103,11 +129,8 @@ jobs:
     uses: ./.github/workflows/gem5-perf-template.yml
     with:
       config_path: configs/example/smt_idealkmhv3.py
-      benchmark_type: "custom-spec17"
-      checkpoint_path: "/nfs/home/share/checkpoints_profiles/spec17_gcc16_rva23_novec_2harts_260911"
-      extra_args: "--mem-size=16GB"
+      benchmark_type: "gcc16-spec17-smt-1.0c"
       distributed_servers: "default"
-      distributed_jobs_per_server: 32
       timeout_minutes: 720
 
   perf_test_spec06_gcc12_dynpf:
@@ -117,18 +140,23 @@ jobs:
       timeout_minutes: 720
       config_path: configs/example/idealkmhv3.py
       benchmark_type: "gcc12-spec06-1.0c"
+      distributed_servers: "default"
       extra_args: "--dramsim3-ini=$GEM5_HOME/ext/dramsim3/xiangshan_configs/xiangshan_DDR4_8Gb_x8_3200_8ch.ini --enable-dynamic-pf=True"
 
   trace_test_google:
+    if: ${{ !inputs.jobs || contains(format(',{0},', inputs.jobs), ',trace_test_google,') }}
     uses: ./.github/workflows/gem5-perf-template.yml
     with:
       config_path: configs/example/kmhv3.py
       benchmark_type: "trace-google"
+      distributed_servers: "default"
       timeout_minutes: 720
 
   trace_test_cbp:
+    if: ${{ !inputs.jobs || contains(format(',{0},', inputs.jobs), ',trace_test_cbp,') }}
     uses: ./.github/workflows/gem5-perf-template.yml
     with:
       config_path: configs/example/kmhv3.py
       benchmark_type: "trace-cbp"
+      distributed_servers: "default"
       timeout_minutes: 720

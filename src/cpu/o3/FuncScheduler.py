@@ -104,8 +104,14 @@ class Scheduler(SimObject):
     useOldDisp = Param.Bool(False, "Use old dispatch algorithm")
     enableMainRdpOpt = Param.Bool(False, "Enable TX dynamic read port optimization")
     enableFpSpecWakeup = Param.Bool(
-        False, "Enable speculative wakeup for scalar FP instructions from "
+        True, "Enable speculative wakeup for scalar FP instructions from "
         "FMUL/FMA producers"
+    )
+
+    enableFpDivSqrtPipelining = Param.Bool(
+        False,
+        "Pipeline scalar FP DIV/SQRT with fixed latencies by precision; "
+        "override FU descriptors while retaining shared issue/output ports",
     )
 
     intRegfileBanks = Param.Int(1, "number of integer register file banks")

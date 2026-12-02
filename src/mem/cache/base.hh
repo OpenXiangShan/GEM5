@@ -661,6 +661,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     bool dcacheMainPipeEffectiveMSHRFull() const;
     bool hasMSHRCapacityForPrefetch() const;
+
+    /** Notify sibling harts when a successful L1 write changes their data. */
+    void notifyLocalWrite(PacketPtr pkt);
     void holdDcacheMainPipeMSHRCredit();
     void scheduleDcacheMainPipeMSHRCreditRelease(Tick tick);
     void releaseDcacheMainPipeMSHRCredit();
