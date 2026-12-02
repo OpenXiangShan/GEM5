@@ -125,9 +125,6 @@ class Cache : public BaseCache
     bool handleBusyVictim(DeferredFill &fill, const MSHR &mshr);
     void retryDeferredFills();
     void recvVictimProbe(PacketPtr pkt);
-    PacketPtr takeVictimWriteClean(const PacketPtr probe,
-                                   const Packet *clean_request);
-    void recvVictimWriteClean(PacketPtr pkt);
     bool trySatisfyFunctionalFill(PacketPtr pkt) override;
 
     /**
@@ -227,8 +224,6 @@ class Cache : public BaseCache
     struct VictimProbeState : Packet::SenderState
     {
         PacketPtr bufferedRequest = nullptr;
-        Cache *cleanReceiver = nullptr;
-        const Packet *cleanRequest = nullptr;
     };
 
     /** Instantiates a basic cache object. */
