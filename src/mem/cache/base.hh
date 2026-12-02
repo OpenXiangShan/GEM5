@@ -660,7 +660,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     virtual void sendHintViaMSHRTargets(MSHR *mshr, const PacketPtr pkt) = 0;
 
     bool dcacheMainPipeEffectiveMSHRFull() const;
-    bool hasMSHRCapacityForPrefetch() const;
+    bool hasMSHRCapacityForPrefetch(int extra_allocated = 0) const;
 
     /** Notify sibling harts when a successful L1 write changes their data. */
     void notifyLocalWrite(PacketPtr pkt);

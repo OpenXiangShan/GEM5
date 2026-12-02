@@ -978,10 +978,10 @@ BaseCache::dcacheMainPipeEffectiveMSHRFull() const
 }
 
 bool
-BaseCache::hasMSHRCapacityForPrefetch() const
+BaseCache::hasMSHRCapacityForPrefetch(int extra_allocated) const
 {
     return mshrQueue.canPrefetchWithExtraAllocated(
-        dcacheMainPipeHeldMSHRCredits);
+        dcacheMainPipeHeldMSHRCredits + extra_allocated);
 }
 
 BaseCache *
@@ -1012,8 +1012,7 @@ BaseCache::bindDcacheMainPipe(o3::LSQ &lsq)
                 // requests ready or MSHR pressure is high. Leave room for
                 // one allocation between dequeue and the S2 capacity check.
                 return prefetcher->nextPrefetchReadyTime() <= curTick() &&
-                    mshrQueue.canPrefetchWithExtraAllocated(
-                        dcacheMainPipeHeldMSHRCredits + 1) &&
+                    hasMSHRCapacityForPrefetch(1) &&
                     !mshrQueue.getNext() && !writeBuffer.getNext();
             },
             [this] {
@@ -1096,6 +1095,11 @@ BaseCache::wakeDcacheMainPipePrefetch()
         notifyPrefetchReady(ready);
         return;
     }
+    if (Prefetch_CanOffload && prefetcher->hasHintDownStream() &&
+        (!hasMSHRCapacityForPrefetch() || isBlocked())) {
+        // Run the existing offload path after ready downstream traffic.
+        schedMemSideSendEvent(clockEdge());
+    }
     dcacheMainPipeLSQ->wakeDcachePrefetch();
 }
 
@@ -1168,12 +1172,19 @@ void
 BaseCache::releaseDcacheMainPipeMSHRCredit()
 {
     const bool was_full = dcacheMainPipeEffectiveMSHRFull();
+    const bool waiting_for_capacity = prefetcher &&
+        usesDcachePrefetchMainPipe() &&
+        !hasMSHRCapacityForPrefetch(1);
     assert(dcacheMainPipeHeldMSHRCredits > 0);
     --dcacheMainPipeHeldMSHRCredits;
 
     if (was_full && !dcacheMainPipeEffectiveMSHRFull()) {
         clearBlocked(Blocked_NoMSHRs);
     }
+
+    // A blocked PFQ head may outlive O3's last scheduled tick.
+    if (waiting_for_capacity && hasMSHRCapacityForPrefetch(1))
+        notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
 }
 
 void
@@ -1377,11 +1388,16 @@ BaseCache::recvTimingResp(PacketPtr pkt)
             // check the isFull condition before and after as we might
             // have been using the reserved entries already
             const bool was_full = dcacheMainPipeEffectiveMSHRFull();
+            const bool waiting_for_capacity = prefetcher &&
+                usesDcachePrefetchMainPipe() && !hasMSHRCapacityForPrefetch(1);
             notify_dcache_refill(true);
             mshrQueue.deallocate(mshr);
             if (was_full && !dcacheMainPipeEffectiveMSHRFull()) {
                 clearBlocked(Blocked_NoMSHRs);
             }
+
+            if (waiting_for_capacity && hasMSHRCapacityForPrefetch(1))
+                notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
 
             // Request the bus for a prefetch if this deallocation freed enough
             // MSHRs for a prefetch to take place
@@ -1752,8 +1768,7 @@ BaseCache::getNextQueueEntry()
         }
     }
 
-    if (prefetcher && !usesDcachePrefetchMainPipe() &&
-        (!hasMSHRCapacityForPrefetch() || isBlocked()) &&
+    if (prefetcher && (!hasMSHRCapacityForPrefetch() || isBlocked()) &&
         prefetcher->hasHintDownStream() && Prefetch_CanOffload) {
         DPRINTF(HWPrefetch, "Offloading prefetch to downstream cache\n");
         prefetcher->offloadToDownStream();
@@ -3946,8 +3961,13 @@ BaseCache::CacheReqPacketQueue::sendDeferredPacket()
     if (!waitingOnRetry) {
         to_schedule = to_schedule ? to_schedule : cache.nextQueueReadyTime();
         schedSendEvent(to_schedule);
-        // Wake MainPipe when ready miss and writeback traffic clears.
-        if (cache.usesDcachePrefetchMainPipe() &&
+        // A send event used only for offload must not keep rearming itself
+        // if the queue has no candidates that can be offloaded.
+        const bool offload_only = !entry && cache.Prefetch_CanOffload &&
+            cache.prefetcher && cache.prefetcher->hasHintDownStream() &&
+            (!cache.hasMSHRCapacityForPrefetch() || cache.isBlocked());
+        if (!offload_only && cache.prefetcher &&
+            cache.usesDcachePrefetchMainPipe() &&
             !cache.mshrQueue.getNext() && !cache.writeBuffer.getNext()) {
             cache.notifyPrefetchReady(cache.prefetcher->nextPrefetchReadyTime());
         }
