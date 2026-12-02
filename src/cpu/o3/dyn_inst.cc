@@ -558,6 +558,9 @@ DynInstPtr DynInst::createStoreDataUop()
     stduop->setTid(this->threadNumber);
     stduop->setThreadState(this->thread);
     stduop->instQueue = this->instQueue;
+    if (hasTraceMetadata()) {
+        stduop->copyTraceMetadataCacheFrom(*this);
+    }
 
     // The store-data uop's only source is the original store's data source.
     // For RISC-V stores, src0 is the address base and src1 is the data value.
@@ -623,14 +626,8 @@ DynInst::initiateMemRead(Addr addr, unsigned size, Request::Flags flags,
     assert(byte_enable.size() == size);
     // In trace-mode, prefer the address recorded in the trace (if any)
     // KISS: override only when metadata exists; YAGNI: first address only.
-    if (cpu->isTraceMode()) {
-        const o3::TraceInstruction* ti = cpu->getTraceInstMetadata(seqNum);
-        if (ti && ti->getLoad() && !ti->getLoadAddresses().empty()) {
-            Addr trace_addr = ti->getLoadAddresses()[0];
-            if (trace_addr != 0) {
-                addr = trace_addr;
-            }
-        }
+    if (cpu->isTraceMode() && traceFirstLoadAddrValue != 0) {
+        addr = traceFirstLoadAddrValue;
     }
     updateVectorMemCrossCacheBlock(addr, size, byte_enable);
     return cpu->pushRequest(
@@ -656,14 +653,8 @@ DynInst::writeMem(uint8_t *data, unsigned size, Addr addr,
 {
     assert(byte_enable.size() == size);
     // In trace-mode, prefer the store address recorded in trace (if any).
-    if (cpu->isTraceMode()) {
-        const o3::TraceInstruction* ti = cpu->getTraceInstMetadata(seqNum);
-        if (ti && ti->getStore() && !ti->getStoreAddresses().empty()) {
-            Addr trace_addr = ti->getStoreAddresses()[0];
-            if (trace_addr != 0) {
-                addr = trace_addr;
-            }
-        }
+    if (cpu->isTraceMode() && traceFirstStoreAddrValue != 0) {
+        addr = traceFirstStoreAddrValue;
     }
     updateVectorMemCrossCacheBlock(addr, size, byte_enable);
     return cpu->pushRequest(

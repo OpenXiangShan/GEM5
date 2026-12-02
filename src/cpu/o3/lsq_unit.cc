@@ -372,20 +372,16 @@ LSQUnit::completeDataAccess(PacketPtr pkt)
     cpu->ppDataAccessComplete->notify(std::make_pair(inst, pkt));
 
     // Trace-mode: If this is a load, replace returning data with trace value.
-    // KISS: only if metadata exists and value present; DRY: reuse CPU API.
-    if (!cpu->switchedOut() && cpu->isTraceMode() && inst->isLoad()) {
-        const o3::TraceInstruction* ti = cpu->getTraceInstMetadata(inst->seqNum);
-        if (ti && ti->getLoad() && !ti->getLoadValues().empty()) {
-            // Use the first value; respect packet size to avoid overruns.
-            const auto &vals = ti->getLoadValues();
-            const size_t copy_sz = std::min<size_t>(pkt->getSize(), sizeof(uint64_t));
-            uint8_t *dst = pkt->getPtr<uint8_t>();
-            // Values recorded are per-access; reinterpret as little-endian bytes.
-            uint64_t v = vals[0];
-            std::memcpy(dst, &v, copy_sz);
-            DPRINTF(LoadPipeline, "[sn:%llu] Trace overrides load data to 0x%llx (bytes=%zu)\n",
-                    inst->seqNum, (unsigned long long)v, copy_sz);
-        }
+    // Fast path uses metadata cached on DynInst at fetch bind time.
+    if (!cpu->switchedOut() && cpu->isTraceMode() && inst->isLoad() &&
+        inst->hasTraceFirstLoadValue()) {
+        const size_t copy_sz = std::min<size_t>(pkt->getSize(), sizeof(uint64_t));
+        uint8_t *dst = pkt->getPtr<uint8_t>();
+        // Values recorded are per-access; reinterpret as little-endian bytes.
+        uint64_t v = inst->getTraceFirstLoadValue();
+        std::memcpy(dst, &v, copy_sz);
+        DPRINTF(LoadPipeline, "[sn:%llu] Trace overrides load data to 0x%llx (bytes=%zu)\n",
+                inst->seqNum, (unsigned long long)v, copy_sz);
     }
 
     assert(!cpu->switchedOut());
@@ -2248,9 +2244,18 @@ LSQUnit::commitLoads(InstSeqNum &youngest_inst)
 {
     assert(loadQueue.size() == 0 || loadQueue.front().valid());
 
+    bool committed_load = false;
+    InstSeqNum last_committed_load = 0;
     while (loadQueue.size() != 0 && loadQueue.front().instruction()->seqNum
             <= youngest_inst) {
+        committed_load = true;
+        last_committed_load = loadQueue.front().instruction()->seqNum;
         commitLoad();
+    }
+
+    if (committed_load) {
+        getLsq()->eraseBusEntries(
+            lsqID, last_committed_load, LSQ::BusEntryRange::AtOrBefore);
     }
 }
 
@@ -2692,6 +2697,9 @@ LSQUnit::squash(const InstSeqNum &squashed_num)
         lastClockLQPopEntries++;
         ++stats.squashedLoads;
     }
+
+    getLsq()->eraseBusEntries(
+        lsqID, squashed_num, LSQ::BusEntryRange::After);
 
     // Squash only removes entries with seqNum > squashed_num. completedIdx
     // is rewound only when it points past squashed_num or is invalid.
@@ -3973,8 +3981,9 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
         DPRINTF(LoadPipeline, "Load [sn:%ld]: Forward from bus, data: %lx\n",
                 load_inst->seqNum, *((uint64_t*)load_inst->memData));
         panic_if(bus.size() > lsq->getLQEntries(), "packets on bus should never be greater than LQ size");
-        for (auto ele : bus) {
-            DPRINTF(LSQUnit, " bus:[sn:%ld], paddr:%lx\n", ele.first, ele.second);
+        for (const auto &[seq_num, entry] : bus) {
+            DPRINTF(LSQUnit, " bus:[sn:%llu], paddr:%lx\n",
+                    seq_num, entry.addr);
         }
         // this load can forward data from bus
         forwardFromBus(load_inst, request);

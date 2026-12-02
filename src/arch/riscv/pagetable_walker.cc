@@ -53,6 +53,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <numeric>
 
@@ -488,10 +489,29 @@ Walker::recvTimingResp(PacketPtr pkt)
         assert(outstandingPtwMemReqs > 0);
         outstandingPtwMemReqs--;
     }
-    WalkerState * senderWalk = senderState->senderWalk;
-    bool walkComplete = senderWalk->recvPacket(pkt);
-    delete senderState;
-    if (walkComplete) {
+
+    std::vector<PacketPtr> waiterResponses;
+    waiterResponses.reserve(senderState->coalescedReads.size());
+    for (const auto &waiter : senderState->coalescedReads) {
+        PacketPtr waiterPkt = waiter.second;
+        waiterPkt->makeResponse();
+        if (pkt->isError()) {
+            waiterPkt->copyError(pkt);
+        } else {
+            assert(waiterPkt->getSize() == pkt->getSize());
+            std::memcpy(waiterPkt->getPtr<uint8_t>(), pkt->getPtr<uint8_t>(),
+                        pkt->getSize());
+        }
+        waiterPkt->headerDelay = pkt->headerDelay;
+        waiterPkt->payloadDelay = pkt->payloadDelay;
+        waiterResponses.push_back(waiterPkt);
+    }
+    l0ReadGroups.remove(senderState);
+
+    auto finishState = [this](WalkerState *senderWalk, PacketPtr response) {
+        bool walkComplete = senderWalk->recvPacket(response);
+        if (!walkComplete)
+            return;
         std::list<WalkerState::RequestorState> staleRequestors;
         const bool stale = senderWalk->resultStale;
         const auto retryMode = senderWalk->mode;
@@ -499,14 +519,13 @@ Walker::recvTimingResp(PacketPtr pkt)
         // The demand already completed if only the nextline read remains.
         if (stale && !senderWalk->nextline)
             staleRequestors.splice(staleRequestors.end(), senderWalk->requestors);
-        std::list<WalkerState *>::iterator iter;
-        for (iter = currStates.begin(); iter != currStates.end(); iter++) {
-            WalkerState * walkerState = *(iter);
-            if (walkerState == senderWalk) {
+        for (auto iter = currStates.begin(); iter != currStates.end(); ++iter) {
+            if (*iter == senderWalk) {
                 DPRINTF(PageTableWalker,
                         "Walk complete for %#lx (pc=%#lx), erase it\n",
-                        senderWalk->mainReq->getVaddr(), senderWalk->mainReq->getPC());
-                iter = currStates.erase(iter);
+                        senderWalk->mainReq->getVaddr(),
+                        senderWalk->mainReq->getPC());
+                currStates.erase(iter);
                 break;
             }
         }
@@ -517,7 +536,12 @@ Walker::recvTimingResp(PacketPtr pkt)
                 source->retryTimingPtwMiss(r.tc, r.translation, r.req,
                                            retryMode, true);
         }
-    }
+    };
+
+    finishState(senderState->senderWalk, pkt);
+    for (size_t i = 0; i < senderState->coalescedReads.size(); ++i)
+        finishState(senderState->coalescedReads[i].first, waiterResponses[i]);
+    delete senderState;
     retryPtwLevelBlockedStates();
     retryPtwMissQueue();
     return true;
@@ -548,6 +572,10 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
         return false;
 
     WalkerSenderState* walker_state = new WalkerSenderState(sendingState);
+    if (l0Read) {
+        walker_state->readAddr = pkt->getAddr();
+        walker_state->readSize = pkt->getSize();
+    }
     DPRINTF(PageTableWalker, "Sending packet %#x with sender state: %lx\n",
             pkt->getAddr(), walker_state);
     pkt->pushSenderState(walker_state);
@@ -557,6 +585,8 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
             outstandingPtwMemReqs++;
             stats.ptwMemCount++;
         }
+        if (l0Read)
+            l0ReadGroups.push_back(walker_state);
         return true;
     } else {
         // undo the adding of the sender state and delete it, as we
@@ -567,7 +597,9 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
         DPRINTF(PageTableWalker, "PTE port rejected packet %#x\n", pkt->getAddr());
         return false;
     }
-
+    pkt->popSenderState();
+    delete walker_state;
+    return false;
 }
 
 Port &
@@ -647,6 +679,7 @@ Walker::WalkerState::initState(TLB &origin, ThreadContext *_tc, const RequestPtr
         fromBackPre = _from_back_pre_req;
         translateMode = defaultmode;
         hgatp = _tc->readMiscReg(MISCREG_HGATP);
+        walkContext = walker->tlb->captureTranslationContext(_tc, _req, _mode);
         isHInst = false;
         isVsatp0Mode = false;
         GstageFault = false;
@@ -1847,12 +1880,22 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                             "read_num_pre%#x read_num %#x\n",
                             nextRead, tlbppn, read_num_pre, read_num);
 
-                    if ((read_num_pre == read_num) && (nextlineLevel == 0) && timing && openNextline &&
-                        autoNextlineSign && (!entry.fromForwardPreReq) && (!entry.fromBackPreReq)) {
+                    const bool can_prefetch =
+                        read_num_pre == read_num && nextlineLevel == 0 &&
+                        timing && openNextline && autoNextlineSign &&
+                        !entry.fromForwardPreReq && !entry.fromBackPreReq;
+                    const Addr nextline_base =
+                        nextlineVaddr & ~mask(PageShift + L2TLB_BLK_OFFSET);
+
+                    // A resident L0 PTE line needs no additional read.
+                    if (can_prefetch &&
+                        !walker->l2tlb->lookupL2TLB(
+                            nextline_base, satp.asid, BaseMMU::Read,
+                            /*hidden=*/true, L_L2L0, /*sign_used=*/false,
+                            direct)) {
                         nextline = true;
                         nextState = Translate;
-                        nextlineEntry.vaddr =
-                            entry.vaddr + (l2tlbLineSize << (nextlineLevel * LEVEL_BITS + PageShift));
+                        nextlineEntry.vaddr = nextlineVaddr;
 
                         RequestPtr request = std::make_shared<Request>(
                             nextRead, oldRead->getSize(), flags,

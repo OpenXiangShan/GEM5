@@ -29,7 +29,7 @@
 - ✅ 冒烟测试 (Difftest Check)
 
 **说明**:
-- 遵循 DRY 原则，这些测试不会在 Post-Merge 阶段重复运行
+- 合入 `xs-dev` 后，Quick Check 会运行 Coremark 和常规 SPEC06，供后续 PR 比较 IPC
 - 使用本地 DRAMSim3 缓存，避免网络IO
 
 ---
@@ -145,7 +145,7 @@ workflow 的并行 runner 传递。
 
 - 只在需要时运行，节省资源
 - 支持多种 benchmark 类型
-- 切片路径只在 `util/xs_scripts/perf_benchmarks.py` 维护，性能模板和 solver 共用
+- 切片路径只在 `util/xs_scripts/ci/benchmarks.py` 维护，性能模板和 solver 共用
 
 ---
 
@@ -179,7 +179,11 @@ workflow 的并行 runner 传递。
 
 #### 4. 其他测试
 - `gem5-vector.yml` - RVV 扩展测试
-- `gem5-ideal-btb-perf-weekly.yml` - 定时任务（每周四），包含 GCC16 SPEC06 align 与 ideal 回归、SPEC17 align 回归、XSCC SPEC06 align 回归、SPEC26 align 回归、SPEC06/SPEC17 SMT 回归，以及 GCC12 `idealkmhv3.py` 动态预取回归；SPEC17/SPEC26 ideal job 暂时注释保留
+- `gem5-ideal-btb-perf-weekly.yml` - 定时任务（每周四），全部 13 个性能任务使用默认共享池，包括 GCC16/XSCC SPEC06、SPEC17 和 SPEC26 的 align 与 ideal 回归、SPEC06/SPEC17 SMT 回归、GCC12 动态预取回归，以及 Google/CBP trace 回归。每个任务沿用模板的每节点 32 个并发。
+
+共享执行器每次向远端派发前要求 `MemAvailable > max(总内存 × 10%, 64 GiB)`。
+内存不足或探测失败时跳过该机，至少 60 秒后重试；任务保留在队列中，不因内存拒绝而回退本机。
+该检查也覆盖分布式 Solver；纯本机执行和原有 CPU 筛选失败后的本机回退保持原样。
 
 ---
 
@@ -275,8 +279,12 @@ python actions_gem5.py --token <github-token> --always-on
 
 ## 💡 常见问题
 
-**Q: 为什么 PR 不再自动运行性能测试？**
-A: 性能测试耗时长，会拖慢 PR 审查。现在改为按需触发，既节省资源，又保持灵活性。
+**Q: 哪些 PR 会自动收到 SPEC IPC 对比？**
+A: 同仓库、目标为 `xs-dev` 的 PR 改动模型源码、KMHv3 配置或相关 CI 路径时，Quick Check 会在 Coremark 评论中附上 SPEC06 IPC。每次 push 到 `xs-dev`，CI 用仓库内的 `pr_slices.py` 读取共享盘上的权重和预计耗时，按 RTL 的常规选片规则，在预计耗时低于 30,000 秒的 GCC16 SPEC06 切片中为每个 benchmark 选权重最高的一片。CI 按主线提交 SHA 保存切片清单和结果。两边都用 `gem5.opt`，每片预热 100 万条、测量 400 万条，并发数取 runner 的 `xsgem5_para_jobs`，未设置时为 63。
+
+PR 每次只测本次测试合并提交，用它的第一个父提交（`HEAD^1`）查主线基线。基线就绪时，PR 沿用归档的切片清单，评论列出逐片 IPC、变化率和几何平均。若主线还没发布结果，PR 照常测量，并在评论中给出本次 IPC 和基线缺失提示。SPEC 测量失败时，评论附上对应的 CI 日志入口。
+
+主线每次成功发布 SPEC 基线后，会按目录修改时间保留当前仓库最近的 200 份基线。其余 SHA 目录只有在超过 24 小时后才会被清理。
 
 **Q: 如何触发性能测试？**
 A: 在 PR 上添加 `perf` 或 `perf-align` 标签；需要自定义配置时使用 `manual-perf.yml`。
@@ -288,7 +296,7 @@ A: 在目标分支为 `xs-dev` 的同仓库 PR 上添加 `regression` 标签。w
 A: 性能测试会 checkout 并执行 PR 代码。为了避免 `pull_request_target` 执行外部 fork 代码，label 触发仅允许同仓库 PR。
 
 **Q: 新增 benchmark 类型需要修改哪些文件？**
-A: 在 `util/xs_scripts/perf_benchmarks.py` 增加配置，并在需要暴露它的手动 workflow
+A: 在 `util/xs_scripts/ci/benchmarks.py` 增加配置，并在需要暴露它的手动 workflow
 静态 `choice` 中增加类型名。只修改已有切片路径时只需改共享配置文件。
 
 **Q: 如何跑动态预取性能测试？**
