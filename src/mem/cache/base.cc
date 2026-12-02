@@ -676,7 +676,8 @@ BaseCache::tryAccessTag(PacketPtr pkt)
     if ((cacheLevel == 1) && pkt->needsResponse() && pkt->isRead()) {
         auto *lsq = pkt->getLSQPtr();
         if (pkt->cmd == MemCmd::ReadReq && lsq && lsq == dcacheMainPipeLSQ) {
-            auto *req = dynamic_cast<o3::LSQ::LSQRequest *>(pkt->senderState);
+            // A MemChecker monitor can wrap the LSQ sender state.
+            auto *req = pkt->findNextSenderState<o3::LSQ::LSQRequest>();
             if (req && req->isNormalLd() && !req->instruction()->isVector()) {
                 // IssueQue already limits each LoadPipe's issue width.
                 // Only MainPipe's tag write can block this tag read here.
