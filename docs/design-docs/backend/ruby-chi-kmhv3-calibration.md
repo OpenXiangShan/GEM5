@@ -1,6 +1,56 @@
 # KMHV3 单核关预取时的 Classic / Ruby CHI 对齐
 
-单核 KMHV3 关闭预取，SPEC CPU2006 INT 采用 **20M 条指令预热 + 20M 条指令测量**。校准后，一套 CHI 配置在 **12/12 个程序**上相对 Classic 的加权 IPC 差落在 ±5% 内，几何平均 **+0.57%**。89 个切片中有 83 个在 ±5% 内。以下参考是同版本的 Classic；评估某项优化能给 RTL 省几拍，还需要对照 RTL 对应事件。
+单核 KMHV3 关闭预取，SPEC CPU2006 INT 采用 **20M 条指令预热 + 20M 条指令测量**。基线配置（`--chi-kmhv3-timing`）在 **12/12 个程序**上相对 Classic 的加权 IPC 差落在 ±5% 内，几何平均 **+0.57%**，89 个切片中有 83 个在 ±5% 内。Step A 使用独立配置 `--chi-kmhv3-timing=paths`，单独验证近端、主存和 LLC 争用，再看五个代表性切片。两组结果的参照都是同版本 Classic。
+
+## Step A 三段依赖读校准
+
+这里测的是从一条 load 到下一条依赖 load 的间隔。例如，`p = *p` 必须等前一个指针返回后，才能发出下一次读。L2 命中、最后一级缓存（LLC）命中和 DRAM 各用单独的工作集测量。
+
+近端调整去掉了 L1D 发请求和 L2 发数据各一拍的出站等待。仅改其中一处时，256 KiB 指针链从 13 拍降到 12 拍，两处一起改得到 11 拍。链路仍计时，两条出站通道上的其他消息也受这个设置影响。再把 L2 数据阵列从 2 拍改为 1 拍，链可以达到 10 拍，但 Classic 同一阵列配置为 2 拍，当前保留这 1 拍端到端差距。按请求对齐 trace 后，从 L1 接到请求到 L2 接受，Classic 用 1 拍，Step A 从 Sequencer 开始计时用 2 拍。两边 L2 处理均为 3 拍，回包再用 1 拍，Hint 都提前 1 拍。CHI 入口先在 `mandatoryQueue` 计 1 拍作为 L1 tag 查询，再经私有路由向 L2 发送。把 Hint 再提前会偏离 Classic 实测的唤醒时机。[L1 入口计时](../../../src/mem/ruby/protocol/chi/CHI-cache-funcs.sm) · [CHI 配置](../../../configs/ruby/CHI.py) · [Classic 阵列参数](../../../configs/common/Caches.py)
+
+在单核 3 GHz、内置 DDR4 的这套拓扑上，把主存端 SN-F 发读数据的延迟从 65 拍增至 80 拍。80 拍是整条返回路径对齐 Classic 的配置值，RTL 内存接口时序仍需另测。L2 和 LLC 命中均绕过该节点。固定近端参数后，冷链端到端增加 17.74 拍；15 拍是发送端设置的增量。冷链每组都多读 4,096 条缓存行、262,144 字节，Step A 和 Classic 均多用 1,030,866 拍。表中单位是每新增一个依赖 load 的模拟 CPU 周期，包含等待数据及唤醒下一条 load 的时间。[SN-F 发回读数据](../../../src/mem/ruby/protocol/chi/CHI-mem.sm)
+
+| 访问场景 | Classic | CHI 基线 | 仅改近端 | Step A（近端 + SN-F） |
+| --- | ---: | ---: | ---: | ---: |
+| 256 KiB，全部 L2 命中 | 10.00 | 13.00 | 11.00 | **11.00** |
+| 全部 LLC 命中，同一 slice，两读间隔 16 条依赖 ALU 指令（含 ALU 时间） | 45.00 | 47.00 | 45.00 | **45.00** |
+| 全部 LLC 命中，同一 slice，连续读并与逐出竞争 | 40.00 | 31.00 | 29.00 | **29.00** |
+| 冷 DRAM，每次读新行 | 251.68 | 236.48 | 233.93 | **251.68** |
+| 4 MiB 混合链，1,765 次 L2 命中、2,331 次 LLC 命中、零内存读 | 21.94 | 23.25 | 21.46 | **21.46** |
+
+**为什么保留高争用 LLC 链的 11 拍差距？** 两条纯 LLC 链走同一组地址，两个独立测量窗口均为 1,024 次 LLC 命中，L1D/L2 命中和主存读均为零。Classic trace 中，连续读时，从 L1 接受到 LLC 接受要 13 拍；给前一次逐出留出时间后只要 2 拍。LLC 接受后到安排回包均为 14 拍。只在诊断中关闭 Classic 的 LLC slice 忙检查（`-P system.l3.num_slices=0`），连续链从 40 降到 29 拍，写回和逐出数量相同。若给 CHI 所有本地 LLC 读命中固定加 11 拍，连续链达到 40 拍，但 4 MiB 混合链升到 **27.72**，明显偏离 Classic 的 **21.94**。在 CHI 的 HNF 上单独打开 `cache.resourceStalls`，给 tag/data 各配 4 个 bank，压力链仍为 29 拍，测量窗口新增的 tag/data bank stall 均为零。下一步应建模新读请求与逐出对同一个 LLC slice 入口的争用。[LLC 压力与间隔对照](../../../tests/test-progs/riscv-chi-stream/llc-latency.S) · [Classic 的 slice 入口](../../../src/mem/cache/base.cc)
+
+### 五个代表性 SPEC06 INT 切片
+
+每个百分比均为相同切片的 CHI IPC 相对 Classic IPC 的变化，正数表示 CHI 模拟的 CPU 更快。各组使用与基线相同的二进制、检查点、NEMU REF 和 20M+20M 窗口，关闭缓存及 walker 预取。最后一列是给所有本地 LLC 读命中加 11 拍的诊断。[逐点测量指令数、周期、load 延迟及 DRAM 流量](ruby-chi-kmhv3-step-a.csv)
+
+| 切片 | Classic IPC | 原 CHI 基线 | 仅改近端 | Step A | 另给 LLC 命中 +11 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| xalancbmk/6663 | 3.847 | -17.04% | -10.33% | -10.33% | -10.54% |
+| mcf/6753 | 0.591 | -0.12% | +3.49% | +1.61% | -6.91% |
+| mcf/12886 | 0.436 | +5.34% | +6.84% | +2.26% | +2.12% |
+| omnetpp/18492 | 1.322 | +3.01% | +4.83% | +2.18% | -3.15% |
+| libquantum/86704 | 3.904 | +9.79% | +10.57% | +9.67% | +3.62% |
+
+`xalancbmk/6663` 的 IPC 差从 −17.04% 收窄至 −10.33%，load 从首次发射到完成由 4.90 降至 4.52 拍（Classic 4.20）。加长 DRAM 返回后，这个点的 IPC 差在两位小数上相同。`omnetpp/18492` 从仅改近端的 +4.83% 收窄至 +2.18%。`mcf` 的两个切片走势不同。12886 从仅改近端的 +6.84% 收窄至 +2.26%。6753 原基线为 -0.12%，仅改近端为 +3.49%，Step A 为 +1.61%，再统一给 LLC 加 11 拍会降至 -6.91%。两个切片都在 0.3c 清单内，按原 SimPoint 权重合并 CPI 后，程序 IPC 差从 +2.43% 变为 **+1.92%**。
+
+`libquantum/86704` 仍快 9.67%。测量段内 Classic / Step A 的 DRAM 读请求为 31,053 / 24,512，写请求为 6,405 / 170。两边 LLC 的 demand accesses 分别为 548,463 / 530,659，demand misses 为 31,052 / 24,512。调 SN-F 延迟后 CHI 两组的读数都是 24,512。要解释余差，需要追踪哪些行进入或留在 LLC，以及何时写回内存。五点覆盖了 `mcf` 和 `omnetpp` 的全部 0.3c 切片；全套 89 点的加权表对应下方的基线配置。
+
+CoreMark 在 Step A 下通过 Difftest，退休 3,151,499 条指令，用 1,302,567 拍。`load-store`、`bubble-sort`、`mul-longlong` 三个 nexus-am 程序也通过。基线与 Step A 分别跑了 2 核及 4 核 Ruby MemTest（20% functional，seed 5489）。默认的随机消息延迟下四组均通过。再用临时脚本将 `system.ruby.randomization` 从 `True` 改为 `False`，按配置的消息延迟复跑，四组也都在首个 tester 达到 10,000 次读后正常退出。
+
+**复现。** 使用下文“复现标准窗口”的命令，把 `--chi-kmhv3-timing` 换作 `--chi-kmhv3-timing=paths`。五个切片通过参数覆盖运行，逐点核对该入口生成的 `config.ini`，除输出目录外全部一致。要重现“仅改近端”，追加 `-P 'system.ruby.snf[0].cntrl.data_latency=65'`。要重现 LLC 固定延迟诊断，在 Step A 上追加 `-P 'system.ruby.hnf[0].cntrl.read_hit_latency=11'`。
+
+裸机探针使用 `--raw-cpt --generic-rv-cpt=<bin>`，去掉 SPEC 预热参数，运行到 `m5_exit`。L2 和混合链分别以默认间距和 `-DSLOT_BYTES=1024` 构建 `l2-latency.S`，取 2→3 遍的周期增量除以 4,096。冷链以同样方法构建 `cold-latency.S`，取 1→2 遍的增量除以 4,096。下面以纯 LLC 链为例，取 16→32 和 32→48 遍的周期增量，各除以 1,024。在编译命令中加入 `-DPACE_LOADS` 即可运行带依赖 ALU 间隔的对照。[热链](../../../tests/test-progs/riscv-chi-stream/l2-latency.S) · [冷链](../../../tests/test-progs/riscv-chi-stream/cold-latency.S)
+
+```bash
+for n in 16 32 48; do
+  riscv64-linux-gnu-gcc -nostdlib -static -fno-pic -fno-pie -mno-relax \
+    -march=rv64ima_zicsr -mabi=lp64 -Wl,--build-id=none \
+    -T tests/test-progs/riscv-smt-rar/link.ld -DNUM_PASSES="$n" \
+    tests/test-progs/riscv-chi-stream/llc-latency.S -o "/tmp/llc-$n.elf"
+  riscv64-linux-gnu-objcopy -O binary "/tmp/llc-$n.elf" "/tmp/llc-$n.bin"
+done
+```
 
 ## 标准窗口的 89 个整数切片
 
@@ -42,7 +92,7 @@ L1 缺失、L2 命中时，O3 中等待这次 load 的指令要等请求抵达 L
 ### 仍值得单独看的切片
 
 - `xalancbmk/6663` 由 −42.40% 收窄到 **−17.04%**，这个点贡献了 xalancbmk 最终加权 CPI 增量的约 80%。Classic / 校准后同一测量段中分别有 423,998 / 423,817 次 L2 demand hit，内存读请求仅 329 / 905 次。平均 load 从首次发射到完成的时间是 4.20 / 4.90 拍。在 8 个选点的额外实验里，去掉 L1 请求和 L2 数据发送各一拍后，这个切片变为 −10.32%，支持近端命中返回时序仍然偏慢的判断。
-- 同一额外实验使 `mcf/12886` 从 **+5.34%** 扩大到 **+6.83%**，冷指针链进一步降到 233.93 拍。当前配置保留这两处发送延迟。其余超出 ±5% 的切片是 `gcc_g23/50` −9.29%、`gcc_s04/7954` −6.64%、`bzip2_liberty/4539` −5.01%、`libquantum/86704` +9.79%。最后这个点的 Classic / CHI 内存读请求为 31,053 / 24,512，单一延迟参数无法解释流量差异。
+- 同一额外实验使 `mcf/12886` 从 **+5.34%** 扩大到 **+6.83%**，冷指针链进一步降到 233.93 拍。89 点基线保留这两处发送延迟。其余超出 ±5% 的切片是 `gcc_g23/50` −9.29%、`gcc_s04/7954` −6.64%、`bzip2_liberty/4539` −5.01%、`libquantum/86704` +9.79%。最后这个点的 Classic / CHI 内存读请求为 31,053 / 24,512，单一延迟参数无法解释流量差异。
 
 ### 小程序、正确性与主机耗时
 
