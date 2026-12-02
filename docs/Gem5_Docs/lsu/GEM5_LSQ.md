@@ -59,7 +59,7 @@
 
 采用 fake MainPipe 的 L1D 复用原取包接口，把已就绪的预取交给 LSQ 的单项暂存。回填、预取和 StoreBuffer 按这个顺序竞争入口；tag 写入、同 set 冲突或 S1 无空间时，已取出的包留在暂存等待。预取在 S2 查 tag 和可读权限，命中到 S3 结束，不写数据。已有同块 MSHR 或写缓冲时丢弃重复请求；新的 miss 通过现有 MSHR 门槛后，由经典缓存发送。
 
-O3 在初始化和 CPU 切换时把 L1D 绑定到 LSQ MainPipe，不依赖 refill 开关。未绑定的缓存由自己的发送器消费预取。旧的每拍 tag 查询额度已移除，load 和预取均不扣这项额度。L1D 预取参与 MainPipe 的入口仲裁。PFQ 就绪时按需调度 O3 tick，已接收的请求继续推进直到离开 MainPipe。共享 skid 由 #1394 跟踪。
+O3 在初始化和 CPU 切换时把 L1D 绑定到 LSQ MainPipe，不依赖 refill 开关。未绑定的缓存由自己的发送器消费预取。普通 load 和经典 L1 预取沿用原有的每拍 tag 查询额度；接入 MainPipe 的 L1D 预取不扣这项额度。L1D 预取参与 MainPipe 的入口仲裁。PFQ 就绪时按需调度 O3 tick，已接收的请求继续推进直到离开 MainPipe。共享 skid 由 #1394 跟踪。
 
 ## lsq向cache发送读请求流程
 ### **1. 指令被插入 Load Queue**
