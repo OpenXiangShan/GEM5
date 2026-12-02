@@ -406,8 +406,6 @@ class LSQ
         uint32_t _numOutstandingPackets;
         AtomicOpFunctorPtr _amo_op;
         bool _hasStaleTranslation;
-        bool _sbufferBypass;
-        bool _goldenSnapshotCaptured = false;
 
         struct FWDPacket
         {
@@ -1105,11 +1103,14 @@ class LSQ
                                                      ThreadID load_tid) const;
     StoreBufferEntry *find_inflight_store_buffer_entry(
         Addr block_paddr, ThreadID load_tid, int byte_idx = -1) const;
-    void notifyOtherThreadsStoreVisible(ThreadID tid, Addr store_paddr,
-                                        const std::vector<bool> &byte_enable);
+    bool hasMultipleThreads() const { return numThreads > 1; }
+    void notifyOtherThreadsStoreVisible(ThreadID tid, Addr store_paddr);
 
     /** Returns the number of stores a specific thread has to write back. */
     int numStoresToSbuffer(ThreadID tid);
+
+    /** Returns whether MainPipe needs another CPU tick. */
+    bool hasDcacheMainPipeWork() const;
 
     /** Returns if the LSQ will write back to memory this cycle. */
     bool willWB();
@@ -1161,6 +1162,15 @@ class LSQ
 
     void recvFunctionalCustomSignal(PacketPtr pkt, int sig);
 
+    enum class BusEntryRange
+    {
+        AtOrBefore,
+        After
+    };
+
+    void eraseBusEntries(ThreadID tid, InstSeqNum boundary,
+                         BusEntryRange range);
+
     void* getCPUPtr();
 
     Fault pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
@@ -1171,8 +1181,14 @@ class LSQ
     /** The CPU pointer. */
     CPU *cpu;
 
-    /** contains all the insts which can forward data from bus <seqNum, Paddr> */
-    std::unordered_map<uint64_t, Addr> bus;
+    struct BusEntry
+    {
+        Addr addr;
+        ThreadID tid;
+    };
+
+    /** Loads which can forward data from the refill bus. */
+    std::unordered_map<InstSeqNum, BusEntry> bus;
 
     /** The IEW stage pointer. */
     IEW *iewStage;
@@ -1497,6 +1513,7 @@ class LSQ
     void setDcachePrefetchSource(
         std::function<bool()> ready,
         std::function<DcacheMainPipeRequest()> take);
+    void clearDcachePrefetchSource();
     void wakeDcachePrefetch();
     bool readyDcachePrefetch() const;
 

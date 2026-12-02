@@ -66,6 +66,13 @@ MemCheckerMonitor::init()
         fatal("Communication monitor is not connected on both sides.\n");
 }
 
+Port *
+MemCheckerMonitor::downstreamPort(Port &cpu_side)
+{
+    auto *monitor = dynamic_cast<MonitorResponsePort *>(&cpu_side);
+    return monitor ? &monitor->downstreamPort() : nullptr;
+}
+
 Port &
 MemCheckerMonitor::getPort(const std::string &if_name, PortID idx)
 {

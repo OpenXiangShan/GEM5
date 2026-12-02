@@ -74,6 +74,7 @@
 #include "mem/cache/queue_entry.hh"
 #include "mem/cache/tags/compressed_tags.hh"
 #include "mem/cache/tags/super_blk.hh"
+#include "mem/mem_checker_monitor.hh"
 #include "mem/packet.hh"
 #include "mem/request.hh"
 #include "params/BaseCache.hh"
@@ -235,10 +236,6 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
         assert(popCount(sliceNum) == 1);
     }
 
-    for (int i = 0; i < getActualSliceNum(); i++) {
-        prevReqCycles.emplace_back(system->maxRequestors(), Cycles{0});
-    }
-
     if (dumpMissPC && cacheLevel) {
         registerExitCallback([this]() {
             if (pcMissCount.empty())
@@ -322,6 +319,9 @@ BaseCache::regenerateBlkAddr(CacheBlk* blk)
 void
 BaseCache::init()
 {
+    // Include requestors from CPUs that may take over this cache later.
+    prevReqCycles.assign(getActualSliceNum(),
+                         std::vector<Cycles>(system->maxRequestors()));
     if (!cpuSidePort.isConnected() || !memSidePort.isConnected())
         fatal("Cache ports on %s are not connected\n", name());
     cpuSidePort.sendRangeChange();
@@ -384,7 +384,7 @@ BaseCache::getMshrOccupancyRatio() const
 }
 
 bool
-BaseCache::checkAndAllocateMSHRCycle(PacketPtr pkt)
+BaseCache::tryAcquireMSHRCycle()
 {
     // No arbitration limit when set to -1.
     if (mshrAllocPerCycle < 0)
@@ -405,7 +405,16 @@ BaseCache::checkAndAllocateMSHRCycle(PacketPtr pkt)
         return true;
     }
 
-    // Exceeded per-cycle limit: fail and account.
+    return false;
+}
+
+bool
+BaseCache::checkAndAllocateMSHRCycle(PacketPtr pkt)
+{
+    if (tryAcquireMSHRCycle())
+        return true;
+
+    // Undo the timing request's miss accounting on arbitration failure.
     stats.MSHRArbFails++;
     pkt->setMshrArbFailed();
     pkt->req->decAccessDepth();
@@ -719,8 +728,6 @@ BaseCache::recvTimingReq(PacketPtr pkt)
             name(), cacheLevel, pkt->req ? pkt->req->getAccessDepth() : -1,
             pkt->req, pkt->getAddr());
 
-    registerDcacheMainPipeLSQ(pkt->getLSQPtr());
-
     calReqInterval(pkt);
 
     if (pkt->isStorePFTrain()) {
@@ -734,15 +741,14 @@ BaseCache::recvTimingReq(PacketPtr pkt)
     if (pkt->cmd == MemCmd::HardPFReq) {
         if (prefetcher) {
             prefetcher->recvPrefetchFromCache(pkt);
-            if (usesDcachePrefetchMainPipe()) {
-                notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
-                return;
-            }
-            // schedule a prefetch
             Tick next_pf_time = std::max(prefetcher->nextPrefetchReadyTime(),
                                          curTick() + cyclesToTicks(Cycles(lookupLatency)));
             if (next_pf_time != MaxTick) {
-                schedMemSideSendEvent(next_pf_time);
+                // A forwarded request can arrive while O3 is idle.
+                if (usesDcachePrefetchMainPipe())
+                    notifyPrefetchReady(next_pf_time);
+                else
+                    schedMemSideSendEvent(next_pf_time);
             }
         }
         return;
@@ -972,28 +978,42 @@ BaseCache::dcacheMainPipeEffectiveMSHRFull() const
 }
 
 bool
-BaseCache::dcacheMainPipeCanPrefetch() const
+BaseCache::hasMSHRCapacityForPrefetch(int extra_allocated) const
 {
     return mshrQueue.canPrefetchWithExtraAllocated(
-        dcacheMainPipeHeldMSHRCredits);
+        dcacheMainPipeHeldMSHRCredits + extra_allocated);
+}
+
+BaseCache *
+BaseCache::fromRequestPort(Port &port)
+{
+    for (Port *request = &port; request && request->isConnected();) {
+        Port &peer = request->getPeer();
+        if (auto *cache_port = dynamic_cast<CpuSidePort *>(&peer))
+            return &cache_port->getCache();
+        request = MemCheckerMonitor::downstreamPort(peer);
+    }
+    return nullptr;
 }
 
 void
-BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
+BaseCache::bindDcacheMainPipe(o3::LSQ &lsq)
 {
-    if (!lsq || dcacheMainPipeLSQ == lsq || cacheLevel != 1 ||
-        !(simulateDcacheRefill || (prefetcher && usesDcachePrefetchMainPipe()))) {
+    if (cacheLevel != 1 || isReadOnly || !(simulateDcacheRefill || prefetcher))
         return;
-    }
 
-    panic_if(dcacheMainPipeLSQ && dcacheMainPipeLSQ != lsq,
-             "%s: DCache fake mainpipe LSQ owner already set\n",
-             name().c_str());
-    dcacheMainPipeLSQ = lsq;
-    if (prefetcher && usesDcachePrefetchMainPipe()) {
-        lsq->setDcachePrefetchSource(
+    panic_if(dcacheMainPipeLSQ, "%s: DCache MainPipe already connected", name());
+    dcacheMainPipeLSQ = &lsq;
+    if (prefetcher) {
+        DPRINTF(HWPrefetch, "Connected L1D prefetch source to MainPipe\n");
+        lsq.setDcachePrefetchSource(
             [this] {
-                return prefetcher->nextPrefetchReadyTime() <= curTick();
+                // Leave the candidate in the PFQ while the sender has
+                // requests ready or MSHR pressure is high. Leave room for
+                // one allocation between dequeue and the S2 capacity check.
+                return prefetcher->nextPrefetchReadyTime() <= curTick() &&
+                    hasMSHRCapacityForPrefetch(1) &&
+                    !mshrQueue.getNext() && !writeBuffer.getNext();
             },
             [this] {
                 PacketPtr pkt = prefetcher->getPacket();
@@ -1018,17 +1038,44 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
     }
 }
 
+bool
+BaseCache::dcacheMainPipeMissesDrained(const o3::LSQ &lsq) const
+{
+    // A pending response can still enqueue a refill on this LSQ.
+    return dcacheMainPipeLSQ != &lsq ||
+        (mshrQueue.isEmpty() && dcacheMainPipeHeldMSHRCredits == 0);
+}
+
+void
+BaseCache::unbindDcacheMainPipe(o3::LSQ &lsq)
+{
+    if (dcacheMainPipeLSQ != &lsq)
+        return;
+
+    assert(dcacheMainPipeMissesDrained(lsq));
+    if (prefetcher)
+        lsq.clearDcachePrefetchSource();
+    if (dcachePrefetchReadyEvent.scheduled())
+        deschedule(dcachePrefetchReadyEvent);
+    dcacheMainPipeLSQ = nullptr;
+}
+
 void
 BaseCache::drainResume()
 {
-    if (prefetcher)
-        notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
+    if (!prefetcher)
+        return;
+    const Tick ready = prefetcher->nextPrefetchReadyTime();
+    if (usesDcachePrefetchMainPipe())
+        notifyPrefetchReady(ready);
+    else if (ready != MaxTick)
+        schedMemSideSendEvent(std::max(ready, clockEdge()));
 }
 
 void
 BaseCache::notifyPrefetchReady(Tick ready)
 {
-    if (!usesDcachePrefetchMainPipe() || !dcacheMainPipeLSQ || ready == MaxTick)
+    if (!usesDcachePrefetchMainPipe() || ready == MaxTick)
         return;
 
     // O3 can stop ticking when idle. Notify it when a queued packet is ready.
@@ -1047,6 +1094,11 @@ BaseCache::wakeDcacheMainPipePrefetch()
         // A demand access may have squashed the former queue head.
         notifyPrefetchReady(ready);
         return;
+    }
+    if (Prefetch_CanOffload && prefetcher->hasHintDownStream() &&
+        (!hasMSHRCapacityForPrefetch() || isBlocked())) {
+        // Run the existing offload path after ready downstream traffic.
+        schedMemSideSendEvent(clockEdge());
     }
     dcacheMainPipeLSQ->wakeDcachePrefetch();
 }
@@ -1076,20 +1128,29 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
             prefetcher->streamPflate();
         DPRINTF(HWPrefetch, "%s prefetch %#x hit in %s\n",
                 main_pipe ? "MainPipe" : "Classic", addr, late);
-    } else if (!main_pipe || dcacheMainPipeCanPrefetch()) {
-        // MainPipe checks its own miss admission, not CPU-side retry state.
-        DPRINTF(HWPrefetch, "%s prefetch %#x allocated MSHR\n",
-                main_pipe ? "MainPipe" : "Classic", addr);
-        assert(pkt->req->requestorId() < system->maxRequestors());
-        stats.cmdStats(pkt).mshrMisses[pkt->req->requestorId()]++;
-        // S2 is outside the send arbiter, so schedule the outbound request.
-        return allocateMissBuffer(packet.release(),
-                                  main_pipe ? clockEdge() : curTick(),
-                                  main_pipe);
-    } else {
-        DPRINTF(HWPrefetch, "MainPipe prefetch %#x rejected\n", addr);
+        return nullptr;
     }
-    return nullptr;
+
+    if (main_pipe) {
+        if (!hasMSHRCapacityForPrefetch()) {
+            DPRINTF(HWPrefetch,
+                    "MainPipe prefetch %#x rejected: MSHR capacity\n", addr);
+            return nullptr;
+        }
+        if (!tryAcquireMSHRCycle()) {
+            DPRINTF(HWPrefetch,
+                    "MainPipe prefetch %#x rejected: MSHR bandwidth\n", addr);
+            return nullptr;
+        }
+    }
+
+    DPRINTF(HWPrefetch, "%s prefetch %#x allocated MSHR\n",
+            main_pipe ? "MainPipe" : "Classic", addr);
+    assert(pkt->req->requestorId() < system->maxRequestors());
+    stats.cmdStats(pkt).mshrMisses[pkt->req->requestorId()]++;
+    // S2 is outside the send arbiter, so schedule the outbound request.
+    return allocateMissBuffer(packet.release(),
+                              main_pipe ? clockEdge() : curTick(), main_pipe);
 }
 
 void
@@ -1111,12 +1172,19 @@ void
 BaseCache::releaseDcacheMainPipeMSHRCredit()
 {
     const bool was_full = dcacheMainPipeEffectiveMSHRFull();
+    const bool waiting_for_capacity = prefetcher &&
+        usesDcachePrefetchMainPipe() &&
+        !hasMSHRCapacityForPrefetch(1);
     assert(dcacheMainPipeHeldMSHRCredits > 0);
     --dcacheMainPipeHeldMSHRCredits;
 
     if (was_full && !dcacheMainPipeEffectiveMSHRFull()) {
         clearBlocked(Blocked_NoMSHRs);
     }
+
+    // A blocked PFQ head may outlive O3's last scheduled tick.
+    if (waiting_for_capacity && hasMSHRCapacityForPrefetch(1))
+        notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
 }
 
 void
@@ -1223,11 +1291,10 @@ BaseCache::recvTimingResp(PacketPtr pkt)
             allocate && (mshr->hasFromCPU() || mshr->hasFromPref());
         // Send allocated L1D fill/update traffic into the fake mainpipe.
         // Demand responses carry the LSQ pointer in the packet; prefetch-only
-        // responses use the LSQ owner learned from earlier demand traffic.
+        // responses use the LSQ connected to this cache.
         if (simulateDcacheRefill && cacheLevel == 1 &&
             is_dcache_mainpipe_refill) {
             o3::LSQ *packet_lsq = pkt->getLSQPtr();
-            registerDcacheMainPipeLSQ(packet_lsq);
             dcache_refill_lsq = packet_lsq ? packet_lsq : dcacheMainPipeLSQ;
 
             if (dcache_refill_lsq) {
@@ -1321,16 +1388,21 @@ BaseCache::recvTimingResp(PacketPtr pkt)
             // check the isFull condition before and after as we might
             // have been using the reserved entries already
             const bool was_full = dcacheMainPipeEffectiveMSHRFull();
+            const bool waiting_for_capacity = prefetcher &&
+                usesDcachePrefetchMainPipe() && !hasMSHRCapacityForPrefetch(1);
             notify_dcache_refill(true);
             mshrQueue.deallocate(mshr);
             if (was_full && !dcacheMainPipeEffectiveMSHRFull()) {
                 clearBlocked(Blocked_NoMSHRs);
             }
 
+            if (waiting_for_capacity && hasMSHRCapacityForPrefetch(1))
+                notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
+
             // Request the bus for a prefetch if this deallocation freed enough
             // MSHRs for a prefetch to take place
             if (prefetcher && !usesDcachePrefetchMainPipe() &&
-                dcacheMainPipeCanPrefetch() && !isBlocked()) {
+                hasMSHRCapacityForPrefetch() && !isBlocked()) {
                 Tick next_pf_time =
                     std::max(prefetcher->nextPrefetchReadyTime(), clockEdge());
                 if (next_pf_time != MaxTick)
@@ -1602,6 +1674,7 @@ BaseCache::cmpAndSwap(CacheBlk *blk, PacketPtr pkt)
             system->getGoldenMemManager()->updateGoldenMem(
                 pkt->getAddr(), blk_data, ~0ULL, pkt->getSize());
         }
+        notifyLocalWrite(pkt);
         DPRINTF(CacheVerbose, "CAS instruction Write to addr %#x size %lu\n",
                 pkt->getAddr(), pkt->getSize());
         for (int i = 0; i < pkt->getSize(); i++) {
@@ -1677,7 +1750,15 @@ BaseCache::getNextQueueEntry()
     // fall through... no pending requests.  Try a prefetch.
     assert(!miss_mshr && !wq_entry);
     if (prefetcher && !usesDcachePrefetchMainPipe() &&
-        dcacheMainPipeCanPrefetch() && !isBlocked()) {
+        hasMSHRCapacityForPrefetch() && !isBlocked()) {
+        if (cacheLevel == 1) {
+            if (prefetcher->nextPrefetchReadyTime() > curTick())
+                return nullptr;
+            if (!tagAccessCheck()) {
+                ++stats.prefetchTagReadFails;
+                return nullptr;
+            }
+        }
         if (auto *pkt = prefetcher->getPacket()) {
             bool hit = false;
             if (auto *mshr = handlePrefetch(pkt, hit))
@@ -1687,8 +1768,7 @@ BaseCache::getNextQueueEntry()
         }
     }
 
-    if (prefetcher && !usesDcachePrefetchMainPipe() &&
-        (!dcacheMainPipeCanPrefetch() || isBlocked()) &&
+    if (prefetcher && (!hasMSHRCapacityForPrefetch() || isBlocked()) &&
         prefetcher->hasHintDownStream() && Prefetch_CanOffload) {
         DPRINTF(HWPrefetch, "Offloading prefetch to downstream cache\n");
         prefetcher->offloadToDownStream();
@@ -1867,6 +1947,31 @@ BaseCache::updateCompressionData(CacheBlk *&blk, const uint64_t* data,
 }
 
 void
+BaseCache::notifyLocalWrite(PacketPtr pkt)
+{
+    auto *lsq = pkt->getLSQPtr();
+    if (cacheLevel != 1 || isReadOnly || !forwardSnoops || !lsq ||
+        !lsq->hasMultipleThreads() || !pkt->req->hasContextId()) {
+        return;
+    }
+
+    // Publish at the data update, before another access can observe the new
+    // value. Waiting for the store response leaves a RAR detection window.
+    auto req = std::make_shared<Request>(
+        pkt->getBlockAddr(blkSize), blkSize,
+        pkt->isSecure() ? Request::SECURE : Request::Flags{},
+        pkt->req->requestorId());
+    req->setContext(pkt->req->contextId());
+    Packet snoop(req, MemCmd::InvalidateReq);
+    snoop.setExpressSnoop();
+    snoop.setLocalWriteSnoop();
+    DPRINTF(Cache, "Local write snoop: context=%u addr=%#lx\n",
+            req->contextId(), snoop.getAddr());
+    cpuSidePort.sendTimingSnoopReq(&snoop);
+    pkt->setLocalWriteSnoopSent();
+}
+
+void
 BaseCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk, bool, bool)
 {
     assert(pkt->isRequest());
@@ -1894,6 +1999,8 @@ BaseCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk, bool, bool)
     // Check RMW operations first since both isRead() and
     // isWrite() will be true for them
     if (pkt->cmd == MemCmd::SwapReq) {
+        auto *amo = update_golden ?
+            system->getGoldenMemManager()->beginAtomic(pkt) : nullptr;
         if (pkt->isAtomicOp()) {
             // Get a copy of the old block's contents for the probe before
             // the update
@@ -1911,6 +2018,7 @@ BaseCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk, bool, bool)
 
             // execute AMO operation
             (*(pkt->getAtomicOp()))(blk_data);
+            notifyLocalWrite(pkt);
 
             if (update_golden) {
                 system->getGoldenMemManager()->updateGoldenMem(
@@ -1935,6 +2043,10 @@ BaseCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk, bool, bool)
         } else {
             cmpAndSwap(blk, pkt);
         }
+        if (amo) {
+            std::memcpy(amo->after.data(), blk->data + pkt->getOffset(blkSize),
+                        pkt->getSize());
+        }
     } else if (pkt->isWrite()) {
         // we have the block in a writable state and can go ahead,
         // note that the line may be also be considered writable in
@@ -1949,6 +2061,7 @@ BaseCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk, bool, bool)
                     pkt->getAddr(), blk->data + pkt->getOffset(blkSize),
                     pkt->req->getByteEnable(), pkt->getSize());
             }
+            notifyLocalWrite(pkt);
         }
         // Always mark the line as dirty (and thus transition to the
         // Modified state) even if we are a failed StoreCond so we
@@ -1961,6 +2074,10 @@ BaseCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk, bool, bool)
             blk->trackLoadLocked(pkt);
         }
 
+        if (system->multiContextDifftest() &&
+            system->params().golden_mem_at_write) {
+            system->getGoldenMemManager()->recordScalarRead(pkt);
+        }
         // all read responses have a data payload
         assert(pkt->hasRespData());
         pkt->setDataFromBlock(blk->data, blkSize);
@@ -2813,8 +2930,14 @@ BaseCache::nextQueueReadyTime() const
     // Don't signal prefetch ready time if no MSHRs available
     // Will signal once enoguh MSHRs are deallocated
     if (prefetcher && !usesDcachePrefetchMainPipe() &&
-        dcacheMainPipeCanPrefetch() && !isBlocked()) {
-        nextReady = std::min(nextReady, prefetcher->nextPrefetchReadyTime());
+        hasMSHRCapacityForPrefetch() && !isBlocked()) {
+        Tick ready = prefetcher->nextPrefetchReadyTime();
+        if (cacheLevel == 1 && ready <= curTick() &&
+            (tagLoadReadPorts == 0 ||
+             (curCycle() == lastTagAccessCheckCycle && !freeTagLoadReadPorts))) {
+            ready = nextCycle();
+        }
+        nextReady = std::min(nextReady, ready);
     }
 
     return nextReady;
@@ -3293,7 +3416,7 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
     ADD_STAT(squashedDemandHits, statistics::units::Count::get(),
              "number of squashed inst block demand hits"),
     ADD_STAT(loadTagReadFails, statistics::units::Count::get(),
-             "number of load Tag read fail because of prefetcher"),
+             "L1 demand reads refused by the tag budget"),
     ADD_STAT(MSHRArbFails,statistics::units::Count::get(),
              "number of MSHR arbitration fails (one miss per cycle)"),
     ADD_STAT(DcacheRefillTimes, statistics::units::Count::get(),
@@ -3308,6 +3431,8 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "number of MSHR Alias fails (VA diff)"),
     ADD_STAT(FindHitInWriteBuffer, statistics::units::Count::get(),
              "number of hits in write buffer when missing in cache"),
+    ADD_STAT(prefetchTagReadFails, statistics::units::Count::get(),
+             "Classic L1 prefetches refused by the tag budget"),
     ADD_STAT(dataExpansions, statistics::units::Count::get(),
              "number of data expansions"),
     ADD_STAT(dataContractions, statistics::units::Count::get(),
@@ -3836,6 +3961,16 @@ BaseCache::CacheReqPacketQueue::sendDeferredPacket()
     if (!waitingOnRetry) {
         to_schedule = to_schedule ? to_schedule : cache.nextQueueReadyTime();
         schedSendEvent(to_schedule);
+        // A send event used only for offload must not keep rearming itself
+        // if the queue has no candidates that can be offloaded.
+        const bool offload_only = !entry && cache.Prefetch_CanOffload &&
+            cache.prefetcher && cache.prefetcher->hasHintDownStream() &&
+            (!cache.hasMSHRCapacityForPrefetch() || cache.isBlocked());
+        if (!offload_only && cache.prefetcher &&
+            cache.usesDcachePrefetchMainPipe() &&
+            !cache.mshrQueue.getNext() && !cache.writeBuffer.getNext()) {
+            cache.notifyPrefetchReady(cache.prefetcher->nextPrefetchReadyTime());
+        }
     }
 }
 

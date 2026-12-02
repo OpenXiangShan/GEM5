@@ -909,10 +909,9 @@ LSQ::isDrained() const
     }
 
     return drained && !dcacheMainPipeSkid.valid &&
+        dcacheMainPipeRefillQ.empty() &&
         std::none_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
-                     [](const auto &slot) {
-                         return slot.valid && slot.req.isPrefetch();
-                     });
+                     [](const auto &slot) { return slot.valid; });
 }
 
 void
@@ -1060,6 +1059,7 @@ LSQ::advanceDcacheMainPipe()
         next_s4_data_write = s4_data_write;
     }
 
+    // A prefetch hit completes in S3 and has no work in S4.
     if (s3_tag_write.valid && !s3_can_go) {
         next_s3_tag_write = s3_tag_write;
     } else if (s3_tag_write.valid && !s3_tag_write.req.isPrefetch()) {
@@ -1452,7 +1452,7 @@ LSQ::notifyDcacheRefill(
     dcacheMainPipeRefillQ.push(
         makeDcacheRefillMainPipeRequest(
             addr, need_data_read, std::move(on_complete)));
-    cpu->wakeCPU();
+    cpu->wakeCPU(true);
     cpu->activityThisCycle();
 }
 
@@ -1473,11 +1473,19 @@ LSQ::setDcachePrefetchSource(
 }
 
 void
+LSQ::clearDcachePrefetchSource()
+{
+    assert(isDrained());
+    dcachePrefetchReady = {};
+    takeDcachePrefetch = {};
+}
+
+void
 LSQ::wakeDcachePrefetch()
 {
     if (!readyDcachePrefetch())
         return;
-    cpu->wakeCPU();
+    cpu->wakeCPU(true);
     cpu->activityThisCycle();
 }
 
@@ -1646,6 +1654,30 @@ void
 LSQ::commitLoads(InstSeqNum &youngest_inst, ThreadID tid)
 {
     thread.at(tid).commitLoads(youngest_inst);
+}
+
+void
+LSQ::eraseBusEntries(ThreadID tid, InstSeqNum boundary,
+                     BusEntryRange range)
+{
+    for (auto it = bus.begin(); it != bus.end();) {
+        const InstSeqNum seq_num = it->first;
+        const BusEntry &entry = it->second;
+        const bool in_range = range == BusEntryRange::AtOrBefore ?
+            seq_num <= boundary : seq_num > boundary;
+
+        if (entry.tid == tid && in_range) {
+            DPRINTF(LSQ,
+                    "Erase bus entry on load lifetime end: tid=%u "
+                    "sn=%llu addr=%#lx boundary=%llu range=%s\n",
+                    tid, seq_num, entry.addr, boundary,
+                    range == BusEntryRange::AtOrBefore ?
+                        "at-or-before" : "after");
+            it = bus.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void
@@ -2116,10 +2148,10 @@ void
 LSQ::completeSbufferEvict(PacketPtr pkt)
 {
     auto request = dynamic_cast<SbufferRequest *>(pkt->senderState);
-    cpu->consumeSyncVisibleStoreReplay(request->sbuffer_entry->tid);
-    notifyOtherThreadsStoreVisible(request->sbuffer_entry->tid,
-                                   request->mainReq()->getPaddr(),
-                                   request->mainReq()->getByteEnable());
+    if (!pkt->localWriteSnoopSent()) {
+        notifyOtherThreadsStoreVisible(request->sbuffer_entry->tid,
+                                       request->mainReq()->getPaddr());
+    }
     if (!cpu->system->params().golden_mem_at_write &&
         cpu->goldenMemManager() &&
         cpu->goldenMemManager()->inPmem(request->mainReq()->getPaddr())) {
@@ -2376,6 +2408,12 @@ LSQ::recvTimingSnoopReq(PacketPtr pkt)
         DPRINTF(LSQ, "received invalidation for addr:%#x\n",
                 pkt->getAddr());
         for (ThreadID tid = 0; tid < numThreads; tid++) {
+            // A local write changes the version seen by sibling harts. Its
+            // own hart retains normal SQ/SBuffer ordering and forwarding.
+            if (pkt->isLocalWriteSnoop() &&
+                pkt->req->contextId() == cpu->getContext(tid)->contextId()) {
+                continue;
+            }
             thread[tid].checkSnoop(pkt);
         }
     } else if (pkt->req && pkt->req->isTlbiExtSync()) {
@@ -2422,12 +2460,16 @@ LSQ::recvFunctionalCustomSignal(PacketPtr pkt, int sig)
         // Data block is ready in Dcache, data on bus can be cleared now
         Addr busClearBlkAddr = pkt->getAddr();
         DPRINTF(Hint, "Bus Clear\n");
-        DPRINTF(LSQ, "Bus_Clear, clear address: %#lx, bus size: %d\n", busClearBlkAddr, bus.size());
+        DPRINTF(LSQ, "Bus_Clear, clear address: %#lx, bus size: %zu\n",
+                busClearBlkAddr, bus.size());
         for (auto it = bus.begin(); it != bus.end();) {
-            auto [seqNum, addr] = *it;
-            if ((addr & ~((uint64_t)cpu->cacheLineSize() - 1)) == busClearBlkAddr) {
+            const InstSeqNum seq_num = it->first;
+            const BusEntry &entry = it->second;
+            if ((entry.addr & ~((uint64_t)cpu->cacheLineSize() - 1)) ==
+                busClearBlkAddr) {
+                DPRINTF(LSQ, " erased bus: [sn:%llu] addr: %#lx\n",
+                        seq_num, entry.addr);
                 it = bus.erase(it);
-                DPRINTF(LSQ, " erased bus: [sn:%ld] addr: %#lx\n", seqNum, addr);
             } else {
                 it++;
             }
@@ -3218,35 +3260,22 @@ LSQ::find_inflight_store_buffer_entry(Addr block_paddr, ThreadID load_tid,
 }
 
 void
-LSQ::notifyOtherThreadsStoreVisible(ThreadID tid, Addr store_paddr,
-                                    const std::vector<bool> &byte_enable)
+LSQ::notifyOtherThreadsStoreVisible(ThreadID tid, Addr store_paddr)
 {
-    if (numThreads <= 1) {
+    if (!hasMultipleThreads()) {
         return;
     }
 
-    Request::Flags flags;
+    // Backstop for memory systems that do not emit L1-local write snoops.
     const Addr cache_block_mask =
         ~((static_cast<Addr>(cpu->cacheLineSize())) - 1);
-    RequestPtr req = std::make_shared<Request>(
-        store_paddr & cache_block_mask, cpu->cacheLineSize(), flags,
-        cpu->dataRequestorId());
+    auto req = std::make_shared<Request>(
+        store_paddr & cache_block_mask, cpu->cacheLineSize(),
+        Request::Flags{}, cpu->dataRequestorId());
+    req->setContext(cpu->getContext(tid)->contextId());
     Packet pkt(req, MemCmd::InvalidateReq);
-
-    for (ThreadID context_id = 0; context_id < numThreads; ++context_id) {
-        gem5::ThreadContext *tc = cpu->getContext(context_id);
-        bool no_squash = cpu->thread[context_id]->noSquashFromTC;
-        cpu->thread[context_id]->noSquashFromTC = true;
-        tc->getIsaPtr()->handleLockedSnoop(&pkt, cache_block_mask);
-        cpu->thread[context_id]->noSquashFromTC = no_squash;
-    }
-
-    for (ThreadID other_tid = 0; other_tid < numThreads; ++other_tid) {
-        if (other_tid == tid) {
-            continue;
-        }
-        thread[other_tid].checkLocalStoreVisible(store_paddr, byte_enable);
-    }
+    pkt.setLocalWriteSnoop();
+    recvTimingSnoopReq(&pkt);
 }
 
 int
@@ -3256,7 +3285,7 @@ LSQ::numStoresToSbuffer(ThreadID tid)
 }
 
 bool
-LSQ::willWB()
+LSQ::hasDcacheMainPipeWork() const
 {
     if (dcacheMainPipeSkid.valid || readyDcachePrefetch() ||
         !dcacheMainPipeRefillQ.empty()) {
@@ -3267,6 +3296,15 @@ LSQ::willWB()
             return true;
         }
     }
+
+    return false;
+}
+
+bool
+LSQ::willWB()
+{
+    if (hasDcacheMainPipeWork())
+        return true;
 
     if (!sbufferMainPipeReplayQ.empty() && !cacheBlocked()) {
         return true;
@@ -3769,8 +3807,7 @@ LSQ::LSQRequest::LSQRequest(
     _state(State::NotIssued),
     _port(*port), _inst(inst), _data(nullptr),
     _res(nullptr), _addr(0), _size(0), _flags(0),
-    _numOutstandingPackets(0), _amo_op(nullptr),
-    _sbufferBypass(false)
+    _numOutstandingPackets(0), _amo_op(nullptr)
 {
 
     flags.set(Flag::IsLoad, isLoad);
@@ -3796,8 +3833,7 @@ LSQ::LSQRequest::LSQRequest(
     _flags(flags_),
     _numOutstandingPackets(0),
     _amo_op(std::move(amo_op)),
-    _hasStaleTranslation(stale_translation),
-    _sbufferBypass(false)
+    _hasStaleTranslation(stale_translation)
 {
 
     flags.set(Flag::IsLoad, isLoad);
@@ -3864,12 +3900,16 @@ LSQ::LSQRequest::forward()
     DPRINTF(StoreBuffer, "sbuffer/storeQue forward data\n");
     for (auto& p : SBforwardPackets)
     {
-        _sbufferBypass = true;
+        if (_inst->loadSnapshot) {
+            _inst->loadSnapshot->forwarded.set(p.idx);
+        }
         _inst->memData[p.idx] = p.byte;
     }
 
     for (auto& p : SQforwardPackets) {
-        _sbufferBypass = true;
+        if (_inst->loadSnapshot) {
+            _inst->loadSnapshot->forwarded.set(p.idx);
+        }
         _inst->memData[p.idx] = p.byte;
     }
 }
@@ -4042,7 +4082,7 @@ LSQ::SingleDataRequest::recvTimingResp(PacketPtr pkt)
         } else {
             DPRINTF(LSQ, "[sn:%ld] addToBus\n", _inst->seqNum);
             // Cache miss refill, make data stable on data bus
-            lsq->bus[_inst->seqNum] = pkt->getAddr();
+            lsq->bus[_inst->seqNum] = {pkt->getAddr(), _port.lsqID};
             _port.getStats()->busAppendTimes++;
             discard();
         }
@@ -4262,7 +4302,6 @@ LSQ::SingleDataRequest::sendPacketToCache()
     bool success = lsqUnit()->trySendPacket(isLoad(), _packets.at(0), bank_conflict,
                                             tag_read_fail, mshr_used, mshr_alias_fail, hit_in_write_buffer);
     if (success) {
-        _packets[0]->setLSQPtr(lsqUnit()->getLsq());
         if (isLoad()) {
             assert(lsqUnit()->inflightLoads.size() < lsqUnit()->numLoads() + 4);
             lsqUnit()->inflightLoads.emplace_back(this);
@@ -4342,7 +4381,6 @@ LSQ::SplitDataRequest::sendPacketToCache()
                 static_cast<unsigned long long>(_packets.size()));
 
         if (success) {
-            pkt->setLSQPtr(lsqUnit()->getLsq());
             _numOutstandingPackets++;
         } else {
             break;

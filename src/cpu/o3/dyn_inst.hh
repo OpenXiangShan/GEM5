@@ -186,6 +186,9 @@ class DynInst : public ExecContext, public RefCounted
     /** The kind of fault this instruction has generated. */
     Fault fault = NoFault;
 
+    /** First BadAddressError observed by this load, including prior attempts. */
+    std::optional<Addr> badAddressPaddr;
+
     /** InstRecord that tracks this instructions. */
     Trace::InstRecord *traceData = nullptr;
 
@@ -535,8 +538,7 @@ class DynInst : public ExecContext, public RefCounted
     /** Whether this load is predicted to strictly wait for prior store addrs. */
     bool mdpPredStrictWait = false;
 
-    /** If load data is from cache then it must be golden */
-    uint8_t goldenData[16] = {0};
+    std::unique_ptr<ScalarLoadSnapshot> loadSnapshot;
 
     /** Performance signature accumulated for Timing Event Attribution. */
     uint16_t teaPsv = 0;
@@ -1905,11 +1907,6 @@ class DynInst : public ExecContext, public RefCounted
         return pc->as<RiscvISA::PCState>().branching();
     }
 
-    /** set golden */
-    void setGolden(uint8_t *golden) { memcpy(goldenData, golden, effSize); }
-
-    /** get golden */
-    uint8_t *getGolden() { return goldenData; }
 
     /** value prediction */
     valuepred::VPResult vpResult = {false, 0xdeadbeefULL};

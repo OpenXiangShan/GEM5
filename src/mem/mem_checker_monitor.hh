@@ -72,6 +72,8 @@ class MemCheckerMonitor : public SimObject
 
     void init() override;
 
+    static Port *downstreamPort(Port &cpu_side);
+
   private:
 
     struct MemCheckerMonitorSenderState : public Packet::SenderState
@@ -158,6 +160,8 @@ class MemCheckerMonitor : public SimObject
         MonitorResponsePort(const std::string& _name, MemCheckerMonitor& _mon)
             : ResponsePort(_name), mon(_mon)
         { }
+
+        Port &downstreamPort() { return mon.memSidePort; }
 
       protected:
 

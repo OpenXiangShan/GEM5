@@ -110,6 +110,8 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
         static std::vector<DynInstPtr> debug_insts;
 
         for (ThreadID tid = 0; tid < numThreads; tid++) {
+            if (cpu->switchedOut() || cpu->drainState() == DrainState::Drained)
+                continue;
             if (cpu->curCycle() - this->lastCommitCycle[tid] > 40000) {
                 if (traceMaybeExitOnPipelineDrainFromStuckCheck()) {
                     return;
@@ -140,6 +142,9 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
         }
         cpu->schedule(this->stuckCheckEvent, cpu->clockEdge(Cycles(40010)));
       }, "CommitStuckCheckEvent"),
+      loadTripleCounter(params.enableLoadTriple
+                            ? std::make_unique<LoadTripleCounter>()
+                            : nullptr),
       cpu(_cpu),
       bp(_bp),
       valuePred(params.valuePred),
@@ -629,6 +634,8 @@ Commit::drainResume()
 {
     drainPending = false;
     drainImminent = false;
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        lastCommitCycle[tid] = cpu->curCycle();
 }
 
 void
@@ -1932,11 +1939,6 @@ Commit::commitInsts()
 
                     }
 
-                    if (head_inst->isReadBarrier() ||
-                        head_inst->isWriteBarrier()) {
-                        cpu->armSyncVisibleStoreReplay(tid);
-                    }
-
                     if (cpu->difftestEnabled()) {
                         diffInst(tid, head_inst);
                     }
@@ -1944,17 +1946,20 @@ Commit::commitInsts()
                     if (head_inst->isLoad()) {
                         Addr load_pc = head_inst->pcState().instAddr();
                         Addr load_addr = head_inst->physEffAddr;
-                        char buffer[8] = {0};
-                        if (head_inst->memData) {
-                            std::memcpy(buffer, head_inst->memData,
-                                        std::min<size_t>(head_inst->effSize,
-                                                        sizeof(buffer)));
-                        }
-                        Addr load_value = *((uint64_t *)buffer);
-                        bool hit = loadTripleCounter.update(load_pc, load_addr, load_value);
-                        if (hit) {
-                            // same PC && same addr && same value
-                            stats.loadTriple++;
+                        if (loadTripleCounter) {
+                            char buffer[8] = {0};
+                            if (head_inst->memData) {
+                                std::memcpy(buffer, head_inst->memData,
+                                            std::min<size_t>(head_inst->effSize,
+                                                            sizeof(buffer)));
+                            }
+                            Addr load_value = *((uint64_t *)buffer);
+                            bool hit = loadTripleCounter->update(
+                                load_pc, load_addr, load_value);
+                            if (hit) {
+                                // same PC && same addr && same value
+                                stats.loadTriple++;
+                            }
                         }
                         // EA reuse: compare to last committed EA of same static load
                         auto itEA = lastLoadEA.find(load_pc);
@@ -2111,9 +2116,17 @@ Commit::diffInst(ThreadID tid, const DynInstPtr &inst) {
         inst->strictlyOrdered();
     cpu->diffInfo.physEffAddr = inst->physEffAddr;
     cpu->diffInfo.effSize = inst->effSize;
-    cpu->diffInfo.goldenValue = inst->getGolden();
-    std::memcpy(cpu->diffInfo.amoOldGoldenValue, inst->getAmoOldGoldenValuePtr(), std::min((uint32_t)inst->effSize, (uint32_t)sizeof(cpu->diffInfo.amoOldGoldenValue)));
-    cpu->recordCommittedStore(tid, inst);
+    cpu->diffInfo.loadSnapshot = inst->loadSnapshot.get();
+    cpu->diffInfo.legacyLoadData = cpu->system->params().golden_mem_at_write ?
+        nullptr : inst->memData;
+    cpu->diffInfo.amo = inst->xsMeta->difftestAmo.get();
+    if (inst->isAtomic() && cpu->system->multiContextDifftest() &&
+        !cpu->system->params().golden_mem_at_write) {
+        const size_t size = std::min<size_t>(
+            inst->effSize, sizeof(cpu->diffInfo.amoOldGoldenValue));
+        std::memcpy(cpu->diffInfo.amoOldGoldenValue,
+                    inst->getAmoOldGoldenValuePtr(), size);
+    }
     cpu->difftestStep(tid, inst->seqNum);
 }
 
@@ -2351,6 +2364,12 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
         generateTrapEvent(tid, inst_fault);
         return false;
     }
+
+    panic_if(head_inst->badAddressPaddr.has_value(),
+             "[tid:%i] [sn:%llu] Load with BadAddressError reached commit: "
+             "PC %s, bad paddr=%#lx\n",
+             tid, head_inst->seqNum, head_inst->pcState(),
+             *head_inst->badAddressPaddr);
 
     // if (IsSerializeAfter, IsNonSpeculative, IsReturn)
     if (head_inst->isSerializeAfter() && head_inst->isNonSpeculative() &&

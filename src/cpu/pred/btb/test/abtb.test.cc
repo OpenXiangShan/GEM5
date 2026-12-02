@@ -92,7 +92,92 @@ protected:
 
     AheadBTB* abtb;
     AheadBTB* bigAbtb;
+
+    FetchTarget
+    makeInsertStream(AheadBTB *predictor, Addr previous_pc, Addr start_pc)
+    {
+        clearAheadPipeline(predictor, 0);
+        auto pred = makePrediction(start_pc, predictor);
+        auto stream = createStream(start_pc, pred, predictor);
+        stream.previousPCs.push(previous_pc);
+        return stream;
+    }
 };
+
+TEST_F(ABTBTest, LookupHitProtectsOldestWayFromEviction)
+{
+    constexpr Addr previous_pc = 0x1000;
+    constexpr Addr hot = 0x2002;
+    constexpr Addr cold = 0x2010;
+    constexpr Addr incoming = 0x2040;
+    for (Addr start : {hot, cold, Addr{0x2020}, Addr{0x2030}}) {
+        auto stream = makeInsertStream(abtb, previous_pc, start);
+        updateABTB(stream, abtb,
+                   makeBranchOutcome(true, start + 4, 0x3000, false));
+    }
+    auto insert = makeInsertStream(abtb, previous_pc, incoming);
+
+    for (int i = 0; i < 3; ++i) {
+        makePrediction(previous_pc, abtb);
+        const auto hit = makePrediction(hot, abtb);
+        ASSERT_EQ(hit.btbEntries.size(), 1);
+        EXPECT_EQ(hit.btbEntries.front().branch.pc, hot + 4);
+    }
+    updateABTB(insert, abtb,
+               makeBranchOutcome(true, incoming + 4, 0x3000, false));
+
+    makePrediction(previous_pc, abtb);
+    EXPECT_EQ(makePrediction(hot, abtb).btbEntries.size(), 1);
+    makePrediction(previous_pc, abtb);
+    EXPECT_TRUE(makePrediction(cold, abtb).btbEntries.empty());
+    makePrediction(previous_pc, abtb);
+    EXPECT_EQ(makePrediction(incoming, abtb).btbEntries.size(), 1);
+}
+
+TEST_F(ABTBTest, StaleSnapshotDoesNotRefreshOverwrittenWay)
+{
+    constexpr Addr previous_pc = 0x1000;
+    constexpr Addr old_start = 0x2000;
+    constexpr Addr old_pc = 0x200c;
+    constexpr Addr other = 0x2100;
+    constexpr Addr incoming = 0x2200;
+
+    // Exercise a match on just the tag and a match on just the branch PC.
+    for (const bool same_tag : {true, false}) {
+        SCOPED_TRACE(same_tag);
+        AheadBTB predictor(8, 20, 2, 0);
+        const Addr new_start = same_tag ? old_start : old_start + 8;
+        const Addr new_pc = same_tag ? old_pc + 4 : old_pc;
+        auto old_stream = makeInsertStream(&predictor, previous_pc, old_start);
+        auto other_stream = makeInsertStream(&predictor, previous_pc, other);
+        auto replacement = makeInsertStream(&predictor, previous_pc, new_start);
+        auto insert = makeInsertStream(&predictor, previous_pc, incoming);
+        const auto other_branch =
+            makeBranchOutcome(true, other + 4, 0x3000, false);
+        updateABTB(old_stream, &predictor,
+                   makeBranchOutcome(true, old_pc, 0x3000, false));
+        updateABTB(other_stream, &predictor, other_branch);
+
+        makePrediction(previous_pc, &predictor);
+        updateABTB(replacement, &predictor,
+                   makeBranchOutcome(true, new_pc, 0x4000, false));
+        // Make the overwritten way the oldest so a refresh changes the victim.
+        updateABTB(other_stream, &predictor, other_branch);
+        const auto snapshot_hit = makePrediction(old_start, &predictor);
+        ASSERT_EQ(snapshot_hit.btbEntries.size(), 1);
+        EXPECT_EQ(snapshot_hit.btbEntries.front().branch.pc, old_pc);
+        EXPECT_EQ(snapshot_hit.btbEntries.front().branch.target, 0x3000);
+        updateABTB(insert, &predictor,
+                   makeBranchOutcome(true, incoming + 4, 0x3000, false));
+
+        makePrediction(previous_pc, &predictor);
+        EXPECT_TRUE(makePrediction(new_start, &predictor).btbEntries.empty());
+        makePrediction(previous_pc, &predictor);
+        EXPECT_EQ(makePrediction(other, &predictor).btbEntries.size(), 1);
+        makePrediction(previous_pc, &predictor);
+        EXPECT_EQ(makePrediction(incoming, &predictor).btbEntries.size(), 1);
+    }
+}
 
 TEST_F(ABTBTest, MissPreservesUbtbResultAndValidity)
 {
