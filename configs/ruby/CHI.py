@@ -55,8 +55,11 @@ def define_options(parser):
                         help="Private L2 replacement policy (kmhv3 uses xs-drrip)")
     parser.add_argument("--chi-l1d-refill-hint", action="store_true",
                         help="Wake the head O3 load one CPU cycle before a full-line L1D refill")
-    parser.add_argument("--chi-kmhv3-timing", action="store_true",
-                        help="Use the single-core 3 GHz SimpleNetwork/DDR4 calibration")
+    parser.add_argument("--chi-kmhv3-timing", nargs="?", const="baseline",
+                        choices=("baseline", "paths"),
+                        help="Use the single-core 3 GHz SimpleNetwork/DDR4 calibration. "
+                             "Use 'paths' with kmhv3_private.py for the shorter "
+                             "private-cache path and longer DRAM read return.")
     parser.add_argument("--chi-l2-back-invalidate", action="store_true",
                         help="Invalidate upstream copies on private L2 replacement")
     parser.add_argument("--enable-dvm", default=False, action="store_true")
@@ -173,8 +176,15 @@ def create_system(
         for cpu in cpus
     ]
 
-    for rnf in ruby_system.rnf:
+    calibrate_paths = options.chi_kmhv3_timing == "paths"
+    for cpu, rnf in zip(cpus, ruby_system.rnf):
         rnf.addPrivL2Cache(L2Cache, options)
+        if calibrate_paths:
+            # Link traversal is already timed by the private router.
+            cpu.l1d.request_latency = 0
+            cpu.l1d.reqOut.allow_zero_latency = True
+            cpu.l2.data_latency = 0
+            cpu.l2.datOut.allow_zero_latency = True
         cpu_sequencers.extend(rnf.getSequencers())
         all_cntrls.extend(rnf.getAllControllers())
         network_nodes.append(rnf)
@@ -236,7 +246,7 @@ def create_system(
     for snf in ruby_system.snf:
         if options.chi_kmhv3_timing:
             for controller in snf.getAllControllers():
-                controller.data_latency = 65
+                controller.data_latency = 80 if calibrate_paths else 65
         network_nodes.append(snf)
         network_cntrls.extend(snf.getNetworkSideControllers())
         assert snf.getAllControllers() == snf.getNetworkSideControllers()
