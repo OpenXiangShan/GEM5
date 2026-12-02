@@ -110,6 +110,16 @@ class CoherentXBar : public BaseXBar
       protected:
 
         bool
+        tryTiming(PacketPtr pkt) override
+        {
+            // Admission is decided in recvTimingReq(), where the
+            // destination and the request/response layers are known.
+            // Answer optimistically and let the NAK path handle a busy
+            // crossbar.
+            return true;
+        }
+
+        bool
         recvTimingReq(PacketPtr pkt) override
         {
             return xbar.recvTimingReq(pkt, id);
