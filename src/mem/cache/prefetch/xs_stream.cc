@@ -2,6 +2,7 @@
 
 #include "debug/XsStreamPrefetcher.hh"
 #include "mem/cache/prefetch/associative_set_impl.hh"
+#include "mem/cache/prefetch/stream_region.hh"
 
 namespace gem5
 {
@@ -136,10 +137,8 @@ void
 XsStreamPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriority> &addresses,
                                      int prio, PrefetchSourceType src, int pf_degree, int ahead_level, STREAMEntry *entry)
 {
-    uint64_t region_bit = 0;
     for (int i = 0; i < pf_degree; i++) {
         Addr pf_addr = addr + i * blkSize;
-        region_bit |= (uint64_t(1) << regionOffset(pf_addr));
 
         // Count generated prefetch
         prefetchStats.pfGenerated++;
@@ -164,11 +163,13 @@ XsStreamPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::ve
         }
     }
     pfi.setTriggerInfo_PFsrc(src);
-    if (ahead_level > 1) {
-        stridestream_pfFilter_l2l3->Insert(regionAddress(addr), region_bit,0,true,entry->decrMode,pfi.isSecure(),ahead_level, &pfi.trigger_info);
-    } else {
-        stridestream_pfFilter_l1->Insert(regionAddress(addr), region_bit,0,true,entry->decrMode,pfi.isSecure(),ahead_level, &pfi.trigger_info);
-    }
+    auto *buffer = ahead_level > 1 ? stridestream_pfFilter_l2l3 :
+                                    stridestream_pfFilter_l1;
+    forEachStreamRegion(addr, pf_degree, blkSize, regionSize,
+        [&](Addr region, uint64_t bits) {
+            buffer->Insert(region, bits, 0, true, entry->decrMode,
+                           pfi.isSecure(), ahead_level, &pfi.trigger_info);
+        });
 }
 
 
