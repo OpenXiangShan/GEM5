@@ -2,6 +2,7 @@
 #define __CPU_PRED_BTB_STREAM_STRUCT_HH__
 
 #include <algorithm>
+#include <optional>
 #include <queue>
 #include <string>
 
@@ -416,10 +417,28 @@ struct PredictionUpdateContext
           predTick(target.predTick),
           predMetas(target.predMetas),
           phistory(target.phistory),
-          previousPCs(target.previousPCs)
+          previousPCs(target.previousPCs),
+          predictedBranchPCs(target.predictedBranchPCs),
+          takenPC(target.predTaken ? std::optional<Addr>(target.predBranchInfo.pc)
+                                   : std::nullopt)
     {}
 
+    // Beyond the first taken branch, the BPU supplied no direction.
+    std::optional<bool> finalDirection(Addr pc) const
+    {
+        if ((takenPC && pc > *takenPC) ||
+            std::find(predictedBranchPCs.begin(), predictedBranchPCs.end(),
+                      pc) == predictedBranchPCs.end()) {
+            return std::nullopt;
+        }
+        return takenPC && pc == *takenPC;
+    }
+
     Addr getRealStartPC() const { return startPC; }
+
+  private:
+    const std::vector<Addr> &predictedBranchPCs;
+    const std::optional<Addr> takenPC;
 };
 
 /**
