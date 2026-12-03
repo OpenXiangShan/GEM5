@@ -31,6 +31,7 @@
 #include <cassert>
 #include <memory>
 
+#include "mem/cache/cache_blk.hh"
 #include "params/LRURP.hh"
 #include "sim/cur_tick.hh"
 
@@ -42,7 +43,7 @@ namespace replacement_policy
 {
 
 LRU::LRU(const Params &p)
-  : Base(p)
+  : Base(p), cleanFirst(p.clean_first)
 {
 }
 
@@ -79,6 +80,18 @@ LRU::getVictim(const ReplacementCandidates& candidates) const
     // Visit all candidates to find victim
     ReplaceableEntry* victim = candidates[0];
     for (const auto& candidate : candidates) {
+        if (cleanFirst) {
+            const bool dirty = static_cast<const CacheBlk*>(candidate)->isSet(
+                CacheBlk::DirtyBit);
+            const bool victim_dirty = static_cast<const CacheBlk*>(victim)->isSet(
+                CacheBlk::DirtyBit);
+            if (dirty != victim_dirty) {
+                if (!dirty) {
+                    victim = candidate;
+                }
+                continue;
+            }
+        }
         // Update victim entry if necessary
         if (std::static_pointer_cast<LRUReplData>(
                     candidate->replacementData)->lastTouchTick <

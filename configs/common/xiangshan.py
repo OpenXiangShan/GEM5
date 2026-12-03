@@ -955,6 +955,19 @@ def xiangshan_system_init(*, smt=False):
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
     parser.add_argument(
+        "--l2-release-rrpv",
+        type=int,
+        default=-1,
+        help="Override L2 XSDRRIPRP first-use release insertion RRPV (0-3); "
+             "-1 preserves baseline",
+    )
+    parser.add_argument(
+        "--l3-clean-first",
+        action="store_true",
+        default=False,
+        help="Prefer evicting the oldest clean block in L3 LRURP",
+    )
+    parser.add_argument(
         "--enable-value-prediction",
         action="store_true",
         default=False,

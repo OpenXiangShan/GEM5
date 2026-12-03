@@ -25,10 +25,14 @@ XSDRRIP::XSDRRIP(const Params &p)
     mode(static_cast<Mode>(p.mode)),
     numSets(p.num_sets),
     numWays(p.num_ways),
+    releaseRrpv(p.release_rrpv),
     pselCounter(PSEL_WIDTH, PSEL_THRESHOLD),
     entryCount(0),
     duelingStats(this)
 {
+    fatal_if(releaseRrpv < -1 || releaseRrpv > static_cast<int>(MAX_RRPV),
+             "release_rrpv must be between -1 and %u", MAX_RRPV);
+
     // DRRIP mode requires Set Dueling parameters
     if (mode == DRRIP_MODE) {
         fatal_if(numSets < 4, "DRRIP mode requires at least 4 sets for proper set dueling");
@@ -94,6 +98,10 @@ XSDRRIP::getRRPV(const PacketPtr pkt,
         // Refill: newly inserted block (originBit=0)
         // NOTE: originBit=0 indicates this is a refill operation
         is_refill = !casted_replacement_data->originBit;
+    }
+
+    if (is_refill && is_release && releaseRrpv >= 0) {
+        return static_cast<uint8_t>(releaseRrpv);
     }
 
     bool is_non_prefetch = !is_prefetch;

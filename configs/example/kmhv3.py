@@ -196,7 +196,8 @@ def setKmhV3Params(args, system):
                 system.l2_caches[i].prefetch_can_offload = False
                 # Configure XSDRRIP replacement policy (DRRIP mode)
                 # L2: 2MB, 8-way, 64B line → 4096 sets
-                system.l2_caches[i].replacement_policy = XSDRRIPRP(mode=2, num_sets=4096)
+                system.l2_caches[i].replacement_policy = XSDRRIPRP(
+                    mode=2, num_sets=4096, release_rrpv=args.l2_release_rrpv)
             else:
                 l2_wrapper = system.l2_wrappers[i]
                 l2_wrapper.data_sram_banks = 1
@@ -209,7 +210,8 @@ def setKmhV3Params(args, system):
                     l2_wrapper.slices[j].inner_cache.prefetch_can_offload = False
                     # Configure XSDRRIP replacement policy (DRRIP mode)
                     # Each slice: 2MB/4 = 512KB, 8-way, 64B line → 1024 sets
-                    l2_wrapper.slices[j].inner_cache.replacement_policy = XSDRRIPRP(mode=2, num_sets=1024)
+                    l2_wrapper.slices[j].inner_cache.replacement_policy = XSDRRIPRP(
+                        mode=2, num_sets=1024, release_rrpv=args.l2_release_rrpv)
             system.tol2bus_list[i].forward_latency = 0
             system.tol2bus_list[i].response_latency = 1
             system.tol2bus_list[i].hint_wakeup_ahead_cycles = 1
@@ -228,6 +230,7 @@ def setKmhV3Params(args, system):
         system.l3.do_fast_writeline = True
         system.l3.prefetch_can_offload = False
         system.l3.num_slices = 4
+        system.l3.replacement_policy = LRURP(clean_first=args.l3_clean_first)
 
 if __name__ == '__m5_main__':
     FutureClass = None
