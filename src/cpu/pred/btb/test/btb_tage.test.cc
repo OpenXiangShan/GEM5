@@ -605,6 +605,25 @@ protected:
     std::vector<FullBTBPrediction> stagePreds;
 };
 
+TEST_F(BTBTAGETest, NativeAllocationUsesFinalDirection)
+{
+    BTBTAGE native(8);
+    const Addr start = 0x1000;
+    auto entry = createBTBEntry(start, true, true, 1);
+    ASSERT_TRUE(predictTAGE(&native, start, {entry}, history, stagePreds));
+    auto stream = createStream(start, entry, native.getPredictionMeta());
+    // The final predictor corrected the raw taken prediction.
+    stream.predTaken = false;
+    const auto packet = createPreparedUpdate(stream, entry, false, false);
+    native.update(PredictionUpdateContext(stream), packet);
+    EXPECT_EQ(native.tageStats.allocCorrected, 1u);
+    EXPECT_EQ(native.tageStats.updateAllocSuccess, 0u);
+    stream.predTaken = true;
+    native.update(PredictionUpdateContext(stream), packet);
+    EXPECT_EQ(native.tageStats.updateAllocSuccess, 3u);
+    EXPECT_EQ(native.tageStats.allocMultiple, 1u);
+}
+
 // Test basic prediction functionality
 TEST_F(BTBTAGETest, BasicPrediction) {
     // Create a conditional branch entry biased towards taken

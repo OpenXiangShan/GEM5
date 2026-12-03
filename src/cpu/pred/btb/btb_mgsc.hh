@@ -15,6 +15,7 @@
 #include "base/sat_counter.hh"
 #include "base/types.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/pred/btb/call_stack_history.hh"
 #include "cpu/pred/btb/common.hh"
 #include "cpu/pred/btb/folded_hist.hh"
 #include "cpu/pred/btb/timed_base_pred.hh"
@@ -152,6 +153,12 @@ class BTBMGSC : public TimedBaseBTBPredictor
   public:
     ~BTBMGSC();
 
+    void sizeCallHistories(unsigned targets);
+    void clearCallHistory(ThreadID tid) { historyState(tid).calls.clear(); }
+    void advanceCallHistory(ThreadID tid, const DirectionHistoryUpdate &update,
+                            const BranchInfo &terminal, bool takenTerminal);
+    void recoverCallHistory(const HistoryRecoveryContext &context);
+
     void tickStart() override;
 
     void tick() override;
@@ -227,11 +234,6 @@ class BTBMGSC : public TimedBaseBTBPredictor
                          const std::vector<unsigned> &tableIndices, unsigned numTables, Addr pc);
 
     /**
-     * Find weight in a weight table for a given PC
-     */
-    int findWeight(const std::vector<int16_t> &weightTable, Addr pc, uint8_t asidHash);
-
-    /**
      * Calculate scaled percsum using weight
      */
     int calculateScaledPercsum(int weight, int percsum);
@@ -255,7 +257,7 @@ class BTBMGSC : public TimedBaseBTBPredictor
     /**
      * Update a weight table and allocate new entry if needed
      */
-    void updateWeightTable(std::vector<int16_t> &weightTable, Addr tableIndex, Addr pc, bool weight_scale_diff,
+    void updateWeightTable(std::vector<int16_t> &weightTable, Addr tableIndex, bool weight_scale_diff,
                            bool percsum_matches_actual);
 
     /**
@@ -382,6 +384,7 @@ class BTBMGSC : public TimedBaseBTBPredictor
 
     struct ThreadHistoryState
     {
+        CallStackHistory calls;
         std::vector<GlobalBwFoldedHist> indexBwFoldedHist;
         std::vector<std::vector<LocalFoldedHist>> indexLFoldedHist;
         std::vector<ImliFoldedHist> indexIFoldedHist;
@@ -390,6 +393,16 @@ class BTBMGSC : public TimedBaseBTBPredictor
     };
 
     std::vector<ThreadHistoryState> threadHistory;
+
+    // Five signed six-bit counter tables. Every physical row has eight lanes.
+    using CallRow = std::array<int8_t, 8>;
+    using CallIndices = std::array<unsigned, 5>;
+    std::array<std::vector<CallRow>, 5> callTables;
+    void readCallRows(Addr startPC, uint8_t asidHash, ThreadID tid);
+    unsigned callLane(Addr pc) const
+    {
+        return (pc >> (instShiftAmt + 1)) & (CallRow{}.size() - 1);
+    }
 
     // The actual MGSC prediction tables (table x index x line)
     std::vector<std::vector<std::vector<int16_t>>> bwTable;
@@ -597,6 +610,9 @@ class BTBMGSC : public TimedBaseBTBPredictor
     // Metadata for MGSC predictions
     typedef struct MgscMeta
     {
+        CallStackHistory::Checkpoint callCheckpoint;
+        CallIndices callIndices{};
+        std::array<int16_t, 8> callSum{};
         std::unordered_map<Addr, MgscPrediction> preds;
         std::vector<GlobalBwFoldedHist> indexBwFoldedHist;
         std::vector<std::vector<LocalFoldedHist>> indexLFoldedHist;
@@ -616,15 +632,7 @@ class BTBMGSC : public TimedBaseBTBPredictor
         {
         }
         MgscMeta() {}
-        MgscMeta(const MgscMeta &other)
-        {
-            preds = other.preds;
-            indexBwFoldedHist = other.indexBwFoldedHist;
-            indexLFoldedHist = other.indexLFoldedHist;
-            indexIFoldedHist = other.indexIFoldedHist;
-            indexGFoldedHist = other.indexGFoldedHist;
-            indexPFoldedHist = other.indexPFoldedHist;
-        }
+        MgscMeta(const MgscMeta &) = default;
     } MgscMeta;
 
     std::vector<std::shared_ptr<MgscMeta>> threadMeta;

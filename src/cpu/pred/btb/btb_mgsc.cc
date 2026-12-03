@@ -40,6 +40,52 @@ namespace test
 #endif
 
 void
+BTBMGSC::sizeCallHistories(unsigned targets)
+{
+    for (auto &state : threadHistory)
+        state.calls.sizeForWindow(targets);
+}
+
+void
+BTBMGSC::advanceCallHistory(ThreadID tid, const DirectionHistoryUpdate &update,
+                            const BranchInfo &terminal, bool takenTerminal)
+{
+    const bool uncond = takenTerminal && !terminal.isCond;
+    historyState(tid).calls.advance(update.shamt, update.taken, uncond,
+                                  uncond && terminal.isCall,
+                                  uncond && terminal.isReturn);
+}
+
+void
+BTBMGSC::recoverCallHistory(const HistoryRecoveryContext &context)
+{
+    const auto meta = std::static_pointer_cast<MgscMeta>(
+        context.predMetas[getComponentIdx()]);
+    historyState(context.tid).calls.restore(meta->callCheckpoint);
+}
+
+void
+BTBMGSC::readCallRows(Addr startPC, uint8_t asidHash, ThreadID tid)
+{
+    const auto &calls = historyState(tid).calls;
+    auto &meta = *threadMeta[tid];
+    meta.callCheckpoint = calls.checkpoint();
+    const Addr block = (startPC >> floorLog2(blockSize)) ^ asidHash;
+    constexpr std::array<unsigned, 5> lengths = {47, 31, 18, 10, 5};
+    for (unsigned t = 0; t < lengths.size(); ++t) {
+        const auto hist = calls.current() & ((uint64_t{1} << lengths[t]) - 1);
+        const auto hash = block ^ hist ^ (hist >> (8 - t)) ^
+            (hist >> (16 - 2 * t)) ^ (hist >> (24 - 3 * t)) ^
+            (hist >> (32 - 3 * t)) ^ (hist >> (40 - 4 * t));
+        const unsigned index = partitionIndex(hash, callTables[t].size(), tid);
+        meta.callIndices[t] = index;
+        const auto &row = callTables[t][index];
+        for (unsigned lane = 0; lane < row.size(); ++lane)
+            meta.callSum[lane] += 2 * row[lane] + 1;
+    }
+}
+
+void
 BTBMGSC::initStorage()
 {
     auto pow2 = [](unsigned width) -> uint64_t {
@@ -62,6 +108,13 @@ BTBMGSC::initStorage()
 
     threadHistory.resize(MaxThreads);
     threadMeta.resize(MaxThreads);
+    constexpr std::array<unsigned, 5> rows = {256, 256, 256, 128, 128};
+    for (unsigned t = 0; t < rows.size(); ++t) {
+        CallRow initial;
+        for (unsigned lane = 0; lane < initial.size(); ++lane)
+            initial[lane] = (lane & 1) ? 0 : -1;
+        callTables[t].assign(rows[t], initial);
+    }
 
     auto bwTableSize = allocPredTable(bwTable, bwTableNum, bwTableIdxWidth);
     for (ThreadID tid = 0; tid < MaxThreads; ++tid) {
@@ -126,7 +179,12 @@ BTBMGSC::initStorage()
     }
     pIndex.resize(pTableNum);
 
-    allocPredTable(biasTable, biasTableNum, biasTableIdxWidth);
+    // Pack the four low index values in one row. Only the lane mux
+    // depends on TAGE direction/confidence after applying the ASID salt.
+    const unsigned biasRows = pow2(biasTableIdxWidth) / (4 * numCtrsPerLine);
+    assert(biasRows > 0);
+    biasTable.resize(biasTableNum, std::vector<std::vector<int16_t>>(
+        biasRows, std::vector<int16_t>(4 * numCtrsPerLine)));
     biasIndex.resize(biasTableNum);
 
     auto weightTableSize = pow2(weightTableIdxWidth);
@@ -344,25 +402,6 @@ BTBMGSC::calculatePercsum(const std::vector<std::vector<std::vector<int16_t>>> &
     return percsum;
 }
 
-/**
- * Find weight in a weight table for a given PC
- * @param weightTable The weight table to search
- * @param tableIndex Index to use for the table
- * @param pc PC to match against
- * @return Found weight or 0 if not found
- */
-int
-BTBMGSC::findWeight(const std::vector<int16_t> &weightTable, Addr pc,
-                    uint8_t asidHash)
-{
-    auto mask = (1 << weightTableIdxWidth) - 1;
-    auto pcHash = ((pc >> instShiftAmt) ^ ((pc >> instShiftAmt) >> 2)) & mask;
-    pcHash = xorAsidHashIntoIndex(pcHash, weightTableIdxWidth, asidHash);
-    auto &entry = weightTable[pcHash];
-    return entry;
-}
-
-
 int
 BTBMGSC::calculateScaledPercsum(int weight, int percsum)
 {
@@ -463,37 +502,46 @@ BTBMGSC::generateSinglePrediction(const BranchPrediction &btb_entry, const Addr 
     }
 
     int bw_percsum = enableBwTable ? calculatePercsum(bwTable, bwIndex, bwTableNum, btb_entry.branch.pc) : 0;
-    int bw_weight = findWeight(bwWeightTable, btb_entry.branch.pc, asidHash);
+    const auto weightIndex = getPcIndex(startPC, weightTableIdxWidth, asidHash);
+    int bw_weight = bwWeightTable[weightIndex];
     int bw_scaled_percsum = calculateScaledPercsum(bw_weight, bw_percsum);
 
     int l_percsum = enableLTable ? calculatePercsum(lTable, lIndex, lTableNum, btb_entry.branch.pc) : 0;
-    int l_weight = findWeight(lWeightTable, btb_entry.branch.pc, asidHash);
+    int l_weight = lWeightTable[weightIndex];
     int l_scaled_percsum = calculateScaledPercsum(l_weight, l_percsum);
 
     int i_percsum = enableITable ? calculatePercsum(iTable, iIndex, iTableNum, btb_entry.branch.pc) : 0;
-    int i_weight = findWeight(iWeightTable, btb_entry.branch.pc, asidHash);
+    int i_weight = iWeightTable[weightIndex];
     int i_scaled_percsum = calculateScaledPercsum(i_weight, i_percsum);
 
     int g_percsum = enableGTable ? calculatePercsum(gTable, gIndex, gTableNum, btb_entry.branch.pc) : 0;
-    int g_weight = findWeight(gWeightTable, btb_entry.branch.pc, asidHash);
+    int g_weight = gWeightTable[weightIndex];
     int g_scaled_percsum = calculateScaledPercsum(g_weight, g_percsum);
 
     int p_percsum = enablePTable ? calculatePercsum(pTable, pIndex, pTableNum, btb_entry.branch.pc) : 0;
-    int p_weight = findWeight(pWeightTable, btb_entry.branch.pc, asidHash);
+    int p_weight = pWeightTable[weightIndex];
     int p_scaled_percsum = calculateScaledPercsum(p_weight, p_percsum);
 
-    int bias_percsum = enableBiasTable ? calculatePercsum(biasTable, biasIndex, biasTableNum, btb_entry.branch.pc) : 0;
-    int bias_weight = findWeight(biasWeightTable, btb_entry.branch.pc, asidHash);
+    int bias_percsum = 0;
+    if (enableBiasTable) {
+        const auto lane = std::get<1>(posHash(btb_entry.branch.pc, 0));
+        for (unsigned t = 0; t < biasTableNum; ++t) {
+            const auto index = biasIndex[t];
+            const auto &row = biasTable[t][index >> 2];
+            bias_percsum += 2 * row[(index & 3) * numCtrsPerLine + lane] + 1;
+        }
+    }
+    int bias_weight = biasWeightTable[weightIndex];
     int bias_scaled_percsum = calculateScaledPercsum(bias_weight, bias_percsum);
 
     // Calculate total sum of all weighted percsums
     int total_sum = bw_scaled_percsum + l_scaled_percsum + i_scaled_percsum + g_scaled_percsum + p_scaled_percsum +
-                    bias_scaled_percsum;
+                    bias_scaled_percsum + threadMeta[tid]->callSum[callLane(btb_entry.branch.pc)];
 
     // Find thresholds
     // pc-indexed threshold table (only if enabled)
     int p_update_thres =
-        enablePCThreshold ? findThreshold(pUpdateThreshold, btb_entry.branch.pc, asidHash) : 0;
+        enablePCThreshold ? findThreshold(pUpdateThreshold, startPC, asidHash) : 0;
 
     int total_thres = (updateThreshold / 8) + p_update_thres;
     // Threshold is used as a confidence gate; avoid negative values which
@@ -606,6 +654,7 @@ BTBMGSC::putPCHistory(Addr stream_start, const boost::dynamic_bitset<> &history,
 
     // Clear old prediction metadata and save current history state
     threadMeta[tid] = std::make_shared<MgscMeta>();
+    readCallRows(stream_start, asidHash, tid);
     threadMeta[tid]->indexBwFoldedHist = state.indexBwFoldedHist;
     threadMeta[tid]->indexLFoldedHist = state.indexLFoldedHist;
     threadMeta[tid]->indexIFoldedHist = state.indexIFoldedHist;
@@ -643,6 +692,7 @@ BTBMGSC::refreshPredictionMeta(Addr startAddr,
 
     auto &state = historyState(pred.tid);
     threadMeta[pred.tid] = std::make_shared<MgscMeta>();
+    readCallRows(startAddr, pred.asidHash, pred.tid);
     auto &meta = threadMeta[pred.tid];
     meta->indexBwFoldedHist = state.indexBwFoldedHist;
     meta->indexLFoldedHist = state.indexLFoldedHist;
@@ -679,7 +729,6 @@ BTBMGSC::refreshPredictionMeta(Addr startAddr,
  * @param table The table to update (one of the six main prediction tables)
  * @param tableIndices Indices for each component of the table, derived from history hashing
  * @param numTables Number of tables in this category (e.g., bwnb, lnb, etc.)
- * @param pc PC to match against for finding the right entry
  * @param actual_taken Actual branch outcome (true=taken, false=not taken)
  */
 void
@@ -706,17 +755,14 @@ BTBMGSC::updatePredTable(std::vector<std::vector<std::vector<int16_t>>> &table,
  *
  * @param weightTable The weight table to update
  * @param tableIndex Index to use for the table (typically derived from PC)
- * @param pc PC to match against for finding the right entry
  * @param weight_scale_diff Whether weight scaling affects prediction outcome
  * @param percsum_matches_actual Whether the raw percsum correctly predicted the outcome
  */
 void
-BTBMGSC::updateWeightTable(std::vector<int16_t> &weightTable, Addr tableIndex, Addr pc, bool weight_scale_diff,
+BTBMGSC::updateWeightTable(std::vector<int16_t> &weightTable, Addr tableIndex, bool weight_scale_diff,
                            bool percsum_matches_actual)
 {
-    auto mask = (1 << weightTableIdxWidth) - 1;
-    auto pcHash = ((pc >> instShiftAmt) ^ ((pc >> instShiftAmt) >> 2)) & mask;
-    auto &entry = weightTable[pcHash];
+    auto &entry = weightTable[tableIndex];
     // Only update if weight scale could affect prediction
     if (weight_scale_diff) {
         // Increase weight if percsum was correct, decrease if incorrect
@@ -736,7 +782,6 @@ BTBMGSC::updateWeightTable(std::vector<int16_t> &weightTable, Addr tableIndex, A
  * - Are initialized to a default value when newly allocated
  *
  * @param tableIndex Index to use for the table (typically derived from PC)
- * @param pc PC to match against for finding the right entry
  * @param update_condition Whether to update the counter (typically when TAGE and SC disagree)
  * @param update_direction Direction to update (true=increment, false=decrement)
  */
@@ -759,7 +804,6 @@ BTBMGSC::updatePCThresholdTable(Addr pc, uint8_t asidHash, bool update_direction
  * - It stores a global threshold value that applies across many branches
  * - It's updated when TAGE and SC predictions disagree
  *
- * @param pc PC to match against for finding the right entry
  * @param update_condition Whether to update the counter (typically when TAGE and SC disagree)
  * @param update_direction Direction to update (true=increment, false=decrement)
  */
@@ -916,6 +960,13 @@ BTBMGSC::updateSinglePredictor(
 
         // Only update tables if prediction was wrong or confidence was low
     if (sc_pred_taken != actual_taken || abs(total_sum) < (total_thres / 2)) {
+        const auto meta = std::static_pointer_cast<MgscMeta>(
+            stream.predMetas[getComponentIdx()]);
+        const unsigned lane = callLane(pc);
+        for (unsigned t = 0; t < callTables.size(); ++t) {
+            auto &counter = callTables[t][meta->callIndices[t]][lane];
+            counter = std::clamp(int(counter) + (actual_taken ? 1 : -1), -32, 31);
+        }
         // get weight table index from startPC
         Addr weightTableIdx = getPcIndex(stream.startPC, weightTableIdxWidth,
                                          stream.asidHash);
@@ -930,37 +981,42 @@ BTBMGSC::updateSinglePredictor(
 
         // Update BW tables
         updatePredTable(bwTable, pred.bwIndex, bwTableNum, pc, actual_taken);
-        updateWeightTable(bwWeightTable, weightTableIdx, pc, pred.bw_weight_scale_diff,
+        updateWeightTable(bwWeightTable, weightTableIdx, pred.bw_weight_scale_diff,
                           (pred.bw_percsum >= 0) == actual_taken);
 
         // Update L tables
         updatePredTable(lTable, pred.lIndex, lTableNum, pc, actual_taken);
-        updateWeightTable(lWeightTable, weightTableIdx, pc, pred.l_weight_scale_diff,
+        updateWeightTable(lWeightTable, weightTableIdx, pred.l_weight_scale_diff,
                           (pred.l_percsum >= 0) == actual_taken);
 
         // Update I tables
         updatePredTable(iTable, pred.iIndex, iTableNum, pc, actual_taken);
-        updateWeightTable(iWeightTable, weightTableIdx, pc, pred.i_weight_scale_diff,
+        updateWeightTable(iWeightTable, weightTableIdx, pred.i_weight_scale_diff,
                           (pred.i_percsum >= 0) == actual_taken);
 
         // Update G tables
         updatePredTable(gTable, pred.gIndex, gTableNum, pc, actual_taken);
-        updateWeightTable(gWeightTable, weightTableIdx, pc, pred.g_weight_scale_diff,
+        updateWeightTable(gWeightTable, weightTableIdx, pred.g_weight_scale_diff,
                           (pred.g_percsum >= 0) == actual_taken);
 
         // Update P tables
         updatePredTable(pTable, pred.pIndex, pTableNum, pc, actual_taken);
-        updateWeightTable(pWeightTable, weightTableIdx, pc, pred.p_weight_scale_diff,
+        updateWeightTable(pWeightTable, weightTableIdx, pred.p_weight_scale_diff,
                           (pred.p_percsum >= 0) == actual_taken);
 
         // Update bias tables
-        updatePredTable(biasTable, pred.biasIndex, biasTableNum, pc, actual_taken);
-        updateWeightTable(biasWeightTable, weightTableIdx, pc, pred.bias_weight_scale_diff,
+        const auto biasLane = std::get<1>(posHash(pc, 0));
+        for (unsigned t = 0; t < biasTableNum; ++t) {
+            const unsigned index = pred.biasIndex[t];
+            auto &counter = biasTable[t][index >> 2][(index & 3) * numCtrsPerLine + biasLane];
+            updateCounter(actual_taken, scCountersWidth, counter);
+        }
+        updateWeightTable(biasWeightTable, weightTableIdx, pred.bias_weight_scale_diff,
                           (pred.bias_percsum >= 0) == actual_taken);
 
         // Update PC-indexed threshold table (only if enabled)
         if (enablePCThreshold) {
-            updatePCThresholdTable(pc, stream.asidHash,
+            updatePCThresholdTable(stream.startPC, stream.asidHash,
                                    sc_pred_taken != actual_taken);
         }
 

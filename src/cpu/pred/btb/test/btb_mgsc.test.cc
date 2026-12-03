@@ -59,8 +59,8 @@ lineLaneForBiasIndex(BTBMGSC &mgsc, Addr start_pc, Addr branch_pc, unsigned bias
     const unsigned idx_bits = bias_idx_width - num_bits;
     Addr line_idx = BTBMGSC::TestAccess::getBiasIndex(
         mgsc, start_pc, idx_bits, tage_info.tage_main_taken, tage_info.tage_pred_conf_low);
-    auto [idx1, idx2] = BTBMGSC::TestAccess::posHash(mgsc, branch_pc, line_idx);
-    return {idx1, idx2};
+    auto [index, lane] = BTBMGSC::TestAccess::posHash(mgsc, branch_pc, line_idx);
+    return {index >> 2, ((index & 3) << num_bits) + lane};
 }
 
 void
@@ -368,6 +368,23 @@ TEST(BTBMGSCTest, CanConstructAndCreateMetaOnEmptyInput)
     EXPECT_TRUE(stage_preds[1].btbEntries.empty());
 }
 
+TEST(BTBMGSCTest, RestoreAfterStackAndJournalWrap)
+{
+    CallStackHistory history;
+    for (int i = 0; i < 300; ++i)
+        history.advance(1, i % 2, false, false, false);
+    const auto saved = history.checkpoint();
+    const auto value = history.current();
+    for (int i = 0; i < 16; ++i)
+        history.advance(1, false, true, true, false);
+    history.restore(saved);
+    EXPECT_EQ(history.current(), value);
+    history.advance(1, true, true, true, false);
+    EXPECT_EQ(history.current(), 0u);
+    history.advance(0, false, true, false, true);
+    EXPECT_EQ(history.current(), ((value << 2) | 3) & ((1ULL << 47) - 1));
+}
+
 TEST(BTBMGSCTest, GateHighConfUsesSCWhenStrong)
 {
     BTBMGSC mgsc;
@@ -390,9 +407,9 @@ TEST(BTBMGSCTest, GateHighConfUsesSCWhenStrong)
     }
 
     const auto &tage_info = stage_preds[0].tageInfoForMgscs[branch_pc];
-    // total_sum = 9 + 9 + 1 + 1 - 1 - 1 = 18, total_thres = 35 => high-conf uses SC when abs(sum) > thres/2 (=17)
+    // total_sum = 13 + 11 + 1 + 1 - 1 - 1 - 5 (CSH) = 19, total_thres = 35 => high-conf uses SC when abs(sum) > thres/2 (=17)
     setAllTableCountersForPc(mgsc, start_pc, branch_pc, tage_info,
-                             /*bw=*/4, /*l=*/4, /*i=*/0, /*g=*/0, /*p=*/-1, /*bias=*/-1);
+                             /*bw=*/6, /*l=*/5, /*i=*/0, /*g=*/0, /*p=*/-1, /*bias=*/-1);
 
     mgsc.putPCHistory(start_pc, history, stage_preds);
 
@@ -428,7 +445,7 @@ TEST(BTBMGSCTest, GateHighConfBypassWhenWeak)
     }
 
     const auto &tage_info = stage_preds[0].tageInfoForMgscs[branch_pc];
-    // total_sum = 9 + 9 + 1 + 1 - 1 - 3 = 16, total_thres = 35 => high-conf bypass when abs(sum) <= 17
+    // total_sum = 9 + 9 + 1 + 1 - 1 - 3 - 5 (CSH) = 11, total_thres = 35 => high-conf bypass when abs(sum) <= 17
     setAllTableCountersForPc(mgsc, start_pc, branch_pc, tage_info,
                              /*bw=*/4, /*l=*/4, /*i=*/0, /*g=*/0, /*p=*/-1, /*bias=*/-2);
 
@@ -468,7 +485,7 @@ TEST(BTBMGSCTest, ForceUseSCOverridesTage)
     }
 
     const auto &tage_info = stage_preds[0].tageInfoForMgscs[branch_pc];
-    // total_sum = 1 + 1 + 1 + 1 - 3 - 3 = -2 => forceUseSC makes final pred not-taken.
+    // total_sum = 1 + 1 + 1 + 1 - 3 - 3 - 5 (CSH) = -7 => forceUseSC makes final pred not-taken.
     setAllTableCountersForPc(mgsc, start_pc, branch_pc, tage_info,
                              /*bw=*/0, /*l=*/0, /*i=*/0, /*g=*/0, /*p=*/-2, /*bias=*/-2);
 

@@ -291,6 +291,15 @@ class BTBTAGE : public TimedBaseBTBPredictor
     std::vector<short> useAlt;
 
     // useful bit reset counter, when cnt >= 256, reset useful bit of all entries
+    // The native eight-table policy tracks pressure independently across
+    // physically partitioned SMT tables and shares it for shared storage.
+    struct AllocationState
+    {
+        int pressure = 0;
+        uint32_t sample = 0x6d2b79f5;
+        bool sampleCorrection();
+    };
+    std::array<AllocationState, MaxThreads> allocation{};
     int usefulResetCnt{0};
     std::array<int, MaxThreads> usefulResetCntByThread{};
 
@@ -377,6 +386,10 @@ class BTBTAGE : public TimedBaseBTBPredictor
         Scalar updateAllocFailure;
         Scalar updateAllocFailureNoValidTable;
         Scalar updateAllocSuccess;
+        Scalar allocMultiple{};
+        Scalar allocDecay{};
+        Scalar allocCorrected{};
+        Scalar allocSampled{};
         Scalar updateMispred;
         Scalar updateResetU;
         Scalar resolveBranchHasProvider;

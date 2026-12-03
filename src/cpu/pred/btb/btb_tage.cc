@@ -734,6 +734,15 @@ BTBTAGE::updatePredictorStateAndCheckAllocation(const BranchInfo &entry,
     return true;
 }
 
+bool
+BTBTAGE::AllocationState::sampleCorrection()
+{
+    sample ^= sample << 13;
+    sample ^= sample >> 17;
+    sample ^= sample << 5;
+    return (sample & 31) == 0;
+}
+
 /**
  * @brief Handle allocation of new entries
  * 
@@ -754,6 +763,13 @@ BTBTAGE::handleNewEntryAllocation(const Addr &startPC,
                                  uint8_t asidHash,
                                  ThreadID tid,
                                  AllocationTraceInfo &allocInfo) {
+    const bool adaptive = numPredictors == 8;
+    auto &state = allocation[usesTidPartitionedStorage() ? tid : 0];
+    unsigned budget = 1;
+    if (adaptive && state.pressure < 16)
+        budget = state.pressure < 4 ? 3 : 2;
+    unsigned installed = 0;
+    unsigned blocked = 0;
     int &resetCnt = usesTidPartitionedStorage() ?
         usefulResetCntByThread[tid] : usefulResetCnt;
     // Match RTL victim priority:
@@ -803,10 +819,17 @@ BTBTAGE::handleNewEntryAllocation(const Addr &startPC,
         }
 
         if (selected_way != -1) {
-            short newCounter = actual_taken ? 0 : -1;
             auto &victim = set[selected_way];
+            if (adaptive && victim.valid && std::abs(victim.counter * 2 + 1) > 3) {
+                victim.counter += victim.counter > 0 ? -1 : 1;
+                ++blocked;
+                ++tageStats.allocDecay;
+                continue;
+            }
+            short newCounter = actual_taken ? 0 : -1;
             DPRINTF(TAGE, "allocating entry in table %d[%lu][%u], tag %lu (with pos %u), counter %d, pc %#lx\n",
                     ti, newIndex, selected_way, newTag, position, newCounter, entry.pc);
+            // The single-slot trace records the last installed entry.
             allocInfo.success = true;
             allocInfo.table = ti;
             allocInfo.index = newIndex;
@@ -820,10 +843,22 @@ BTBTAGE::handleNewEntryAllocation(const Addr &startPC,
             set[selected_way] = TageEntry(newTag, newCounter, entry.pc); // u = 0 default
             tageStats.updateAllocSuccess++;
             resetCnt = resetCnt <= 0 ? 0 : resetCnt - 1;
-            return true;
+            if (++installed == budget)
+                break;
+        } else {
+            tageStats.updateAllocFailure++;
+            ++resetCnt;
+            ++blocked;
         }
-        tageStats.updateAllocFailure++;
-        resetCnt++;
+    }
+
+    if (adaptive)
+        state.pressure = std::clamp(state.pressure + int(blocked) -
+                                    2 * int(installed), 0, 31);
+    if (installed) {
+        if (installed > 1)
+            ++tageStats.allocMultiple;
+        return true;
     }
 
     if (resetCnt >= 256) {
@@ -959,6 +994,22 @@ BTBTAGE::update(
         // Update predictor state and check if need to allocate new entry
         bool need_allocate = updatePredictorStateAndCheckAllocation(
             btb_entry, actual_taken, recomputed, branch.mispredicted);
+
+        if (numPredictors == 8 && recomputed.taken != actual_taken &&
+            (!recomputed.mainInfo.found ||
+             recomputed.mainInfo.table + 1 < numPredictors)) {
+            if (const auto final = stream.finalDirection(btb_entry.pc)) {
+                need_allocate = *final != actual_taken;
+                if (!need_allocate) {
+                    ++tageStats.allocCorrected;
+                    const auto owner = usesTidPartitionedStorage() ? stream.tid : 0;
+                    auto &state = allocation[owner];
+                    need_allocate = state.sampleCorrection();
+                    if (need_allocate)
+                        ++tageStats.allocSampled;
+                }
+            }
+        }
 
         // Handle new entry allocation if needed
         AllocationTraceInfo allocInfo;
@@ -1362,6 +1413,10 @@ BTBTAGE::TageStats::TageStats(statistics::Group* parent, int numPredictors, int 
     ADD_STAT(updateAllocFailure, statistics::units::Count::get(), "alloc failure when update"),
     ADD_STAT(updateAllocFailureNoValidTable, statistics::units::Count::get(), "alloc failure no valid table when update"),
     ADD_STAT(updateAllocSuccess, statistics::units::Count::get(), "alloc success when update"),
+    ADD_STAT(allocMultiple, statistics::units::Count::get(), "requests installing multiple entries"),
+    ADD_STAT(allocDecay, statistics::units::Count::get(), "unused strong entries weakened"),
+    ADD_STAT(allocCorrected, statistics::units::Count::get(), "raw errors corrected by final prediction"),
+    ADD_STAT(allocSampled, statistics::units::Count::get(), "corrected errors sampled for allocation"),
     ADD_STAT(updateMispred, statistics::units::Count::get(), "mispred when update"),
     ADD_STAT(updateResetU, statistics::units::Count::get(), "reset u when update"),
     ADD_STAT(resolveBranchHasProvider, statistics::units::Count::get(),
