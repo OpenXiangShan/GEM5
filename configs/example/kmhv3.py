@@ -48,31 +48,73 @@ def setPtwLevelLimitParams(args, tlb):
     tlb.walker.ptw_level3_limit = args.ptw_level3_limit
     tlb.walker.ptw_miss_queue_size = args.ptw_miss_queue_size
 
-def setKmhV3Params(args, system):
-    hybrid = hybrid_policy_requested(args)
-    if hybrid and args.smt:
-        fatal("Hybrid ROB compression requires numThreads=1")
 
+def setKmhV3FrontendParams(args, system):
+    """Apply the RTL-aligned instruction path through Decode."""
     for cpu in system.cpu:
-
-        # fetch (idealfetch not care)
-        cpu.mmu.itb.enable_l1_direct_compression = args.enable_l1_direct_compression
-        cpu.mmu.dtb.enable_l1_direct_compression = args.enable_l1_direct_compression
+        # Fetch and instruction translation, including redirect timing.
+        cpu.mmu.itb.enable_l1_direct_compression = (
+            args.enable_l1_direct_compression
+        )
         setPtwLevelLimitParams(args, cpu.mmu.itb)
-        setPtwLevelLimitParams(args, cpu.mmu.dtb)
         cpu.fetchWidth = 32
-        cpu.iewToFetchDelay = 4 # for resolved update, should train branch after squash
+        cpu.iewToFetchDelay = 4
         cpu.commitToFetchDelay = 4
         cpu.fetchQueueSize = 64
-        predecode_enabled = not getattr(args, "enable_trace_mode", False)
-        cpu.enablePredecode = predecode_enabled
+        cpu.enablePredecode = not getattr(args, "enable_trace_mode", False)
 
-        # decode
+        # Decode
         cpu.fetchToDecodeDelay = 3
         cpu.decodeWidth = 8
         cpu.enable_loadFusion = False
         cpu.enableConstantFolding = False
         cpu.enableDecodeFusionCompaction = False
+
+        if args.bp_type == 'DecoupledBPUWithBTB':
+            cpu.branchPred.ftq_size = 64
+            cpu.branchPred.fsq_size = 64
+
+            if args.btb_tage_upper_bound:
+                cpu.branchPred.tage = BTBTAGEUpperBound(
+                    usePathHashHistory=True
+                )
+
+            cpu.branchPred.mbtb.trainingStage = "Resolve"
+            cpu.branchPred.tage.trainingStage = "Resolve"
+            cpu.branchPred.ittage.trainingStage = "Resolve"
+
+            cpu.branchPred.ubtb.enabled = True
+            cpu.branchPred.abtb.enabled = True
+            cpu.branchPred.microtage.enabled = True
+            cpu.branchPred.microtage.usingS3Pred = True
+            cpu.branchPred.mbtb.enabled = True
+            cpu.branchPred.tage.enabled = True
+            cpu.branchPred.ittage.enabled = True
+            cpu.branchPred.mgsc.enabled = True
+            cpu.branchPred.ras.enabled = True
+
+            if getattr(args, 'standalone_sc', False):
+                cpu.branchPred.microtage.enabled = False
+                cpu.branchPred.tage.enabled = False
+
+                cpu.branchPred.mgsc.forceUseSC = True
+                cpu.branchPred.mgsc.allowMissingTageInfo = True
+
+        if args.caches:
+            cpu.icache.size = '64kB'
+
+
+def setKmhV3Params(args, system):
+    hybrid = hybrid_policy_requested(args)
+    if hybrid and args.smt:
+        fatal("Hybrid ROB compression requires numThreads=1")
+
+    setKmhV3FrontendParams(args, system)
+    for cpu in system.cpu:
+        cpu.mmu.dtb.enable_l1_direct_compression = (
+            args.enable_l1_direct_compression
+        )
+        setPtwLevelLimitParams(args, cpu.mmu.dtb)
 
         # rename
         cpu.renameWidth = 8
@@ -181,39 +223,8 @@ def setKmhV3Params(args, system):
             cpu.SbufferEvictThreshold = 8
         cpu.store_prefetch_train = False
 
-        # branch predictor
-        if args.bp_type == 'DecoupledBPUWithBTB':
-            cpu.branchPred.ftq_size = 64
-            cpu.branchPred.fsq_size = 64
-
-            if args.btb_tage_upper_bound:
-                cpu.branchPred.tage = BTBTAGEUpperBound(
-                    usePathHashHistory=True)
-
-            cpu.branchPred.mbtb.trainingStage = "Resolve"
-            cpu.branchPred.tage.trainingStage = "Resolve"
-            cpu.branchPred.ittage.trainingStage = "Resolve"
-
-            cpu.branchPred.ubtb.enabled = True
-            cpu.branchPred.abtb.enabled = True
-            cpu.branchPred.microtage.enabled = True
-            cpu.branchPred.microtage.usingS3Pred = True
-            cpu.branchPred.mbtb.enabled = True
-            cpu.branchPred.tage.enabled = True
-            cpu.branchPred.ittage.enabled = True
-            cpu.branchPred.mgsc.enabled = True
-            cpu.branchPred.ras.enabled = True
-
-            if getattr(args, 'standalone_sc', False):
-                cpu.branchPred.microtage.enabled = False
-                cpu.branchPred.tage.enabled = False
-
-                cpu.branchPred.mgsc.forceUseSC = True
-                cpu.branchPred.mgsc.allowMissingTageInfo = True
-
-        # l1 cache per core
+        # l1 data cache per core
         if args.caches:
-            cpu.icache.size = '64kB'
             cpu.dcache.size = '64kB'
             cpu.dcache.tag_load_read_ports = 100
             cpu.dcache.mshrs = 16

@@ -27,15 +27,12 @@ def setPtwLevelLimitParams(args, tlb):
     tlb.walker.ptw_miss_queue_size = args.ptw_miss_queue_size
 
 
-def setKmhV3IdealParams(args, system):
-    """Apply the ideal KMH V3 CPU, predictor, and cache configuration."""
+def setKmhV3IdealFrontendParams(args, system):
+    """Apply the ideal instruction path through Decode."""
     for cpu in system.cpu:
 
         # fetch
-        #cpu.mmu.itb.enable_l1_direct_compression = args.enable_l1_direct_compression
-        #cpu.mmu.dtb.enable_l1_direct_compression = args.enable_l1_direct_compression
         setPtwLevelLimitParams(args, cpu.mmu.itb)
-        setPtwLevelLimitParams(args, cpu.mmu.dtb)
         cpu.fetchWidth = 32
         cpu.iewToFetchDelay = 2 # for resolved update, should train branch after squash
         cpu.commitToFetchDelay = 4  # maybe we need to change iewToFetchDelay to 4, but now we use commit update bpu
@@ -48,6 +45,26 @@ def setKmhV3IdealParams(args, system):
         cpu.enable_loadFusion = False
         cpu.enableConstantFolding = False
         cpu.enableDecodeFusionCompaction = True
+
+        if args.bp_type == 'DecoupledBPUWithBTB':
+            cpu.branchPred.ftq_size = 64
+            cpu.branchPred.fsq_size = 64
+            cpu.branchPred.tage.tableSizes = [
+                2048, 2048, 8192, 8192, 8192, 8192, 8192, 2048
+            ]
+            cpu.branchPred.tage.numWays = [2, 2, 4, 2, 2, 2, 2, 2]
+            cpu.branchPred.microtage.usingS3Pred = True
+            cpu.branchPred.pairtage.enabled = True
+            cpu.branchPred.pairtage.enableTwoTaken = True
+
+        if args.caches:
+            cpu.icache.size = '64kB'
+
+
+def setKmhV3IdealBackendParams(args, system):
+    """Apply the ideal backend, data-side L1, and shared cache hierarchy."""
+    for cpu in system.cpu:
+        setPtwLevelLimitParams(args, cpu.mmu.dtb)
 
         # rename
         cpu.renameWidth = 8
@@ -122,21 +139,8 @@ def setKmhV3IdealParams(args, system):
             cpu.SbufferEvictThreshold = 8
         cpu.store_prefetch_train = False
 
-        # branch predictor
-        if args.bp_type == 'DecoupledBPUWithBTB':
-            cpu.branchPred.ftq_size = 64
-            cpu.branchPred.fsq_size = 64
-            # TAGE table sizes and numWays tunning
-            cpu.branchPred.tage.tableSizes = [2048, 2048, 8192, 8192, 8192, 8192, 8192, 2048]
-            cpu.branchPred.tage.numWays = [2, 2, 4, 2, 2, 2, 2, 2]
-            cpu.branchPred.microtage.usingS3Pred = True
-            # Enable 2 Taken on ideal KMHv3 config
-            cpu.branchPred.pairtage.enabled = True
-            cpu.branchPred.pairtage.enableTwoTaken = True
-
-        # l1 cache per core
+        # l1 data cache per core
         if args.caches:
-            cpu.icache.size = '64kB'
             cpu.dcache.size = '64kB'
             cpu.dcache.tag_load_read_ports = 100
             cpu.dcache.mshrs = 16
@@ -188,6 +192,22 @@ def setKmhV3IdealParams(args, system):
         system.l3.mshrs = 64
         system.l3.num_slices = 4
 
+
+def setKmhV3IdealParams(args, system):
+    """Apply both halves of the ideal KMH V3 configuration."""
+    setKmhV3IdealFrontendParams(args, system)
+    setKmhV3IdealBackendParams(args, system)
+
+
+def setKmhV3IdealSystemDefaults(args):
+    """Select the ideal memory profile before constructing the system."""
+    args.bp_type = 'DecoupledBPUWithBTB'
+    args.l2_size = '2MB'
+    args.l3_size = '32MB'
+    args.l1d_enable_lldp = True
+    args.l2_enable_lldp = True
+
+
 if __name__ == '__m5_main__':
     FutureClass = None
 
@@ -195,13 +215,7 @@ if __name__ == '__m5_main__':
 
     assert not args.external_memory_system
 
-    # Set default bp_type based on ideal_kmhv3 flag
-    # If user didn't specify bp_type, set default based on ideal_kmhv3
-    args.bp_type = 'DecoupledBPUWithBTB'
-    args.l2_size = '2MB'
-    args.l3_size = '32MB'
-    args.l1d_enable_lldp = True
-    args.l2_enable_lldp = True
+    setKmhV3IdealSystemDefaults(args)
     # Match the memories with the CPUs, based on the options for the test system
     TestMemClass = Simulation.setMemClass(args)
 

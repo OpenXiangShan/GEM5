@@ -83,6 +83,7 @@ self-hosted runner，并没有分别验证 Ubuntu 20.04/22.04/24.04；README 中
 - 手动性能和 solver workflow 使用 GCC16 RVA23 no-vector 切片，不再暴露旧的 GCC15 SPEC06 选项
 - `idealkmhv3.py` 默认关闭动态预取；`smt_idealkmhv3.py` 保持当前默认行为
 - 需要手动切换动态预取时，请在 `manual-perf.yml` 的 `extra_args` 中直接写 `--enable-dynamic-pf=True|False`
+- `align_front_ideal_back.py` 用于单线程前后端消融：BPU、Fetch、Decode、ITLB 和 L1I 沿用 KMHv3；Rename 起及 DTLB、L1D 和共享 L2/L3 沿用 Ideal KMHv3。默认关闭 PairTAGE、2 Taken 和 TwoFetch。
 
 ### Dynamic Prefetch Toggle
 
