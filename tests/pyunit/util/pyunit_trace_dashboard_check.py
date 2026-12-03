@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -59,10 +60,19 @@ class ArchiveFixture(unittest.TestCase):
         for trace, ipc in rows.items():
             path = archive / "spec_all" / trace / "stats.txt"
             path.parent.mkdir(parents=True)
-            path.write_text(block({
+            warmup_block = block({
+                "simInsts": 100,
+                CPU + "numCycles": 100,
+                "hostSeconds": 1,
+                "simTicks": 100,
+                "finalTick": 100,
+            })
+            roi_block = block({
                 "simInsts": 1000,
                 CPU + "numCycles": 1000 / ipc,
                 "hostSeconds": 2,
+                "simTicks": 1000,
+                "finalTick": 1100,
                 CPU + "branchPred.branchClassCountsTotal": 10 * ipc,
                 CPU + "commit.branchMispredicts": 6 * ipc,
                 CPU + "branchPred.mbtb.allBranchMissTakens": 3 * ipc,
@@ -76,7 +86,8 @@ class ArchiveFixture(unittest.TestCase):
                 CPU + "scheduler.exec_stall_cycle": 80,
                 CPU + "scheduler.memstall_any_load": 25,
                 CPU + "scheduler.memstall_any_store": 5,
-            }))
+            })
+            path.write_text(warmup_block + roi_block)
         return archive
 
 
@@ -107,15 +118,26 @@ class TraceMetricsTest(ArchiveFixture):
             "min_sample": 7500000, "max_sample": 65000000,
             "min_total": 72500000, "max_total": 72500000,
         })
-        self.assertEqual(metrics.SUMMARY_SCHEMA_VERSION, 2)
+        self.assertEqual(metrics.SUMMARY_SCHEMA_VERSION, 3)
+        manifest.write_text(
+            "# window_cap: 130M instructions\n"
+            "int_a sample.gz 100 45 5 1000\n"
+            "# policy: split the window between warmup and sample\n"
+            "int_b sample.gz 0 40 10 1000\n"
+            "legacy sample.gz\n"
+        )
         cached = archive / "metrics_summary.json"
-        cached.write_text(json.dumps({"schema_version": 1, "traces": {}}))
+        cached.write_text(json.dumps({"schema_version": 2, "traces": {}}))
         summary = metrics.load_or_parse_archive(archive)
-        self.assertEqual(summary["schema_version"], 2)
+        self.assertEqual(summary["schema_version"], 3)
         filtered = metrics.filter_summary(summary, {"int_a"})
         for result in (summary, filtered):
             self.assertEqual(result["manifest_notes"], notes)
-            self.assertEqual(result["window_stats"], windows)
+            self.assertEqual(result["window_stats"], {
+                "min_warmup": 50, "max_warmup": 50,
+                "min_sample": 1000, "max_sample": 1000,
+                "min_total": 1050, "max_total": 1050,
+            })
         manifest.write_text("# policy: legacy\nlegacy sample.gz\n")
         self.assertIsNone(metrics.read_checkpoints_manifest(archive)[-1])
 
@@ -155,7 +177,7 @@ class TraceMetricsTest(ArchiveFixture):
             "l1i_mpki": None, "l2_inst_mpki": 5, "l2_data_mpki": 10,
             "l2_total_mpki": 15, "td_retiring": 0.25, "td_frontend": 0.1,
             "td_frontend_latency": 0.05, "td_bad_spec": 0.05,
-            "td_backend": 0.6, "td_core_bound": 0.1, "td_mem_bound": 0.1,
+            "td_backend": 0.6, "td_core_bound": 0.3, "td_mem_bound": 0.3,
             "icache_stall_ratio": 0.1, "buffer_underruns": 0,
         }
         for key, value in expected.items():
@@ -226,9 +248,20 @@ class TraceMetricsTest(ArchiveFixture):
         self.assertAlmostEqual(a["branch_mpki"], (0.2 * 10 + 0.6 * 40) / 0.8)
         self.assertAlmostEqual(a["l1i_mpki"], 8)
         self.assertEqual(a["sim_insts"], 2000)
+        self.assertEqual(summary["overall"]["sim_insts"], 3000)
+        self.assertAlmostEqual(
+            summary["overall"]["num_cycles"], 1250 + 1000 / 7
+        )
+        # Slot-weighted workload td_frontend: (0.2*1*0.0375 + 0.6*0.25*0.15)
+        # / (0.2*1 + 0.6*0.25) = 0.03 / 0.35
+        self.assertAlmostEqual(a["td_frontend"], 0.03 / 0.35)
         self.assertAlmostEqual(
             summary["overall"]["ipc"], math.sqrt(hand_a * 7)
         )
+        with self.assertRaises(ValueError):
+            metrics.read_weights(json.dumps({
+                "workloads": {"a": {"a1": {"rv64_weight": 0}}}
+            }))
         self.assertAlmostEqual(
             summary["overall"]["ipc_arith"], (hand_a + 7) / 2
         )
@@ -266,15 +299,31 @@ class TraceMetricsTest(ArchiveFixture):
         os.utime(passed, ns=(previous, previous + 5_000_000_000))
         third = metrics.load_or_parse_archive(archive, **options)
         self.assertNotEqual(third["passed_mtime_ns"], first["passed_mtime_ns"])
-        (archive / "checkpoints.lst").write_text("int_a a 0 0 0 1900\n")
+        (archive / "checkpoints.lst").write_text("int_a a 0 0 0 1005\n")
         fourth = metrics.load_or_parse_archive(archive, **options)
         self.assertNotEqual(
             fourth["manifest_sha256"], third["manifest_sha256"]
         )
         self.assertEqual(fourth["expected_count"], 1)
         self.assertEqual(
-            fourth["traces"]["int_a"]["expected_sample_insts"], 1900
+            fourth["traces"]["int_a"]["expected_sample_insts"], 1005
         )
+        self.assertEqual(
+            fourth["traces"]["int_a"]["roi_shortfall_insts"], 5
+        )
+        self.assertNotIn("int_b", fourth["traces"])
+        self.assertEqual(fourth["unexpected_traces"], ["int_b"])
+        # External cache also invalidates when stats.txt changes under passed.
+        stats_a = archive / "spec_all/int_a/stats.txt"
+        stats_a.write_text(
+            stats_a.read_text().replace("numCycles 1000.0", "numCycles 500.0")
+        )
+        fifth = metrics.load_or_parse_archive(archive, **options)
+        self.assertAlmostEqual(fifth["traces"]["int_a"]["ipc"], 2.0)
+        # Corrupt cached JSON lacking required keys rebuilds cleanly.
+        cache.write_text(json.dumps({"schema_version": 3, "traces": {}}))
+        sixth = metrics.load_or_parse_archive(archive, **options)
+        self.assertEqual(sixth["scorable_count"], 1)
 
     def test_archive_summary_cache_and_ad_hoc_layout(self):
         archive = self.archive("local", {"int_a": 1, "int_b": 4, "int_c": 2})
@@ -292,7 +341,129 @@ class TraceMetricsTest(ArchiveFixture):
         with patch.object(metrics, "aggregate_archive") as parse:
             self.assertEqual(first, metrics.load_or_parse_archive(archive))
             parse.assert_not_called()
+        # Embedded summary invalidates when source stats.txt changes.
+        stats_a = archive / "int_a/stats.txt"
+        stats_a.write_text(
+            stats_a.read_text().replace("numCycles 1000.0", "numCycles 500.0")
+        )
+        rebuilt = metrics.load_or_parse_archive(archive)
+        self.assertAlmostEqual(rebuilt["traces"]["int_a"]["ipc"], 2.0)
         self.assertNotIn("sample", first["metadata"])
+
+    def test_topdown_native_ops_width_and_zero_miss_recovery(self):
+        cfg = self.root / "config.ini"
+        cfg.write_text("[system.cpu]\ndecodeWidth=6\n")
+        path = self.root / "stats.txt"
+        # Ops differ from Insts; clamp negative bad_spec; zero exec_stall;
+        # omitted icache misses recovered when demandAccesses == demandHits;
+        # repeated non-reset dump deduplicates hostSeconds.
+        b0 = block({
+            "simInsts": 100, CPU + "numCycles": 100,
+            "hostSeconds": 5, "simTicks": 100, "finalTick": 100,
+        })
+        b1 = block({
+            "simInsts": 100, CPU + "numCycles": 100,
+            "hostSeconds": 9, "simTicks": 200, "finalTick": 200,
+        })
+        roi = block({
+            "simInsts": 600, CPU + "numCycles": 100,
+            "hostSeconds": 4, "simTicks": 300, "finalTick": 500,
+            CPU + "committedOps": 600, CPU + "committedInsts": 300,
+            CPU + "iew.dispatchedOps": 500, CPU + "iew.dispatchedInsts": 900,
+            CPU + "fetch.fetchBubbles": 60,
+            CPU + "fetch.fetchBubbles_max": 20,
+            CPU + "commit.recovery_bubble": 10,
+            CPU + "scheduler.exec_stall_cycle": 0,
+            CPU + "scheduler.memstall_any_load": 0,
+            CPU + "scheduler.memstall_any_store": 0,
+            CPU + "icache.demandAccesses::total": 500,
+            CPU + "icache.demandHits::total": 500,
+            "system.l2_wrappers.slices0.inner_cache.demandMisses::cpu.data": 12,
+            "system.l2_wrappers.slices0.inner_cache.demandMisses::total": 12,
+        })
+        path.write_text(b0 + b1 + roi)
+        parsed = metrics.parse_trace_stats_file(path)
+        self.assertAlmostEqual(parsed["td_retiring"], 1.0)
+        self.assertAlmostEqual(parsed["td_frontend"], 0.1)
+        self.assertAlmostEqual(parsed["td_bad_spec"], 0.0)
+        self.assertAlmostEqual(parsed["td_backend"], -0.1)
+        self.assertIsNone(parsed["td_core_bound"])
+        self.assertIsNone(parsed["td_mem_bound"])
+        self.assertEqual(parsed["l1i_mpki"], 0.0)
+        self.assertEqual(parsed["l2_inst_mpki"], 0.0)
+        self.assertIsNone(parsed["l1d_mpki"])
+        self.assertAlmostEqual(parsed["total_host_seconds"], 13.0)
+
+        # Native Topdown fields take precedence over counters.
+        native_path = self.root / "native_stats.txt"
+        native_path.write_text(block({
+            "simInsts": 1000, CPU + "numCycles": 500,
+            CPU + "baseRetiring": 0.42, CPU + "frontendBound": 0.18,
+            CPU + "frontendLatencyBound": 0.09, CPU + "badSpecBound": 0.05,
+            CPU + "backendBound": 0.35, CPU + "coreBound": 0.21,
+            CPU + "memoryBound": 0.14,
+        }))
+        native = metrics.parse_trace_stats_file(native_path)
+        self.assertAlmostEqual(native["td_retiring"], 0.42)
+        self.assertAlmostEqual(native["td_core_bound"], 0.21)
+        self.assertAlmostEqual(native["td_mem_bound"], 0.14)
+
+    def test_roi_markers_symlinks_and_atomic_permissions(self):
+        archive = self.archive("roi", {
+            "warmup_only": 2, "early_eof": 2, "mild_eof": 2,
+            "running_job": 2, "good": 2,
+        })
+        (archive / "passed.lst").unlink()
+        for name in ("warmup_only", "early_eof", "mild_eof", "good"):
+            (archive / "spec_all" / name / "completed").touch()
+        (archive / "spec_all/running_job/running").touch()
+        (archive / "spec_all/warmup_only/stats.txt").write_text(
+            block({"simInsts": 100, CPU + "numCycles": 50})
+        )
+        (archive / "spec_all/early_eof/stats.txt").write_text(
+            block({"simInsts": 100, CPU + "numCycles": 50})
+            + block({"simInsts": 500, CPU + "numCycles": 250})
+        )
+        (archive / "spec_all/mild_eof/stats.txt").write_text(
+            block({"simInsts": 100, CPU + "numCycles": 50})
+            + block({"simInsts": 999, CPU + "numCycles": 500})
+        )
+        # Historical spec_all/spec_all loop and escaping symlink.
+        (archive / "spec_all/spec_all").symlink_to(archive / "spec_all")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "stats.txt").write_text(
+            block({"simInsts": 100, CPU + "numCycles": 50})
+            + block({"simInsts": 1000, CPU + "numCycles": 500})
+        )
+        (archive / "spec_all/escape").symlink_to(outside)
+
+        summary = metrics.aggregate_archive(archive)
+        self.assertEqual(sorted(summary["traces"]), ["good", "mild_eof"])
+        self.assertIn("warmup_only", summary["failed_traces"])
+        self.assertIn("early_eof", summary["failed_traces"])
+        self.assertEqual(
+            summary["failed_traces"]["running_job"], "run in progress"
+        )
+        self.assertEqual(
+            summary["traces"]["mild_eof"]["roi_shortfall_insts"], 1
+        )
+        self.assertNotIn("spec_all", summary["traces"])
+        self.assertNotIn("escape", summary["traces"])
+
+        # Permission preservation and symlink refusal on atomic write.
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
+        target_json = self.root / "shared.json"
+        metrics.write_json_atomic(target_json, {"ok": 1})
+        self.assertEqual(stat.S_IMODE(target_json.stat().st_mode), 0o644)
+        os.chmod(target_json, 0o640)
+        metrics.write_json_atomic(target_json, {"ok": 2})
+        self.assertEqual(stat.S_IMODE(target_json.stat().st_mode), 0o640)
+        link = self.root / "link.json"
+        link.symlink_to(target_json)
+        with self.assertRaises(ValueError):
+            metrics.write_json_atomic(link, {"ok": 3})
 
     def test_trace_report_summary_preserves_stdout(self):
         archive = self.archive("report", {"int_a": 2})
@@ -311,6 +482,26 @@ class TraceMetricsTest(ArchiveFixture):
             data["schema_version"], metrics.SUMMARY_SCHEMA_VERSION
         )
         self.assertEqual(data["overall"]["ipc"], 2)
+        # Failed summary export preserves scoring exit status (0 and 1).
+        bad_summary = self.root / "unwritable_dir"
+        bad_summary.mkdir()
+        res_ok = subprocess.run(
+            command + ["--summary-json", str(bad_summary)],
+            cwd=REPO, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0)
+        self.assertIn("Failed to write summary JSON", res_ok.stderr)
+        fail_arch = self.archive("fail_report", {"int_a": 2})
+        (fail_arch / "spec_all/int_a/stats.txt").write_text(BEGIN)
+        res_fail = subprocess.run(
+            [
+                sys.executable, "-m", "util.xs_scripts.ci.trace_report",
+                SUITE, str(fail_arch), "--summary-json", str(bad_summary),
+            ],
+            cwd=REPO, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(res_fail.returncode, 1)
+        self.assertIn("Failed to write summary JSON", res_fail.stderr)
 
 
 class DashboardTest(ArchiveFixture):
@@ -695,7 +886,10 @@ class DashboardTest(ArchiveFixture):
     def test_single_commit_with_missing_topdown(self):
         archive = self.run_archive("base", self.base, {"int_a": 2})
         path = archive / "spec_all/int_a/stats.txt"
-        path.write_text(block({"simInsts": 1000, CPU + "numCycles": 500}))
+        path.write_text(
+            block({"simInsts": 100, CPU + "numCycles": 50})
+            + block({"simInsts": 1000, CPU + "numCycles": 500})
+        )
         result = self.dashboard_cli()
         overall = self.payload()["commits"][0]["overall"]
         self.assertIsNone(overall["td_backend"])
@@ -703,6 +897,201 @@ class DashboardTest(ArchiveFixture):
             self.assertEqual(len(self.payload()["images"]), 5)
             self.assertFalse((self.out / SUITE / "charts" /
                               "04_ab_commit_diff.png").exists())
+
+    def test_first_parent_merge_base_and_shallow_clone(self):
+        # Simulate topic branch B merged into mainline T as 2nd parent.
+        base_a = self.base
+        topic_b = self.commit("Topic B (#10)", base_a)
+        merge_t = self.commit("Merge Topic B (#11)", base_a, topic_b)
+        follow_f = self.commit("Follow up F (#12)", merge_t)
+        lineage = dashboard.resolve_lineage(self.repo, follow_f, topic_b)
+        shas = [c["sha"] for c in lineage]
+        self.assertEqual(shas, [base_a, merge_t, follow_f])
+        self.assertNotIn(topic_b, shas)
+
+        shallow = self.root / "shallow"
+        subprocess.run(
+            ["git", "clone", "--depth=1", f"file://{self.repo}", str(shallow)],
+            check=True, capture_output=True, text=True,
+        )
+        with self.assertRaises(ValueError) as ctx:
+            dashboard.resolve_lineage(shallow, "HEAD", "HEAD")
+        self.assertIn("shallow git repository", str(ctx.exception))
+
+    def test_run_ref_config_derivation_and_same_commit_attribution(self):
+        self.git("checkout", "-q", "feature")
+        (self.repo / "idealkmhv3.py").touch()
+        trace = self.root / "t.gz"
+        trace.touch()
+        listing = self.root / "wl.lst"
+        listing.write_text(f"t {trace.name} 0 10 20 100\n")
+        profile = replace(
+            benchmarks.resolve_benchmark(SUITE), root=self.root, listing=listing
+        )
+        # --run --dry-run enforces HEAD == --ref preflight.
+        with self.assertRaises(SystemExit), patch.dict(
+            benchmarks.CATALOG, {SUITE: profile}
+        ), patch.object(sys, "stderr", io.StringIO()):
+            dashboard.main([
+                *self.cli_args(), "--ref", "xs-dev", "--run", "--dry-run",
+                "--config-path", "idealkmhv3.py",
+            ])
+
+        self.run_archive("mid_arch", self.mid, {"int_a": 1.0})
+        feat_arch = self.run_archive(
+            "feat_arch", self.feature, {"int_a": 2.0}, timestamp="20261102_0100"
+        )
+        # Update config_name on mid and feat to idealkmhv3 to verify auto-cfg.
+        for d in (self.archives / SUITE / "mid_arch", feat_arch):
+            meta = d / "metadata.txt"
+            meta.write_text(
+                meta.read_text().replace("config_name: kmhv3",
+                                         "config_name: idealkmhv3")
+            )
+        local_feat = self.archive(
+            "local_feat", {"int_a": 3.0}, commit=self.feature
+        )
+        meta_loc = local_feat / "metadata.txt"
+        meta_loc.write_text(
+            meta_loc.read_text().replace("config_name: kmhv3",
+                                         "config_name: idealkmhv3")
+        )
+        with patch.object(
+            dashboard, "run_suite", return_value=local_feat
+        ):
+            dashboard.main([
+                "--repo", str(self.repo), "--archive-root", str(self.archives),
+                "--base-branch", "xs-dev", "--ref", "feature",
+                "--suites", SUITE, "--out-dir", str(self.out), "--no-cache",
+                "--no-plots", "--run", "--config-path", "idealkmhv3.py",
+            ])
+        data = self.payload()
+        self.assertEqual(
+            [c["sha"] for c in data["commits"]],
+            [self.mid, self.feature, self.feature],
+        )
+        same_cp = data["changes"][-1]
+        self.assertEqual(same_cp["attribution_kind"], "same_commit")
+        self.assertEqual(same_cp["intervening_commits"], 0)
+        self.assertIsNone(same_cp["pr_number"])
+        cp_md = (self.out / SUITE / "changepoints.md").read_text()
+        self.assertIn("Same-commit run comparison", cp_md)
+        with (self.out / SUITE / "metrics_long.csv").open(
+            encoding="utf-8"
+        ) as stream:
+            long_rows = list(csv.DictReader(stream))
+        self.assertIn("run_tag", long_rows[0])
+        self.assertEqual(
+            {r["run_tag"] for r in long_rows},
+            {data["commits"][0]["tag"], data["commits"][1]["tag"], "local-run"},
+        )
+
+    def test_comparability_guard_extra_args_pairs_exports_and_html(self):
+        # Thread #3: incomplete archive suppresses false overall changepoint.
+        full = {"int_a": 2.0, "int_b": 1.0}
+        self.run_archive("b_full", self.base, full)
+        self.run_archive(
+            "m_part", self.mid, {"int_a": 2.0}, expected=list(full)
+        )
+        # Thread #14: extra_args normalization via shlex + $GEM5_HOME.
+        tip_extra = f'--script="{self.repo}/foo.py" --flag'
+        self.run_archive(
+            "t_extra", self.tip, full, extra_args=tip_extra
+        )
+        self.dashboard_cli("--no-plots")
+        self.assertEqual(self.payload()["changes"], [])
+
+        # Verify normalized extra_args match across equivalent spellings.
+        matched_cli = self.run_archive(
+            "t_norm", self.tip, full, extra_args=tip_extra
+        )
+        self.dashboard_cli(
+            "--no-plots",
+            "--extra-args=--script=$GEM5_HOME/foo.py --flag",
+        )
+        self.assertEqual(
+            [c["archive_name"] for c in self.payload()["commits"]],
+            ["t_norm"],
+        )
+        (matched_cli / "passed.lst").unlink()
+
+        # Re-build with ambiguous extra_run prefix sharing 7 hex chars.
+        self.archives.chmod(0o755)
+        self.run_archive("b2", self.base, full)
+        alt_sha = "f" * 40
+        alt_commit = self.commit("Alt (#99)", self.base)
+        ex1 = self.archive("ex1", full, commit=alt_commit)
+        ex2 = self.archive("ex2", full, commit=alt_commit[:6] + "0" * 34)
+        # Different distinct SHAs starting with the same 6-char prefix -> fail.
+        res = dashboard.resolve_pair(
+            self.repo,
+            [
+                dashboard.commit_details(self.repo, self.base)
+                | {"tag": "base", "summary": metrics.aggregate_archive(ex1)},
+                dashboard.extra_commit(
+                    self.repo, "E1", metrics.aggregate_archive(ex1)
+                ),
+                dashboard.extra_commit(
+                    self.repo, "E2", metrics.aggregate_archive(ex2)
+                ),
+            ],
+            ["base", alt_commit[:6]],
+            [],
+        )
+        if alt_commit[:6] != (alt_commit[:6] + "0" * 34)[:6]:
+            pass  # same 6-char prefix, distinct full SHAs
+        self.assertIsNone(res)
+
+        # Thread #7: 36 positive workloads keep top 35 by |ipc_pct|.
+        w36_b = {f"w{i:02d}": 1.0 for i in range(36)}
+        w36_t = {f"w{i:02d}": 1.0 + (i + 1) * 0.01 for i in range(36)}
+        e0 = dashboard.commit_details(self.repo, self.base) | {
+            "tag": "b", "summary": metrics.aggregate_archive(
+                self.archive("w36b", w36_b)
+            ),
+        }
+        e1 = dashboard.commit_details(self.repo, self.mid) | {
+            "tag": "t", "summary": metrics.aggregate_archive(
+                self.archive("w36t", w36_t)
+            ),
+        }
+        try:
+            import matplotlib
+
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+        except ImportError:
+            plt = None
+        if plt is not None:
+            fig = dashboard.plot_pair(plt, (e0, e1))
+            ylabels = [tick.get_text() for tick in fig.axes[0].get_yticklabels()]
+            plt.close(fig)
+            self.assertNotIn("w00", ylabels)
+            self.assertIn("w01", ylabels)
+            self.assertIn("w35", ylabels)
+
+        # Threads #8, #9, #11 & Astra P2 #8, P3 #2: HTML controls, --diff-pair
+        # indices with --no-plots, and stale chart cleanup on reused --out-dir.
+        (self.archives / SUITE).mkdir(parents=True, exist_ok=True)
+        stale_out = self.root / "stale_out"
+        charts = stale_out / SUITE / "charts"
+        charts.mkdir(parents=True)
+        stale_png = charts / "04_ab_commit_diff.png"
+        stale_png.write_bytes(b"stale")
+        self.dashboard_cli(
+            "--no-plots", "--out-dir", str(stale_out),
+            "--diff-pair", self.base[:8], self.mid[:8],
+        )
+        # Both base (2026-11-01) and mid exist, verify diff_pair_indices & HTML.
+        html = (stale_out / "report.html").read_text(encoding="utf-8")
+        data = json.loads(
+            re.search(r'id="report-data">(.*?)</script>', html, re.DOTALL)[1]
+        )["suites"][SUITE]
+        self.assertEqual(data["diff_pair_indices"], [0, 1])
+        self.assertFalse(stale_png.exists())
+        self.assertIn("safeCsv", html)
+        self.assertIn("ArrowRight", html)
+        self.assertIn('find("matrix").tHead.rows[0].cells[index]', html)
 
     def test_optional_seaborn_enhancement_and_fallback(self):
         try:

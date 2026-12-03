@@ -7,12 +7,14 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
+import stat
 import statistics
-from tempfile import NamedTemporaryFile
 
 from .benchmarks import resolve_benchmark
 
-SUMMARY_SCHEMA_VERSION = 2
+SUMMARY_SCHEMA_VERSION = 3
+MIN_ROI_COVERAGE_RATIO = 0.99
 METRIC_GROUPS = (
     "overview", "bpu_frontend", "cache", "topdown", "trace_health",
 )
@@ -20,6 +22,13 @@ METRIC_GROUPS = (
 CPU = "system.cpu."
 BP = CPU + "branchPred."
 FETCH = CPU + "fetch."
+L2_DIRECT = re.compile(
+    r"system\.l2\.demand(Misses|Hits|Accesses)::(.+)"
+)
+L2_SLICES_ALL = re.compile(
+    r"(system\.l2_wrappers\.slices\d+\.inner_cache)\."
+    r"demand(Misses|Hits|Accesses)::(.+)"
+)
 L2_SLICES = re.compile(
     r"system\.l2_wrappers\.slices\d+\.inner_cache\.demandMisses::"
     r"(cpu\.inst|cpu\.data|total)"
@@ -146,7 +155,10 @@ def metric_specs():
         "bpu_frontend", True,
     )
     for key, (_, label) in RATIOS.items():
-        yield MetricSpec(key, label, "ratio", "bpu_frontend", False)
+        yield MetricSpec(
+            key, label, "ratio", "bpu_frontend", False, ".6f",
+            "cycle_weighted",
+        )
     for key, (_, label) in CACHE_MPKI.items():
         yield MetricSpec(key, label, "MPKI", "cache", False)
     for suffix, label in (
@@ -158,8 +170,14 @@ def metric_specs():
         ("core_bound", "Core Bound"),
         ("mem_bound", "Memory Bound"),
     ):
+        kind = (
+            "cycle_weighted"
+            if suffix == "frontend_latency"
+            else "slot_weighted"
+        )
         yield MetricSpec(
-            "td_" + suffix, label, "ratio", "topdown", suffix == "retiring"
+            "td_" + suffix, label, "ratio", "topdown", suffix == "retiring",
+            ".6f", kind,
         )
     for key, (_, label) in HEALTH_MPKI.items():
         yield MetricSpec(key, label, "MPKI", "trace_health", False)
@@ -172,8 +190,10 @@ def metric_specs():
 METRIC_SPECS = {spec.key: spec for spec in metric_specs()}
 DIRECT_MPKI = MPKI | CACHE_MPKI | HEALTH_MPKI
 TOPDOWN_COUNTERS = {
-    "committed": CPU + "committedInsts",
-    "dispatched": CPU + "iew.dispatchedInsts",
+    "committed_ops": CPU + "committedOps",
+    "committed_insts": CPU + "committedInsts",
+    "dispatched_ops": CPU + "iew.dispatchedOps",
+    "dispatched_insts": CPU + "iew.dispatchedInsts",
     "fetch": FETCH + "fetchBubbles",
     "fetch_max": FETCH + "fetchBubbles_max",
     "recovery": CPU + "commit.recovery_bubble",
@@ -181,12 +201,40 @@ TOPDOWN_COUNTERS = {
     "mem_load": CPU + "scheduler.memstall_any_load",
     "mem_store": CPU + "scheduler.memstall_any_store",
 }
-COUNTERS = {
-    name for name, _ in
-    (DIRECT_MPKI | RATIOS | HEALTH_COUNTS).values()
-} | set(TOPDOWN_COUNTERS.values()) | {
-    "simInsts", CPU + "numCycles", "hostSeconds", FETCH + "nisnDist::mean",
+TOPDOWN_NATIVE = {
+    "td_retiring": CPU + "baseRetiring",
+    "td_frontend": CPU + "frontendBound",
+    "td_frontend_latency": CPU + "frontendLatencyBound",
+    "td_bad_spec": CPU + "badSpecBound",
+    "td_backend": CPU + "backendBound",
+    "td_core_bound": CPU + "coreBound",
+    "td_mem_bound": CPU + "memoryBound",
 }
+CACHE_ACCESS_COUNTERS = {
+    CPU + "icache.demandAccesses::total",
+    CPU + "icache.demandHits::total",
+    CPU + "dcache.demandAccesses::total",
+    CPU + "dcache.demandHits::total",
+    "system.l3.demandAccesses::total",
+    "system.l3.demandHits::total",
+}
+COUNTERS = (
+    {
+        name for name, _ in
+        (DIRECT_MPKI | RATIOS | HEALTH_COUNTS).values()
+    }
+    | set(TOPDOWN_COUNTERS.values())
+    | set(TOPDOWN_NATIVE.values())
+    | CACHE_ACCESS_COUNTERS
+    | {
+        "simInsts",
+        "simTicks",
+        "finalTick",
+        CPU + "numCycles",
+        "hostSeconds",
+        FETCH + "nisnDist::mean",
+    }
+)
 
 
 def finite(value):
@@ -212,28 +260,165 @@ def negate(value):
     return None if value is None else -value
 
 
-def topdown_metrics(stats, insts, cycles):
-    values = {key: stats.get(name) for key, name in TOPDOWN_COUNTERS.items()}
-    committed = stats.get(TOPDOWN_COUNTERS["committed"], insts)
-    dispatched = values["dispatched"]
-    fetch = values["fetch"]
-    recovery = values["recovery"]
-    memory = sum_present(values["mem_load"], values["mem_store"])
-    slots = 8 * cycles
-    backend_used = ratio(sum_present(fetch, dispatched, recovery), slots)
-    return {
-        "td_retiring": ratio(committed, slots),
-        "td_frontend": ratio(fetch, slots),
-        "td_frontend_latency": ratio(values["fetch_max"], cycles),
-        "td_bad_spec": ratio(
-            sum_present(dispatched, negate(committed), recovery), slots
-        ),
-        "td_backend": None if backend_used is None else 1.0 - backend_used,
-        "td_core_bound": ratio(
-            sum_present(values["exec_stall"], negate(memory)), cycles
-        ),
-        "td_mem_bound": ratio(memory, cycles),
+def read_decode_width(stats_file: Path, root_dir: Path | None = None) -> int:
+    """Read [system.cpu] decodeWidth from sibling config.ini (default 8)."""
+    cfg = stats_file.parent / "config.ini"
+    base = root_dir.resolve() if root_dir is not None else stats_file.parent
+    try:
+        if not cfg.is_file() or not cfg.resolve().is_relative_to(base):
+            return 8
+    except OSError:
+        return 8
+    in_cpu = False
+    try:
+        for raw in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_cpu = line == "[system.cpu]"
+                continue
+            if in_cpu and line.startswith("decodeWidth="):
+                try:
+                    width = int(line.split("=", 1)[1].strip())
+                    if width > 0:
+                        return width
+                except ValueError:
+                    return 8
+    except OSError:
+        return 8
+    return 8
+
+
+def topdown_metrics(stats, insts, cycles, issue_width=8):
+    committed = (
+        stats[TOPDOWN_COUNTERS["committed_ops"]]
+        if TOPDOWN_COUNTERS["committed_ops"] in stats
+        else stats[TOPDOWN_COUNTERS["committed_insts"]]
+        if TOPDOWN_COUNTERS["committed_insts"] in stats
+        else insts
+    )
+    dispatched = (
+        stats[TOPDOWN_COUNTERS["dispatched_ops"]]
+        if TOPDOWN_COUNTERS["dispatched_ops"] in stats
+        else stats[TOPDOWN_COUNTERS["dispatched_insts"]]
+        if TOPDOWN_COUNTERS["dispatched_insts"] in stats
+        else None
+    )
+    fetch = stats.get(TOPDOWN_COUNTERS["fetch"])
+    fetch_max = stats.get(TOPDOWN_COUNTERS["fetch_max"])
+    recovery = stats.get(TOPDOWN_COUNTERS["recovery"])
+    exec_stall = stats.get(TOPDOWN_COUNTERS["exec_stall"])
+    memory = sum_present(
+        stats.get(TOPDOWN_COUNTERS["mem_load"]),
+        stats.get(TOPDOWN_COUNTERS["mem_store"]),
+    )
+    slots = issue_width * cycles
+    fb_retiring = ratio(committed, slots)
+    fb_frontend = ratio(fetch, slots)
+    fb_frontend_latency = ratio(fetch_max, cycles)
+    bad_num = sum_present(dispatched, negate(committed), recovery)
+    if bad_num is not None:
+        bad_num = max(0.0, bad_num)
+    fb_bad_spec = ratio(bad_num, slots)
+    used = sum_present(fb_retiring, fb_frontend, fb_bad_spec)
+    fb_backend = None if used is None else finite(1.0 - used)
+
+    fallback = {
+        "td_retiring": fb_retiring,
+        "td_frontend": fb_frontend,
+        "td_frontend_latency": fb_frontend_latency,
+        "td_bad_spec": fb_bad_spec,
+        "td_backend": fb_backend,
     }
+    result = {}
+    for key in (
+        "td_retiring", "td_frontend", "td_frontend_latency",
+        "td_bad_spec", "td_backend",
+    ):
+        native = TOPDOWN_NATIVE[key]
+        result[key] = stats[native] if native in stats else fallback[key]
+
+    td_backend = result["td_backend"]
+    raw_core = sum_present(exec_stall, negate(memory))
+    raw_total = sum_present(raw_core, memory)
+    for key, part in (("td_core_bound", raw_core), ("td_mem_bound", memory)):
+        native = TOPDOWN_NATIVE[key]
+        if native in stats:
+            result[key] = stats[native]
+        elif (
+            td_backend is None or part is None
+            or raw_total is None or raw_total <= 0
+        ):
+            result[key] = None
+        else:
+            result[key] = finite(td_backend * part / raw_total)
+    return result
+
+
+def resolve_cache_misses(stats, prefix, req):
+    """Return observed misses or provably zero misses omitted by nozero."""
+    miss_key = f"{prefix}.demandMisses::{req}"
+    if miss_key in stats:
+        return stats[miss_key]
+    acc = stats.get(f"{prefix}.demandAccesses::{req}")
+    hits = stats.get(f"{prefix}.demandHits::{req}")
+    if (
+        acc is not None and hits is not None and acc >= 0 and hits >= 0
+        and math.isclose(acc, hits, rel_tol=0.0, abs_tol=1e-9)
+    ):
+        return 0.0
+    if req != "total" and f"{prefix}.demandAccesses::{req}" not in stats:
+        tot_acc = stats.get(f"{prefix}.demandAccesses::total")
+        tot_hit = stats.get(f"{prefix}.demandHits::total")
+        if (
+            tot_acc is not None and tot_hit is not None
+            and tot_acc >= 0 and tot_hit >= 0
+            and math.isclose(tot_acc, tot_hit, rel_tol=0.0, abs_tol=1e-9)
+        ):
+            return 0.0
+        tot_miss = stats.get(f"{prefix}.demandMisses::total")
+        if tot_miss is not None and tot_miss >= 0:
+            sub_prefix = f"{prefix}.demandMisses::"
+            others = [
+                v for k, v in stats.items()
+                if k.startswith(sub_prefix) and k != f"{sub_prefix}total"
+            ]
+            if (
+                all(v is not None and v >= 0 for v in others)
+                and math.isclose(
+                    sum(others), tot_miss, rel_tol=0.0, abs_tol=1e-9
+                )
+            ):
+                return 0.0
+    return None
+
+
+def compute_total_host_seconds(blocks):
+    """Sum hostSeconds across distinct reset intervals without double-count."""
+    times = [block.get("hostSeconds") for block in blocks]
+    if any(value is None for value in times):
+        return None
+    has_ticks = [
+        block.get("finalTick") is not None and block.get("simTicks") is not None
+        for block in blocks
+    ]
+    if all(has_ticks):
+        grouped = []
+        last_origin = None
+        for block in blocks:
+            origin = block["finalTick"] - block["simTicks"]
+            if last_origin is None or not math.isclose(
+                origin, last_origin, rel_tol=0.0, abs_tol=1.0
+            ):
+                grouped.append(block["hostSeconds"])
+                last_origin = origin
+            else:
+                grouped[-1] = block["hostSeconds"]
+        return sum_present(*grouped)
+    if len(blocks) == 1 or not any(has_ticks):
+        return sum_present(*times)
+    return None
 
 
 def stats_blocks(path):
@@ -252,15 +437,19 @@ def stats_blocks(path):
                 if not fields:
                     continue
                 name = fields[0]
-                if name in COUNTERS or L2_SLICES.fullmatch(name):
+                if (
+                    name in COUNTERS
+                    or L2_DIRECT.fullmatch(name)
+                    or L2_SLICES_ALL.fullmatch(name)
+                ):
                     try:
                         current[name] = finite(float(fields[1]))
                     except (IndexError, ValueError):
                         current[name] = None
 
 
-def parse_trace_stats_file(path: Path) -> dict:
-    """Read the final complete dump as ROI and sum host time over all dumps."""
+def parse_trace_stats_file(path: Path, issue_width: int | None = None) -> dict:
+    """Read the final complete dump as ROI and sum host time over resets."""
     blocks = list(stats_blocks(path))
     if not blocks:
         raise ValueError("no complete statistics block")
@@ -270,6 +459,8 @@ def parse_trace_stats_file(path: Path) -> dict:
     if insts is None or cycles is None or insts <= 0 or cycles <= 0:
         raise ValueError("invalid ROI simInsts or numCycles")
     host_seconds = stats.get("hostSeconds")
+    if issue_width is None:
+        issue_width = read_decode_width(path)
     metrics = {
         "num_dumps": len(blocks),
         "sim_insts": insts,
@@ -277,19 +468,37 @@ def parse_trace_stats_file(path: Path) -> dict:
         "ipc": ratio(insts, cycles),
         "cpi": ratio(cycles, insts),
         "roi_host_seconds": host_seconds,
-        "total_host_seconds": sum_present(
-            *(block.get("hostSeconds") for block in blocks)
-        ),
+        "total_host_seconds": compute_total_host_seconds(blocks),
         "host_kips": ratio(insts, host_seconds, 0.001),
         "fetch_nisn_mean": stats.get(FETCH + "nisnDist::mean"),
     }
-    slices = {}
-    for name, value in stats.items():
-        match = L2_SLICES.fullmatch(name)
-        if match:
-            slices.setdefault(match[1], []).append(value)
-    for suffix, values in slices.items():
-        stats["system.l2.demandMisses::" + suffix] = sum_present(*values)
+    for prefix, req in (
+        (CPU + "icache", "total"),
+        (CPU + "dcache", "total"),
+        ("system.l3", "total"),
+    ):
+        miss_key = f"{prefix}.demandMisses::{req}"
+        if miss_key not in stats:
+            resolved = resolve_cache_misses(stats, prefix, req)
+            if resolved is not None:
+                stats[miss_key] = resolved
+    slice_prefixes = sorted({
+        match[1] for name in stats if (match := L2_SLICES_ALL.fullmatch(name))
+    })
+    if slice_prefixes:
+        for suffix in ("cpu.inst", "cpu.data", "total"):
+            resolved = [
+                resolve_cache_misses(stats, pfx, suffix)
+                for pfx in slice_prefixes
+            ]
+            stats["system.l2.demandMisses::" + suffix] = sum_present(*resolved)
+    else:
+        for suffix in ("cpu.inst", "cpu.data", "total"):
+            miss_key = "system.l2.demandMisses::" + suffix
+            if miss_key not in stats:
+                resolved = resolve_cache_misses(stats, "system.l2", suffix)
+                if resolved is not None:
+                    stats[miss_key] = resolved
     metrics.update({
         key: ratio(stats.get(name), insts, 1000)
         for key, (name, _) in DIRECT_MPKI.items()
@@ -301,15 +510,22 @@ def parse_trace_stats_file(path: Path) -> dict:
     metrics.update({
         key: stats.get(name) for key, (name, _) in HEALTH_COUNTS.items()
     })
-    metrics.update(topdown_metrics(stats, insts, cycles))
+    metrics.update(topdown_metrics(stats, insts, cycles, issue_width))
     return metrics
+
+
+def within_dir(path: Path, base: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(base.resolve())
+    except OSError:
+        return False
 
 
 def parse_metadata(archive_dir: Path) -> dict:
     """Read key-value metadata while skipping issue bullets and headings."""
     metadata = {}
     path = archive_dir / "metadata.txt"
-    if path.is_file():
+    if path.is_file() and within_dir(path, archive_dir):
         for line in path.read_text(encoding="utf-8").splitlines():
             key, sep, value = line.partition(":")
             if sep and re.fullmatch(r"[\w.-]+", key.strip()):
@@ -321,20 +537,17 @@ def valid_trace_name(name):
     return name not in ("", ".", "..") and Path(name).name == name
 
 
-def read_checkpoints_manifest(
-    archive_dir: Path,
-) -> tuple[
-    str | None, list[str], dict[str, int], list[str], dict[str, int] | None
-]:
-    """Read selected traces, requested ROI lengths, and window policy."""
+def _parse_checkpoints_file(archive_dir: Path):
+    """Parse checkpoints.lst into (hash, names, expected, notes, windows)."""
     path = archive_dir / "checkpoints.lst"
-    if not path.is_file():
-        return None, [], {}, [], None
+    if not path.is_file() or not within_dir(path, archive_dir):
+        return None, [], {}, [], None, {}
     data = path.read_bytes()
     names = {}
     expected = {}
     notes = []
     windows = []
+    windows_by_trace = {}
     for line in data.decode("utf-8").splitlines():
         line = line.strip()
         if line.startswith("#"):
@@ -352,10 +565,11 @@ def read_checkpoints_manifest(
         if len(fields) >= 6:
             try:
                 sample = int(fields[5])
-                expected[name] = sample
                 warmup = int(fields[3]) + int(fields[4])
             except ValueError:
                 continue
+            expected[name] = sample
+            windows_by_trace[name] = (warmup, sample)
             windows.append((warmup, sample, warmup + sample))
     window_stats = {
         f"{bound.__name__}_{key}": bound(values)
@@ -364,13 +578,30 @@ def read_checkpoints_manifest(
     }
     return (
         hashlib.sha256(data).hexdigest(), list(names), expected, notes,
-        window_stats or None,
+        window_stats or None, windows_by_trace,
     )
 
 
+def read_checkpoints_manifest(
+    archive_dir: Path,
+) -> tuple[
+    str | None, list[str], dict[str, int], list[str], dict[str, int] | None
+]:
+    """Read selected traces, requested ROI lengths, and window policy."""
+    return _parse_checkpoints_file(archive_dir)[:5]
+
+
+def read_checkpoints_windows(archive_dir: Path) -> dict[str, tuple[int, int]]:
+    """Return {trace_name: (warmup_insts, sample_insts)} from manifest."""
+    return _parse_checkpoints_file(archive_dir)[5]
+
+
 def passed_mtime(archive_dir):
+    passed = archive_dir / "passed.lst"
+    if not within_dir(passed, archive_dir):
+        return None
     try:
-        return (archive_dir / "passed.lst").stat().st_mtime_ns
+        return passed.stat().st_mtime_ns
     except FileNotFoundError:
         return None
 
@@ -382,11 +613,22 @@ def stats_path(archive_dir, root, name):
     return path
 
 
+def safe_stats_path(archive_dir, root, name):
+    path = stats_path(archive_dir, root, name)
+    if path.parent.is_symlink() or not within_dir(path, archive_dir):
+        return None
+    return path
+
+
 def trace_candidates(archive_dir):
     root = archive_dir / "spec_all"
-    nested = sorted(root.glob("*/stats.txt"))
+    nested = sorted(
+        path for path in root.glob("*/stats.txt")
+        if not path.parent.is_symlink()
+    ) if not root.is_symlink() and within_dir(root, archive_dir) else []
     direct = sorted(
-        path for path in archive_dir.glob("*/stats.txt") if path.parent != root
+        path for path in archive_dir.glob("*/stats.txt")
+        if path.parent != root and not path.parent.is_symlink()
     )
     if not nested and (direct or not root.is_dir()):
         root = archive_dir
@@ -408,11 +650,16 @@ def discover_passed_traces(
     candidates, root, mtime = trace_candidates(archive_dir)
     names = []
     for name in candidates:
-        path = stats_path(archive_dir, root, name)
+        path = safe_stats_path(archive_dir, root, name)
+        if path is None:
+            continue
         if mtime is not None:
             if path.is_file():
                 names.append(name)
-        elif not (path.parent / "abort").exists():
+        elif (
+            not (path.parent / "abort").exists()
+            and not (path.parent / "running").exists()
+        ):
             try:
                 parse_trace_stats_file(path)
             except (OSError, ValueError):
@@ -425,7 +672,7 @@ def find_weights(archive_dir, benchmark_type, weights_path):
     archived = archive_dir / "cluster.json"
     if weights_path is not None:
         return Path(weights_path)
-    if archived.is_file():
+    if archived.is_file() and within_dir(archived, archive_dir):
         return archived
     try:
         path = resolve_benchmark(benchmark_type).weights
@@ -443,14 +690,14 @@ def read_weights(data):
         weights[workload] = {}
         for name, point in points.items():
             weight = float(point["rv64_weight"])
-            if not math.isfinite(weight) or weight < 0 or name in seen:
+            if not math.isfinite(weight) or weight <= 0 or name in seen:
                 raise ValueError(f"invalid or duplicate trace weight: {name}")
             seen.add(name)
             weights[workload][name] = weight
     return weights
 
 
-def weighted_workloads(traces, weights):
+def weighted_workloads(traces, weights, widths=None):
     result = {}
     for workload, points in weights.items():
         present = {name: w for name, w in points.items() if name in traces}
@@ -462,11 +709,24 @@ def weighted_workloads(traces, weights):
             ),
         }
         for key, spec in METRIC_SPECS.items():
-            values = [
-                (w, traces[name][key]) for name, w in present.items()
-                if traces[name][key] is not None
-                and (key != "ipc" or traces[name][key] > 0)
-            ]
+            if spec.agg_kind in ("cycle_weighted", "slot_weighted"):
+                values = []
+                for name, w in present.items():
+                    val = traces[name][key]
+                    cpi = traces[name].get("cpi")
+                    if val is None or cpi is None or cpi <= 0:
+                        continue
+                    mult = (
+                        (widths or {}).get(name, 8)
+                        if spec.agg_kind == "slot_weighted" else 1.0
+                    )
+                    values.append((w * cpi * mult, val))
+            else:
+                values = [
+                    (w, traces[name][key]) for name, w in present.items()
+                    if traces[name][key] is not None
+                    and (key != "ipc" or traces[name][key] > 0)
+                ]
             if not values:
                 row[key] = None
             elif spec.agg_kind == "sum":
@@ -498,12 +758,17 @@ def percentile90(values):
 
 def describe_rows(rows):
     overall, medians, upper = {}, {}, {}
-    for key in METRIC_SPECS:
+    for key, spec in METRIC_SPECS.items():
         values = [row[key] for row in rows if row[key] is not None]
-        try:
-            overall[key] = statistics.fmean(values) if values else None
-        except OverflowError:
-            overall[key] = finite(sum(value / len(values) for value in values))
+        if spec.agg_kind == "sum":
+            overall[key] = sum_present(*values) if values else None
+        else:
+            try:
+                overall[key] = statistics.fmean(values) if values else None
+            except OverflowError:
+                overall[key] = finite(
+                    sum(value / len(values) for value in values)
+                )
         medians[key] = finite(statistics.median(values)) if values else None
         upper[key] = finite(percentile90(values)) if values else None
         if key == "ipc":
@@ -518,6 +783,7 @@ def describe_rows(rows):
 def aggregate_traces(summary, traces, weights):
     """Aggregate the metrics already extracted from the chosen slices."""
     categories = {}
+    widths = summary.get("trace_widths")
     if weights is None:
         workloads = traces
         for name, row in workloads.items():
@@ -528,7 +794,7 @@ def aggregate_traces(summary, traces, weights):
             for prefix, rows in sorted(categories.items())
         }
     else:
-        workloads = weighted_workloads(traces, weights)
+        workloads = weighted_workloads(traces, weights, widths=widths)
     overall, medians, upper = describe_rows(list(workloads.values()))
     return summary | {
         "aggregation_mode": (
@@ -563,6 +829,11 @@ def filter_summary(
         name: reason for name, reason in summary["failed_traces"].items()
         if name in allowed_traces
     }
+    widths = summary.get("trace_widths")
+    if isinstance(widths, dict):
+        widths = {
+            name: w for name, w in widths.items() if name in allowed_traces
+        }
     subset = summary | {
         "expected_traces": expected,
         "scorable_count": len(traces),
@@ -571,6 +842,11 @@ def filter_summary(
             bool(traces) and set(expected) <= traces.keys() and not failed
         ),
         "failed_traces": failed,
+        "trace_widths": widths,
+        "verified_source": (
+            bool(traces)
+            and all(bool(row.get("verified")) for row in traces.values())
+        ),
     }
     return aggregate_traces(subset, traces, weights)
 
@@ -588,35 +864,93 @@ def aggregate_archive(
     manifest_hash, expected, samples, notes, windows = (
         read_checkpoints_manifest(archive_dir)
     )
+    windows_by_trace = read_checkpoints_windows(archive_dir)
     candidates, root, mtime = trace_candidates(archive_dir)
+    expected_set = set(expected) if manifest_hash is not None else None
+    unexpected = (
+        sorted(name for name in candidates if name not in expected_set)
+        if expected_set is not None else []
+    )
+    scoped_candidates = (
+        [name for name in candidates if name in expected_set]
+        if expected_set is not None else candidates
+    )
     weights_path = find_weights(archive_dir, benchmark_type, weights_path)
     weights = read_weights(weights_path.read_bytes()) if weights_path else None
     weighted_names = (
         {name for points in weights.values() for name in points}
         if weights is not None else None
     )
-    traces, failed = {}, {}
-    for name in candidates:
+    traces, failed, widths = {}, {}, {}
+    for name in scoped_candidates:
         if allowed_traces is not None and name not in allowed_traces:
             continue
-        path = stats_path(archive_dir, root, name)
-        if mtime is None and (path.parent / "abort").exists():
-            failed[name] = "abort marker"
+        path = safe_stats_path(archive_dir, root, name)
+        if path is None:
+            failed[name] = "unsafe stats path"
             continue
+        if mtime is None:
+            if (path.parent / "abort").exists():
+                failed[name] = "abort marker"
+                continue
+            if (path.parent / "running").exists():
+                failed[name] = "run in progress"
+                continue
         try:
-            row = parse_trace_stats_file(path)
+            width = read_decode_width(path, archive_dir)
+            row = parse_trace_stats_file(path, issue_width=width)
             if weighted_names is not None and name not in weighted_names:
                 raise ValueError("missing SimPoint weight")
+            exp_warmup, exp_sample = windows_by_trace.get(name, (None, None))
+            if (
+                exp_warmup is not None and exp_warmup > 0
+                and row["num_dumps"] < 2
+            ):
+                raise ValueError(
+                    f"missing post-warmup ROI dump "
+                    f"(warmup={exp_warmup}, dumps={row['num_dumps']})"
+                )
+            if exp_sample is not None and exp_sample > 0:
+                cov = row["sim_insts"] / exp_sample
+                if cov < MIN_ROI_COVERAGE_RATIO:
+                    raise ValueError(
+                        f"ROI ended early: {int(row['sim_insts'])}/"
+                        f"{exp_sample} insts ({cov * 100:.2f}%)"
+                    )
         except (OSError, ValueError) as error:
             failed[name] = str(error)
         else:
-            row["expected_sample_insts"] = samples.get(name)
+            exp_warmup, exp_sample = windows_by_trace.get(name, (None, None))
+            if exp_sample is None:
+                exp_sample = samples.get(name)
+            row["expected_warmup_insts"] = exp_warmup
+            row["expected_sample_insts"] = exp_sample
+            row["roi_coverage_ratio"] = (
+                ratio(row["sim_insts"], exp_sample) if exp_sample else None
+            )
+            row["roi_shortfall_insts"] = (
+                max(0, int(round(exp_sample - row["sim_insts"])))
+                if exp_sample else None
+            )
+            row["verified"] = bool(
+                mtime is not None or (path.parent / "completed").exists()
+            )
             traces[name] = row
+            widths[name] = width
     expected = expected if manifest_hash is not None else candidates
     if allowed_traces is not None:
         expected = [name for name in expected if name in allowed_traces]
     for name in expected:
         if name not in traces:
+            if name not in failed:
+                p = safe_stats_path(archive_dir, root, name)
+                if p is not None and mtime is None:
+                    if (p.parent / "running").exists():
+                        failed[name] = "run in progress"
+                        continue
+                    if (p.parent / "abort").exists():
+                        failed[name] = "abort marker"
+                        continue
             failed.setdefault(name, "not in scorable traces")
     coverage = re.search(r"(\d+)\s*/\s*(\d+)", metadata.get("coverage", ""))
     expected_count = len(expected)
@@ -632,70 +966,168 @@ def aggregate_archive(
         "window_stats": windows,
         "passed_mtime_ns": mtime,
         "expected_traces": expected,
+        "unexpected_traces": unexpected,
         "scorable_count": len(traces),
         "expected_count": expected_count,
         "complete": (
             bool(traces) and len(traces) == expected_count and not failed
         ),
+        "verified_source": (
+            bool(traces) and all(r.get("verified") for r in traces.values())
+        ),
         "failed_traces": failed,
+        "trace_widths": widths,
         "weights": weights,
     }
     return aggregate_traces(summary, traces, weights)
 
 
-def write_json_atomic(path, data):
-    """Publish JSON in a single rename after the write succeeds."""
+def write_bytes_atomic(path: Path, payload: bytes):
+    """Publish bytes atomically while respecting umask and rejecting symlinks."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    stream = NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, delete=False
-    )
-    temporary = Path(stream.name)
+    existing_mode = None
     try:
-        with stream:
-            json.dump(data, stream, allow_nan=False, indent=2)
-            stream.write("\n")
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"refusing to write through symlink: {path}")
+        if stat.S_ISREG(info.st_mode):
+            existing_mode = stat.S_IMODE(info.st_mode)
+    tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    temporary = path.parent / tmp_name
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+        if existing_mode is not None:
+            os.chmod(temporary, existing_mode)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
 
+def write_text_atomic(path: Path, text: str):
+    write_bytes_atomic(path, text.encode("utf-8"))
+
+
+def write_json_atomic(path, data):
+    """Publish JSON in a single rename after the write succeeds."""
+    payload = json.dumps(data, allow_nan=False, indent=2) + "\n"
+    write_text_atomic(path, payload)
+
+
+def _valid_summary_payload(summary):
+    if not isinstance(summary, dict):
+        return False
+    if summary.get("schema_version") != SUMMARY_SCHEMA_VERSION:
+        return False
+    if not isinstance(summary.get("complete"), bool):
+        return False
+    for key in ("scorable_count", "expected_count"):
+        value = summary.get(key)
+        if not isinstance(value, int) or isinstance(value, bool):
+            return False
+    if not isinstance(summary.get("expected_traces"), list):
+        return False
+    if summary.get("aggregation_mode") not in ("weighted", "unweighted"):
+        return False
+    for key in (
+        "failed_traces", "metadata", "traces", "workloads",
+        "categories", "overall", "overall_median", "overall_p90",
+        "cache_signature",
+    ):
+        if not isinstance(summary.get(key), dict):
+            return False
+    for value in summary["overall"].values():
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            return False
+    return True
+
+
 def read_summary(path):
     try:
+        if path.is_symlink():
+            return None
         summary = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if isinstance(summary, dict) and (
-        summary.get("schema_version") == SUMMARY_SCHEMA_VERSION
-        and isinstance(summary.get("traces"), dict)
-    ):
+    if _valid_summary_payload(summary):
         return summary
     return None
 
 
 def cache_signature(archive_dir, benchmark_type, weights_path):
-    manifest_hash, *_ = read_checkpoints_manifest(archive_dir)
+    archive_dir = Path(archive_dir).resolve()
+    manifest_hash, expected, *_ = read_checkpoints_manifest(archive_dir)
     mtime = passed_mtime(archive_dir)
     weights = find_weights(archive_dir, benchmark_type, weights_path)
-    adhoc = None
-    if mtime is None:
-        names, root, _ = trace_candidates(archive_dir)
-        adhoc = []
-        for name in names:
-            path = stats_path(archive_dir, root, name)
-            info = path.stat()
-            adhoc.append([
-                str(path), info.st_mtime_ns, info.st_size,
-                (path.parent / "abort").exists(),
-            ])
+    meta_path = archive_dir / "metadata.txt"
+    meta_sig = None
+    if meta_path.is_file() and within_dir(meta_path, archive_dir):
+        info = meta_path.stat()
+        meta_sig = [info.st_mtime_ns, info.st_size]
+    passed_sig = None
+    passed_file = archive_dir / "passed.lst"
+    if mtime is not None and passed_file.is_file():
+        info = passed_file.stat()
+        passed_sig = [
+            info.st_mtime_ns,
+            info.st_size,
+            hashlib.sha256(passed_file.read_bytes()).hexdigest(),
+        ]
+    candidates, root, _ = trace_candidates(archive_dir)
+    if manifest_hash is not None:
+        expected_set = set(expected)
+        scope = [name for name in candidates if name in expected_set]
+        all_names = sorted(dict.fromkeys([*scope, *expected]))
+    else:
+        all_names = sorted(dict.fromkeys(candidates))
+    trace_sigs = []
+    for name in all_names:
+        path = stats_path(archive_dir, root, name)
+        if path.parent.is_symlink() or not within_dir(path, archive_dir):
+            trace_sigs.append([name, "unsafe"])
+            continue
+        try:
+            st = path.stat()
+            stats_info = [st.st_mtime_ns, st.st_size]
+        except OSError:
+            stats_info = None
+        cfg = path.parent / "config.ini"
+        cfg_info = None
+        if cfg.is_file() and within_dir(cfg, archive_dir):
+            try:
+                cst = cfg.stat()
+                cfg_info = [cst.st_mtime_ns, cst.st_size]
+            except OSError:
+                cfg_info = None
+        trace_sigs.append([
+            name,
+            str(path.relative_to(archive_dir)),
+            stats_info,
+            cfg_info,
+            (path.parent / "abort").exists(),
+            (path.parent / "running").exists(),
+            (path.parent / "completed").exists(),
+        ])
     return {
         "archive_dir": str(archive_dir),
-        "passed_mtime_ns": mtime,
+        "metadata": meta_sig,
+        "passed": passed_sig,
         "manifest_sha256": manifest_hash,
         "weights_sha256": (
             hashlib.sha256(weights.read_bytes()).hexdigest()
             if weights else None
         ),
-        "adhoc_stats": adhoc,
+        "trace_stats": trace_sigs,
     }
 
 
@@ -710,31 +1142,42 @@ def load_or_parse_archive(
 ) -> dict:
     """Load the full summary before any in-memory trace intersection."""
     archive_dir = Path(archive_dir).resolve()
+    suite = (
+        benchmark_type
+        or parse_metadata(archive_dir).get("benchmark_type", "")
+        or archive_dir.parent.name
+    )
+    signature = cache_signature(archive_dir, suite, weights_path)
     embedded = archive_dir / "metrics_summary.json"
     summary = None
     if use_cache and weights_path is None:
-        summary = read_summary(embedded)
+        candidate = read_summary(embedded)
+        if candidate and candidate.get("cache_signature") == signature:
+            summary = candidate
+    cache = None
+    if cache_dir is not None:
+        if not valid_trace_name(suite):
+            raise ValueError(f"invalid suite name: {suite!r}")
+        cache = Path(cache_dir) / suite / f"{archive_dir.name}.json"
+        if summary is None and use_cache:
+            candidate = read_summary(cache)
+            if candidate and candidate.get("cache_signature") == signature:
+                summary = candidate
     if summary is None:
-        suite = benchmark_type or parse_metadata(archive_dir).get(
-            "benchmark_type", ""
-        ) or archive_dir.parent.name
-        cache = None
-        if cache_dir is not None:
-            if not valid_trace_name(suite):
-                raise ValueError(f"invalid suite name: {suite!r}")
-            cache = Path(cache_dir) / suite / f"{archive_dir.name}.json"
-            signature = cache_signature(archive_dir, suite, weights_path)
-            if use_cache:
-                candidate = read_summary(cache)
-                if candidate and candidate.get("cache_signature") == signature:
-                    summary = candidate
+        sig_before = signature
+        for attempt in range(2):
+            if attempt:
+                sig_before = cache_signature(archive_dir, suite, weights_path)
+            candidate = aggregate_archive(archive_dir, suite, weights_path)
+            sig_after = cache_signature(archive_dir, suite, weights_path)
+            if sig_after == sig_before:
+                candidate["cache_signature"] = sig_after
+                summary = candidate
+                break
         if summary is None:
-            summary = aggregate_archive(archive_dir, suite, weights_path)
-            if cache is not None and signature == cache_signature(
-                archive_dir, suite, weights_path
-            ):
-                summary["cache_signature"] = signature
-                write_json_atomic(cache, summary)
+            raise ValueError(f"archive modified while reading: {archive_dir}")
+        if cache is not None:
+            write_json_atomic(cache, summary)
     if allowed_traces is not None:
         return filter_summary(
             summary, allowed_traces, benchmark_type, weights_path

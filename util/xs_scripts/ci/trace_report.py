@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import sys
 
 from .benchmarks import BenchmarkProfile, resolve_benchmark
 
@@ -128,8 +129,14 @@ if __name__ == "__main__":
     if args.summary_json:
         from .trace_metrics import load_or_parse_archive, write_json_atomic
 
-        summary = load_or_parse_archive(
-            args.archive, args.benchmark_type, use_cache=False
-        )
-        write_json_atomic(args.summary_json, summary)
+        try:
+            summary = load_or_parse_archive(
+                args.archive, args.benchmark_type, use_cache=False
+            )
+            write_json_atomic(args.summary_json, summary)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(
+                f"Failed to write summary JSON to {args.summary_json}: {error}",
+                file=sys.stderr,
+            )
     raise SystemExit(status)

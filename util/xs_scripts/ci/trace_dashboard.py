@@ -3,6 +3,7 @@
 import argparse
 import base64
 import csv
+import io
 import json
 import math
 import os
@@ -22,7 +23,9 @@ from .trace_metrics import (
     METRIC_SPECS,
     load_or_parse_archive,
     parse_metadata,
+    write_bytes_atomic,
     write_json_atomic,
+    write_text_atomic,
 )
 
 MATRIX_METRICS = (
@@ -47,15 +50,21 @@ CHART_TITLES = {
 }
 
 
-def git(repo, *args):
-    return subprocess.check_output(
-        ["git", "-C", str(repo), *args], text=True
-    ).strip()
+def git(repo, *args, stderr=None):
+    cmd = ["git", "-C", str(repo), *args]
+    with subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=stderr, text=True
+    ) as proc:
+        out, _ = proc.communicate()
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, out)
+    return out.strip()
 
 
-def commit_details(repo, sha, on_branch=False):
+def commit_details(repo, sha, on_branch=False, quiet=False):
     sha, short, date, subject = git(
-        repo, "show", "-s", "--format=%H%x00%h%x00%cs%x00%s", sha, "--"
+        repo, "show", "-s", "--format=%H%x00%h%x00%cs%x00%s", sha, "--",
+        stderr=subprocess.DEVNULL if quiet else None,
     ).split("\0", 3)
     pr = re.search(
         r"\(#(\d+)\)|\b(?:Merge pull request\s+|PR\s*)#(\d+)\b",
@@ -79,20 +88,36 @@ def commit_sha(repo, ref):
     )
 
 
+def ensure_not_shallow(repo):
+    if git(repo, "rev-parse", "--is-shallow-repository") == "true":
+        raise ValueError(
+            "shallow git repository detected; fetch full history "
+            "(e.g. git fetch --unshallow) before running trace_dashboard"
+        )
+
+
 def resolve_lineage(repo, ref, base_branch, max_commits=50, since=None):
     """Return oldest-first first-parent history and flag feature commits."""
+    ensure_not_shallow(repo)
     target = commit_sha(repo, ref)
     base = commit_sha(repo, base_branch)
-    merge_base = git(repo, "merge-base", target, base)
+    base_fp = set(git(repo, "rev-list", "--first-parent", base).splitlines())
+    target_fp = git(repo, "rev-list", "--first-parent", target).splitlines()
+    fp_base = next((sha for sha in target_fp if sha in base_fp), None)
     options = ["rev-list", "--first-parent", "--reverse"]
     if since:
         options.append(f"--since={since}")
+    if fp_base is None:
+        branch = git(
+            repo, *options, "-n", str(max_commits), target
+        ).splitlines()
+        return [commit_details(repo, sha, on_branch=True) for sha in branch]
     mainline = git(
-        repo, *options, "-n", str(max_commits), merge_base
+        repo, *options, "-n", str(max_commits), fp_base
     ).splitlines()
     branch = (
-        git(repo, *options, f"{merge_base}..{target}").splitlines()
-        if merge_base != target else []
+        git(repo, *options, f"{fp_base}..{target}").splitlines()
+        if fp_base != target else []
     )
     return [
         *[commit_details(repo, sha) for sha in mainline],
@@ -100,9 +125,25 @@ def resolve_lineage(repo, ref, base_branch, max_commits=50, since=None):
     ]
 
 
+def normalize_extra_args(raw, repo=None):
+    try:
+        tokens = shlex.split(raw or "")
+    except ValueError:
+        return None
+    if repo is not None:
+        repo_str = str(repo)
+        tokens = [
+            tok.replace("${GEM5_HOME}", repo_str).replace(
+                "$GEM5_HOME", repo_str
+            )
+            for tok in tokens
+        ]
+    return tuple(tokens)
+
+
 def match_archives(
     suite_dir, lineage, load, first_parents, base_branch, config="kmhv3",
-    extra_args="", ignore_extra_args=False,
+    extra_args="", ignore_extra_args=False, repo=None,
 ):
     """Join archives by full commit SHA and prefer complete, newer runs."""
     eligible = {commit["sha"] for commit in lineage}
@@ -114,8 +155,9 @@ def match_archives(
         "refs/remotes/"
     )
     mainline_names = {mainline_name, mainline_name.partition("/")[2]}
+    want_flags = normalize_extra_args(extra_args, repo)
     for path in sorted(suite_dir.iterdir()) if suite_dir.is_dir() else ():
-        if not path.is_dir():
+        if not path.is_dir() or path.is_symlink():
             continue
         metadata = parse_metadata(path)
         sha = metadata.get("commit", "").lower()
@@ -126,7 +168,10 @@ def match_archives(
             skipped["skipped_filtered"] += 1
             continue
         flags = metadata.get("extra_args", "")
-        if not ignore_extra_args and flags != extra_args:
+        if not ignore_extra_args and (
+            want_flags is None
+            or normalize_extra_args(flags, repo) != want_flags
+        ):
             skipped["skipped_filtered"] += 1
             continue
         if sha not in eligible:
@@ -136,8 +181,19 @@ def match_archives(
             skipped[key] += 1
             continue
         summary = load(path)
+        if (
+            summary.get("passed_mtime_ns") is None
+            and not summary.get("verified_source", False)
+        ):
+            skipped["skipped_filtered"] += 1
+            continue
         rank = (
-            summary["complete"], metadata.get("timestamp", ""), path.name
+            summary["complete"],
+            bool(summary.get("verified_source", False)),
+            summary["expected_count"],
+            summary["scorable_count"],
+            metadata.get("timestamp", ""),
+            path.name,
         )
         if sha not in selected or rank > selected[sha][0]:
             selected[sha] = rank, summary
@@ -153,7 +209,7 @@ def extra_commit(repo, label, summary):
     sha = metadata.get("commit", "").lower()
     if re.fullmatch(r"[0-9a-f]{40}", sha):
         try:
-            details = commit_details(repo, sha, on_branch=True)
+            details = commit_details(repo, sha, on_branch=True, quiet=True)
         except subprocess.CalledProcessError:
             details = None
     else:
@@ -197,12 +253,87 @@ def row_deltas(base, target, metrics=IMPACT_METRICS):
     }
 
 
-def workload_deltas(base, target, metrics=IMPACT_METRICS):
+def _trace_window(summary, name):
+    row = summary.get("traces", {}).get(name, {})
+    return row.get("expected_warmup_insts"), row.get("expected_sample_insts")
+
+
+def comparable_workload_names(base, target):
+    """Return workloads whose measured traces, windows, and weights match."""
+    bsum, tsum = base["summary"], target["summary"]
+    before, after = bsum["workloads"], tsum["workloads"]
+    common = before.keys() & after.keys()
+    bmode = bsum.get("aggregation_mode", "unweighted")
+    tmode = tsum.get("aggregation_mode", "unweighted")
+    if bmode != tmode:
+        return set()
+    if bmode == "unweighted":
+        comparable = set()
+        for name in common:
+            bw, tw = _trace_window(bsum, name), _trace_window(tsum, name)
+            if (
+                bw[0] is not None and tw[0] is not None and bw[0] != tw[0]
+            ) or (
+                bw[1] is not None and tw[1] is not None and bw[1] != tw[1]
+            ):
+                continue
+            comparable.add(name)
+        return comparable
+    bweights = bsum.get("weights") or {}
+    tweights = tsum.get("weights") or {}
+    btraces, ttraces = bsum.get("traces", {}), tsum.get("traces", {})
+    comparable = set()
+    for name in common:
+        bw = bweights.get(name, {})
+        tw = tweights.get(name, {})
+        bp = {n: w for n, w in bw.items() if n in btraces}
+        tp = {n: w for n, w in tw.items() if n in ttraces}
+        if not bp or bp != tp:
+            continue
+        if all(
+            _trace_window(bsum, n) == _trace_window(tsum, n)
+            or None in (*_trace_window(bsum, n), *_trace_window(tsum, n))
+            for n in bp
+        ):
+            comparable.add(name)
+    return comparable
+
+
+def assess_comparability(base, target):
+    """Check whether overall summary metrics compare like-for-like runs."""
+    bsum, tsum = base["summary"], target["summary"]
+    notes = []
+    if not (bsum.get("complete") and tsum.get("complete")):
+        notes.append("incomplete archive coverage")
+    if set(bsum.get("traces", {})) != set(tsum.get("traces", {})):
+        notes.append("different scorable trace sets")
+    elif comparable_workload_names(base, target) != (
+        bsum["workloads"].keys() | tsum["workloads"].keys()
+    ):
+        notes.append("window or weight mismatch")
+    bcfg = bsum.get("metadata", {}).get("config_name", "")
+    tcfg = tsum.get("metadata", {}).get("config_name", "")
+    if bcfg and tcfg and bcfg != tcfg:
+        notes.append(f"different configs ({bcfg} vs {tcfg})")
+    bargs = normalize_extra_args(bsum.get("metadata", {}).get("extra_args", ""))
+    targs = normalize_extra_args(tsum.get("metadata", {}).get("extra_args", ""))
+    if bargs != targs:
+        notes.append("different extra_args")
+    return not notes, notes
+
+
+def workload_deltas(
+    base, target, metrics=IMPACT_METRICS, comparable_only=False
+):
     before = base["summary"]["workloads"]
     after = target["summary"]["workloads"]
+    names = (
+        comparable_workload_names(base, target)
+        if comparable_only else (before.keys() & after.keys())
+    )
     return [
         {"workload": name} | row_deltas(before[name], after[name], metrics)
-        for name in sorted(before.keys() & after.keys())
+        for name in sorted(names)
     ]
 
 
@@ -217,12 +348,17 @@ def detect_changepoints(
     }
     changes = []
     for index, (base, target) in enumerate(zip(timeline, timeline[1:]), 1):
+        overall_comparable, comparability_notes = assess_comparability(
+            base, target
+        )
         overall = row_deltas(
             base["summary"]["overall"], target["summary"]["overall"]
         )
         overall["overall_ipc_pct"] = overall.pop("ipc_pct")
         impacts = [
-            row for row in workload_deltas(base, target)
+            row for row in workload_deltas(
+                base, target, comparable_only=True
+            )
             if row["ipc_pct"] is not None
         ]
         impacts.sort(key=lambda row: -abs(row["ipc_pct"]))
@@ -237,11 +373,17 @@ def detect_changepoints(
         }
         reasons = []
         for key, minimum in thresholds.items():
+            if not overall_comparable and key != "max_abs_workload_ipc_pct":
+                continue
             if overall[key] is not None:
                 magnitude = abs(overall[key])
                 if magnitude >= minimum or math.isclose(magnitude, minimum):
                     reasons.append(key)
         if reasons:
+            same_sha = bool(
+                base.get("sha") and target.get("sha")
+                and base["sha"] == target["sha"]
+            )
             start = positions.get(base.get("sha"))
             stop = positions.get(target.get("sha"))
             span = (
@@ -249,19 +391,44 @@ def detect_changepoints(
                 if start is not None and stop is not None and start <= stop
                 else None
             )
+            if same_sha:
+                attribution_kind = "same_commit"
+                intervening_commits = 0
+                intervening_prs = []
+                pr_number = None
+            elif span is not None:
+                intervening_commits = len(span)
+                attribution_kind = (
+                    "single_commit"
+                    if intervening_commits == 1 else "multi_commit"
+                )
+                intervening_prs = list(dict.fromkeys(
+                    entry["pr_number"] for entry in span
+                    if entry.get("pr_number") is not None
+                ))
+                pr_number = target["pr_number"]
+            else:
+                intervening_commits = None
+                intervening_prs = []
+                attribution_kind = (
+                    "cross_branch" if lineage is not None else "unknown_span"
+                )
+                pr_number = (
+                    None if lineage is not None else target["pr_number"]
+                )
             changes.append({
                 "index": index,
                 "base": base["tag"],
                 "target": target["tag"],
                 "commit": target["sha"],
                 "short_sha": target["short"],
-                "pr_number": target["pr_number"],
+                "pr_number": pr_number,
                 "subject": target["subject"],
-                "intervening_commits": len(span) if span is not None else None,
-                "intervening_prs": list(dict.fromkeys(
-                    entry["pr_number"] for entry in (span or ())
-                    if entry.get("pr_number") is not None
-                )),
+                "attribution_kind": attribution_kind,
+                "intervening_commits": intervening_commits,
+                "intervening_prs": intervening_prs,
+                "overall_comparable": overall_comparable,
+                "comparability_notes": comparability_notes,
                 "reasons": reasons,
                 "overall_deltas": overall,
                 "top_workloads": impacts[:5],
@@ -287,10 +454,16 @@ def resolve_pair(repo, timeline, requested, changes):
                 except subprocess.CalledProcessError:
                     return None
                 matches = [item for item in timeline if item["sha"] == sha]
-            historical = [item for item in matches if not item["extra_run"]]
-            if len(historical or matches) != 1:
+            distinct_shas = {
+                item["sha"] for item in matches if item.get("sha")
+            }
+            if len(distinct_shas) > 1:
                 return None
-            pair.append((historical or matches)[0])
+            historical = [item for item in matches if not item["extra_run"]]
+            chosen = historical or matches
+            if len(chosen) != 1:
+                return None
+            pair.append(chosen[0])
         return tuple(pair)
     if len(timeline) < 2:
         return None
@@ -349,7 +522,19 @@ def display(value, fmt=".6f"):
 
 
 def md_text(value):
-    return str(value).replace("|", r"\|").replace("\n", " ")
+    text = str(value)
+    for src, dst in (
+        ("\r", " "),
+        ("\n", " "),
+        ("|", r"\|"),
+        ("<", "&lt;"),
+        (">", "&gt;"),
+        ("[", r"\["),
+        ("]", r"\]"),
+        ("`", r"\`"),
+    ):
+        text = text.replace(src, dst)
+    return text
 
 
 def md_table(headers, rows):
@@ -381,52 +566,63 @@ def window_policy(timeline, suite_notes):
     }
 
 
-def write_tables(directory, suite, timeline, changes, skipped, policy):
+def write_tables(
+    directory, suite, timeline, changes, skipped, policy, pair_error=None
+):
     directory.mkdir(parents=True, exist_ok=True)
     tags = [entry["tag"] for entry in timeline]
     for key in MATRIX_METRICS:
-        with (directory / f"{key}_matrix.csv").open(
-            "w", encoding="utf-8", newline=""
-        ) as stream:
-            writer = csv.writer(stream)
-            writer.writerow(["Workload", *tags])
-            for name, values in matrix_rows(timeline, key):
-                writer.writerow([name, *values])
-    with (directory / "metrics_long.csv").open(
-        "w", encoding="utf-8", newline=""
-    ) as stream:
-        writer = csv.writer(stream)
-        writer.writerow([
-            "suite", "commit", "short_sha", "date", "pr", "workload",
-            "metric", "value",
-        ])
-        for entry in timeline:
-            prefix = [
-                suite, entry["sha"] or entry["tag"], entry["short"],
-                entry["date"],
-                entry["pr_number"],
-            ]
-            summary = entry["summary"]
-            rows = list(summary["workloads"].items())
-            rows.extend(
-                (f"Category: {name}", row)
-                for name, row in summary["categories"].items()
-            )
-            rows.append(("Overall", summary["overall"]))
-            for name, row in rows:
-                for metric, value in row.items():
-                    if metric in METRIC_SPECS or metric == "ipc_arith":
-                        writer.writerow([*prefix, name, metric, value])
-    write_summary_table(directory, suite, timeline, tags, skipped, policy)
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf)
+        writer.writerow(["Workload", *tags])
+        for name, values in matrix_rows(timeline, key):
+            writer.writerow([name, *values])
+        write_bytes_atomic(
+            directory / f"{key}_matrix.csv", buf.getvalue().encode("utf-8")
+        )
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf)
+    writer.writerow([
+        "suite", "run_tag", "commit", "short_sha", "date", "pr", "workload",
+        "metric", "value",
+    ])
+    for entry in timeline:
+        prefix = [
+            suite, entry["tag"], entry["sha"], entry["short"],
+            entry["date"], entry["pr_number"],
+        ]
+        summary = entry["summary"]
+        rows = list(summary["workloads"].items())
+        rows.extend(
+            (f"Category: {name}", row)
+            for name, row in summary["categories"].items()
+        )
+        rows.append(("Overall", summary["overall"]))
+        for name, row in rows:
+            for metric, value in row.items():
+                if metric in METRIC_SPECS or metric == "ipc_arith":
+                    writer.writerow([*prefix, name, metric, value])
+    write_bytes_atomic(
+        directory / "metrics_long.csv", buf.getvalue().encode("utf-8")
+    )
+    write_summary_table(
+        directory, suite, timeline, tags, skipped, policy, pair_error=pair_error
+    )
     write_json_atomic(directory / "changepoints.json", changes)
     write_changepoints(directory, changes)
 
 
-def write_summary_table(directory, suite, timeline, tags, skipped, policy):
+def write_summary_table(
+    directory, suite, timeline, tags, skipped, policy, pair_error=None
+):
     window = [policy["window_summary"], *policy["window_notes"]]
     window = [line for line in window if line]
     if not window:
         window = ["No window policy recorded."]
+    unverified = [
+        entry["tag"] for entry in timeline
+        if not entry["summary"].get("verified_source", True)
+    ]
     lines = [
         f"# {suite}", "",
         "## Window policy", "", *(f"- {md_text(line)}" for line in window), "",
@@ -434,7 +630,16 @@ def write_summary_table(directory, suite, timeline, tags, skipped, policy):
         f"Extra runs: {sum(e['extra_run'] for e in timeline)}",
         f"Skipped side-branch runs: {skipped['skipped_side_branch']}",
         f"Skipped unmatched runs: {skipped['skipped_unmatched']}",
-        f"Skipped filtered runs: {skipped['skipped_filtered']}", "",
+        f"Skipped filtered runs: {skipped['skipped_filtered']}",
+    ]
+    if unverified:
+        lines.append(
+            "Unverified ad-hoc runs: " + ", ".join(map(md_text, unverified))
+        )
+    if pair_error:
+        lines.append(f"Pair comparison warning: {md_text(pair_error)}")
+    lines.extend([
+        "",
         "## Timeline", "",
         md_table(
             ("Commit", "Date", "PR", "Subject", "Scorable", "Manifest change"),
@@ -449,7 +654,7 @@ def write_summary_table(directory, suite, timeline, tags, skipped, policy):
                 for entry in timeline
             ),
         ),
-    ]
+    ])
     if timeline:
         base = timeline[0]
         if timeline[-1]["on_branch"]:
@@ -494,8 +699,8 @@ def write_summary_table(directory, suite, timeline, tags, skipped, policy):
         "", "## IPC and overall metrics", "",
         md_table(["Workload or metric", *tags], rows),
     ])
-    (directory / "summary_table.md").write_text(
-        "\n".join(lines) + "\n", encoding="utf-8"
+    write_text_atomic(
+        directory / "summary_table.md", "\n".join(lines) + "\n"
     )
 
 
@@ -504,21 +709,39 @@ def write_changepoints(directory, changes):
     if not changes:
         lines.append("No changepoints detected.")
     for change in changes:
+        kind = change.get("attribution_kind")
         count = change["intervening_commits"]
-        if count and count > 1:
+        if kind == "same_commit":
+            attribution = [
+                "**Same-commit run comparison** (0 intervening commits)", "",
+                f"`{change['commit']}` {md_text(change['subject'])}",
+            ]
+        elif kind == "cross_branch":
+            ref = change["commit"] or change["target"]
+            attribution = [
+                "**Cross-branch / unlinked run comparison**", "",
+                f"`{ref}` {md_text(change['subject'])}",
+            ]
+        elif count and count > 1:
             prs = ", ".join(f"#{pr}" for pr in change["intervening_prs"])
             attribution = [
                 f"**Span: {count} commits" + (f" (PRs {prs})" if prs else "")
                 + "**", "",
-                f"Target commit `{change['commit']}` {change['subject']}",
+                f"Target commit `{change['commit']}` "
+                f"{md_text(change['subject'])}",
             ]
         else:
             attribution = [
-                f"`{change['commit']}` {change['subject']}",
+                f"`{change['commit']}` {md_text(change['subject'])}",
                 f"PR: {change['pr_number'] or '—'}",
             ]
+        if not change.get("overall_comparable", True):
+            notes = "; ".join(change.get("comparability_notes") or [])
+            attribution.append(
+                f"Comparability: partial/non-comparable ({md_text(notes)})"
+            )
         lines.extend([
-            f"## {change['base']} → {change['target']}", "",
+            f"## {md_text(change['base'])} → {md_text(change['target'])}", "",
             *attribution, "",
             "Triggers: " + ", ".join(change["reasons"]), "",
             md_table(
@@ -542,8 +765,8 @@ def write_changepoints(directory, changes):
                 ),
             ), "",
         ])
-    (directory / "changepoints.md").write_text(
-        "\n".join(lines) + "\n", encoding="utf-8"
+    write_text_atomic(
+        directory / "changepoints.md", "\n".join(lines) + "\n"
     )
 
 
@@ -605,8 +828,11 @@ def timeline_badges(figure, axis, changes, count):
     occupied = [[] for _ in tiers]
     next_tier = 0
     for change in changes:
+        kind = change.get("attribution_kind")
         span = change["intervening_commits"]
-        if span and span > 1:
+        if kind in ("same_commit", "cross_branch"):
+            label = change["target"]
+        elif span and span > 1:
             label = f"{span} commits"
         elif change["pr_number"]:
             label = f"#{change['pr_number']}"
@@ -875,15 +1101,18 @@ def plot_topdown(plt, timeline, policy):
 
 
 def plot_pair(plt, pair):
-    rows = sorted(
-        (row for row in workload_deltas(*pair, PAIR_METRICS)
-         if row["ipc_pct"] is not None),
-        key=lambda row: row["ipc_pct"],
-    )
+    rows = [
+        row for row in workload_deltas(*pair, PAIR_METRICS)
+        if row["ipc_pct"] is not None
+    ]
     note = ""
     if len(rows) > 35:
-        rows = rows[:17] + rows[-18:]
+        rows = sorted(
+            rows,
+            key=lambda row: (-abs(row["ipc_pct"]), row["workload"]),
+        )[:35]
         note = " · 35 most extreme workloads"
+    rows.sort(key=lambda row: (row["ipc_pct"], row["workload"]))
     overall = row_deltas(
         pair[0]["summary"]["overall"], pair[1]["summary"]["overall"],
         PAIR_METRICS,
@@ -957,13 +1186,18 @@ def plot_pair(plt, pair):
                 ha="left" if value >= 0 else "right", fontsize=8,
             )
     base, target = pair
+    same_commit = bool(
+        base.get("sha") and target.get("sha") and base["sha"] == target["sha"]
+    )
     subject = target["subject"]
-    if target["pr_number"]:
+    if target["pr_number"] and not same_commit:
         subject = re.sub(
             rf"\s*\(#{re.escape(str(target['pr_number']))}\)\s*$",
             "", subject,
         )
         pr = f" · PR #{target['pr_number']}"
+    elif same_commit:
+        pr = " · same-commit run"
     else:
         pr = ""
     chart_title(
@@ -1064,9 +1298,29 @@ def chart_rc(seaborn_mod):
     return rc
 
 
+def clean_stale_charts(directory, keep=()):
+    """Remove stale managed chart files so old plots never linger across runs."""
+    if not directory.is_dir():
+        return
+    for name in CHART_TITLES:
+        for ext in (".png", ".svg"):
+            fname = name + ext
+            if fname in keep:
+                continue
+            target = directory / fname
+            if target.exists() and not target.is_symlink():
+                target.unlink()
+    try:
+        if not any(directory.iterdir()):
+            directory.rmdir()
+    except OSError:
+        pass
+
+
 def write_charts(directory, timeline, changes, pair, policy):
     """Render chart files when the optional plotting dependency is present."""
     if not timeline:
+        clean_stale_charts(directory)
         return []
     try:
         import matplotlib
@@ -1076,6 +1330,7 @@ def write_charts(directory, timeline, changes, pair, policy):
     except ImportError as error:
         print(f"Skipping plots: matplotlib unavailable ({error})",
               file=sys.stderr)
+        clean_stale_charts(directory)
         return []
     seaborn_mod = optional_seaborn()
     directory.mkdir(parents=True, exist_ok=True)
@@ -1096,6 +1351,7 @@ def write_charts(directory, timeline, changes, pair, policy):
         ),
     }
     images = []
+    written = set()
     with plt.rc_context(chart_rc(seaborn_mod)):
         for name, build in builders.items():
             if name == "04_ab_commit_diff" and pair is None:
@@ -1117,16 +1373,25 @@ def write_charts(directory, timeline, changes, pair, policy):
                     )
                     for target_ax in axes_to_despine:
                         seaborn_mod.despine(ax=target_ax, top=True, right=True)
+                png_buf = io.BytesIO()
+                svg_buf = io.BytesIO()
+                figure.savefig(png_buf, format="png", dpi=180)
+                figure.savefig(svg_buf, format="svg")
+                png_bytes = png_buf.getvalue()
+                svg_bytes = svg_buf.getvalue()
                 png = directory / (name + ".png")
-                figure.savefig(png, dpi=180)
-                figure.savefig(directory / (name + ".svg"))
+                svg = directory / (name + ".svg")
+                write_bytes_atomic(png, png_bytes)
+                write_bytes_atomic(svg, svg_bytes)
+                written.update((png.name, svg.name))
             finally:
                 plt.close(figure)
             images.append({
                 "title": CHART_TITLES[name],
                 "src": "data:image/png;base64,"
-                + base64.b64encode(png.read_bytes()).decode("ascii"),
+                + base64.b64encode(png_bytes).decode("ascii"),
             })
+    clean_stale_charts(directory, written)
     return images
 
 
@@ -1320,6 +1585,7 @@ let sortColumn = null;
 let sortDirection = 1;
 let timelineMetric = "ipc";
 let compareSort = {column: 0, direction: -1};
+let compareDirty = false;
 const timelineMetrics = {
   ipc: "IPC (GeoMean)",
   branch_mpki: "Branch MPKI",
@@ -1472,6 +1738,12 @@ function paintComparison() {
   const base = Number(find("compare-base").value);
   const target = Number(find("compare-target").value);
   const table = find("compare-table"), note = find("compare-note");
+  if (suite.diff_pair_error && !compareDirty) {
+    table.replaceChildren();
+    note.textContent = suite.diff_pair_error;
+    note.hidden = false;
+    return;
+  }
   if (suite.commits.length < 2) {
     table.replaceChildren();
     note.textContent = "At least two archives are required.";
@@ -1562,9 +1834,13 @@ function paintComparison() {
 }
 
 function setComparison(suite) {
+  compareDirty = false;
   const count = suite.commits.length, lastChange = suite.changes.at(-1);
-  const base = lastChange ? lastChange.index - 1 : 0;
-  const target = lastChange ? lastChange.index : count - 1;
+  const pair = suite.diff_pair_indices;
+  const base = Array.isArray(pair) && pair.length === 2 ? pair[0] :
+    lastChange ? lastChange.index - 1 : 0;
+  const target = Array.isArray(pair) && pair.length === 2 ? pair[1] :
+    lastChange ? lastChange.index : count - 1;
   for (const [id, index] of [["compare-base", base],
     ["compare-target", target]]) {
     const select = find(id);
@@ -1622,6 +1898,7 @@ function paintMatrix() {
       sortDirection = sortColumn === column ? -sortDirection : 1;
       sortColumn = column;
       paintMatrix();
+      find("matrix").tHead.rows[0].cells[index].firstChild.focus();
     };
     cell.append(button);
     header.append(cell);
@@ -1654,10 +1931,18 @@ function paintMatrix() {
   });
   find("matrix").replaceChildren(head, body);
   find("download").onclick = () => {
-    const quote = value => '"' + String(value ?? "").replace(/"/g, '""') +
-      '"';
-    const contents = [columns, ...rows.map(([n, v]) => [n, ...v])]
-      .map(row => row.map(quote).join(",")).join("\r\n");
+    const safeCsv = value => {
+      const text = String(value ?? "");
+      return /^[=+\-@\t\r]/.test(text) ? "'" + text : text;
+    };
+    const quote = (value, isText) => '"' + (isText ? safeCsv(value) :
+      String(value ?? "")).replace(/"/g, '""') + '"';
+    const contents = [
+      columns.map(col => quote(col, true)).join(","),
+      ...rows.map(([n, v]) =>
+        [quote(n, true), ...v.map(val => quote(val, false))].join(",")
+      ),
+    ].join("\r\n");
     const url = URL.createObjectURL(new Blob([contents], {type: "text/csv"}));
     const link = node("a");
     link.href = url;
@@ -1702,6 +1987,10 @@ function paintSuite() {
     notes.append(...suite.window_notes.map(note => node("li", note)));
     policy.append(notes);
   }
+  if (suite.unverified_runs?.length) {
+    policy.append(node("p", "Unverified ad-hoc source: " +
+      suite.unverified_runs.join(", ")));
+  }
   if (!policy.childElementCount) {
     policy.append(node("p", "No window policy recorded."));
   }
@@ -1710,7 +1999,18 @@ function paintSuite() {
     card.className = "card";
     card.append(node("b", item.base + " → " + item.target));
     const tip = node("p", "Target commit · " + item.subject);
-    if (item.intervening_commits > 1) {
+    if (item.attribution_kind === "same_commit") {
+      const span = node("p");
+      span.className = "span";
+      span.append(node("strong",
+        "Same-commit run comparison (0 intervening commits)"));
+      card.append(span);
+    } else if (item.attribution_kind === "cross_branch") {
+      const span = node("p");
+      span.className = "span";
+      span.append(node("strong", "Cross-branch / unlinked run comparison"));
+      card.append(span);
+    } else if (item.intervening_commits > 1) {
       const prs = item.intervening_prs.map(pr => "#" + pr).join(", ");
       const span = node("p");
       span.className = "span";
@@ -1724,6 +2024,11 @@ function paintSuite() {
     }
     card.append(tip, node("p", item.commit || item.target));
     card.append(node("p", item.reasons.map(key => triggers[key]).join(", ")));
+    if (item.overall_comparable != null && !item.overall_comparable &&
+        item.comparability_notes?.length) {
+      card.append(node("p", "Partial comparability: " +
+        item.comparability_notes.join("; ")));
+    }
     if (item.top_workloads.length) {
       const list = node("ul");
       item.top_workloads.forEach(row => {
@@ -1764,7 +2069,9 @@ function paintSuite() {
     find("gallery").append(node("p", "No charts available."));
   }
   for (const button of find("tabs").children) {
-    button.setAttribute("aria-selected", button.textContent === active);
+    const selected = button.textContent === active;
+    button.setAttribute("aria-selected", selected);
+    button.tabIndex = selected ? 0 : -1;
   }
   sortColumn = null;
   sortDirection = 1;
@@ -1773,14 +2080,28 @@ function paintSuite() {
   paintMatrix();
 }
 
-for (const name of Object.keys(report.suites)) {
+const tabsNav = find("tabs");
+const suiteNames = Object.keys(report.suites);
+suiteNames.forEach((name, index) => {
   const tab = node("button", name);
   tab.type = "button";
   tab.setAttribute("role", "tab");
   tab.setAttribute("aria-controls", "suite-panel");
   tab.onclick = () => { active = name; paintSuite(); };
-  find("tabs").append(tab);
-}
+  tab.onkeydown = event => {
+    let next = null;
+    if (event.key === "ArrowRight") next = (index + 1) % suiteNames.length;
+    else if (event.key === "ArrowLeft") next = (index - 1 + suiteNames.length) % suiteNames.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = suiteNames.length - 1;
+    if (next == null) return;
+    event.preventDefault();
+    active = suiteNames[next];
+    paintSuite();
+    tabsNav.children[next].focus();
+  };
+  tabsNav.append(tab);
+});
 for (const [key, info] of Object.entries(report.metrics)) {
   const option = node("option", info.label);
   option.value = key;
@@ -1802,8 +2123,10 @@ for (const [key, label] of Object.entries(timelineMetrics)) {
   };
   find("timeline-metrics").append(pill);
 }
-find("compare-base").onchange = find("compare-target").onchange =
-  paintComparison;
+find("compare-base").onchange = find("compare-target").onchange = () => {
+  compareDirty = true;
+  paintComparison();
+};
 find("gallery-toggle").onclick = () => {
   const grid = find("gallery").classList.toggle("two-columns");
   const button = find("gallery-toggle");
@@ -1823,7 +2146,9 @@ paintSuite();
 """
 
 
-def suite_payload(timeline, changes, skipped, images):
+def suite_payload(
+    timeline, changes, skipped, images, pair_indices=None, pair_error=None
+):
     matrices = {
         key: matrix_rows(timeline, key) for key in HTML_METRICS
         if key != STEP_IPC
@@ -1832,8 +2157,11 @@ def suite_payload(timeline, changes, skipped, images):
         (name, step_values(values)) for name, values in matrices["ipc"]
     ]
     commits = []
+    unverified_runs = []
     for entry in timeline:
         summary = entry["summary"]
+        if not summary.get("verified_source", True):
+            unverified_runs.append(entry["tag"])
         commits.append(
             {key: value for key, value in entry.items() if key != "summary"}
             | {key: summary[key] for key in (
@@ -1843,6 +2171,9 @@ def suite_payload(timeline, changes, skipped, images):
     return {
         "commits": commits, "matrices": matrices, "changes": changes,
         "skipped": skipped, "images": images,
+        "diff_pair_indices": pair_indices,
+        "diff_pair_error": pair_error,
+        "unverified_runs": unverified_runs,
     }
 
 
@@ -1865,9 +2196,7 @@ def write_html(path, suites):
     )
     # Preserve literal metadata as text even inside an HTML script element.
     data = data.replace("<", r"\u003c").replace("://", r"\u003a//")
-    path.write_text(
-        REPORT_HTML.replace("__DATA__", data), encoding="utf-8"
-    )
+    write_text_atomic(path, REPORT_HTML.replace("__DATA__", data))
 
 
 def run_suite(args, suite):
@@ -1928,7 +2257,9 @@ def parse_extra_runs(specifications, suites):
     return runs
 
 
-def suite_timeline(args, suite, lineage, first_parents, extra):
+def suite_timeline(
+    args, suite, lineage, first_parents, extra, config_name="kmhv3"
+):
     def load(path, allowed=None):
         return load_or_parse_archive(
             path, suite, cache_dir=None if args.no_cache else args.cache_dir,
@@ -1937,7 +2268,8 @@ def suite_timeline(args, suite, lineage, first_parents, extra):
 
     timeline, skipped = match_archives(
         args.archive_root / suite, lineage, load, first_parents,
-        args.base_branch, args.config, args.extra_args, args.ignore_extra_args,
+        args.base_branch, config_name, args.extra_args,
+        args.ignore_extra_args, repo=args.repo,
     )
     tags = {entry["tag"] for entry in timeline}
     for label, path in extra:
@@ -1990,7 +2322,9 @@ def argument_parser():
     parser.add_argument("--since", help="Git rev-list date filter")
     parser.add_argument("--archive-root", type=Path, default=ARCHIVES)
     parser.add_argument(
-        "--config", default="kmhv3", help="Archive config stem"
+        "--config", default=None,
+        help="Archive config stem (defaults to --config-path stem under "
+             "--run, else kmhv3)",
     )
     parser.add_argument("--extra-args", default="", help="Exact archive flags")
     parser.add_argument("--ignore-extra-args", action="store_true")
@@ -2025,7 +2359,29 @@ def argument_parser():
     return parser
 
 
-def build_dashboard(args, suites):
+def preflight_run_args(args):
+    ensure_not_shallow(args.repo)
+    ref_sha = commit_sha(args.repo, args.ref)
+    base_sha = commit_sha(args.repo, args.base_branch)
+    if args.run and commit_sha(args.repo, "HEAD") != ref_sha:
+        raise ValueError("--run requires the requested ref to be checked out")
+    run_config = re.sub(
+        r"[^A-Za-z0-9._-]", "_", Path(args.config_path).stem
+    )
+    config_name = (
+        args.config if args.config is not None
+        else (run_config if args.run else "kmhv3")
+    )
+    if args.run and args.config is not None and args.config != run_config:
+        print(
+            f"Warning: --run uses config {run_config!r} while filtering "
+            f"archives for --config {args.config!r}",
+            file=sys.stderr,
+        )
+    return ref_sha, base_sha, config_name
+
+
+def build_dashboard(args, suites, ref_sha=None, base_sha=None, config_name=None):
     extra = parse_extra_runs(args.extra_run, suites)
     notes = {suite: [] for suite in suites}
     for specification in args.suite_note:
@@ -2033,25 +2389,22 @@ def build_dashboard(args, suites):
         if suite not in notes or not note.strip():
             raise ValueError("expected --suite-note SUITE=TEXT for a suite")
         notes[suite].append(note.strip())
-    if args.run and commit_sha(args.repo, "HEAD") != commit_sha(
-        args.repo, args.ref
-    ):
-        raise ValueError("--run requires the requested ref to be checked out")
-    target = args.base_branch if args.run else args.ref
+    if ref_sha is None or base_sha is None or config_name is None:
+        ref_sha, base_sha, config_name = preflight_run_args(args)
     lineage = resolve_lineage(
-        args.repo, target, args.base_branch, args.max_commits, args.since
+        args.repo, ref_sha, base_sha, args.max_commits, args.since
     )
     first_parents = set(git(
-        args.repo, "rev-list", "--first-parent",
-        commit_sha(args.repo, target), commit_sha(args.repo, args.base_branch),
+        args.repo, "rev-list", "--first-parent", ref_sha, base_sha,
     ).splitlines())
     if args.run:
         for suite in suites:
             extra[suite].append(("local-run", run_suite(args, suite)))
     payload = {}
+    unresolved_pairs = 0
     for suite in suites:
         timeline, skipped = suite_timeline(
-            args, suite, lineage, first_parents, extra[suite]
+            args, suite, lineage, first_parents, extra[suite], config_name
         )
         changes = detect_changepoints(
             timeline, args.ipc_threshold, args.workload_ipc_threshold,
@@ -2059,20 +2412,43 @@ def build_dashboard(args, suites):
         )
         policy = window_policy(timeline, notes[suite])
         directory = args.out_dir / suite
-        write_tables(directory, suite, timeline, changes, skipped, policy)
         pair = resolve_pair(args.repo, timeline, args.diff_pair, changes)
-        if args.diff_pair and pair is None:
-            print(
-                f"{suite}: diff pair not found or ambiguous", file=sys.stderr
+        pair_indices = None
+        pair_error = None
+        if pair is not None:
+            pair_indices = [
+                next(i for i, entry in enumerate(timeline) if entry is item)
+                for item in pair
+            ]
+        elif args.diff_pair:
+            unresolved_pairs += 1
+            pair_error = (
+                f"Diff pair not found or ambiguous: "
+                f"{args.diff_pair[0]} vs {args.diff_pair[1]}"
             )
-        images = [] if args.no_plots else write_charts(
-            directory / "charts", timeline, changes, pair, policy
+            print(f"{suite}: {pair_error}", file=sys.stderr)
+        write_tables(
+            directory, suite, timeline, changes, skipped, policy,
+            pair_error=pair_error,
         )
+        images = []
+        if args.no_plots:
+            clean_stale_charts(directory / "charts")
+        else:
+            images = write_charts(
+                directory / "charts", timeline, changes, pair, policy
+            )
         payload[suite] = suite_payload(
-            timeline, changes, skipped, images
+            timeline, changes, skipped, images,
+            pair_indices=pair_indices, pair_error=pair_error,
         ) | policy
     write_html(args.out_dir / "report.html", payload)
     print(f"Dashboard written to {args.out_dir / 'report.html'}")
+    if args.diff_pair and unresolved_pairs == len(suites):
+        raise ValueError(
+            f"diff pair not found or ambiguous across requested suites: "
+            f"{args.diff_pair[0]} vs {args.diff_pair[1]}"
+        )
 
 
 def main(argv=None):
@@ -2089,11 +2465,12 @@ def main(argv=None):
     if args.dry_run and not args.run:
         parser.error("--dry-run requires --run")
     try:
+        ref_sha, base_sha, config_name = preflight_run_args(args)
         if args.dry_run:
             for suite in suites:
                 run_suite(args, suite)
         else:
-            build_dashboard(args, suites)
+            build_dashboard(args, suites, ref_sha, base_sha, config_name)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
         parser.error(str(e))
     return 0
