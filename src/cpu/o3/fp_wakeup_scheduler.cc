@@ -675,6 +675,9 @@ Scheduler::fpCancel(const DynInstPtr& inst, bool recovering)
         if (record)
             record->attempt = victim->fpWakeAttempt;
         victim->setCancel();
+        if (!released && victim->issueportid >= 0) {
+            victim->issueQue->releaseSqrtReservation(victim);
+        }
         // Nonpipelined reservations do not expire by shifting. Release them
         // before clearing Scheduled, including ordinary dependent attempts.
         if (!released && victim->isScheduled() && victim->issueportid >= 0 &&

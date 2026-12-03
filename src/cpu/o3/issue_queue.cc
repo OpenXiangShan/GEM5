@@ -376,6 +376,7 @@ IssueQue::IssueQue(const IssueQueParams& params)
     }
 
     portBusy.resize(outports, 0);
+    sqrtReservations.resize(outports);
 
     intRdRfTPI.resize(outports);
     fpRdRfTPI.resize(outports);
@@ -1195,6 +1196,15 @@ IssueQue::addIfReady(const DynInstPtr& inst)
 }
 
 void
+IssueQue::releaseSqrtReservation(const DynInstPtr& inst)
+{
+    if (inst->issueportid >= 0 &&
+        sqrtReservations[inst->issueportid].owner == inst) {
+        sqrtReservations[inst->issueportid] = {};
+    }
+}
+
+void
 IssueQue::cancel(const DynInstPtr& inst)
 {
     // before issued
@@ -1202,6 +1212,7 @@ IssueQue::cancel(const DynInstPtr& inst)
 
     scheduler->fpCancel(inst);
     inst->setCancel();
+    releaseSqrtReservation(inst);
     if (inst->isScheduled() && !opPipelined[inst->opClass()]) {
         inst->clearScheduled();
         portBusy[inst->issueportid] = 0;
@@ -1227,6 +1238,21 @@ IssueQue::selectInst()
             if (inst->canceled()) {
                 inst->clearInReadyQ();
                 it = readyQ->erase(it);
+                continue;
+            }
+
+            const auto& sqrt = sqrtReservations[pi];
+            if (sqrt.owner && !sqrt.owner->isSquashed() &&
+                curTick() < sqrt.nextSelect &&
+                (inst->opClass() == FloatDivOp || inst->opClass() == FloatSqrtOp)) {
+                iqstats->portBusy[pi]++;
+                ++it;
+                continue;
+            }
+            // A speculative wakeup alone cannot classify the input bits.
+            if (scheduler->calibratedSqrt(inst) &&
+                !scheduler->sqrtOperandAvailable(inst)) {
+                ++it;
                 continue;
             }
 
@@ -1342,6 +1368,14 @@ IssueQue::scheduleInst()
             toIssue->push(inst);
             inst->issueportid = pi;
 
+            if (const auto gap = scheduler->sqrtAcceptGap(inst)) {
+                // Selection runs one tick before the scheduling stage, so
+                // the next eligible selection is one tick before the gap ends.
+                sqrtReservations[pi] = {inst, cpu->clockEdge(Cycles(gap - 1))};
+                DPRINTF(Schedule, "sqrt reserve IQ %s port %d sn %llu gap %u\n",
+                        getName(), pi, inst->seqNum, gap);
+            }
+
             if (!opPipelined[inst->opClass()]) {
                 portBusy[pi] = -1ll;
             } else if (scheduler->getOutputDistance(inst) > 1 && inst->numDestRegs() > 0) {
@@ -1368,6 +1402,11 @@ IssueQue::tick()
     enqueuedThisCycle.clear();
 
     scheduleInst();
+    for (auto& sqrt : sqrtReservations) {
+        if (sqrt.owner && (curTick() >= sqrt.nextSelect || sqrt.owner->isSquashed())) {
+            sqrt = {};
+        }
+    }
     processVectorReadyQ();
     inflightIssues.advance();
 
@@ -1682,11 +1721,20 @@ Scheduler::Scheduler(const SchedulerParams& params)
     : SimObject(params),
       old_disp(params.useOldDisp),
       intRegfileBanks(params.intRegfileBanks),
+      sqrtNormalLatency(params.sqrtNormalLatency),
+      sqrtEarlyLatency(params.sqrtEarlyLatency),
+      sqrtNormalGap(params.sqrtNormalGap),
+      sqrtEarlyGap(params.sqrtEarlyGap),
       stats(this),
       issueQues(params.IQs),
       enableFpSpecWakeup(params.enableFpSpecWakeup),
       enableFpDivSqrtPipelining(params.enableFpDivSqrtPipelining)
 {
+    panic_if(sqrtNormalLatency >= 64 || sqrtEarlyLatency >= 64,
+             "FSQRT.D latency must be below 64 cycles");
+    panic_if(enableFpDivSqrtPipelining && (sqrtNormalLatency || sqrtEarlyLatency ||
+             sqrtNormalGap || sqrtEarlyGap),
+             "FSQRT.D timing requires the default DIV/SQRT policy");
     dispTable.resize(MaxThreads, std::vector<IQGroup>(enums::OpClass::Num_OpClass));
     opExecTimeTable.resize(enums::OpClass::Num_OpClass, 1);
     opPipelined.resize(enums::OpClass::Num_OpClass, false);
@@ -2683,6 +2731,43 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
     }
 }
 
+bool
+Scheduler::calibratedSqrt(const DynInstPtr& inst) const
+{
+    return (sqrtNormalLatency || sqrtEarlyLatency || sqrtNormalGap ||
+            sqrtEarlyGap) && inst->opClass() == FloatSqrtOp &&
+           inst->staticInst->operWid() == 64;
+}
+
+bool
+Scheduler::sqrtOperandAvailable(const DynInstPtr& inst) const
+{
+    const auto src = inst->renamedSrcIdx(0);
+    return src->isFixedMapping() || bypassScoreboard[src->flatIndex()];
+}
+
+bool
+Scheduler::sqrtEarlyFinish(const DynInstPtr& inst) const
+{
+    assert(sqrtOperandAvailable(inst));
+    const uint64_t raw = cpu->peekReg(inst->renamedSrcIdx(0));
+    constexpr uint64_t fractionMask = (1ULL << 52) - 1;
+    // For binary64 the RTL exits early for zero fraction, NaN, infinity,
+    // or negative nonzero operands. A positive subnormal remains normal
+    // under this two-class timing model.
+    return (raw >> 63) || ((raw >> 52) & 0x7ff) == 0x7ff ||
+           !(raw & fractionMask);
+}
+
+unsigned
+Scheduler::sqrtAcceptGap(const DynInstPtr& inst) const
+{
+    if (!(sqrtNormalGap || sqrtEarlyGap) || !calibratedSqrt(inst)) {
+        return 0;
+    }
+    return sqrtEarlyFinish(inst) ? sqrtEarlyGap : sqrtNormalGap;
+}
+
 uint32_t
 Scheduler::getOpLatency(const DynInstPtr& inst)
 {
@@ -2737,6 +2822,15 @@ Scheduler::getOpLatency(const DynInstPtr& inst)
             return latency.cycles;
         }
     } else if (inst->opClass() == FloatSqrtOp) [[unlikely]] {
+        if ((sqrtNormalLatency || sqrtEarlyLatency) && calibratedSqrt(inst) &&
+            sqrtOperandAvailable(inst)) {
+            const unsigned lat = sqrtEarlyFinish(inst) ? sqrtEarlyLatency :
+                                                         sqrtNormalLatency;
+            if (lat) {
+                assert(lat < 64);
+                return lat;
+            }
+        }
         if (inst->staticInst->operWid() == 32) {
             return 13;
         }

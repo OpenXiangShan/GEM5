@@ -180,6 +180,13 @@ class IssueQue : public SimObject
     std::vector<std::vector<std::pair<int, int>>> intWrRfTPI;
 
     std::vector<int64_t> portBusy;
+    struct SqrtReservation
+    {
+        DynInstPtr owner;
+        Tick nextSelect = 0;
+    };
+    std::vector<SqrtReservation> sqrtReservations;
+    void releaseSqrtReservation(const DynInstPtr& inst);
 
     // TX dynamic port optimization control
     bool enableMainRdpOpt = false;
@@ -357,6 +364,14 @@ class Scheduler : public SimObject
     const int intel_fewops = 4;
     bool old_disp = false;
     const int intRegfileBanks;
+    const unsigned sqrtNormalLatency;
+    const unsigned sqrtEarlyLatency;
+    const unsigned sqrtNormalGap;
+    const unsigned sqrtEarlyGap;
+    bool calibratedSqrt(const DynInstPtr& inst) const;
+    bool sqrtOperandAvailable(const DynInstPtr& inst) const;
+    bool sqrtEarlyFinish(const DynInstPtr& inst) const;
+    unsigned sqrtAcceptGap(const DynInstPtr& inst) const;
 
     /** Load/store pipe counts derived from scheduler issue ports. */
     unsigned loadPipeCount = 0;

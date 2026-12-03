@@ -107,6 +107,10 @@ class Scheduler(SimObject):
         True, "Enable speculative wakeup for scalar FP instructions from "
         "FMUL/FMA producers"
     )
+    sqrtNormalLatency = Param.Unsigned(0, "FSQRT.D opLat; zero keeps default")
+    sqrtEarlyLatency = Param.Unsigned(0, "Early FSQRT.D opLat; zero keeps default")
+    sqrtNormalGap = Param.Unsigned(0, "Normal FSQRT.D shared unit accept gap")
+    sqrtEarlyGap = Param.Unsigned(0, "Early FSQRT.D shared unit accept gap")
 
     enableFpDivSqrtPipelining = Param.Bool(
         False,
