@@ -532,8 +532,8 @@ Walker::recvTimingResp(PacketPtr pkt)
         releasePtwLevel(senderWalk);
         delete senderWalk;
         for (auto &requestor : staleRequestors) {
-            tlb->retryTimingPtwMiss(requestor.tc, requestor.translation,
-                                    requestor.req, retryMode, true);
+            source->retryTimingPtwMiss(requestor.tc, requestor.translation,
+                                       requestor.req, retryMode, true);
         }
     };
 
@@ -688,7 +688,6 @@ Walker::WalkerState::initState(TLB &origin, ThreadContext *_tc, const RequestPtr
         fromBackPre = _from_back_pre_req;
         translateMode = defaultmode;
         hgatp = _tc->readMiscReg(MISCREG_HGATP);
-        walkContext = walker->tlb->captureTranslationContext(_tc, _req, _mode);
         isHInst = false;
         isVsatp0Mode = false;
         GstageFault = false;
