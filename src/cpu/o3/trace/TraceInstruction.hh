@@ -339,8 +339,16 @@ class TraceInstruction
         UNDEFINED = 11
     };
 
+    /** Source register ABI tag for TraceStaticInst architectural mapping. */
+    enum class RegAbi : uint8_t
+    {
+        RawRiscv = 0,
+        ChampSim = 1,
+        CBP2025 = 2
+    };
+
     /** Maximum number of source/destination registers */
-    static constexpr size_t MAX_SRC_REGS = 4;
+    static constexpr size_t MAX_SRC_REGS = 6;
     static constexpr size_t MAX_DST_REGS = 4;
 
   private:
@@ -372,9 +380,12 @@ class TraceInstruction
     TraceSmallVec<uint64_t, 2> loadValues;    // Values loaded from memory in trace
     TraceSmallVec<uint64_t, 2> storeValues;   // Values stored to memory in trace
 
-    /** Register dependency information */
+    /** Register dependency information (legacy normalized + lossless raw IDs) */
     TraceFixedVec<uint8_t, MAX_SRC_REGS> srcRegs;
     TraceFixedVec<uint8_t, MAX_DST_REGS> dstRegs;
+    TraceFixedVec<uint8_t, MAX_SRC_REGS> rawSrcRegs;
+    TraceFixedVec<uint8_t, MAX_DST_REGS> rawDstRegs;
+    RegAbi regAbi;
 
     /** Unique sequence number for tracking */
     uint64_t seqNum;
@@ -406,7 +417,7 @@ class TraceInstruction
         pc(0), instType(InstType::UNDEFINED), isBranch(false),
         branchTaken(false), hasBranchTarget(false), branchTarget(0),
         ctrlFlowChange(false), hasCtrlFlowTarget(false), ctrlFlowTarget(0),
-        isLoad(false), isStore(false),
+        isLoad(false), isStore(false), regAbi(RegAbi::RawRiscv),
         seqNum(0), piece(0), hasImmediateOperand(false), immediateValue(0),
         instSizeBytes(4), instBits(0), hasInstBits(false),
         valid(false), lastInTrace(false) {}
@@ -417,7 +428,7 @@ class TraceInstruction
         hasBranchTarget(false), branchTarget(0),
         ctrlFlowChange(false), hasCtrlFlowTarget(false), ctrlFlowTarget(0),
         isLoad(_type == InstType::LOAD),
-        isStore(_type == InstType::STORE),
+        isStore(_type == InstType::STORE), regAbi(RegAbi::RawRiscv),
         seqNum(_seqNum), piece(0), hasImmediateOperand(false), immediateValue(0),
         instSizeBytes(4), instBits(0), hasInstBits(false),
         valid(true), lastInTrace(false)
@@ -446,6 +457,10 @@ class TraceInstruction
     const TraceSmallVec<uint64_t, 2>& getStoreValues() const { return storeValues; }
     const TraceFixedVec<uint8_t, MAX_SRC_REGS>& getSrcRegs() const { return srcRegs; }
     const TraceFixedVec<uint8_t, MAX_DST_REGS>& getDstRegs() const { return dstRegs; }
+    const TraceFixedVec<uint8_t, MAX_SRC_REGS>& getRawSrcRegs() const { return rawSrcRegs; }
+    const TraceFixedVec<uint8_t, MAX_DST_REGS>& getRawDstRegs() const { return rawDstRegs; }
+    bool hasRawRegs() const { return !rawSrcRegs.empty() || !rawDstRegs.empty(); }
+    RegAbi getRegAbi() const { return regAbi; }
     uint64_t getSeqNum() const { return seqNum; }
     uint8_t getPiece() const { return piece; }
     bool isValid() const { return valid; }
@@ -512,6 +527,13 @@ class TraceInstruction
     void addDstReg(uint8_t reg) {
         if (dstRegs.size() < MAX_DST_REGS) dstRegs.push_back(reg);
     }
+    void addRawSrcReg(uint8_t reg) {
+        if (rawSrcRegs.size() < MAX_SRC_REGS) rawSrcRegs.push_back(reg);
+    }
+    void addRawDstReg(uint8_t reg) {
+        if (rawDstRegs.size() < MAX_DST_REGS) rawDstRegs.push_back(reg);
+    }
+    void setRegAbi(RegAbi abi) { regAbi = abi; }
     void setSeqNum(uint64_t _seqNum) { seqNum = _seqNum; }
     void setPiece(uint8_t _piece) { piece = _piece; }
     void setInstSizeBytes(uint8_t size) { instSizeBytes = size; }
@@ -553,6 +575,9 @@ class TraceInstruction
         storeValues.clear();
         srcRegs.clear();
         dstRegs.clear();
+        rawSrcRegs.clear();
+        rawDstRegs.clear();
+        regAbi = RegAbi::RawRiscv;
         seqNum = 0;
         piece = 0;
         hasImmediateOperand = false;

@@ -720,11 +720,21 @@ def addXiangshanTraceOptions(parser):
     # Add trace-specific arguments for trace-driven simulation
     parser.add_argument('--enable-trace-mode', action='store_true',
                        help='Enable trace-driven simulation mode (alternative to checkpoints)')
-    parser.add_argument('--trace-timing-ptw', action='store_true',
-                       help='In trace mode, use timing TLB/PTW (static page table; default: off)')
-    parser.add_argument('--trace-ptw-reserved-bytes', type=int,
-                       default=64 * 1024 * 1024,
-                       help='Bytes reserved at top of trace-mapped memory for page tables (default: 64MiB)')
+    ptw_group = parser.add_mutually_exclusive_group()
+    ptw_group.add_argument(
+        '--trace-timing-ptw', dest='trace_timing_ptw', action='store_true',
+        default=False,
+        help='In trace mode, use timing TLB/PTW with static SV39 page table '
+             '(default: off)')
+    ptw_group.add_argument(
+        '--no-trace-timing-ptw', dest='trace_timing_ptw', action='store_false',
+        help='In trace mode, disable timing TLB/PTW and use functional '
+             'address translation instead')
+    parser.add_argument(
+        '--trace-ptw-reserved-bytes', type=int, default=None,
+        help='Bytes reserved at top of trace-mapped memory for static SV39 '
+             'page tables (default: auto-sized from memory size and leaf page '
+             'size)')
     parser.add_argument('--trace-ptw-page-size', type=str, default='4k',
                        choices=['4k', '2m'],
                        help='Synthetic mapping page size for trace timing PTW (default: 4k)')
@@ -735,9 +745,8 @@ def addXiangshanTraceOptions(parser):
                        help='Trace format (default: champsim; "nemu" is an '
                             'alias of "tracertl")')
     parser.add_argument('--trace-use-synthetic-enc', action='store_true',
-                       help='Force synthetic instruction encoding even when '
-                            'the trace carries the real encoding (tracertl '
-                            'A/B diagnostic; default: use real encoding)')
+                       help='Force metadata-only TraceStaticInst even when '
+                            'TraceRTL records contain valid instruction bits')
     # Use the common --maxinsts option provided by common Options; no trace-specific max
 
     # Decoupled branch predictor options for trace mode

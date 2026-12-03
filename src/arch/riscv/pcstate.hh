@@ -55,6 +55,7 @@ class PCState : public GenericISA::UPCState<4>
   private:
     bool _compressed = false;
     bool _rv32 = false;
+    uint8_t _customInstBytes = 0;
 
   public:
     using GenericISA::UPCState<4>::UPCState;
@@ -68,10 +69,18 @@ class PCState : public GenericISA::UPCState<4>
         auto &pcstate = other.as<PCState>();
         _compressed = pcstate._compressed;
         _rv32 = pcstate._rv32;
+        _customInstBytes = pcstate._customInstBytes;
     }
 
     void compressed(bool c) { _compressed = c; }
     bool compressed() const { return _compressed; }
+
+    void customInstBytes(uint8_t b) { _customInstBytes = b; }
+    uint8_t customInstBytes() const { return _customInstBytes; }
+    unsigned sizeBytes() const
+    {
+        return _customInstBytes ? _customInstBytes : (_compressed ? 2u : 4u);
+    }
 
     void rv32(bool val) { _rv32 = val; }
     bool rv32() const { return _rv32; }
@@ -85,17 +94,13 @@ class PCState : public GenericISA::UPCState<4>
     bool
     branching() const override
     {
-        if (_compressed) {
-            return npc() != pc() + 2 || nupc() != upc() + 1;
-        } else {
-            return npc() != pc() + 4 || nupc() != upc() + 1;
-        }
+        return npc() != pc() + sizeBytes() || nupc() != upc() + 1;
     }
 
     Addr
     getFallThruPC() const override
     {
-        return pc() + (compressed() ? 2 : 4);
+        return pc() + sizeBytes();
     }
 };
 

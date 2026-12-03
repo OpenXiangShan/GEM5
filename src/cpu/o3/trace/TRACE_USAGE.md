@@ -25,11 +25,11 @@ scons -j$(nproc) --gold-linker build/RISCV/gem5.opt
 ## 2. Trace 专用命令行参数（configs/example/kmhv3.py）
 
 - `--enable-trace-mode`：开启 trace 回放（同时放宽 `--generic-rv-cpt` 要求并关闭 difftest）。
-- `--trace-timing-ptw`：**可选**，在 trace 模式下启用 timing TLB/PTW（默认关闭；使用静态页表模拟硬件 PTW 成本，不模拟 Linux 行为）。
-- `--trace-ptw-reserved-bytes=<N>`：为页表预留的物理内存大小（默认 64MiB），并从 trace 地址映射窗口尾部扣除以避免别名。
+- `--trace-timing-ptw` enables timing TLB/PTW using a static Sv39 page table (default: off). `--no-trace-timing-ptw` explicitly selects functional translation. The two flags are mutually exclusive.
+- `--trace-ptw-reserved-bytes=<N>` reserves physical bytes for the static page tables at the end of the trace address window. The default is computed from the memory window and leaf page size. For 4 KiB pages, 1 GiB, 8 GiB, and 32 GiB windows reserve 4 MiB, 18 MiB, and 66 MiB.
 - `--trace-ptw-page-size={4k,2m}`：静态映射页大小（默认 `4k`；`2m` 为 superpage 粗粒度映射）。
 - `--trace-file=<path>`（必需） / `--trace-format={champsim,cbp2025,tracertl}`（默认 `champsim`；`nemu` 为 `tracertl` 别名）。
-- `--trace-use-synthetic-enc`：强制合成编码，忽略 trace 自带的真实指令编码（仅 `tracertl` 有意义；A/B 诊断用，默认使用真实编码）。
+- `--trace-use-synthetic-enc` forces the metadata-only `TraceStaticInst` path for diagnostic comparisons. TraceRTL normally decodes valid RV64 instruction bits. ChampSim, CBP2025, and TraceRTL records without valid instruction bits use `TraceStaticInst`.
 - `--warmup-insts-no-switch=<N>`：仅重置统计的 warmup（不换 CPU）。
 - `--maxinsts=<N>`：统计阶段指令数，复用通用参数。
 - `--trace-enable-decoupled-bp`：在 trace 模式下使用解耦 BP 前端。

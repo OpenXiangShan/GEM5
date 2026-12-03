@@ -871,17 +871,20 @@ Fetch::handleMultiCacheLineFetch(Addr vaddr, ThreadID tid, Addr pc)
     threads[tid].cacheReq.reset();
     threads[tid].usedForTwoFetch = false;
     threads[tid].cacheReq.baseAddr = vaddr;
-    threads[tid].cacheReq.totalSize = fetchBufferSize;
 
     Addr fetchPC = vaddr;
-    unsigned fetchSize = cacheBlkSize - fetchPC % cacheBlkSize;  // Size for first cache line
+    const unsigned first_size =
+        cacheBlkSize - fetchPC % cacheBlkSize;  // Size for first cache line
+    const unsigned second_size =
+        std::min<unsigned>(fetchBufferSize - first_size, cacheBlkSize);
+    threads[tid].cacheReq.totalSize = first_size + second_size;
 
     DPRINTF(Fetch, "[tid:%i] Creating first cache line request: addr=%#x, size=%d\n",
-            tid, fetchPC, fetchSize);
+            tid, fetchPC, first_size);
 
     // Create and send first request (tail of first cache line)
     RequestPtr first_mem_req = std::make_shared<Request>(
-        fetchPC, fetchSize,
+        fetchPC, first_size,
         Request::INST_FETCH, cpu->instRequestorId(), pc,
         cpu->thread[tid]->contextId());
 
@@ -899,16 +902,15 @@ Fetch::handleMultiCacheLineFetch(Addr vaddr, ThreadID tid, Addr pc)
                               trans, BaseMMU::Execute);
 
     // Prepare second request (head of second cache line)
-    fetchPC += fetchSize;  // Move to start of next cache line
+    fetchPC += first_size;  // Move to start of next cache line
     assert(fetchPC % cacheBlkSize == 0);
-    fetchSize = fetchBufferSize - fetchSize;  // Remaining size
 
     DPRINTF(Fetch, "[tid:%i] Creating second cache line request: addr=%#x, size=%d\n",
-            tid, fetchPC, fetchSize);
+            tid, fetchPC, second_size);
 
     // Create and send second request
     RequestPtr second_mem_req = std::make_shared<Request>(
-        fetchPC, fetchSize,
+        fetchPC, second_size,
         Request::INST_FETCH, cpu->instRequestorId(), pc,
         cpu->thread[tid]->contextId());
 
@@ -1576,10 +1578,9 @@ Fetch::doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqN
     }
     decoder[tid]->as<RiscvISA::Decoder>().setVtype(restored_vtype);
 
-    // align PC to 2 bytes
-    // This handles cases where PC might be odd due to speculative execution,
-    // but no need to throw INST_ADDR_MISALIGNED fault here
-    if (new_pc.instAddr() % 2 != 0) {
+    // align PC to 2 bytes for native RISC-V; trace mode can replay
+    // byte-addressed ISAs (e.g. x86-64) with odd branch targets.
+    if (!isTraceMode() && new_pc.instAddr() % 2 != 0) {
         // Modify new_pc directly to make it 2-byte aligned
         auto& riscv_pc = new_pc.as<RiscvISA::PCState>();
         riscv_pc.set(new_pc.instAddr() & ~1);
@@ -1726,7 +1727,8 @@ Fetch::squash(PCStateBase &new_pc, const InstSeqNum seq_num,
     DPRINTF(Fetch, "[tid:%i] Squash from commit.\n", tid);
 
     doSquash(new_pc, squashInst, seq_num, tid);
-    assert(new_pc.instAddr() % 2 == 0 && "squash PC should be 2-byte aligned");
+    assert((isTraceMode() || new_pc.instAddr() % 2 == 0) &&
+           "squash PC should be 2-byte aligned");
 
     // Tell the CPU to remove any instructions that are not in the ROB.
     cpu->removeInstsNotInROB(tid);
@@ -3496,7 +3498,11 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
     StaticInstPtr staticInst = nullptr;
     if (!curMacroop) {
         // Decode a new instruction if not currently in a macro-op.
-        staticInst = dec_ptr->decode(pc);
+        if (isTraceMode() && traceFetch->hasPendingTraceStaticInst()) {
+            staticInst = traceFetch->consumePendingTraceStaticInst(pc);
+        } else {
+            staticInst = dec_ptr->decode(pc);
+        }
         ++fetchStats.insts;
 
         if (staticInst->isMacroop()) {
@@ -3693,16 +3699,26 @@ Fetch::traceInstructionBytesReady(
 {
     const auto &buffer = threads[tid];
     const auto &cache_req = buffer.cacheReq;
+    const unsigned covered_span =
+        std::min<unsigned>(fetchBufferSize, cache_req.totalSize);
     if (!buffer.valid || instruction_size == 0 ||
-        instruction_size > fetchBufferSize ||
         cache_req.getOverallStatus() != AccessComplete ||
         instruction_pc < buffer.startPC ||
-        instruction_pc - buffer.startPC > fetchBufferSize - instruction_size) {
+        instruction_pc >= buffer.startPC + covered_span) {
         return false;
     }
 
-    // Fast path: a single completed demand request covers the entire
-    // instruction range [instruction_pc, instruction_pc + instruction_size).
+    // Variable-length metadata traces (e.g. x86-64 up to 15B) starting near
+    // the tail of a 64B FTQ block can extend beyond the 66B RISC-V fetch
+    // buffer. Cap demand-coverage checks to the covered buffer span so the same
+    // FTQ block cannot livelock re-fetching identical cache lines.
+    const unsigned checked_size = std::min<unsigned>(
+        instruction_size,
+        static_cast<unsigned>(
+            (buffer.startPC + covered_span) - instruction_pc));
+
+    // Fast path: a single completed demand request covers the checked
+    // instruction byte span within the current fetch buffer.
     for (size_t index = 0; index < cache_req.requests.size(); ++index) {
         const auto &req = cache_req.requests[index];
         if (!req || !req->hasVaddr() ||
@@ -3713,15 +3729,15 @@ Fetch::traceInstructionBytesReady(
         const Addr begin = req->getVaddr();
         if (instruction_pc >= begin &&
             instruction_pc - begin <= req->getSize() &&
-            req->getSize() - (instruction_pc - begin) >= instruction_size) {
+            req->getSize() - (instruction_pc - begin) >= checked_size) {
             return true;
         }
     }
 
     // Slow path: instruction spans two cache lines. Require completed demand
-    // responses for every instruction byte; synthetic decoder bytes carry
+    // responses for every checked byte; synthetic decoder bytes carry
     // instruction semantics, but must not manufacture cache supply readiness.
-    for (unsigned offset = 0; offset < instruction_size; ++offset) {
+    for (unsigned offset = 0; offset < checked_size; ++offset) {
         const Addr byte = instruction_pc + offset;
         bool covered = false;
         for (size_t index = 0; index < cache_req.requests.size(); ++index) {

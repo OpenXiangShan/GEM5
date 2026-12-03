@@ -2052,6 +2052,7 @@ Commit::commitInsts()
                         tea->stall(tid, head_inst);
                     }
                     if (logical_trace_record_retired) {
+                        lastCommitCycle[tid] = cpu->curCycle();
                         ++num_committed;
                         ++num_committed_per_thread[tid];
                     }

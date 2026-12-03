@@ -76,6 +76,7 @@ if env['CONF']['TARGET_ISA'] != 'null':
     Source('trace/CBP2025TraceReader.cc')
     Source('trace/TraceRTLTraceReader.cc')
     Source('trace/TraceFetch.cc')
+    Source('trace/TraceStaticInst.cc')
     Source('trace/CommitTrace.cc')
 
     DebugFlag('CommitRate')
@@ -219,6 +220,13 @@ else:
     # c7be4bd32a).
     GTest('branch_classification.test',
           'trace/branch_classification.test.cc')
+    GTest('trace_static_inst.test',
+          'trace/trace_static_inst.test.cc',
+          'trace/TraceStaticInst.cc',
+          '../static_inst.cc',
+          '../reg_class.cc',
+          '../../sim/bufval.cc',
+          with_tag('gem5 trace'))
     # L2 anchored recovery-plan tests (guards commits 090d525ed3 and
     # 1d9e0ef5b0). Header-only anchor, no gem5 link deps.
     GTest('trace_recovery.test',
