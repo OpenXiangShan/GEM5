@@ -68,6 +68,7 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     DespacitoStreamPrefetcher* despacitoStream;
 
     const bool enableBOP;
+    const bool prefetchTrainBopOnly;
     const bool enableCDP;
     const bool enableCMC;
     const bool enableDespacitoStream;

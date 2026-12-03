@@ -532,10 +532,14 @@ def _configure_cdp(prefetcher, options):
         cdp.cdp_use_sv48 = options.cdp_use_sv48
 
 
-def _configure_l2_composite(prefetcher, prefetcher_name, options):
+def _configure_l2_composite(prefetcher, prefetcher_name, options, pf_buffer_enabled):
+    _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
     if options.kmh_align:
         assert prefetcher_name == 'L2CompositeWithWorkerPrefetcher'
         _configure_l2_composite_kmh_align(prefetcher)
+        if pf_buffer_enabled:
+            prefetcher.prefetch_train = True
+            prefetcher.prefetch_train_bop_only = True
     elif prefetcher_name == 'L2CompositeWithWorkerPrefetcher':
         _configure_l2_composite_default(prefetcher)
 
@@ -549,8 +553,7 @@ def _configure_l2_prefetcher(prefetcher, prefetcher_name, options,
     # classic_l2 attaches the real L2 prefetcher directly to the L2 cache.
     # Aligned L2 uses this level only as a forwarder to l2_wrapper.
     if options.classic_l2:
-        _configure_l2_composite(prefetcher, prefetcher_name, options)
-        _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
+        _configure_l2_composite(prefetcher, prefetcher_name, options, pf_buffer_enabled)
         if options.l1_to_l2_pf_hint:
             prefetcher.queue_size = 64
             prefetcher.max_prefetch_requests_with_pending_translation = 128
@@ -562,8 +565,7 @@ def _configure_l2_wrapper_prefetcher(prefetcher, prefetcher_name, options,
     # Aligned L2 attaches the real L2 prefetcher to l2_wrapper.
     # Classic L2 has no wrapper-level real prefetcher.
     if not options.classic_l2:
-        _configure_l2_composite(prefetcher, prefetcher_name, options)
-        _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
+        _configure_l2_composite(prefetcher, prefetcher_name, options, pf_buffer_enabled)
         if options.l1_to_l2_pf_hint:
             prefetcher.queue_size = 128
             prefetcher.max_prefetch_requests_with_pending_translation = 128
