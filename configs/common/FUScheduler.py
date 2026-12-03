@@ -184,6 +184,14 @@ class KunminghuScheduler(Scheduler):
             for port in iq.oports:
                 port.rp.clear()
 
+# The KMHV3 divider ports reserve the entire issue port while FDIV is busy.
+# Route scalar add/sub to the other two ports.
+def kmhv3DividerPortALU():
+    alu = FP_ALU()
+    alu.opList = [op for op in alu.opList if str(op.opClass) != "FloatAdd"]
+    return alu
+
+
 class KMHV3Scheduler(Scheduler):
     # Increase IQ capacities to match the RTL.
     __intIQs = [
@@ -247,11 +255,11 @@ class KMHV3Scheduler(Scheduler):
                       rp=[FpRD(0,0), FpRD(1, 0), FpRD(2,0)])
         ]),
         IssueQue(name='fpIQ1', inports=2, size=20, oports=[
-            IssuePort(fu=[FP_ALU(), FP_MAC(), FP_SLOW()],
+            IssuePort(fu=[kmhv3DividerPortALU(), FP_MAC(), FP_SLOW()],
                       rp=[FpRD(3,0), FpRD(4,0), FpRD(5,0)])
         ]),
         IssueQue(name='fpIQ2', inports=2, size=20, oports=[
-            IssuePort(fu=[FP_ALU(), FP_MAC(), FP_SLOW()],
+            IssuePort(fu=[kmhv3DividerPortALU(), FP_MAC(), FP_SLOW()],
                       rp=[FpRD(6,0), FpRD(7,0), FpRD(8,0)])
         ]),
         IssueQue(name='fpIQ3', inports=2, size=20, oports=[
