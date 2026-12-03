@@ -405,6 +405,7 @@ namespace RiscvISA
         bool reservePtwLevel(WalkerState *state, int level);
         void releasePtwLevel(WalkerState *state);
         void retryPtwLevelBlockedStates();
+        bool shouldDeferNextline() const;
         bool ptwMissQueueHintMatch(const MissQueueEntry &entry,
                                    const TlbEntry &refill_entry,
                                    uint8_t translateMode) const;
