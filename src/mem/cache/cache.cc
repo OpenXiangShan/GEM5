@@ -382,9 +382,6 @@ Cache::tryTimingResp(DeferredFill &deferred)
         VictimProbeState state;
         if (can_receive_clean) {
             state.cleanReceiver = this;
-            if (victim_mshr) {
-                state.cleanRequest = victim_mshr->getTarget()->pkt;
-            }
         }
         probe.pushSenderState(&state);
         probe.allocate();
@@ -478,7 +475,7 @@ Cache::retryDeferredFills()
 }
 
 PacketPtr
-Cache::takeVictimWriteClean(const PacketPtr probe, const Packet *clean_request)
+Cache::takeVictimWriteClean(const PacketPtr probe)
 {
     auto *entry = writeBuffer.findMatch(probe->getAddr(), probe->isSecure());
     if (!entry || memSidePort.hasPendingSnoopResponse(probe)) {
@@ -488,8 +485,7 @@ Cache::takeVictimWriteClean(const PacketPtr probe, const Packet *clean_request)
     auto *target = entry->getTarget();
     PacketPtr pkt = target->pkt;
     if (pkt->cmd != MemCmd::WriteClean || !pkt->req->getDest() ||
-        target->readyTime > curTick() ||
-        (clean_request && clean_request->id != pkt->id)) {
+        target->readyTime > curTick()) {
         return nullptr;
     }
 
