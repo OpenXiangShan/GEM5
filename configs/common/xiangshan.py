@@ -945,6 +945,10 @@ def xiangshan_system_init(*, smt=False, zeusmp_validation=False):
             "--zeusmp-verified-candidate", action="store_true",
             help="Run the scoped zeusmp A/B validation profile",
         )
+        parser.add_argument(
+            "--zeusmp-followup", action="store_true",
+            help="Include the additional validated zeusmp slice candidates",
+        )
     parser.add_argument(
         "--enable-value-prediction",
         action="store_true",

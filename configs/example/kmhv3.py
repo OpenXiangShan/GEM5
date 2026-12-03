@@ -21,7 +21,9 @@ from common import Simulation
 from common.Caches import *
 from common.xiangshan import *
 from common.ZeusmpValidation import (
-    DIV_MINMAX, MUL_ROUTE, PTW_OFF, SQRT_TIMING, select_zeusmp_checkpoint,
+    DIV_FMA, DIV_FMUL, DIV_MINMAX, L2_BANKS_ONLY, L2_FOLLOWUP, MUL_ROUTE,
+    PTW_DEMAND_FIRST, PTW_OFF,
+    SQRT_TIMING, select_zeusmp_checkpoint,
 )
 from util.solver.runtime.integration import maybe_handle_solver_runtime
 
@@ -235,6 +237,8 @@ if __name__ == '__m5_main__':
 
     args = xiangshan_system_init(zeusmp_validation=True)
     zeusmp_point = None
+    if args.zeusmp_followup and not args.zeusmp_verified_candidate:
+        fatal("--zeusmp-followup requires --zeusmp-verified-candidate")
     if args.zeusmp_verified_candidate:
         try:
             zeusmp_point = select_zeusmp_checkpoint(args.generic_rv_cpt)
@@ -244,18 +248,34 @@ if __name__ == '__m5_main__':
             fatal("zeusmp verification requires the baseline single-core configuration")
         os.environ["ZEUSMP_FP_ADD_AVOID_DIV_IQ"] = "1"
         for key in ("ZEUSMP_FP_ADD_SINGLE_QUEUE", "ZEUSMP_FP_PRODUCER_ROUTE",
-                    "ZEUSMP_DIV_MINMAX_OVERLAP", "ZEUSMP_FP_FMAX_PROBE"):
+                    "ZEUSMP_DIV_MINMAX_OVERLAP", "ZEUSMP_FP_FMAX_PROBE",
+                    "ZEUSMP_DIV_FMUL_OVERLAP", "ZEUSMP_DIV_FMA_OVERLAP",
+                    "ZEUSMP_PTW_NEXTLINE_DEMAND_FIRST"):
             os.environ.pop(key, None)
         if zeusmp_point in MUL_ROUTE:
             os.environ["ZEUSMP_FP_PRODUCER_ROUTE"] = "mul"
         if zeusmp_point in DIV_MINMAX:
             os.environ["ZEUSMP_DIV_MINMAX_OVERLAP"] = "1"
+        if args.zeusmp_followup and zeusmp_point in DIV_FMUL:
+            os.environ["ZEUSMP_DIV_FMUL_OVERLAP"] = "1"
+        if args.zeusmp_followup and zeusmp_point in DIV_FMA:
+            os.environ["ZEUSMP_DIV_FMA_OVERLAP"] = "1"
+        if args.zeusmp_followup and zeusmp_point in PTW_DEMAND_FIRST:
+            os.environ["ZEUSMP_PTW_NEXTLINE_DEMAND_FIRST"] = "1"
         print(
             f"zeusmp verified profile: point={zeusmp_point} fp_add=1 "
             f"fp_mul={int(zeusmp_point in MUL_ROUTE)} "
             f"div_minmax={int(zeusmp_point in DIV_MINMAX)} "
             f"ptw_nextline={int(zeusmp_point not in PTW_OFF)}"
         )
+        if args.zeusmp_followup:
+            print(
+                f"zeusmp follow-up: l2={int(zeusmp_point in L2_FOLLOWUP)} "
+                f"div_fmul={int(zeusmp_point in DIV_FMUL)} "
+                f"ptw_demand_first={int(zeusmp_point in PTW_DEMAND_FIRST)} "
+                f"div_fma={int(zeusmp_point in DIV_FMA)} "
+                f"l2_banks_only={int(zeusmp_point in L2_BANKS_ONLY)}"
+            )
 
     assert not args.external_memory_system
 
@@ -284,6 +304,14 @@ if __name__ == '__m5_main__':
             setattr(cpu.scheduler, name, value)
         if zeusmp_point in PTW_OFF:
             cpu.mmu.dtb.walker.open_nextline = False
+        if args.zeusmp_followup and zeusmp_point in (L2_FOLLOWUP | L2_BANKS_ONLY):
+            if not args.l2cache or args.classic_l2:
+                fatal("zeusmp L2 follow-up requires the sliced L2 configuration")
+            l2 = test_sys.l2_wrappers[0]
+            l2.data_sram_banks = 2
+            l2.dir_sram_banks = 2
+            if zeusmp_point in L2_FOLLOWUP:
+                l2.prefetcher.prefetch_train = True
 
     root = Root(full_system=True, system=test_sys)
     if maybe_handle_solver_runtime(root, args):

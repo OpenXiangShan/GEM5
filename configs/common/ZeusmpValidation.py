@@ -13,6 +13,11 @@ SQRT_TIMING = {
 PTW_OFF = {"263", "3044", "65779", "66319"}
 MUL_ROUTE = {"47363", "66319"}
 DIV_MINMAX = {"47363"}
+L2_FOLLOWUP = {"27787", "60369", "60982"}
+L2_BANKS_ONLY = {"3044", "65779", "66319"}
+DIV_FMUL = {"60369", "60982"}
+DIV_FMA = {"47363"}
+PTW_DEMAND_FIRST = {"14603", "3372"}
 
 
 def select_zeusmp_checkpoint(checkpoint):

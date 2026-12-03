@@ -52,6 +52,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <numeric>
 
@@ -1800,10 +1801,17 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                             "read_num_pre%#x read_num %#x\n",
                             nextRead, tlbppn, read_num_pre, read_num);
 
+                    // Avoid extending a walk with a speculative read while
+                    // demand translations are waiting for admission.
+                    static const bool zeusmpDemandFirst =
+                        std::getenv("ZEUSMP_PTW_NEXTLINE_DEMAND_FIRST") != nullptr;
+                    const bool defer_nextline =
+                        zeusmpDemandFirst && walker->hasPendingPtwMiss();
                     const bool can_prefetch =
                         read_num_pre == read_num && nextlineLevel == 0 &&
                         timing && openNextline && autoNextlineSign &&
-                        !entry.fromForwardPreReq && !entry.fromBackPreReq;
+                        !entry.fromForwardPreReq && !entry.fromBackPreReq &&
+                        !defer_nextline;
                     const Addr nextline_base =
                         nextlineVaddr & ~mask(PageShift + L2TLB_BLK_OFFSET);
 

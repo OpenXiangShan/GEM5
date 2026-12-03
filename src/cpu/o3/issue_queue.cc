@@ -1197,10 +1197,25 @@ IssueQue::addIfReady(const DynInstPtr& inst)
 }
 
 static bool
+zeusmpFmaDivOverlap()
+{
+    static const bool enabled = std::getenv("ZEUSMP_DIV_FMA_OVERLAP") != nullptr;
+    return enabled;
+}
+
+static bool
+zeusmpFmulDivOverlap()
+{
+    static const bool enabled = std::getenv("ZEUSMP_DIV_FMUL_OVERLAP") != nullptr;
+    return enabled;
+}
+
+static bool
 separateDivReservation(const DynInstPtr& inst)
 {
     static const bool enabled = std::getenv("ZEUSMP_DIV_MINMAX_OVERLAP");
-    return enabled && inst->opClass() == FloatDivOp && !inst->isVector();
+    return (enabled || zeusmpFmulDivOverlap() || zeusmpFmaDivOverlap()) &&
+           inst->opClass() == FloatDivOp && !inst->isVector();
 }
 
 void
@@ -1308,13 +1323,19 @@ IssueQue::selectInst()
             uint64_t busy_bit = (lat > 63 ? -1 : (1llu << lat));
             const auto& div = divReservations[pi];
             bool divBlocks = bool(div.owner);
-            if (divBlocks && div.dataTick && opPipelined[inst->opClass()] &&
-                inst->opClass() == FloatMiscOp) {
+            if (divBlocks && div.dataTick && opPipelined[inst->opClass()]) {
                 const auto name = inst->staticInst->getName();
-                // Match only the fixed-latency operation under investigation.
+                static const bool overlapMinMax =
+                    std::getenv("ZEUSMP_DIV_MINMAX_OVERLAP") != nullptr;
+                const bool minMax = overlapMinMax && inst->opClass() == FloatMiscOp &&
+                    (name == "fmax_d" || name == "fmin_d");
+                const bool fmul = zeusmpFmulDivOverlap() && !inst->isVector() &&
+                    inst->opClass() == FloatMultOp && lat == 3;
+                const bool fma = zeusmpFmaDivOverlap() && !inst->isVector() &&
+                    inst->opClass() == FloatMultAccOp && lat == 4;
                 // Keep an empty cycle before the divider's real bypass.
                 const auto data = cpu->clockEdge(Cycles(getIssueStages() + lat));
-                divBlocks = (name != "fmax_d" && name != "fmin_d") ||
+                divBlocks = (!minMax && !fmul && !fma) ||
                             data + cpu->clockPeriod() >= div.dataTick;
             }
             if (!divBlocks && !(portBusy[pi] & busy_bit)) {
@@ -2112,6 +2133,11 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
                   !opPipelined[FloatMultOp] || !opPipelined[FloatMultAccOp]),
              "FP speculative wakeup requires three-cycle pipelined FMUL and "
              "four-cycle pipelined FMA");
+    panic_if(zeusmpFmulDivOverlap() &&
+             (opExecTimeTable[FloatMultOp] != 3 ||
+              !opPipelined[FloatMultOp] || enableFpDivSqrtPipelining),
+             "FMUL/divider overlap requires three-cycle pipelined FMUL "
+             "and non-pipelined FDIV");
     if (enableFpDivSqrtPipelining) {
         opPipelined[FloatDivOp] = true;
         opPipelined[FloatSqrtOp] = true;
