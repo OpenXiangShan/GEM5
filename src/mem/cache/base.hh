@@ -1363,8 +1363,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
         statistics::Scalar FindHitInWriteBuffer;
 
-        statistics::Scalar prefetchTagReadFails;
-
         /** Number of data expansions. */
         statistics::Scalar dataExpansions;
 

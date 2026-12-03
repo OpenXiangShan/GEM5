@@ -672,6 +672,9 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
 bool
 BaseCache::tryAccessTag(PacketPtr pkt)
 {
+    if (pkt->cmd.isPrefetch() || (pkt->req && pkt->req->isPrefetch()))
+        return true;
+
     if ((cacheLevel == 1) && pkt->needsResponse() && pkt->isRead()) {
         if (!tagAccessCheck()) {
             // send tag read fail signal to lsu
@@ -1750,14 +1753,8 @@ BaseCache::getNextQueueEntry()
     assert(!miss_mshr && !wq_entry);
     if (prefetcher && !usesDcachePrefetchMainPipe() &&
         hasMSHRCapacityForPrefetch() && !isBlocked()) {
-        if (cacheLevel == 1) {
-            if (prefetcher->nextPrefetchReadyTime() > curTick())
-                return nullptr;
-            if (!tagAccessCheck()) {
-                ++stats.prefetchTagReadFails;
-                return nullptr;
-            }
-        }
+        if (cacheLevel == 1 && prefetcher->nextPrefetchReadyTime() > curTick())
+            return nullptr;
         if (auto *pkt = prefetcher->getPacket()) {
             bool hit = false;
             if (auto *mshr = handlePrefetch(pkt, hit))
@@ -2930,13 +2927,7 @@ BaseCache::nextQueueReadyTime() const
     // Will signal once enoguh MSHRs are deallocated
     if (prefetcher && !usesDcachePrefetchMainPipe() &&
         hasMSHRCapacityForPrefetch() && !isBlocked()) {
-        Tick ready = prefetcher->nextPrefetchReadyTime();
-        if (cacheLevel == 1 && ready <= curTick() &&
-            (tagLoadReadPorts == 0 ||
-             (curCycle() == lastTagAccessCheckCycle && !freeTagLoadReadPorts))) {
-            ready = nextCycle();
-        }
-        nextReady = std::min(nextReady, ready);
+        nextReady = std::min(nextReady, prefetcher->nextPrefetchReadyTime());
     }
 
     return nextReady;
@@ -3430,8 +3421,6 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "number of MSHR Alias fails (VA diff)"),
     ADD_STAT(FindHitInWriteBuffer, statistics::units::Count::get(),
              "number of hits in write buffer when missing in cache"),
-    ADD_STAT(prefetchTagReadFails, statistics::units::Count::get(),
-             "Classic L1 prefetches refused by the tag budget"),
     ADD_STAT(dataExpansions, statistics::units::Count::get(),
              "number of data expansions"),
     ADD_STAT(dataContractions, statistics::units::Count::get(),
