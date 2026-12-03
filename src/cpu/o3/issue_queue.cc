@@ -1369,8 +1369,8 @@ IssueQue::scheduleInst()
             inst->issueportid = pi;
 
             if (const auto gap = scheduler->sqrtAcceptGap(inst)) {
-                // Selection runs one tick before the scheduling stage, so
-                // the next eligible selection is one tick before the gap ends.
+                // Selection precedes scheduling by one CPU cycle. Permit
+                // selection one cycle before the acceptance interval ends.
                 sqrtReservations[pi] = {inst, cpu->clockEdge(Cycles(gap - 1))};
                 DPRINTF(Schedule, "sqrt reserve IQ %s port %d sn %llu gap %u\n",
                         getName(), pi, inst->seqNum, gap);
