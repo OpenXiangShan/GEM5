@@ -384,6 +384,7 @@ namespace RiscvISA
         bool enableL1L2replace;
         bool ptwSquash;
         bool openNextLine;
+        const bool deferNextlineOnPtwMiss;
         bool autoOpenNextLine;
         bool enablePtwLevelLimit;
         std::array<unsigned, 4> ptwLevelLimit;
@@ -473,6 +474,7 @@ namespace RiscvISA
             enableL1L2replace(params.enable_l1l2_replace),
             ptwSquash(params.ptw_squash),
             openNextLine(params.open_nextline),
+            deferNextlineOnPtwMiss(params.defer_nextline_on_ptw_miss),
             autoOpenNextLine(true),
             enablePtwLevelLimit(params.enable_ptw_level_limit),
             ptwLevelLimit({{

@@ -1849,10 +1849,14 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                             "read_num_pre%#x read_num %#x\n",
                             nextRead, tlbppn, read_num_pre, read_num);
 
+                    // A speculative read can keep this walk active after
+                    // the demand translation is ready.
                     const bool can_prefetch =
                         read_num_pre == read_num && nextlineLevel == 0 &&
                         timing && openNextline && autoNextlineSign &&
-                        !entry.fromForwardPreReq && !entry.fromBackPreReq;
+                        !entry.fromForwardPreReq && !entry.fromBackPreReq &&
+                        !(walker->deferNextlineOnPtwMiss &&
+                          walker->hasPendingPtwMiss());
                     const Addr nextline_base =
                         nextlineVaddr & ~mask(PageShift + L2TLB_BLK_OFFSET);
 
