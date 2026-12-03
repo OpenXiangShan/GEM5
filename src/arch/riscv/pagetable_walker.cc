@@ -1831,7 +1831,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
             write = NULL;
         }
 
-        if (doTLBInsert && !functional) {
+        if (doTLBInsert && timing && !functional) {
             bool has_demand = false;
             bool any_demand_pmp_ok = false;
             for (auto &r : requestors) {
