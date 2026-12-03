@@ -601,18 +601,24 @@ class RunnerTest(unittest.TestCase):
                     "--smt",
                     {"GCBV_REF_SO": str(ref)},
                 ),
-                ("h-spec06-0.5c", config.name, "", {"GCBH_REF_SO": str(ref)}),
+                ("h-spec06-0.3c", config.name, "", {"GCBH_REF_SO": str(ref)}),
+                ("h-spec06-1.0c", config.name, "", {"GCBH_REF_SO": str(ref)}),
                 ("gcc12-spec06-smt-0.3c", config.name, "", multi),
                 ("gcc12-spec06-1.0c", "smt_idealkmhv3.py", "", multi),
             ]:
                 args.config_path = config_name
                 args.extra_args = extra
-                _, _, env, _ = prepare_command(
+                _, flags, env, _ = prepare_command(
                     self.root, MODULE.resolve_benchmark(profile), args
                 )
                 self.assertEqual(
                     {k: env[k] for k in CHECKPOINT_ENV if k in env}, active
                 )
+                if "GCBH_REF_SO" in active:
+                    self.assertIn("--mem-size=16GB", flags)
+                    self.assertFalse(
+                        any(f.startswith("--gcpt-restorer") for f in flags)
+                    )
 
     def test_weekly_profiles_keep_ref_and_memory_paired(self):
         config = self.root / "kmhv3.py"
@@ -701,6 +707,32 @@ class ArchiveTest(unittest.TestCase):
             self.assertFalse(runs[1].exists())
             self.assertTrue(all(run.exists() for run in runs[2:]))
             self.assertTrue(other.exists())
+
+    def test_baseline_retention_uses_directory_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # The oldest baseline has the largest SHA.
+            baselines = [root / f"{i:040x}" for i in reversed(range(201))]
+            now = int(time.time())
+            for i, directory in enumerate(baselines):
+                directory.mkdir()
+                os.utime(directory, (now - 300 + i,) * 2)
+
+            prune(root, baselines=True)
+            self.assertTrue(all(p.is_dir() for p in baselines))
+
+            for i, directory in enumerate(baselines):
+                os.utime(directory, (now - 90000 + i,) * 2)
+            notes = root / "notes"
+            notes.mkdir()
+            link = root / ("f" * 40)
+            link.symlink_to(notes, target_is_directory=True)
+            os.utime(notes, (0, 0))
+            prune(root, baselines=True)
+            self.assertFalse(baselines[0].exists())
+            self.assertTrue(all(p.is_dir() for p in baselines[1:]))
+            self.assertTrue(notes.is_dir())
+            self.assertTrue(link.is_symlink())
 
 
 if __name__ == "__main__":

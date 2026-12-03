@@ -459,15 +459,24 @@ AheadBTB::lookupSingleBlock(Addr block_pc, ThreadID tid, uint8_t asidHash,
     }
     DPRINTF(ABTB, "BTB: Doing tag comparison for index 0x%lx tag %#lx\n",
         idx_prvStartpc, tag_curStartpc);
-    for (auto &way : set) {
+    bool refreshed = false;
+    for (size_t i = 0; i < set.size(); ++i) {
+        const auto &way = set[i];
         if (way.valid && way.tag == tag_curStartpc) {
             res.push_back(way);
-            way.tick = curTick();  // Update timestamp for MRU
-            if (state.currentLookupIndexValid) {
-                std::make_heap(mruList[idx_prvStartpc].begin(),
-                               mruList[idx_prvStartpc].end(), older());
+            // The queued set drives prediction, but its way may have been
+            // overwritten since the ahead read.
+            auto &live_way = btb[idx_prvStartpc][i];
+            if (live_way.valid && live_way.tag == way.tag &&
+                live_way.branch.pc == way.branch.pc) {
+                live_way.tick = curTick();
+                refreshed = true;
             }
         }
+    }
+    if (refreshed) {
+        auto &heap = mruList[idx_prvStartpc];
+        std::make_heap(heap.begin(), heap.end(), older());
     }
     return res;
 }

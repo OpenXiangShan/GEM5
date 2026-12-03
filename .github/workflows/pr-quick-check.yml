@@ -1,6 +1,8 @@
 name: PR Quick Check (Tier 1)
 
 on:
+  push:
+    branches: [ xs-dev ]
   pull_request:
     branches: [ xs-dev ]
     # 如果只修改了文档，不跑CI
@@ -9,8 +11,8 @@ on:
       - 'docs/**'
 
 concurrency:
-  group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   pull-requests: write
@@ -18,6 +20,7 @@ permissions:
 
 jobs:
   fast_build:
+    if: github.event_name == 'pull_request'
     runs-on: [self-hosted, node]
     name: Clang Fast Build
     steps:
@@ -31,10 +34,14 @@ jobs:
   quick_check:
     runs-on: [self-hosted, node]
     continue-on-error: false
-    name: Quick Build, Unit Tests & Smoke Test
+    name: ${{ github.event_name == 'push' && 'Publish xs-dev IPC baseline' || 'Quick Build, Unit Tests & Smoke Test' }}
+    env:
+      BASELINE_ROOT: /nfs/home/share/gem5_ci/performance_data/quick-check/${{ github.repository_id }}
     steps:
       - uses: actions/checkout@v7
-      
+        with:
+          fetch-depth: 2
+
       - uses: ./.github/actions/build-dramsim
       
       - name: Build GEM5 opt
@@ -42,10 +49,14 @@ jobs:
           CC=gcc CXX=g++ scons build/RISCV/gem5.opt --linker=gold -j64
       
       - name: Run unit tests
+        if: github.event_name == 'pull_request'
         run: |
           CC=gcc CXX=g++ scons build/RISCV/unittests.opt -j100 --unit-test
 
       - name: Difftest smoke test
+        id: smoke
+        env:
+          BASE_REV: ${{ github.event_name == 'push' && 'HEAD' || 'HEAD^1' }}
         run: |
           GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py normal)"
           export GCBV_REF_SO
@@ -59,71 +70,112 @@ jobs:
             exit 1
           fi
           
-          # 提取 PR 分支的 IPC
-          IPC_PR=$(grep "cpu.ipc" ./m5out/stats.txt | awk '{print $2}')
-          echo "PR branch Coremark IPC: ${IPC_PR}"
-          echo "${IPC_PR}" > /tmp/ipc_pr.txt
-      
-      - name: Test base branch for comparison
-        run: |
-          
-          # 保存当前分支
-          CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-          
-          # 切换到目标分支
-          git fetch origin ${{ github.base_ref }}
-          git checkout origin/${{ github.base_ref }}
+          ipc=$(awk '$1 == "system.cpu.ipc" && $2+0 > 0 {print $2; found=1; exit} END {exit !found}' m5out/stats.txt)
+          echo "ipc=$ipc" >> "$GITHUB_OUTPUT"
+          sha=$(git rev-parse "$BASE_REV")
+          dir="$BASELINE_ROOT/$sha"
+          echo "BASELINE_DIR=$dir" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            mkdir -p "$dir"
+            echo "$ipc" > "$dir/coremark.$GITHUB_RUN_ID"
+            mv -T "$dir/coremark.$GITHUB_RUN_ID" "$dir/coremark.ipc"
+          fi
 
-          # A historical base without FCSR support must retain its own ABI.
-          if [[ -f util/nemu_ref/resolve.py ]]; then
-            GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py normal)"
+      - name: Select SPEC IPC checks
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        id: spec
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git diff --quiet HEAD^1 HEAD -- src configs/common configs/example/kmhv3.py ext/dramsim3 \
+              util/nemu_ref util/xs_scripts/ci .github/actions/build-dramsim .github/workflows/pr-quick-check.yml ':!*.md'; then
+            exit 0
+          fi
+          echo 'requested=true' >> "$GITHUB_OUTPUT"
+
+      - name: Select regular SPEC06 slices
+        id: slices
+        if: steps.spec.outputs.requested == 'true'
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -f "$BASELINE_DIR/spec.tar.gz" ]]; then
+            tar -xOzf "$BASELINE_DIR/spec.tar.gz" checkpoints.lst > "$RUNNER_TEMP/spec06.lst"
+            exit 0
+          fi
+          python3 -m util.xs_scripts.ci.pr_slices > "$RUNNER_TEMP/spec06.lst"
+
+      - name: Run SPEC slices
+        id: perf
+        if: steps.slices.outcome == 'success'
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        run: |
+          python3 -m util.xs_scripts.ci.run_perf_ci --archive-root "$RUNNER_TEMP" \
+            --build-type opt --config-path configs/example/kmhv3.py \
+            --benchmark-type spec06-rva23-novec-gcc16-1.0c --workload-list "$RUNNER_TEMP/spec06.lst" \
+            --extra-args="--warmup-insts-no-switch=1000000 --maxinsts=5000000"
+
+      - name: Publish baseline or report PR IPC
+        id: spec_report
+        if: steps.perf.outcome == 'success'
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        working-directory: ${{ runner.temp }}
+        env:
+          CURRENT: ${{ steps.perf.outputs.archive }}
+        run: |
+          report="$GITHUB_WORKSPACE/util/xs_scripts/ci/pr_ipc.py"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            python3 "$report" "$CURRENT" >> "$GITHUB_STEP_SUMMARY"
+            cd "$CURRENT"
+            tmp=$(mktemp "$BASELINE_DIR/spec.XXXXXX")
+            trap 'rm -f "$tmp"' EXIT
+            tar -czf "$tmp" checkpoints.lst metadata.txt passed.lst spec_all/*/m5out/stats.txt
+            chmod 644 "$tmp"
+            mv -T "$tmp" "$BASELINE_DIR/spec.tar.gz"
+            python3 "$GITHUB_WORKSPACE/util/xs_scripts/ci/perf_archive.py" --prune-baselines "$BASELINE_ROOT"
+          elif [[ -f "$BASELINE_DIR/spec.tar.gz" ]]; then
+            base=$(mktemp -d "$RUNNER_TEMP/base.XXXXXX")
+            tar -xzf "$BASELINE_DIR/spec.tar.gz" -C "$base"
+            cmp "$base/checkpoints.lst" "$CURRENT/checkpoints.lst"
+            python3 "$report" "$base" "$CURRENT" > spec-ipc.md
           else
-            GCBV_REF_SO="/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-notama-tvalref-so"
+            python3 "$report" "$CURRENT" > spec-ipc.md
+            echo -e "\nMainline SPEC baseline unavailable for \`${BASELINE_DIR##*/}\`." >> spec-ipc.md
           fi
-          export GCBV_REF_SO
-          
-          # 重新编译基线分支，如果失败则重试一次(scons 依赖处理不好)
-          if ! CC=gcc CXX=g++ scons build/RISCV/gem5.opt --linker=gold -j64; then
-            echo "⚠️ Compilation failed, retrying..."
-            CC=gcc CXX=g++ scons build/RISCV/gem5.opt --linker=gold -j64
-          fi
-          
-          # 运行测试
-          exit_code=0
-          ./build/RISCV/gem5.opt ./configs/example/kmhv3.py --raw-cpt --generic-rv-cpt=/nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin || exit_code=$?
-          
-          if [ "${exit_code}" -ne 0 ]; then 
-            echo "❌ Base branch difftest failed with exit code ${exit_code}!"
-            exit 1
-          fi
-          
-          # 提取基线分支的 IPC
-          IPC_BASE=$(grep "cpu.ipc" ./m5out/stats.txt | awk '{print $2}')
-          echo "Base branch Coremark IPC: ${IPC_BASE}"
-          echo "${IPC_BASE}" > /tmp/ipc_base.txt
-          
-          # 切换回 PR 分支
-          git checkout ${CURRENT_BRANCH}
-      
+
       - name: Comment IPC comparison to PR
-        continue-on-error: true  # Fork PRs don't have write permission
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
         uses: actions/github-script@v9
+        env:
+          IPC: ${{ steps.smoke.outputs.ipc }}
+          SPEC_REQUESTED: ${{ steps.spec.outputs.requested }}
+          SPEC_READY: ${{ steps.spec_report.outcome == 'success' }}
         with:
           script: |
             const fs = require('fs');
-            const ipcPR = parseFloat(fs.readFileSync('/tmp/ipc_pr.txt', 'utf8').trim());
-            const ipcBase = parseFloat(fs.readFileSync('/tmp/ipc_base.txt', 'utf8').trim());
-            
-            const diff = ipcPR - ipcBase;
-            const diffPercent = ((diff / ipcBase) * 100).toFixed(2);
-            const diffSign = diff > 0 ? '+' : '';
-            const emoji = diff > 0 ? '📈' : (diff < 0 ? '📉' : '➡️');
-            
-            const comment = `## 🚀 Coremark Smoke Test Results\n\n| Branch | IPC | Change |\n|--------|-----|--------|\n| Base (\`${{ github.base_ref }}\`) | \`${ipcBase.toFixed(4)}\` | - |\n| This PR | \`${ipcPR.toFixed(4)}\` | ${emoji} \`${diffSign}${diff.toFixed(4)}\` (\`${diffSign}${diffPercent}%\`) |\n\n✅ Difftest smoke test passed!`;
-            
+            const dir = process.env.RUNNER_TEMP;
+            const ipcPR = Number(process.env.IPC);
+            const baseDir = process.env.BASELINE_DIR;
+            const sha = require('path').basename(baseDir).slice(0, 12);
+            let base = 'N/A', change = 'N/A';
+            if (fs.existsSync(`${baseDir}/coremark.ipc`)) {
+              const ipcBase = Number(fs.readFileSync(`${baseDir}/coremark.ipc`, 'utf8').trim());
+              const diff = ipcPR - ipcBase;
+              const sign = diff > 0 ? '+' : '';
+              const emoji = diff > 0 ? '📈' : (diff < 0 ? '📉' : '➡️');
+              base = ipcBase.toFixed(4);
+              change = `${emoji} \`${sign}${diff.toFixed(4)}\` (\`${sign}${(100 * diff / ipcBase).toFixed(2)}%\`)`;
+            }
+            const comment = `## 🚀 Coremark Smoke Test Results\n\n| Branch | IPC | Change |\n|--------|-----|--------|\n| Base (\`${sha}\`) | \`${base}\` | - |\n| This PR | \`${ipcPR.toFixed(4)}\` | ${change} |\n\n✅ Difftest smoke test passed!`;
+
+            let spec = '';
+            if (process.env.SPEC_REQUESTED === 'true') {
+              const run = `${context.serverUrl}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`;
+              spec = '\n\n' + (process.env.SPEC_READY === 'true'
+                ? fs.readFileSync(`${dir}/spec-ipc.md`, 'utf8')
+                : `SPEC IPC comparison incomplete. [Actions run](${run})`);
+            }
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
-              body: comment
+              body: comment + spec
             });

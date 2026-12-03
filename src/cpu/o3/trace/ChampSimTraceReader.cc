@@ -117,10 +117,6 @@ ChampSimTraceReader::reset()
     // Dump buffer before reset clears it
     dumpInstrBuffer("before_reset");
 
-    if (!traceStream.reopen()) {
-        DPRINTF(TraceReader, "reset: Failed to reopen trace stream\n");
-        return false;
-    }
     if (!reopenTraceStream(traceStream, streamMode, &currentPos)) {
         DPRINTF(TraceReader, "reset: Failed to reopen trace stream\n");
         return false;
@@ -199,9 +195,6 @@ ChampSimTraceReader::readChampSimInstruction(ChampSimInstr &cs_instr)
         eofReached = traceStream.eof();
         return false;
     }
-    if (streamMode == TraceStream::Mode::Raw) {
-        currentPos = traceStream.tell();
-    }
 
     return true;
 }
@@ -212,7 +205,7 @@ ChampSimTraceReader::convertInstruction(const ChampSimInstr &cs_instr,
 {
     // Reset the instruction
     trace_instr.reset();
-    const auto cfg = getAddrMapConfig();
+    const auto &cfg = getAddrMapConfig();
 
     // Set basic fields
     // CRITICAL FIX: Apply address mapping to PC to avoid page table faults
@@ -374,7 +367,7 @@ void
 ChampSimTraceReader::extractMemoryOps(const ChampSimInstr &cs_instr,
                                       TraceInstruction &trace_instr)
 {
-    const auto cfg = getAddrMapConfig();
+    const auto &cfg = getAddrMapConfig();
 
     // Extract store addresses (destination memory) with address mapping for trace mode
     for (size_t i = 0; i < ChampSimInstr::NUM_INSTR_DESTINATIONS; i++) {

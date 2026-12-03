@@ -20,7 +20,7 @@ scons -j$(nproc) --gold-linker build/RISCV/gem5.opt
   --stats-file=m5out/stats.txt
 ```
 
-批量/并行脚本见 `docs/tools/trace/trace_tools.md`（`run_trace_champsim.sh`, `util/xs_scripts/ci/run_batch.py`, 分布式调度等）。TRACERTL/NEMU 格式（48 B zstd 记录，自带真实 RV64 编码）用 `--trace-format=tracertl`，脚本 `util/xs_scripts/trace/run_trace_tracertl.sh` 自动从同名 `.trace.log` 解析 warm-up/sample 边界。
+批量/并行脚本与微语料回归见 `docs/tools/trace/trace_tools.md`（`run_trace_champsim.sh`、`util/xs_scripts/ci/run_batch.py`、`gen_micro_corpus.py` / `run_micro_corpus.sh` 等）。TRACERTL/NEMU 格式（48 B zstd 记录，自带真实 RV64 编码）用 `--trace-format=tracertl`，脚本 `util/xs_scripts/trace/run_trace_tracertl.sh` 自动从同名 `.trace.log` 解析 warm-up/sample 边界。
 
 ## 2. Trace 专用命令行参数（configs/example/kmhv3.py）
 
@@ -98,7 +98,7 @@ trace mode 的地址映射可能是 modulo/线性映射，为避免 trace 地址
 
 - **ChampSim**：PC、branch flag/结果、2 dst + 4 src regs、2 dst + 4 src 地址；`.bin/.gz/.xz`。
 - **CBP2025**：分支类型+nextPC+taken、有效地址+size、寄存器依赖与值；`.gz`/raw。
-- **TRACERTL/NEMU（`tracertl`）**：48 B/条小端记录（`pc_va/pc_pa/mem_va/mem_pa/target/instr/mem_type_size/branch_type/branch_taken/exception`），zstd（magic 探测）或 raw。唯一自带**真实 RV64 编码**的格式：编码直喂 decoder，保留指令 mix 与延迟。字段注意事项与已知偏差见 `docs/tools/trace/trace_tools.md` §1.6。
+- **TRACERTL/NEMU（`tracertl`）**：48 B/条小端记录（`pc_va/pc_pa/mem_va/mem_pa/target/instr/mem_type_size/branch_type/branch_taken/exception`），zstd（magic 探测）或 raw。唯一自带**真实 RV64 编码**的格式：编码直喂 decoder，保留指令 mix 与延迟。字段注意事项与已知偏差见 `docs/tools/trace/trace_tools.md` §1.5。
 离线解析：`util/trace/dump_champsim_trace.py`（支持 `--format cbp2025`）、`util/trace/count_champsim_trace_insts.py`。
 
 ## 5. 监控与调试

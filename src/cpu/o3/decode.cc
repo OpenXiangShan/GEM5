@@ -1609,6 +1609,9 @@ Decode::applyFusion(const DynInstPtr &first_inst,
     instruction->setTid(inst_pair[1]->threadNumber);
     instruction->thread = inst_pair[1]->thread;
     instruction->setFtqId(inst_pair[1]->ftqId);
+    if (inst_pair[0]->hasTraceMetadata()) {
+        instruction->copyTraceMetadataCacheFrom(*inst_pair[0]);
+    }
     if (compactionEnabled) {
         instruction->setLoopIteration(inst_pair[1]->getLoopIteration());
         instruction->fallThruPC = inst_pair[1]->pcState().getFallThruPC();

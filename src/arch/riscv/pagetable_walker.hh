@@ -330,9 +330,15 @@ namespace RiscvISA
         struct WalkerSenderState : public Packet::SenderState
         {
             WalkerState * senderWalk;
-            WalkerSenderState(WalkerState * _senderWalk) :
-                senderWalk(_senderWalk) {}
+            Addr readAddr = 0;
+            unsigned readSize = 0;
+            std::vector<std::pair<WalkerState *, PacketPtr>> coalescedReads;
+
+            explicit WalkerSenderState(WalkerState *state) : senderWalk(state) {}
         };
+
+        // Outstanding L0 cache-line reads that may accept additional waiters.
+        std::list<WalkerSenderState *> l0ReadGroups;
 
       public:
         // Kick off the state machine.

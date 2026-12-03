@@ -198,9 +198,6 @@ TraceRTLTraceReader::readTraceRTLInstruction(TraceRTLInstr &rec)
         eofReached = traceStream.eof();
         return false;
     }
-    if (streamMode == TraceStream::Mode::Raw) {
-        currentPos = traceStream.tell();
-    }
 
     return true;
 }
@@ -210,7 +207,7 @@ TraceRTLTraceReader::convertInstruction(const TraceRTLInstr &rec,
                                         TraceInstruction &trace_instr)
 {
     trace_instr.reset();
-    const auto cfg = getAddrMapConfig();
+    const auto &cfg = getAddrMapConfig();
 
     const uint8_t mem_type = rec.mem_type_size & 0xF;
     const uint8_t size_code = rec.mem_type_size >> 4;
