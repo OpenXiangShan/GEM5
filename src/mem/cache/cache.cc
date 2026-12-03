@@ -355,9 +355,13 @@ Cache::tryTimingResp(DeferredFill &deferred)
         const Addr addr = regenerateBlkAddr(victim);
         const bool secure = victim->isSecure();
         auto *victim_mshr = mshrQueue.findMatch(addr, secure);
+        // A cleaning MSHR is still an MSHR: handleEvictions() refuses
+        // to replace a line with any MSHR, so admitting a cleaning
+        // MSHR here would fall back to the temporary block and trip
+        // the strict-L1D panic when the fill completes. Defer until
+        // the cleaning MSHR has completed instead.
         const bool can_receive_clean = isBlocked() && !writeBuffer.isFull() &&
-            (!victim_mshr || (victim_mshr->inService &&
-                              victim_mshr->isCleaning()));
+            !victim_mshr;
         if ((victim_mshr && !can_receive_clean) ||
             writeBuffer.findMatch(addr, secure)) {
             return handleBusyVictim(deferred, *mshr);
