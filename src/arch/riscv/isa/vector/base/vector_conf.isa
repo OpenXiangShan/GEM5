@@ -29,24 +29,7 @@
 
 def format VConfOp(code, *flags) {{
 
-    if name == "vsetvli" or name == "vsetivli":
-        vtypeIsImm = 'true'
-    else:
-        vtypeIsImm = 'false'
-
-    earlyVtype = "-1";
-    if name == "vsetvli":
-        earlyVtype = "zimm11"
-    elif name == "vsetivli":
-        earlyVtype = "zimm10"
-
-    iop = InstObjParams(name, Name, 'VConfOp',
-                        {
-                            'code' : code,
-                            'vtypeIsImm' : vtypeIsImm,
-                            'earlyVtype' : earlyVtype
-                        },
-                       flags)
+    iop = InstObjParams(name, Name, 'VConfOp', code, flags)
     header_output = VConfDeclare.subst(iop)
     decoder_output = VConfConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
@@ -74,17 +57,26 @@ def template VConfConstructor {{
     {
         %(set_reg_idx_arr)s;
         %(constructor)s;
-        setDestRegIdx(_numDestRegs++, VecRenamedVLReg); // 1
-        _numTypedDestRegs[RMiscRegClass]++;
-        setDestRegIdx(_numDestRegs++, VecRenamedVTYPEReg); // 2
-        _numTypedDestRegs[RMiscRegClass]++;
+        vtypeIsImm = !bit31 || bit30;
+        if (vtypeIsImm)
+            earlyVtype = legalizeVtype(isVsetivli() ? zimm10 : zimm11);
 
-        SET_VL_SRC();
-        // renamed vtype
-        vtypesrcIdx = _numSrcRegs;
-        setSrcRegIdx(_numSrcRegs++, VecRenamedVTYPEReg);
-        vtypeIsImm = %(vtypeIsImm)s;
-        earlyVtype = %(earlyVtype)s;
+        const bool keep_vl = !isVsetivli() && RS1 == 0 && RD == 0;
+        if (keep_vl && vtypeIsImm && !earlyVtype.vill) {
+            // RTL keeps the VL mapping and flags a VLMAX change in VTYPE.
+            earlyVtype.vill = vtype_VLMAX(machInst.vtype8) !=
+                              vtype_VLMAX(earlyVtype);
+        } else {
+            if (keep_vl && !vtypeIsImm) {
+                vlsrcIdx = _numSrcRegs;
+                setSrcRegIdx(_numSrcRegs++, VecRenamedVLReg);
+            }
+            vlDestIdx = _numDestRegs;
+            setDestRegIdx(_numDestRegs++, VecRenamedVLReg);
+            _numTypedDestRegs[RMiscRegClass]++;
+        }
+        setDestRegIdx(_numDestRegs++, VecRenamedVTYPEReg);
+        _numTypedDestRegs[RMiscRegClass]++;
     }
 }};
 
@@ -93,8 +85,6 @@ def template VConfExecute {{
     %(class_name)s::execute(ExecContext *xc,
         Trace::InstRecord *traceData) const
     {
-        auto tc = xc->tcBase();
-
         // All vector configuration instructions are illegal when the
         // vector context is disabled. This check must happen before
         // writing vstart, vtype or vl, because those writes may mark
@@ -116,53 +106,6 @@ def template VConfExecute {{
         %(op_decl)s;
         %(op_rd)s;
         %(code)s;
-
-        assert(vtypesrcIdx > 0);
-        VTYPE current_vtype = xc->getRegOperand(this, vtypesrcIdx);
-
-        tc->setMiscReg(MISCREG_VSTART, 0);
-
-        uint32_t vlen = xc->readMiscReg(MISCREG_VLENB) * 8;
-        uint32_t vlmax = getVlmax(requested_vtype, vlen);
-
-        VTYPE new_vtype = requested_vtype;
-        {
-            vlmax = getVlmax(new_vtype, vlen);
-            float vflmul = getVflmul(new_vtype.vlmul);
-            uint32_t sew = getSew(new_vtype.vsew);
-            uint32_t new_vill =
-                !(vflmul >= 0.125 && vflmul <= 8) ||
-                sew > std::min(vflmul, 1.0f) * ELEN ||
-                (requested_vtype >> 8) != 0;
-
-            if (new_vill) {
-                vlmax = 0;
-                new_vtype = 0;
-                new_vtype.vill = 1;
-            }
-        }
-
-        xc->setMiscReg(MISCREG_VTYPE, new_vtype);
-
-        uint32_t current_vl = rVl;
-        uint32_t new_vl = 0;
-        if (vlmax == 0) {
-            new_vl = 0;
-        } else if (rd_bits == 0 && rs1_bits == 0) {
-            new_vl = current_vl > vlmax ? vlmax : current_vl;
-        } else if (rd_bits != 0 && rs1_bits == 0) {
-            new_vl = vlmax;
-        } else if (rs1_bits != 0) {
-            new_vl = requested_vl > vlmax ? vlmax : requested_vl;
-        }
-
-        xc->setMiscReg(MISCREG_VL, new_vl);
-
-        Rd = new_vl;
-        // renamed vl
-        xc->setRegOperand(this, 1, new_vl);
-        // renamed vtype
-        xc->setRegOperand(this, 2, (uint32_t)new_vtype);
 
         %(op_wb)s;
         return NoFault;

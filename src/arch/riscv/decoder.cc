@@ -28,6 +28,8 @@
  */
 
 #include "arch/riscv/decoder.hh"
+
+#include "arch/riscv/insts/unknown.hh"
 #include "arch/riscv/types.hh"
 #include "base/bitfield.hh"
 #include "debug/Decode.hh"
@@ -39,6 +41,26 @@ namespace RiscvISA
 {
 
 GenericISA::BasicDecodeCache<Decoder, ExtMachInst> Decoder::defaultCache;
+
+// Return true for instructions that require a valid VTYPE to execute.
+static bool
+requiresVtype(ExtMachInst inst)
+{
+    switch (inst.opcode7) {
+      case 0x57: // OP-V, except vector configuration
+        return inst.funct3 != 7;
+      case 0x07: // LOAD-FP
+      case 0x27: { // STORE-FP
+        // Vector widths share these opcodes with scalar floating point.
+        // Only whole-register transfers ignore VTYPE.
+        const bool whole_transfer = inst.mop == 0 && inst.lumop == 8;
+        return (inst.width == 0 || inst.width >= 5) &&
+               !whole_transfer;
+      }
+      default:
+        return false;
+    }
+}
 
 void Decoder::reset()
 {
@@ -105,16 +127,17 @@ Decoder::decode(PCStateBase &_next_pc)
         next_pc.compressed(false);
     }
 
-    emi.vtype8 = this->machVtype & 0xff;
+    emi.vtype8 = machVtype.vtype8;
+    emi.vill = vtypeReady && machVtype.vill;
+    if (emi.vill && requiresVtype(emi))
+        return new Unknown(emi.instBits);
+
     StaticInstPtr inst = decode(emi, next_pc.instAddr());
     if (inst->isVectorConfig()) {
         auto vset = static_cast<VConfOp*>(inst.get());
+        // A register-sourced VTYPE reaches fetch on the commit redirect.
         if (vset->vtypeIsImm) {
             this->setVtype(vset->earlyVtype);
-            VTYPE new_vtype = vset->earlyVtype;
-        }
-        else {
-            this->clearVtype();
         }
     }
 

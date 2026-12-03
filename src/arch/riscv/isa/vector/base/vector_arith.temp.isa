@@ -851,8 +851,7 @@ Fault
     // i is the local element index within its physical destination
     // register. This covers normal tails, fractional-LMUL physical
     // tails, and masked-off body elements.
-    const uint64_t viota_vstart =
-        xc->readMiscReg(MISCREG_VSTART);
+    const uint64_t viota_vstart = readVectorStart(xc);
 
     if ((rVl != 0) && (viota_vstart < rVl)) {
         for (uint32_t i = 0;
@@ -2189,8 +2188,7 @@ Fault
     // for different vs2 source registers. Apply destination
     // agnostic policy only after the last source-register
     // micro-op for this destination chunk.
-    const uint64_t gather_vstart =
-        xc->readMiscReg(MISCREG_VSTART);
+    const uint64_t gather_vstart = readVectorStart(xc);
 
     // Only architectural destination-register chunks may
     // receive tail/mask agnostic updates. Gather decomposition

@@ -375,7 +375,6 @@ class Commit
 
     /** Commits as many instructions as possible. */
     void commitInsts();
-    bool hasExecutedYoungerInst(ThreadID tid, InstSeqNum seq_num) const;
     void updateMstatusSd(ThreadID tid);
 
     /** Handle a deferred RAW MDP violation at the ROB head. */
