@@ -1287,6 +1287,12 @@ TLB::checkGPermissions(STATUS status,Addr vaddr,Addr gpaddr,BaseMMU::Mode mode, 
     return std::make_pair(continuePtw,NoFault);
 }
 
+bool
+TLB::pteNeedsADUpdate(const PTE &pte, BaseMMU::Mode mode)
+{
+    return !pte.a || (mode == BaseMMU::Write && !pte.d);
+}
+
 Fault
 TLB::createPagefault(Addr vaddr, Addr gPaddr,BaseMMU::Mode mode,bool G)
 {
@@ -2054,9 +2060,10 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
         (PrivilegeMode)(RegVal)req->get_twoStageTranslateMode();
     bool continuePtw = false;
     const bool is_prefetch = req->isPrefetch();
+    const bool g_only = vsatp.mode == AddrXlateMode::BARE;
 
     TlbEntry *e = nullptr;
-    if (vsatp.mode != 0) {
+    if (!g_only) {
         e = lookup(vaddr, vsatp.asid, mode, false, true, allstage, is_prefetch);
 
         if (e && e->vmid != hgatp.vmid)
@@ -2069,8 +2076,8 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
         return std::make_pair(H_L1miss, NoFault);
     }
 
-    DPRINTF(TLB, "l1tlb hit in %s\n", vsatp.mode != 0 ? "Allstage" : "Gstage");
-    if (vsatp.mode != 0) {
+    DPRINTF(TLB, "l1tlb hit in %s\n", !g_only ? "Allstage" : "Gstage");
+    if (!g_only) {
         // VS-stage permissions from the VS leaf; a/d included.
         if ((mode == BaseMMU::Write && !e->pteVS.d) || (!e->pteVS.a))
             fault = createPagefault(vaddr, 0, mode, false);
@@ -2086,6 +2093,11 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
         checkGPermissions(status, vaddr, fault_gpaddr, mode, e->pte, req->get_h_inst());
     if (fault != NoFault)
         return std::make_pair(h_l1AllstageHit, fault);
+
+    if (g_only && pteNeedsADUpdate(e->pte, mode)) {
+        return std::make_pair(h_l1AllstageHit,
+                              createPagefault(vaddr, fault_gpaddr, mode, true));
+    }
 
     req->setPaddr(e->paddr << PageShift | (vaddr & mask(e->logBytes)));
     return std::make_pair(h_l1AllstageHit, NoFault);

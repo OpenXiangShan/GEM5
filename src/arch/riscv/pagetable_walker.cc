@@ -1146,6 +1146,20 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
             fault = pageFault(true, true);
             return fault;
         } else {
+            if (twoStageLevel > 0) { // leaf superpage
+                const Addr pg_mask = mask(PageShift +
+                                          twoStageLevel * LEVEL_BITS);
+                if (((pte.ppn << 12) & pg_mask) != 0) {
+                    // missaligned superpage
+                    warn("missaligned superpage vaddr %lx\n",entry.vaddr);
+                    return endGstageWalk();
+                }
+                PgBase = (PgBase & ~pg_mask) | (gPaddr & pg_mask & ~PGMASK);
+            }
+            // With VS Bare, this leaf translates the original access.
+            if (isVsatp0Mode && TLB::pteNeedsADUpdate(pte, mode))
+                return endGstageWalk();
+
             inGstage = false;
             doEndWalk = true;
             doLLwalk = true;
@@ -1159,16 +1173,6 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
                                                       requestors.front().tc,
                                                       mainReq, mode);
 
-            Addr pg_mask;
-            if (twoStageLevel > 0) { // leaf superpage
-                pg_mask = ((1ULL << (12 + 9 * twoStageLevel)) - 1);
-                if (((pte.ppn << 12) & pg_mask) != 0) {
-                    // missaligned superpage
-                    warn("missaligned superpage vaddr %lx\n",entry.vaddr);
-                    return endGstageWalk();
-                }
-                PgBase = (PgBase & ~pg_mask) | (gPaddr & pg_mask & ~PGMASK);
-            }
             PgBase = PgBase | (gPaddr & PGMASK);
             vaddr_choose_flag = (PgBase & 0x3f) / 8; // 0b00111000
             nextcheck = PgBase;
