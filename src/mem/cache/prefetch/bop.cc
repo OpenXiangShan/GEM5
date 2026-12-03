@@ -1111,6 +1111,14 @@ BOP::bestOffsetLearning(Addr x, bool late, const PrefetchInfo &pfi)
 }
 
 void
+BOP::enableRequestBuffer(Queued &owner, unsigned destination, unsigned capacity,
+                         const char *stats_name)
+{
+    destinationLevel = destination;
+    requestBuffer.emplace(owner, capacity, false, stats_name);
+}
+
+void
 BOP::calculatePrefetch(const PrefetchInfo &pfi,
         std::vector<AddrPriority> &addresses, bool late)
 {
@@ -1183,18 +1191,24 @@ BOP::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriori
     if (archDBer && cache->level() == 1) {
         archDBer->l1PFTraceWrite(curTick(), pfi.getPC(), pfi.getAddr(), addr, src);
     }
-    InsertPFRequestToBuffer(AddrPriority(addr, prio, src, pfi.trigger_info));
-    Addr filter_key = sharedFilterKey(pfi, addr);
-    if (filter->contains(filter_key)) {
-        DPRINTF(BOPPrefetcher, "Skip recently prefetched: %lx\n", addr);
-        // Count filtered prefetch
-        prefetchStats.pfFiltered++;
-        return false;
+    if (requestBuffer) {
+        AddrPriority candidate(addr, prio, src, pfi.trigger_info);
+        const auto *trigger = pfi.trigger_info.pkt;
+        candidate.isVA = trigger && trigger->req->hasVaddr();
+        return requestBuffer->tryInsert(candidate, destinationLevel);
     } else {
-        DPRINTF(BOPPrefetcher, "Send pf: %lx\n", addr);
-        filter->insert(filter_key, 0);
-        addresses.push_back(AddrPriority(addr, prio, src));
-        return true;
+        Addr filter_key = sharedFilterKey(pfi, addr);
+        if (filter->contains(filter_key)) {
+            DPRINTF(BOPPrefetcher, "Skip recently prefetched: %lx\n", addr);
+            // Count filtered prefetch
+            prefetchStats.pfFiltered++;
+            return false;
+        } else {
+            DPRINTF(BOPPrefetcher, "Send pf: %lx\n", addr);
+            filter->insert(filter_key, 0);
+            addresses.push_back(AddrPriority(addr, prio, src));
+            return true;
+        }
     }
 }
 

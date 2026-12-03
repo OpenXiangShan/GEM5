@@ -1,6 +1,10 @@
 #ifndef __MEM_CACHE_PREFETCH_COMPOITE_WITH_WORKER_L2_HH__
 #define __MEM_CACHE_PREFETCH_COMPOITE_WITH_WORKER_L2_HH__
 
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
 #include <vector>
 
 #include "mem/cache/prefetch/bop.hh"
@@ -9,6 +13,7 @@
 #include "mem/cache/prefetch/composite_with_worker.hh"
 #include "mem/cache/prefetch/despacito_stream.hh"
 #include "mem/cache/prefetch/lldp.hh"
+#include "mem/cache/prefetch/pf_request_buffer.hh"
 #include "params/L2CompositeWithWorkerPrefetcher.hh"
 
 namespace gem5
@@ -40,7 +45,26 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
         cdp->addHintDownStream(down_stream);
     }
     void rxHint(BaseMMU::Translation *dpp) override;
+    void recvPrefetchHint(PacketPtr pkt, unsigned destination,
+                          Tick readyTick) override;
+    bool admitIncomingPrefetchPacket(const PacketPtr &pkt) override;
     void pfHitNotify(float accuracy, PrefetchSourceType pf_source, const PacketPtr &pkt) override;
+
+    enum class OutputSource
+    {
+        Receiver, Vbop, Pbop, Cdp
+    };
+    static constexpr std::array outputPriority = {
+        OutputSource::Receiver,
+        OutputSource::Vbop,
+        OutputSource::Pbop,
+        OutputSource::Cdp,
+    };
+    bool usesPFBuffer() const override { return usePFBuffer; }
+    // Peek at a candidate before taking the selected prefetch.
+    std::optional<ReadyPrefetch> peekReadyPrefetch(OutputSource source, Tick now) const;
+    PacketPtr takeReadyPrefetch(OutputSource source, uint64_t handle);
+    Tick nextOutputReadyTime() const;
 
     void setParentInfo(System *sys, ProbeManager *pm, CacheAccessor* _cache, unsigned blk_size) override;
     void addTLB(BaseTLB *tlb, bool functional) override;
@@ -76,13 +100,20 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     bool preferLLDP{false};
 
     const bool offloadLowAccuracy;
-    protected:
-    void InsertPFRequestToBuffer(const AddrPriority &addr_prio) override{
-      panic("SMS:InsertPFRequestToBuffer not implemented");
-    };
-  public:
-    bool GetPFRequestsFromBuffer(std::vector<AddrPriority> &addresses) override;
-    bool hasPFRequestsInBuffer() override;
+    // L1 hint awaiting the wrapper's next slice arbitration.
+    std::unique_ptr<Packet> pendingL1Hint;
+    Tick receiverReadyTick = MaxTick;
+    uint64_t receiverGeneration = 0;
+
+    PFRequestBuffer *getRequestBuffer(OutputSource source);
+    const PFRequestBuffer *getRequestBuffer(OutputSource source) const;
+    PFRequestBuffer *selectBufferForTranslation();
+    Tick nextSourceReadyTime(OutputSource source) const;
+    bool shouldOffloadHint(PrefetchSourceType source);
+    void acceptLocalL1Hint(PacketPtr pkt, Tick readyTick);
+
+  protected:
+    void processPrefetchBuffers() override;
 };
 
 }  // namespace prefetch

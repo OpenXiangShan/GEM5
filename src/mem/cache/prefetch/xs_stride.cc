@@ -311,33 +311,37 @@ XSStridePrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::ve
 {
     // Count generated prefetch
     prefetchStats.pfGenerated++;
-    Addr filter_key = sharedFilterKey(pfi, addr);
-    pfi.setTriggerInfo_PFsrc(src);
-    if (ahead_level > 1){
-        stridestream_pfFilter_l2l3->Insert(regionAddress(addr), uint64_t(1) << regionOffset(addr),0,true,false,pfi.isSecure(),ahead_level, &pfi.trigger_info);
-        if (filterL2->contains(filter_key)) {
-            DPRINTF(XSStridePrefetcher, "Skip recently prefetched: %lx\n", addr);
-            // Count filtered prefetch
-            prefetchStats.pfFiltered++;
-        } else {
-            DPRINTF(XSStridePrefetcher, "Send pf: %lx\n", addr);
-            filterL2->insert(filter_key, 0);
-            addresses.push_back(AddrPriority(addr, prio, src));
-            assert(ahead_level == 2 || ahead_level == 3);
-            addresses.back().pfahead_host = ahead_level;
-            addresses.back().pfahead = true;
-        }
+    if (submitRegion) {
+        pfi.setTriggerInfo_PFsrc(src);
+        submitRegion(regionAddress(addr) * regionSize,
+                     uint64_t(1) << regionOffset(addr), ahead_level,
+                     pfi.trigger_info);
     } else {
-        stridestream_pfFilter_l1->Insert(regionAddress(addr), uint64_t(1) << regionOffset(addr),0,true,false,pfi.isSecure(),ahead_level, &pfi.trigger_info);
-        if (filter->contains(filter_key)) {
-            DPRINTF(XSStridePrefetcher, "Skip recently prefetched: %lx\n", addr);
-            // Count filtered prefetch
-            prefetchStats.pfFiltered++;
+        Addr filter_key = sharedFilterKey(pfi, addr);
+        if (ahead_level > 1) {
+            if (filterL2->contains(filter_key)) {
+                DPRINTF(XSStridePrefetcher, "Skip recently prefetched: %lx\n", addr);
+                // Count filtered prefetch
+                prefetchStats.pfFiltered++;
+            } else {
+                DPRINTF(XSStridePrefetcher, "Send pf: %lx\n", addr);
+                filterL2->insert(filter_key, 0);
+                addresses.push_back(AddrPriority(addr, prio, src));
+                assert(ahead_level == 2 || ahead_level == 3);
+                addresses.back().pfahead_host = ahead_level;
+                addresses.back().pfahead = true;
+            }
         } else {
-            DPRINTF(XSStridePrefetcher, "Send pf: %lx\n", addr);
-            filter->insert(filter_key, 0);
-            addresses.push_back(AddrPriority(addr, prio, src));
-            addresses.back().pfahead = false;
+            if (filter->contains(filter_key)) {
+                DPRINTF(XSStridePrefetcher, "Skip recently prefetched: %lx\n", addr);
+                // Count filtered prefetch
+                prefetchStats.pfFiltered++;
+            } else {
+                DPRINTF(XSStridePrefetcher, "Send pf: %lx\n", addr);
+                filter->insert(filter_key, 0);
+                addresses.push_back(AddrPriority(addr, prio, src));
+                addresses.back().pfahead = false;
+            }
         }
     }
 }

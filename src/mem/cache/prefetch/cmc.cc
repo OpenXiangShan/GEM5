@@ -1,6 +1,5 @@
 #include "mem/cache/prefetch/cmc.hh"
 
-#include <memory>
 #include <unordered_map>
 
 #include "base/output.hh"
@@ -33,13 +32,7 @@ CMCPrefetcher::CMCStats::CMCStats(statistics::Group *parent)
       ADD_STAT(storageInserts, statistics::units::Count::get(),
                "CMC temporal sequences inserted into storage"),
       ADD_STAT(storageUpdates, statistics::units::Count::get(),
-               "CMC temporal sequences updated in storage"),
-      ADD_STAT(dataQueueEnqueues, statistics::units::Count::get(),
-               "CMC temporal sequences enqueued for buffered sending"),
-      ADD_STAT(dataQueueDrops, statistics::units::Count::get(),
-               "CMC queued temporal sequences dropped when the buffer is full"),
-      ADD_STAT(queuedCandidatesSent, statistics::units::Count::get(),
-               "CMC buffered candidates admitted for sending")
+               "CMC temporal sequences updated in storage")
 {
 }
 
@@ -104,8 +97,6 @@ CMCPrefetcher::CMCPrefetcher(const CMCPrefetcherParams &p)
             db.save_db(simout.resolve("cmc.db").c_str());
         }
     });
-    sendingEntry.invalidate();
-    sendIDX_PTR = 0;
 }
 
 void
@@ -174,15 +165,6 @@ CMCPrefetcher::doPrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &ad
         match_entry->refcnt++;
         int priority = Recorder::NR_ENTRY;
         uint32_t id = match_entry->id;
-        StorageEntry entry_copy(*match_entry);
-        entry_copy.trigger =
-            std::make_unique<TriggerInfo>(pfi.trigger_info);
-        if (tpDataQueue.size() >= maxTpDataQueueSize) {
-            tpDataQueue.pop_front();
-            statsCMC.dataQueueDrops++;
-        }
-        tpDataQueue.push_back(entry_copy);
-        statsCMC.dataQueueEnqueues++;
 
         int num_send = 0;
         for (auto addr: match_entry->addresses) {
@@ -366,7 +348,6 @@ CMCPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<
         addresses.push_back(AddrPriority(addr, prio, src));
         return true;
     }
-    return false;
 }
 
 void
@@ -383,68 +364,6 @@ CMCPrefetcher::StorageEntry::invalidate() {
         }
     }
     TaggedEntry::invalidate();
-}
-void 
-CMCPrefetcher::InsertPFRequestToBuffer(const AddrPriority &addr_prio) {
-    panic("CMCPrefetcher: InsertPFRequestToBuffer not implemented");
-}
-bool
-CMCPrefetcher::hasPFRequestsInBuffer() {
-    return !tpDataQueue.empty() || sendingEntry.isValid();
-}
-bool
-CMCPrefetcher::GetPFRequestsFromBuffer(std::vector<AddrPriority> &addresses) {
-    //if sendingEntry is valid, send next addr
-    if(sendingEntry.isValid()){
-        if(sendIDX_PTR < sendingEntry.addresses.size()){
-            Addr addr = sendingEntry.addresses[sendIDX_PTR];
-            sendIDX_PTR++;
-            if (sendingEntry.trigger) {
-                addresses.push_back(AddrPriority(addr,
-                    Recorder::NR_ENTRY - sendIDX_PTR + 1,
-                    PrefetchSourceType::CMC,
-                    *(sendingEntry.trigger)));
-            } else {
-                addresses.push_back(AddrPriority(addr,
-                    Recorder::NR_ENTRY - sendIDX_PTR + 1,
-                    PrefetchSourceType::CMC));
-            }
-            statsCMC.queuedCandidatesSent++;
-            return true;
-        }else{
-            //finished sending this entry
-            sendingEntry = StorageEntry();
-            sendingEntry.invalidate();
-            sendIDX_PTR = 0;
-        }
-    }
-    //load next entry from tpDataQueue
-    if(!tpDataQueue.empty()){
-        //copy front entry to sendingEntry
-        sendingEntry = StorageEntry(tpDataQueue.front());
-        tpDataQueue.pop_front();
-        sendIDX_PTR = 0;
-        if(sendIDX_PTR < sendingEntry.addresses.size()){
-            Addr addr = sendingEntry.addresses[sendIDX_PTR];
-            sendIDX_PTR++;
-            if (sendingEntry.trigger) {
-                addresses.push_back(AddrPriority(addr,
-                    Recorder::NR_ENTRY - sendIDX_PTR + 1,
-                    PrefetchSourceType::CMC,
-                    *(sendingEntry.trigger)));
-            } else {
-                addresses.push_back(AddrPriority(addr,
-                    Recorder::NR_ENTRY - sendIDX_PTR + 1,
-                    PrefetchSourceType::CMC));
-            }
-            statsCMC.queuedCandidatesSent++;
-            return true;
-        }else{
-            //should not happen
-            panic("CMCPrefetcher: empty addresses in sendingEntry");
-        }
-    }
-    return false;
 }
 
 }  // prefetch

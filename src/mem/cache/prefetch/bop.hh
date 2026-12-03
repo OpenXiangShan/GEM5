@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <deque>
 #include <list>
+#include <optional>
 #include <queue>
 #include <set>
 #include <string>
@@ -50,6 +51,7 @@
 
 #include "base/sat_counter.hh"
 #include "base/statistics.hh"
+#include "mem/cache/prefetch/pf_request_buffer.hh"
 #include "mem/cache/prefetch/queued.hh"
 #include "mem/packet.hh"
 
@@ -85,6 +87,8 @@ class BOP : public Queued
         const unsigned int delayTicks;
         /** Cross page parameters */
         const bool crossPage;
+        std::optional<PFRequestBuffer> requestBuffer;
+        unsigned destinationLevel = 0;
         /** Adapt Bop Offset */
         const bool enableAdaptOffset;
 
@@ -342,6 +346,13 @@ class BOP : public Queued
         };
 
         using Queued::calculatePrefetch;
+
+        void enableRequestBuffer(Queued &owner, unsigned destination,
+                                 unsigned capacity, const char *stats_name);
+        PFRequestBuffer *getRequestBuffer()
+        {
+            return requestBuffer ? &*requestBuffer : nullptr;
+        }
 
         void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, bool late);
         

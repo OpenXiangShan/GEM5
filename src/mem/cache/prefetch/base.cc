@@ -61,6 +61,12 @@ GEM5_DEPRECATED_NAMESPACE(Prefetcher, prefetch);
 namespace prefetch
 {
 
+void
+Base::recvPrefetchHint(PacketPtr pkt, unsigned destination, Tick ready)
+{
+    delete pkt;
+}
+
 Base::PrefetchInfo::PrefetchInfo(PacketPtr pkt, Addr addr, bool miss)
   : address(addr), pc(pkt->req->hasPC() ? pkt->req->getPC() : 0),
     requestorId(pkt->req->requestorId()),

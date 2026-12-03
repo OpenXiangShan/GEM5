@@ -105,7 +105,6 @@ WorkerPrefetcher::transfer()
         }
         dpp_it = localBuffer.erase(dpp_it);
         count++;
-        latestTransferTick = curTick();
     }
     if (!localBuffer.empty() && !transferEvent->scheduled()) {
         schedule(transferEvent, nextCycle());

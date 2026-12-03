@@ -41,6 +41,7 @@
 #define BITS(x, hi, lo) (((x) >> (lo)) & BITMASK((hi) - (lo) + 1))
 #include <list>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,7 @@
 #include "debug/CDPHotVpns.hh"
 #include "mem/cache/base.hh"
 #include "mem/cache/prefetch/associative_set_impl.hh"
+#include "mem/cache/prefetch/pf_request_buffer.hh"
 #include "mem/cache/prefetch/queued.hh"
 #include "mem/packet.hh"
 #include "params/CDP.hh"
@@ -71,6 +73,8 @@ namespace prefetch
 {
 class CDP : public Queued
 {
+    std::optional<PFRequestBuffer> requestBuffer;
+    Tick lastCandidateCycle = MaxTick;
 
     std::vector<bool> enable_prf_filter;
     std::vector<bool> enable_prf_filter2;
@@ -399,6 +403,12 @@ class CDP : public Queued
     const uint64_t filterEntryGranularityBits;
 
   public:
+    void enableRequestBuffer(Queued &owner);
+    PFRequestBuffer *getRequestBuffer()
+    {
+        return requestBuffer ? &*requestBuffer : nullptr;
+    }
+
     StatGroup *prefetchStatsPtr = nullptr;
     RequestorID parentRid;
     std::pair<long, long> l3_miss_info;  // (cdp_l3_miss,l3_total_miss_num)
@@ -430,12 +440,7 @@ class CDP : public Queued
 
     CDP(const CDPParams &p);
 
-    ~CDP()
-    {
-        // Delete the pfLRUFilter pointer to release memory
-        Queued::~Queued();
-        delete pfLRUFilter;
-    }
+    ~CDP() override = default;
 
     ByteOrder byteOrder;
 
@@ -541,7 +546,8 @@ class CDP : public Queued
     };
 
 
-    boost::compute::detail::lru_cache<Addr, Addr> *pfLRUFilter;
+    boost::compute::detail::lru_cache<Addr, Addr> localPFFilter{128};
+    boost::compute::detail::lru_cache<Addr, Addr> *pfLRUFilter{&localPFFilter};
     std::list<DeferredPacket> localBuffer;
     unsigned depth{4};
 
@@ -565,6 +571,7 @@ class CDP : public Queued
         statistics::Scalar missNotifyCalled;
         statistics::Scalar pfHitCDP;
         statistics::Scalar passedFilter;
+        statistics::Scalar candidateInputBusy;
         statistics::Scalar inserted;
     } cdpStats;
 };

@@ -84,7 +84,6 @@ CDP::CDP(const CDPParams &p)
         enable_prf_filter.push_back(false);
     }
     prefetchStatsPtr = &prefetchStats;
-    pfLRUFilter = new boost::compute::detail::lru_cache<Addr, Addr>(128);
     // filterEntryGranularity should be power of 2, and greater than cache block size
     assert((p.filter_entry_granularity % 2) == 0 && p.filter_entry_granularity >= 64);
     assert(filterRegionBlks % 2 == 0);
@@ -148,6 +147,8 @@ CDP::CDPStats::CDPStats(statistics::Group *parent)
       ADD_STAT(pfHitCDP, statistics::units::Count::get(),
                "Number of times demand access hits cdp prefetched block"),
       ADD_STAT(passedFilter, statistics::units::Count::get(), "Number of prefetch requests passed the filter"),
+      candidateInputBusy(this, "sliceInputBusy", statistics::units::Count::get(),
+          "Candidates not sampled by the L2 CDP source input"),
       ADD_STAT(inserted, statistics::units::Count::get(), "Number of prefetches inserted")
 {
     ThrottlingActionDist.init(0, 5, 1).flags(statistics::nozero);
@@ -370,46 +371,45 @@ bool
 CDP::sendPFWithFilter(const PacketPtr &pkt, Addr addr, std::vector<AddrPriority> &addresses,
     int prio, PrefetchSourceType pfSource, int pf_depth)
 {
-    //fake a PrefetchInfo, thus this reill pf will use Queued::PFSendEventWrapper to send out pf req
     PrefetchInfo pfi(pkt, pkt->req->getVaddr(), false);
     pfi.setTriggerInfo(pkt);
+    return sendPFWithFilter(pfi, addr, addresses, prio, pfSource, pf_depth);
+}
 
-    AddrPriority buffered_addr(addr, prio, pfSource, pfi.trigger_info);
-    buffered_addr.depth = pf_depth;
-    InsertPFRequestToBuffer(buffered_addr);
-    Addr filter_key = sharedFilterKey(pfi, addr);
-    if (pfLRUFilter->contains(filter_key)) {
-        return false;
-    } else {
-        pfLRUFilter->insert(filter_key, 0);
-        AddrPriority addr_prio = AddrPriority(addr, prio, pfSource);
-        addr_prio.depth = pf_depth;
-        addresses.push_back(addr_prio);
-        cdpStats.passedFilter++;
-        return true;
-    }
-    return false;
+void
+CDP::enableRequestBuffer(Queued &owner)
+{
+    requestBuffer.emplace(owner, 16, true, "cdpBuffer");
+    requestBuffer->setPaFilter([this](Addr addr) { return needFilter(addr); });
 }
 
 bool
 CDP::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriority> &addresses,
     int prio, PrefetchSourceType pfSource, int pf_depth)
 {
-    AddrPriority buffered_addr(addr, prio, pfSource, pfi.trigger_info);
-    buffered_addr.depth = pf_depth;
-    InsertPFRequestToBuffer(buffered_addr);
-    Addr filter_key = sharedFilterKey(pfi, addr);
-    if (pfLRUFilter->contains(filter_key)) {
-        return false;
+    if (requestBuffer) {
+        const Tick cycle = cpuCycle();
+        if (lastCandidateCycle == cycle) {
+            cdpStats.candidateInputBusy++;
+            return false;
+        }
+        lastCandidateCycle = cycle;
+        AddrPriority candidate(addr, prio, pfSource, pfi.trigger_info);
+        candidate.depth = pf_depth;
+        return requestBuffer->tryInsert(candidate, 2, false);
     } else {
-        pfLRUFilter->insert(filter_key, 0);
-        AddrPriority addr_prio = AddrPriority(addr, prio, pfSource);
-        addr_prio.depth = pf_depth;
-        addresses.push_back(addr_prio);
-        cdpStats.passedFilter++;
-        return true;
+        Addr filter_key = sharedFilterKey(pfi, addr);
+        if (pfLRUFilter->contains(filter_key)) {
+            return false;
+        } else {
+            pfLRUFilter->insert(filter_key, 0);
+            AddrPriority addr_prio = AddrPriority(addr, prio, pfSource);
+            addr_prio.depth = pf_depth;
+            addresses.push_back(addr_prio);
+            cdpStats.passedFilter++;
+            return true;
+        }
     }
-    return false;
 }
 
 void

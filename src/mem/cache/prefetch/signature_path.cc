@@ -373,7 +373,6 @@ bool
 SignaturePath::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriority> &addresses, int prio,
                                 boost::compute::detail::lru_cache<Addr, Addr> &filter)
 {
-    InsertPFRequestToBuffer(AddrPriority(addr, prio, PrefetchSourceType::SPP, pfi.trigger_info));
     Addr filter_key = sharedFilterKey(pfi, addr);
     if (filter.contains(filter_key)) {
         DPRINTF(SPP, "Skip recently prefetched: %lx\n", addr);

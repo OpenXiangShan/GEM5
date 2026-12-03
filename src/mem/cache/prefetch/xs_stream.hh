@@ -108,8 +108,8 @@ class XsStreamPrefetcher : public Queued
         panic("not implemented");
     };
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, int late_num);
-    PrefetchFilter* stridestream_pfFilter_l1;
-    PrefetchFilter* stridestream_pfFilter_l2l3;
+    std::function<void(Addr, uint64_t, unsigned, const PFTriggerInfo &)>
+        submitRegion;
 };
 }
 }

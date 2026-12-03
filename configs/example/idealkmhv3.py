@@ -151,7 +151,7 @@ def setKmhV3IdealParams(args, system):
         for i in range(args.num_cpus):
             if args.classic_l2:
                 system.l2_caches[i].wpu = NULL
-                system.l2_caches[i].slice_num = 0 # 4 -> 0, no slice
+                system.l2_caches[i].num_slices = 0
                 l2_prefetcher = system.l2_caches[i].prefetcher
             else:
                 l2_wrapper = system.l2_wrappers[i]
@@ -201,6 +201,7 @@ if __name__ == '__m5_main__':
     args.l3_size = '32MB'
     args.l1d_enable_lldp = True
     args.l2_enable_lldp = True
+    args.enable_pf_buffer = False
     # Match the memories with the CPUs, based on the options for the test system
     TestMemClass = Simulation.setMemClass(args)
 

@@ -58,6 +58,8 @@ class PrefetcherForwarder : public Base
     void nofityHitToDownStream(const PacketPtr &pkt) override;
 
     void rxHint(BaseMMU::Translation *dpp) override;
+    void recvPrefetchHint(PacketPtr pkt, unsigned destination,
+                          Tick ready) override;
     void notifyIns(int ins_num) override;
     void pfHitNotify(float accuracy, PrefetchSourceType pf_source, const PacketPtr &pkt) override;
 

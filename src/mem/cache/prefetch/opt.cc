@@ -218,17 +218,7 @@ bool
 OptPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriority> &addresses, int prio,
                                 PrefetchSourceType src, int ahead_level)
 {
-    //buffered prefetch
-    AddrPriority pf_req = AddrPriority(addr, prio, src, pfi.trigger_info);
-    if (ahead_level > 1) {
-        assert(ahead_level == 2 || ahead_level == 3);
-        pf_req.pfahead_host = ahead_level;
-        pf_req.pfahead = true;
-    } else {
-        pf_req.pfahead = false;
-    }
-    InsertPFRequestToBuffer(pf_req);
-    // origin prefetch
+    assert(ahead_level <= 3);
     Addr filter_key = sharedFilterKey(pfi, addr);
     if (filter->contains(filter_key)) {
         DPRINTF(OptPrefetcher, "Skip recently prefetched: %lx\n", addr);

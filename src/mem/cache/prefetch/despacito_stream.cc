@@ -155,7 +155,6 @@ DespacitoStreamPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, 
         archDBer->despacitoTraceWrite(curTick(), addr, 0, pfi.hasPC() ? pfi.getPC() : 0,
         pfi.hasPC(), pfi.isCacheMiss(), false);
     }
-    InsertPFRequestToBuffer(AddrPriority(addr, prio, src, pfi.trigger_info));
     Addr filter_key = sharedFilterKey(pfi, addr);
     if (filter->contains(filter_key)) {
         DPRINTF(DespacitoStreamPrefetcher, "Skip recently prefetched: %lx\n", addr);

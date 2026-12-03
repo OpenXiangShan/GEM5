@@ -7,6 +7,7 @@
 #include "debug/HWPrefetch.hh"
 #include "mem/cache/prefetch/composite_with_worker.hh"
 #include "mem/cache/prefetch/lldp.hh"
+#include "mem/cache/xs_l2/SlicedCacheAccessor.hh"
 
 namespace gem5
 {
@@ -42,6 +43,124 @@ L2CompositeWithWorkerPrefetcher::L2CompositeWithWorkerPrefetcher(const L2Composi
     despacitoStream->filter = &pfLRUFilter;
     assert(lldp);
     cdp->parentRid = p.sys->getRequestorId(this);
+
+    if (usePFBuffer) {
+        if (enableBOP) {
+            largeBOP->enableRequestBuffer(*this, 2, 16, "vbopBuffer");
+            // PBOP has a producer stage and one skid entry for a stalled output.
+            smallBOP->enableRequestBuffer(*this, 2, 2, "pbopBuffer");
+        }
+        if (enableCDP) {
+            cdp->enableRequestBuffer(*this);
+        }
+    }
+}
+
+const PFRequestBuffer *
+L2CompositeWithWorkerPrefetcher::getRequestBuffer(OutputSource source) const
+{
+    switch (source) {
+      case OutputSource::Vbop:
+        return largeBOP->getRequestBuffer();
+      case OutputSource::Pbop:
+        return smallBOP->getRequestBuffer();
+      case OutputSource::Cdp:
+        return cdp->getRequestBuffer();
+      default:
+        return nullptr;
+    }
+}
+
+PFRequestBuffer *
+L2CompositeWithWorkerPrefetcher::getRequestBuffer(OutputSource source)
+{
+    return const_cast<PFRequestBuffer *>(
+        std::as_const(*this).getRequestBuffer(source));
+}
+
+std::optional<ReadyPrefetch>
+L2CompositeWithWorkerPrefetcher::peekReadyPrefetch(OutputSource source, Tick now) const
+{
+    if (const auto *buffer = getRequestBuffer(source)) {
+        return buffer->peekReadyPrefetch(now);
+    }
+    if (source == OutputSource::Receiver && pendingL1Hint &&
+        receiverReadyTick <= now) {
+        return ReadyPrefetch{pendingL1Hint->getAddr(), receiverGeneration};
+    }
+    return std::nullopt;
+}
+
+PacketPtr
+L2CompositeWithWorkerPrefetcher::takeReadyPrefetch(OutputSource source,
+                                                   uint64_t handle)
+{
+    PacketPtr pkt = nullptr;
+    if (auto *buffer = getRequestBuffer(source)) {
+        pkt = buffer->takeReadyPrefetch(handle);
+    } else if (const auto candidate = peekReadyPrefetch(source, curTick());
+               candidate && candidate->handle == handle) {
+        pkt = pendingL1Hint.release();
+        receiverReadyTick = MaxTick;
+        prefetchStats.pfaheadProcess++;
+    }
+
+    if (pkt) {
+        recordPrefetchDequeued(pkt);
+    }
+    return pkt;
+}
+
+Tick
+L2CompositeWithWorkerPrefetcher::nextSourceReadyTime(OutputSource source) const
+{
+    if (source == OutputSource::Receiver) {
+        return receiverReadyTick;
+    }
+    const auto *buffer = getRequestBuffer(source);
+    return buffer ? buffer->nextPrefetchReadyTime() : MaxTick;
+}
+
+Tick
+L2CompositeWithWorkerPrefetcher::nextOutputReadyTime() const
+{
+    Tick readyTick = MaxTick;
+    for (const auto source : outputPriority) {
+        readyTick = std::min(readyTick, nextSourceReadyTime(source));
+    }
+    return readyTick;
+}
+
+PFRequestBuffer *
+L2CompositeWithWorkerPrefetcher::selectBufferForTranslation()
+{
+    // One logical TLB port. PBOP can need it when cross-page requests are enabled.
+    static constexpr std::array translationPriority = {
+        OutputSource::Vbop,
+        OutputSource::Cdp,
+        OutputSource::Pbop,
+    };
+    for (const auto source : translationPriority) {
+        auto *buffer = getRequestBuffer(source);
+        if (buffer && buffer->hasPendingTranslation()) {
+            return buffer;
+        }
+    }
+    return nullptr;
+}
+
+void
+L2CompositeWithWorkerPrefetcher::processPrefetchBuffers()
+{
+    auto *buffer = selectBufferForTranslation();
+    if (!buffer) {
+        return;
+    }
+
+    buffer->issueTranslation();
+    if (selectBufferForTranslation()) {
+        schedulePrefetchBufferProcessing();
+    }
 }
 
 void
@@ -88,23 +207,88 @@ L2CompositeWithWorkerPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std:
 }
 
 void
-L2CompositeWithWorkerPrefetcher::rxHint(BaseMMU::Translation *dpp)
+L2CompositeWithWorkerPrefetcher::rxHint(BaseMMU::Translation *translation)
 {
-    if (offloadLowAccuracy) {
-        auto ptr = reinterpret_cast<DeferredPacket *>(dpp);
-        float cdp_ratio =
-            (prefetchStats.pfDequeued_srcs[PrefetchSourceType::CDP].value()) /
-            (prefetchStats.pfDequeued.value());
-        float acc = (prefetchStats.pfUseful_srcs[ptr->pfInfo.getXsMetadata().prefetchSource].value()) /
-                    (prefetchStats.pfDequeued_srcs[ptr->pfInfo.getXsMetadata().prefetchSource].value());
-
-        if (hasHintDownStream() && cdp_ratio > 0.5 && acc < 0.5) {
-            hintDownStream->rxHint(dpp);
-            return;
-        }
+    auto *hint = static_cast<DeferredPacket *>(translation);
+    if (usesPFBuffer()) {
+        const unsigned destination = hint->pfahead ? hint->pfahead_host :
+                                                    cache->level();
+        recvPrefetchHint(hint->pkt, destination, hint->tick);
+    } else if (shouldOffloadHint(
+                   hint->pfInfo.getXsMetadata().prefetchSource)) {
+        hintDownStream->rxHint(translation);
+    } else {
+        WorkerPrefetcher::rxHint(translation);
     }
-    // don't offload or accurate enough
-    WorkerPrefetcher::rxHint(dpp);
+}
+
+bool
+L2CompositeWithWorkerPrefetcher::shouldOffloadHint(
+    PrefetchSourceType source)
+{
+    if (!offloadLowAccuracy || !hasHintDownStream()) {
+        return false;
+    }
+    source = sanitizePfControlSourceType(source);
+    const auto dequeued = prefetchStats.pfDequeued.value();
+    const auto source_dequeued = prefetchStats.pfDequeued_srcs[source].value();
+    if (!dequeued || !source_dequeued) {
+        return false;
+    }
+    const float cdp_ratio =
+        prefetchStats.pfDequeued_srcs[PrefetchSourceType::CDP].value() / dequeued;
+    const float accuracy =
+        prefetchStats.pfUseful_srcs[source].value() / source_dequeued;
+    return cdp_ratio > 0.5f && accuracy < 0.5f;
+}
+
+void
+L2CompositeWithWorkerPrefetcher::recvPrefetchHint(PacketPtr pkt,
+                                                  unsigned destination,
+                                                  Tick readyTick)
+{
+    if (usesPFBuffer()) {
+        if (destination <= cache->level() &&
+            shouldOffloadHint(pkt->getPFSource())) {
+            destination = cache->level() + 1;
+        }
+        if (destination <= cache->level()) {
+            acceptLocalL1Hint(pkt, readyTick);
+        } else if (hasHintDownStream()) {
+            workerStats.hintsOffloaded++;
+            sendPrefetchHint(pkt, destination, readyTick);
+        } else {
+            delete pkt;
+        }
+    } else {
+        Queued::recvPrefetchHint(pkt, destination, readyTick);
+    }
+}
+
+void
+L2CompositeWithWorkerPrefetcher::acceptLocalL1Hint(PacketPtr pkt, Tick readyTick)
+{
+    workerStats.hintsReceived++;
+    // The aligned L1 sends one local hint per wrapper cycle. A legacy rxHint()
+    // burst or a faster sender can arrive before the wrapper takes the first.
+    if (pendingL1Hint) {
+        delete pkt;
+        return;
+    }
+    pendingL1Hint.reset(pkt);
+    receiverReadyTick = readyTick;
+    ++receiverGeneration;
+    notifyPrefetchReady(receiverReadyTick);
+}
+
+bool
+L2CompositeWithWorkerPrefetcher::admitIncomingPrefetchPacket(const PacketPtr &pkt)
+{
+    if (usesPFBuffer()) {
+        return true;
+    } else {
+        return Queued::admitIncomingPrefetchPacket(pkt);
+    }
 }
 
 void
@@ -127,11 +311,7 @@ L2CompositeWithWorkerPrefetcher::pfHitNotify(float accuracy, PrefetchSourceType 
         cdp->pfHitNotify(accuracy, pf_source, pkt, addressGenBuffer);
     }
 
-    if (usePFBuffer) {
-        if (cdp->hasPFRequestsInBuffer() && !PFReqSendEvent.scheduled()) {
-            schedule(PFReqSendEvent, nextCycle());
-        }
-    } else if (addressGenBuffer.size()) {
+    if (!usesPFBuffer() && !addressGenBuffer.empty()) {
         assert(pkt->req->hasVaddr());
         postNotifyInsert(pkt, addressGenBuffer);
     }
@@ -141,6 +321,9 @@ L2CompositeWithWorkerPrefetcher::pfHitNotify(float accuracy, PrefetchSourceType 
 void
 L2CompositeWithWorkerPrefetcher::setParentInfo(System *sys, ProbeManager *pm, CacheAccessor* _cache, unsigned blk_size)
 {
+    fatal_if(usesPFBuffer() &&
+                 !dynamic_cast<SlicedCacheAccessor *>(_cache),
+             "%s: use_pf_buffer requires an L2CacheWrapper", name());
     cdp->setParentInfo(sys, pm, _cache, blk_size);
     cdp->setStatsPtr(&prefetchStats);
     largeBOP->setParentInfo(sys, pm, _cache, blk_size);
@@ -228,56 +411,12 @@ L2CompositeWithWorkerPrefetcher::notifyFill(const PacketPtr &pkt)
         cdp->notifyFill(pkt, addressGenBuffer);
     }
 
-    if (usePFBuffer) {
-        if (cdp->hasPFRequestsInBuffer() && !PFReqSendEvent.scheduled()) {
-            schedule(PFReqSendEvent, nextCycle());
-        }
-    } else if (addressGenBuffer.size()) {
+    if (!usesPFBuffer() && !addressGenBuffer.empty()) {
         assert(pkt->req->hasVaddr());
         postNotifyInsert(pkt, addressGenBuffer);
     }
     addressGenBuffer.clear();
 }
-bool 
-L2CompositeWithWorkerPrefetcher::GetPFRequestsFromBuffer(std::vector<AddrPriority> &addresses) 
-{
-    //here we decide which to send for this cycle
-    //L1 Streamstride>berti>SMS>CMC
-    //L2 Streamstride>SMS>vBOP>pbop>TP
-    if(pfq.size() == queueSize) {
-        return false;
-    }
-    bool L2PFsent = false;
-    L2PFsent = ticksToCycles(latestTransferTick) == ticksToCycles(curTick());
-    if (!L2PFsent && largeBOP->hasPFRequestsInBuffer()){
-        L2PFsent = largeBOP->GetPFRequestsFromBuffer(addresses);
-    }
-    if (!L2PFsent && smallBOP->hasPFRequestsInBuffer()){
-        L2PFsent = smallBOP->GetPFRequestsFromBuffer(addresses);
-    }
-    if (!L2PFsent && despacitoStream->hasPFRequestsInBuffer()){
-        L2PFsent = despacitoStream->GetPFRequestsFromBuffer(addresses);
-    }
-    if (!L2PFsent && cdp->hasPFRequestsInBuffer()){
-        L2PFsent = cdp->GetPFRequestsFromBuffer(addresses);
-    }
-    if (!L2PFsent && cmc->hasPFRequestsInBuffer()){
-        L2PFsent = cmc->GetPFRequestsFromBuffer(addresses);
-    }
-    // For now we dont have L3PF
-    // bool L3PFsent = false;
-    // L3PFsent = stridestream_pfFilter_l2l3.GetPFAddrL3(addresses);
-    // if (!L3PFsent){
-    //     L3PFsent = sms_pfFilter.GetPFAddrL3(addresses);
-    // }
-    return L2PFsent;
-}
-bool L2CompositeWithWorkerPrefetcher::hasPFRequestsInBuffer() {
-    return  largeBOP->hasPFRequestsInBuffer() ||
-            smallBOP->hasPFRequestsInBuffer() ||
-            cmc->hasPFRequestsInBuffer() ||
-            cdp->hasPFRequestsInBuffer() ||
-            despacitoStream->hasPFRequestsInBuffer();
-        }
+
 }  // namespace prefetch
 }  // namespace gem5

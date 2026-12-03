@@ -61,8 +61,14 @@ namespace prefetch
 
 using PFTriggerInfo = Base::PFtriggerInfo;
 
+struct BufferedPrefetchRequest;
+class PFRequestBuffer;
+
 class Queued : public Base
 {
+    friend struct BufferedPrefetchRequest;
+    friend class PFRequestBuffer;
+
   public:
     struct PrefetchCmd
     {
@@ -385,6 +391,14 @@ class Queued : public Base
                                    PrefetchSourceType source, bool miss_repeat);
     PacketPtr getPacket() override;
 
+    void sendPrefetchHint(PacketPtr pkt, unsigned destination, Tick ready);
+    void recvPrefetchHint(PacketPtr pkt, unsigned destination,
+                          Tick ready) override;
+    // Schedule source input and translation processing on the next edge.
+    void schedulePrefetchBufferProcessing();
+    // Notify the consumer when a request becomes eligible for output.
+    virtual void notifyPrefetchReady(Tick ready);
+
     bool hasPendingPacket() override;
 
     bool admitIncomingPrefetchPacket(const PacketPtr &pkt) override;
@@ -504,34 +518,9 @@ class Queued : public Base
     void offloadToDownStream() override;
   protected:
     const bool usePFBuffer{false};
-    std::list<AddrPriority> PFRequestBuffer;
-    const int max_pf_buffer_size{8};
-    //here we implement a buffer that drop the pf requests when the buffer is full
-    virtual void InsertPFRequestToBuffer(const AddrPriority &addr_prio) {
-        if (PFRequestBuffer.size() < max_pf_buffer_size) {
-            PFRequestBuffer.push_back(addr_prio);
-        }else{
-            PFRequestBuffer.pop_front();
-            PFRequestBuffer.push_back(addr_prio);
-        }
-    };
-    /** Event to handle the delay queue processing */
-    void PFSendEventWrapper();
-    EventFunctionWrapper PFReqSendEvent;
-
-  public:
-    virtual bool hasPFRequestsInBuffer()  {
-        return !PFRequestBuffer.empty();
-    }
-    virtual bool GetPFRequestsFromBuffer(std::vector<AddrPriority> &addresses) {
-        if (PFRequestBuffer.empty()) {
-            return false;
-        }
-        AddrPriority addr_prio = PFRequestBuffer.front();
-        PFRequestBuffer.pop_front();
-        addresses.push_back(addr_prio);
-        return true;
-    };
+    virtual bool usesPFBuffer() const { return false; }
+    virtual void processPrefetchBuffers() {}
+    EventFunctionWrapper prefetchBufferEvent;
 };
 
 } // namespace prefetch

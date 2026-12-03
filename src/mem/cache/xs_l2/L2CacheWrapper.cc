@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
+#include "base/cprintf.hh"
 #include "base/trace.hh"
 #include "debug/L2CacheWrapper.hh"
 #include "sim/system.hh"
@@ -23,6 +25,11 @@ L2CacheWrapper::L2CacheWrapper(const L2CacheWrapperParams &p)
       dirSramBanks(p.dir_sram_banks),
       sliced_cache_accessor(this),
       prefetcher(p.prefetcher),
+      prefetchQueueSize(p.prefetch_queue_size),
+      slicePrefetchEvent([this] { processSlicePrefetches(); },
+                         name() + ".slicePrefetch", false,
+                         Event::CPU_Tick_Pri + 1),
+      prefetchStats(*this, p.num_slices),
       system(p.system)
 {
     if (p.num_slices == 0 || (p.num_slices & (p.num_slices - 1)) != 0) {
@@ -42,8 +49,65 @@ L2CacheWrapper::L2CacheWrapper(const L2CacheWrapperParams &p)
     }
     if (prefetcher) {
         prefetcher->setParentInfo(system, getProbeManager(), &sliced_cache_accessor, 1 << block_bits);
+        l2CompositePrefetcher =
+            dynamic_cast<prefetch::L2CompositeWithWorkerPrefetcher *>(prefetcher);
+        if (usesPFBuffer()) {
+            fatal_if(prefetchQueueSize == 0,
+                     "%s: prefetch_queue_size must be positive", name());
+            slicePrefetchStates.resize(p.num_slices);
+            selectedPrefetchBySlice.resize(p.num_slices);
+        }
         prefetcher->setPacketReadyCallback(
             [this](Tick ready) { scheduleSendPrefetch(ready); });
+    }
+}
+
+L2CacheWrapper::~L2CacheWrapper()
+{
+    if (sendPrefetchEvent.scheduled())
+        deschedule(sendPrefetchEvent);
+    if (slicePrefetchEvent.scheduled())
+        deschedule(slicePrefetchEvent);
+    delete outstanding_prefetch;
+    for (auto &slice : slicePrefetchStates) {
+        delete slice.pending;
+        for (auto pkt : slice.queue)
+            delete pkt;
+    }
+}
+
+L2CacheWrapper::PrefetchStats::PrefetchStats(L2CacheWrapper &wrapper,
+                                           unsigned slices)
+    : statistics::Group(&wrapper, "slicePrefetch"),
+      owner(wrapper),
+      ADD_STAT(accepted, statistics::units::Count::get(),
+               "Prefetches accepted at each slice FIFO ingress"),
+      ADD_STAT(overwritten, statistics::units::Count::get(),
+               "Queued prefetches overwritten on FIFO full"),
+      ADD_STAT(rejected, statistics::units::Count::get(),
+               "Prefetch send attempts rejected by each slice"),
+      ADD_STAT(sent, statistics::units::Count::get(),
+               "Prefetches accepted by each slice request port"),
+      ADD_STAT(occupancy, statistics::units::Count::get(),
+               "Prefetch FIFO entries still occupied at dump"),
+      ADD_STAT(pending, statistics::units::Count::get(),
+               "Prefetches still occupying the send slot at dump")
+{
+    for (auto *stat : {&accepted, &overwritten, &rejected, &sent,
+                       &occupancy, &pending}) {
+        stat->init(slices);
+        for (unsigned id = 0; id < slices; ++id)
+            stat->subname(id, csprintf("slice%u", id));
+    }
+}
+
+void
+L2CacheWrapper::PrefetchStats::preDumpStats()
+{
+    for (unsigned id = 0; id < owner.slicePrefetchStates.size(); ++id) {
+        const auto &slice = owner.slicePrefetchStates[id];
+        occupancy[id] = slice.queue.size();
+        pending[id] = slice.pending != nullptr;
     }
 }
 
@@ -57,19 +121,23 @@ L2CacheWrapper::needPrefetch()
 void
 L2CacheWrapper::scheduleSendPrefetch(Tick ready)
 {
-    if (!needPrefetch())
-        return;
+    if (usesPFBuffer()) {
+        scheduleSlicePrefetches();
+    } else {
+        if (!needPrefetch())
+            return;
 
-    Tick nextReady = outstanding_prefetch ? curTick() :
-        prefetcher->nextPrefetchReadyTime();
-    if (ready != MaxTick)
-        nextReady = std::min(nextReady, ready);
-    const Tick sendTick = std::max(nextCycleLastTick(), nextReady);
+        Tick nextReady = outstanding_prefetch ? curTick() :
+            prefetcher->nextPrefetchReadyTime();
+        if (ready != MaxTick)
+            nextReady = std::min(nextReady, ready);
+        const Tick sendTick = std::max(nextCycleLastTick(), nextReady);
 
-    if (!sendPrefetchEvent.scheduled())
-        schedule(sendPrefetchEvent, sendTick);
-    else if (sendPrefetchEvent.when() != sendTick)
-        reschedule(sendPrefetchEvent, sendTick);
+        if (!sendPrefetchEvent.scheduled())
+            schedule(sendPrefetchEvent, sendTick);
+        else if (sendPrefetchEvent.when() != sendTick)
+            reschedule(sendPrefetchEvent, sendTick);
+    }
 }
 
 void
@@ -104,6 +172,154 @@ L2CacheWrapper::processSendPrefetchEvent()
     }
     outstanding_prefetch = nullptr;
     scheduleSendPrefetch();
+}
+
+void
+L2CacheWrapper::scheduleSlicePrefetches()
+{
+    Tick readyTick = l2CompositePrefetcher->nextOutputReadyTime();
+    for (std::size_t id = 0; id < slicePrefetchStates.size(); ++id) {
+        const auto &slice = slicePrefetchStates[id];
+        if ((!slice.pending && !slice.queue.empty()) ||
+            (slice.pending && !slice.waitingForRetry)) {
+            readyTick = std::min(readyTick, curTick());
+            break;
+        }
+    }
+    if (readyTick == MaxTick)
+        return;
+
+    // Clock-edge arbitration runs after ordinary demand events at that edge.
+    // Use the same cycle numbering as L2CacheSlice's request arbiter.
+    Tick sendTick = lastPrefetchCycle == curCycle() ? nextCycle() : clockEdge();
+    if (readyTick > sendTick) {
+        sendTick += cyclesToTicks(ticksToCycles(readyTick - sendTick));
+    }
+    if (!slicePrefetchEvent.scheduled())
+        schedule(slicePrefetchEvent, sendTick);
+    else if (sendTick < slicePrefetchEvent.when())
+        reschedule(slicePrefetchEvent, sendTick);
+}
+
+void
+L2CacheWrapper::processSlicePrefetches()
+{
+    lastPrefetchCycle = curCycle();
+
+    // Select one candidate per slice before consuming any source's output.
+    std::fill(selectedPrefetchBySlice.begin(), selectedPrefetchBySlice.end(),
+              std::nullopt);
+    const Tick now = curTick();
+    for (const auto source : prefetch::L2CompositeWithWorkerPrefetcher::outputPriority) {
+        const auto candidate = l2CompositePrefetcher->peekReadyPrefetch(source, now);
+        if (!candidate) {
+            continue;
+        }
+
+        auto &selectedPrefetch = selectedPrefetchBySlice[getSliceId(candidate->paddr)];
+        if (!selectedPrefetch) {
+            selectedPrefetch = SelectedPrefetch{source, candidate->handle};
+        }
+    }
+
+    for (std::size_t id = 0; id < slicePrefetchStates.size(); ++id) {
+        PacketPtr incoming = nullptr;
+        if (const auto &selectedPrefetch = selectedPrefetchBySlice[id]) {
+            incoming = l2CompositePrefetcher->takeReadyPrefetch(
+                selectedPrefetch->source, selectedPrefetch->handle);
+            if (incoming) {
+                assert(getSliceId(incoming->getAddr()) == id);
+                ++prefetchStats.accepted[id];
+                DPRINTF(L2CacheWrapper,
+                        "Slice %d accepted prefetch %#x at ingress\n",
+                        static_cast<PortID>(id), incoming->getAddr());
+            }
+        }
+        sendSlicePrefetch(id, incoming);
+    }
+    scheduleSlicePrefetches();
+}
+
+void
+L2CacheWrapper::sendSlicePrefetch(PortID id, PacketPtr incoming)
+{
+    auto &slice = slicePrefetchStates[id];
+    // Prefer a queued packet. A new packet can bypass an empty FIFO.
+    const auto fillSendSlot = [&] {
+        if (slice.pending)
+            return;
+        if (!slice.queue.empty()) {
+            slice.pending = slice.queue.front();
+            slice.queue.pop_front();
+        } else {
+            slice.pending = std::exchange(incoming, nullptr);
+        }
+    };
+    const bool slotWasOccupied = slice.pending != nullptr;
+    fillSendSlot();
+
+    const bool portAvailable = !slice.waitingForRetry &&
+        slice.lastRequestCycle != curCycle();
+    if (slice.pending && portAvailable) {
+        const Addr addr = slice.pending->getAddr();
+        if (slice_cpuside_ports[id].sendTimingReq(slice.pending)) {
+            slice.pending = nullptr;
+            ++prefetchStats.sent[id];
+            DPRINTF(L2CacheWrapper, "Slice %d sent prefetch %#x\n", id, addr);
+            if (slotWasOccupied)
+                fillSendSlot();
+        } else {
+            slice.waitingForRetry = true;
+            ++prefetchStats.rejected[id];
+            DPRINTF(L2CacheWrapper,
+                    "Slice %d rejected prefetch %#x; awaiting retry\n",
+                    id, addr);
+        }
+    }
+
+    // An incoming packet left after filling the slot goes into the FIFO.
+    if (incoming) {
+        if (slice.queue.size() == prefetchQueueSize) {
+            DPRINTF(L2CacheWrapper,
+                    "Slice %d overwrote prefetch %#x with %#x\n",
+                    id, slice.queue.front()->getAddr(), incoming->getAddr());
+            delete slice.queue.front();
+            slice.queue.pop_front();
+            ++prefetchStats.overwritten[id];
+        }
+        slice.queue.push_back(incoming);
+    }
+}
+
+bool
+L2CacheWrapper::recvSliceDemand(PortID id, PacketPtr pkt)
+{
+    auto &slice = slicePrefetchStates[id];
+    assert(!blockedDemandSlice);
+    if (!slice.waitingForRetry) {
+        slice.lastRequestCycle = curCycle();
+        if (slice_cpuside_ports[id].sendTimingReq(pkt))
+            return true;
+        slice.waitingForRetry = true;
+    }
+
+    // Demand either reached a blocked slice or is waiting for the slice to
+    // release a rejected prefetch. Other slices keep their own retry state.
+    blockedDemandSlice = id;
+    return false;
+}
+
+void
+L2CacheWrapper::recvSliceRetry(PortID id)
+{
+    auto &slice = slicePrefetchStates[id];
+    assert(slice.waitingForRetry);
+    slice.waitingForRetry = false;
+    if (blockedDemandSlice == id) {
+        blockedDemandSlice.reset();
+        cpu_side_port.sendRetryReq();
+    }
+    scheduleSlicePrefetches();
 }
 
 Port &
@@ -155,14 +371,22 @@ L2CacheWrapper::CPUSidePort::recvTimingReq(PacketPtr pkt)
     auto slice_id = owner.getSliceId(pkt->getAddr());
     DPRINTF(L2CacheWrapper, "Got timing req for addr %#x, routing to slice %d\n", pkt->getAddr(), slice_id);
 
-    if (owner.prefetch_blocked || !owner.slice_cpuside_ports[slice_id].sendTimingReq(pkt)) {
-        DPRINTF(L2CacheWrapper, "Slice %d is busy, blocking CPU side\n", slice_id);
-        owner.upper_req_blocked = true;
-        return false;
-    }
+    if (owner.usesPFBuffer()) {
+        if (pkt->isExpressSnoop())
+            return owner.slice_cpuside_ports[slice_id].sendTimingReq(pkt);
+        return owner.recvSliceDemand(slice_id, pkt);
+    } else {
+        if (owner.prefetch_blocked ||
+            !owner.slice_cpuside_ports[slice_id].sendTimingReq(pkt)) {
+            DPRINTF(L2CacheWrapper, "Slice %d is busy, blocking CPU side\n",
+                    slice_id);
+            owner.upper_req_blocked = true;
+            return false;
+        }
 
-    owner.scheduleSendPrefetch();
-    return true;
+        owner.scheduleSendPrefetch();
+        return true;
+    }
 }
 
 void
@@ -237,15 +461,19 @@ L2CacheWrapper::SliceCPUSidePort::recvTimingResp(PacketPtr pkt)
 void
 L2CacheWrapper::SliceCPUSidePort::recvReqRetry()
 {
-    assert(owner.prefetch_blocked || owner.upper_req_blocked);
-    DPRINTF(L2CacheWrapper, "Got retry from slice %d\n", id);
-    if (owner.prefetch_blocked) {
-        owner.prefetch_blocked = false;
-        owner.scheduleSendPrefetch();
-    }
-    if (owner.upper_req_blocked) {
-        owner.upper_req_blocked = false;
-        owner.cpu_side_port.sendRetryReq();
+    if (owner.usesPFBuffer()) {
+        owner.recvSliceRetry(id);
+    } else {
+        assert(owner.prefetch_blocked || owner.upper_req_blocked);
+        DPRINTF(L2CacheWrapper, "Got retry from slice %d\n", id);
+        if (owner.prefetch_blocked) {
+            owner.prefetch_blocked = false;
+            owner.scheduleSendPrefetch();
+        }
+        if (owner.upper_req_blocked) {
+            owner.upper_req_blocked = false;
+            owner.cpu_side_port.sendRetryReq();
+        }
     }
 }
 

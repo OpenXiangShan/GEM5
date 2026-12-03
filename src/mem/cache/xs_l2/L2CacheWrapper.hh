@@ -2,11 +2,15 @@
 #define __MEM_CACHE_XS_L2_L2_CACHE_WRAPPER_HH__
 
 #include <cstdint>
+#include <deque>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
+#include "base/statistics.hh"
 #include "base/types.hh"
 #include "mem/cache/base.hh"
+#include "mem/cache/prefetch/l2_composite_with_worker.hh"
 #include "mem/cache/xs_l2/L2CacheSlice.hh"
 #include "mem/cache/xs_l2/SlicedCacheAccessor.hh"
 #include "mem/packet.hh"
@@ -66,6 +70,7 @@ class L2CacheWrapper : public ClockedObject
 
   public:
     L2CacheWrapper(const L2CacheWrapperParams &p);
+    ~L2CacheWrapper() override;
 
     Port &getPort(const std::string &if_name,
                   PortID idx = InvalidPortID) override;
@@ -149,6 +154,46 @@ class L2CacheWrapper : public ClockedObject
     friend class SliceCPUSidePort;
     friend class SlicedCacheAccessor;
 
+    struct SelectedPrefetch
+    {
+        prefetch::L2CompositeWithWorkerPrefetcher::OutputSource source;
+        uint64_t handle;
+    };
+
+    struct SlicePrefetchState
+    {
+        std::deque<PacketPtr> queue;
+        PacketPtr pending = nullptr;
+        bool waitingForRetry = false;
+        Tick lastRequestCycle = MaxTick;
+    };
+
+    struct PrefetchStats : statistics::Group
+    {
+        PrefetchStats(L2CacheWrapper &owner, unsigned slices);
+        void preDumpStats() override;
+
+        const L2CacheWrapper &owner;
+        statistics::Vector accepted;
+        statistics::Vector overwritten;
+        statistics::Vector rejected;
+        statistics::Vector sent;
+        statistics::Vector occupancy;
+        statistics::Vector pending;
+    };
+
+    bool usesPFBuffer() const
+    {
+        return l2CompositePrefetcher &&
+               l2CompositePrefetcher->usesPFBuffer();
+    }
+
+    void processSlicePrefetches();
+    void scheduleSlicePrefetches();
+    void sendSlicePrefetch(PortID id, PacketPtr incoming);
+    bool recvSliceDemand(PortID id, PacketPtr pkt);
+    void recvSliceRetry(PortID id);
+
     const Addr sliceMask;
     const Addr setMask;
     const Addr block_bits;
@@ -158,6 +203,14 @@ class L2CacheWrapper : public ClockedObject
     const uint64_t dirSramBanks;
     SlicedCacheAccessor sliced_cache_accessor;
     prefetch::Base *prefetcher;
+    prefetch::L2CompositeWithWorkerPrefetcher *l2CompositePrefetcher = nullptr;
+    const unsigned prefetchQueueSize;
+    std::vector<SlicePrefetchState> slicePrefetchStates;
+    std::vector<std::optional<SelectedPrefetch>> selectedPrefetchBySlice;
+    Tick lastPrefetchCycle = MaxTick;
+    std::optional<PortID> blockedDemandSlice;
+    EventFunctionWrapper slicePrefetchEvent;
+    PrefetchStats prefetchStats;
 
     System* system;
 

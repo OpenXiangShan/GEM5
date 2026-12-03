@@ -57,7 +57,6 @@ IPCP::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPrior
                        PrefetchSourceType pfSource)
 {
     assert(rrf);
-    InsertPFRequestToBuffer(AddrPriority(addr, prio, pfSource, pfi.trigger_info));
     Addr filter_key = sharedFilterKey(pfi, addr);
     if (rrf->contains(filter_key)) {
         DPRINTF(IPCP, "IPCP PF filtered\n");

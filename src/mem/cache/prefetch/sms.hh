@@ -5,9 +5,10 @@
 #ifndef GEM5_SMS_HH
 #define GEM5_SMS_HH
 
-#include <vector>
+#include <array>
 #include <cstdint>
-#include <memory>
+#include <optional>
+#include <vector>
 
 #include <boost/compute/detail/lru_cache.hpp>
 
@@ -21,6 +22,7 @@
 #include "mem/cache/prefetch/ipcp.hh"
 #include "mem/cache/prefetch/lldp.hh"
 #include "mem/cache/prefetch/opt.hh"
+#include "mem/cache/prefetch/prefetch_filter.hh"
 #include "mem/cache/prefetch/queued.hh"
 #include "mem/cache/prefetch/signature_path.hh"
 #include "mem/cache/prefetch/stride.hh"
@@ -39,10 +41,6 @@ namespace replacement_policy { class Base; }
 GEM5_DEPRECATED_NAMESPACE(Prefetcher, prefetch);
 namespace prefetch
 {
-
-// PrefetchFilter is implemented in its own header/source to keep sms.
-#include "mem/cache/prefetch/prefetch_filter.hh"
-
 
 class XSCompositePrefetcher : public Queued
 {
@@ -133,10 +131,9 @@ class XSCompositePrefetcher : public Queued
         std::vector<SatCounter8> hist;
         Addr pc;
         ContextID contextId;
-        bool decr_mode;
         PhtEntry(const size_t sz, const SatCounter8 &conf)
             : TaggedEntry(), hist(sz, conf),
-              contextId(InvalidContextID), decr_mode(false)
+              contextId(InvalidContextID)
         {
         }
     };
@@ -214,15 +211,55 @@ class XSCompositePrefetcher : public Queued
     bool hasPendingPacket() override;
     PacketPtr getPacket() override;
     Tick nextPrefetchReadyTime() const override;
+    void offloadToDownStream() override;
 
   private:
     const unsigned pfFilterSize{256};
     const unsigned pfPageFilterSize{16};
     boost::compute::detail::lru_cache<Addr, Addr> pfBlockLRUFilter;
 
-    PrefetchFilter sms_pfFilter;
-    PrefetchFilter stridestream_pfFilter_l1;
-    PrefetchFilter stridestream_pfFilter_l2l3;
+    PrefetchFilter smsFilter;
+    PrefetchFilter streamStrideL1Filter;
+    PrefetchFilter streamStrideL2Filter;
+    PrefetchFilter streamStrideL3Filter;
+    std::array<PrefetchFilter *, 3> streamStrideFilters;
+    unsigned nextStreamStrideTranslation{0};
+
+    enum class OutputSource { StreamStride, Sms };
+    static constexpr std::array outputPriority = {
+        OutputSource::StreamStride,
+        OutputSource::Sms,
+    };
+
+    struct SelectedPrefetch
+    {
+        OutputSource source;
+        uint64_t handle;
+    };
+    Tick lastLocalTake{MaxTick};
+    Tick lastL2Hint{MaxTick};
+    Tick lastL3Hint{MaxTick};
+    bool pendingOffload{false};
+    EventFunctionWrapper sendHintEvent;
+
+    bool usesPFBuffer() const override { return usePFBuffer; }
+    void processPrefetchBuffers() override;
+    void insertPendingStreamStrideRegions();
+    void issuePrefetchTranslations();
+    bool hasPendingPrefetchBufferWork() const;
+    void notifyPrefetchReady(Tick readyTick) override;
+    const PrefetchFilter &getPrefetchFilter(OutputSource source,
+                                            unsigned destination) const;
+    PrefetchFilter &getPrefetchFilter(OutputSource source, unsigned destination);
+    Tick nextSourceReadyTime(OutputSource source, unsigned destination) const;
+    Tick nextOutputReadyTime(unsigned destination) const;
+    std::optional<ReadyPrefetch> peekReadyPrefetch(
+        OutputSource source, unsigned destination, Tick now) const;
+    std::optional<SelectedPrefetch> selectReadyPrefetch(unsigned destination) const;
+    PacketPtr takeReadyPrefetch(OutputSource source, unsigned destination,
+                                uint64_t handle);
+    void scheduleHints();
+    void sendHints();
 
     boost::compute::detail::lru_cache<Addr, Addr> pfPageLRUFilter;
     boost::compute::detail::lru_cache<Addr, Addr> pfPageLRUFilterL2;
@@ -280,48 +317,33 @@ class XSCompositePrefetcher : public Queued
 
   protected:
     using TriggerInfo = Base::PFtriggerInfo;
-    struct phtsentInfo {
-        bool valid;
-        Addr region_addr;
-        uint64_t region_bits;
-        uint8_t alias_bits;
-        bool paddr_valid;
-        bool decr_mode;
-        bool is_secure;
-        uint64_t PFlevel;
-        uint64_t l1_bits;
-        uint64_t l2_bits;
-        uint64_t l3_bits;
+    enum class PhtRegionKind { Current, Forward, Backward };
+
+    struct RegionDestinations
+    {
+        Addr regionAddr = 0;
+        std::array<uint64_t, 3> bits{}; // Block masks for L1, L2 and L3.
+
+        uint64_t allBits() const { return bits[0] | bits[1] | bits[2]; }
+    };
+
+    struct PendingPhtRegion
+    {
+        RegionDestinations region;
         TriggerInfo trigger;
-        // phtsentInfo()
-        //     : valid(false), region_addr(0), region_bits(0), alias_bits(0), paddr_valid(false),
-        //       decr_mode(false), is_secure(false), PFlevel(0), trigger() {};
-        phtsentInfo(Addr region_addr = 0, uint64_t region_bits = 0, uint8_t alias_bits = 0,
-              bool paddr_valid = false, bool decr_mode = false,
-              bool is_secure = false, uint64_t PFlevel = 0,
-              const TriggerInfo *trigger = nullptr,
-              uint64_t l1_bits = 0, uint64_t l2_bits = 0,
-              uint64_t l3_bits = 0)
-            : valid(true), region_addr(region_addr), region_bits(region_bits), alias_bits(alias_bits),
-              paddr_valid(paddr_valid), decr_mode(decr_mode), is_secure(is_secure),
-              PFlevel(PFlevel), l1_bits(l1_bits), l2_bits(l2_bits),
-              l3_bits(l3_bits),
-              trigger(trigger == nullptr ? TriggerInfo() : *trigger) {};
-        ~phtsentInfo() = default;
+
+        PendingPhtRegion(const RegionDestinations &region,
+                         const TriggerInfo &info)
+            : region(region), trigger(info)
+        {
+            trigger.pfSourceType = PrefetchSourceType::SPht;
+        }
     };
-    std::vector<phtsentInfo> phtSentPrefetch;//0 cur ,1 inc ,2 dec
-    /** Event to handle the pht sending */
-    void phtSendEventWrapper();
-    EventFunctionWrapper phtReqSendEvent;
-  protected:
-    void InsertPFRequestToBuffer(const AddrPriority &addr_prio) override{
-      panic("SMS:InsertPFRequestToBuffer not implemented");
-    };
-  public:
-    bool GetPFRequestsFromBuffer(std::vector<AddrPriority> &addresses) override;
-    bool hasPFRequestsInBuffer() override;
-  protected:
-    const int BOPPFlevel;
+    std::array<std::optional<PendingPhtRegion>, 3> pendingPhtRegions;
+    void stagePhtRegion(PhtRegionKind kind, RegionDestinations region,
+                        const TriggerInfo &trigger);
+    void insertNextPhtRegion();
+    EventFunctionWrapper phtRegionInsertEvent;
 };
 
 }

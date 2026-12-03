@@ -40,17 +40,27 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
       smsPhtLowConfThreshold(p.sms_pht_low_conf_threshold),
       stats(this),
       pfBlockLRUFilter(pfFilterSize),
-      sms_pfFilter(p.sms_filter_indexing_policy, p.sms_filter_replacement_policy, p.sms_filter_entries,
+      smsFilter(p.sms_filter_indexing_policy, p.sms_filter_replacement_policy, p.sms_filter_entries,
              p.region_size, p.block_size, this, p.vaddr_hash_width,
              PrefetchSourceType::SPht, "sms_pfFilter"),
-      stridestream_pfFilter_l1(p.stridestream_L1_filter_indexing_policy, p.stridestream_L1_filter_replacement_policy,
-                     p.stridestream_L1_filter_entries, p.region_size, p.block_size, this,
-                     p.vaddr_hash_width, PrefetchSourceType::SStream,
-                     "stridestream_pfFilter_l1"),
-      stridestream_pfFilter_l2l3(p.stridestream_L2L3_filter_indexing_policy, p.stridestream_L2L3_filter_replacement_policy,
-                       p.stridestream_L2L3_filter_entries, p.region_size, p.block_size, this,
-                       p.vaddr_hash_width, PrefetchSourceType::SStream,
-                       "stridestream_pfFilter_l2l3"),
+      streamStrideL1Filter(p.stridestream_L1_filter_indexing_policy,
+                          p.stridestream_L1_filter_replacement_policy,
+                          p.stridestream_L1_filter_entries, p.region_size,
+                          p.block_size, this, p.vaddr_hash_width,
+                          PrefetchSourceType::SStream, "stridestream_pfFilter_l1"),
+      streamStrideL2Filter(p.stridestream_L2_filter_indexing_policy,
+                          p.stridestream_L2_filter_replacement_policy,
+                          p.stridestream_L2_filter_entries, p.region_size,
+                          p.block_size, this, p.vaddr_hash_width,
+                          PrefetchSourceType::SStream, "stridestream_pfFilter_l2"),
+      streamStrideL3Filter(p.stridestream_L3_filter_indexing_policy,
+                          p.stridestream_L3_filter_replacement_policy,
+                          p.stridestream_L3_filter_entries, p.region_size,
+                          p.block_size, this, p.vaddr_hash_width,
+                          PrefetchSourceType::SStream, "stridestream_pfFilter_l3"),
+      streamStrideFilters{&streamStrideL1Filter, &streamStrideL2Filter,
+                          &streamStrideL3Filter},
+      sendHintEvent([this] { sendHints(); }, name() + ".sendHints"),
       pfPageLRUFilter(pfPageFilterSize),
       pfPageLRUFilterL2(pfPageFilterSize),
       pfPageLRUFilterL3(pfPageFilterSize),
@@ -78,10 +88,8 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
       enableLLDP(p.enable_lldp),
       phtEarlyUpdate(p.pht_early_update),
       neighborPhtUpdate(p.neighbor_pht_update),
-      phtSentPrefetch(),
-      phtReqSendEvent([this]{ phtSendEventWrapper(); },
-          name()),
-      BOPPFlevel(p.bop_pf_level)
+      phtRegionInsertEvent([this] { insertNextPhtRegion(); },
+                           name() + ".insertNextPhtRegion")
 {
     assert(largeBOP);
     assert(smallBOP);
@@ -89,6 +97,8 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
     assert(lldp);
     assert(isPowerOf2(regionSize));
     assert(regionBlks <= 64);
+    fatal_if(usePFBuffer && regionSize > pageBytes,
+             "%s: an aligned prefetch region must fit in a page", name());
     assert(phtPFLevel >= 1 && phtPFLevel <= 3);
     assert(smsPhtHighConfThreshold <= 7);
     assert(smsPhtHighConfThreshold >= smsPhtMediumConfThreshold);
@@ -135,20 +145,27 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
 
     DPRINTF(XSCompositePrefetcher, "SMS: region_size: %d regionBlks: %d\n",
             regionSize, regionBlks);
-    if (Xsstream)
-    {
-        Xsstream->stridestream_pfFilter_l1 = &this->stridestream_pfFilter_l1;
-        Xsstream->stridestream_pfFilter_l2l3 = &this->stridestream_pfFilter_l2l3;
+    if (usePFBuffer) {
+        fatal_if(enableActivepage || enableBerti || enableBOP || enableTemporal ||
+                 enableSPP || enableCPLX || enableOpt,
+                 "%s: L1 use_pf_buffer supports Stream/Stride and SMS/PHT. "
+                 "Select the Queued path (--disable-pf-buffer) for other sources.",
+                 name());
+        auto submit = [this](Addr base, uint64_t bits, unsigned level,
+                             const PFTriggerInfo &trigger) {
+            if (level > 1 && !hasHintDownStream()) {
+                return;
+            }
+            streamStrideFilters.at(level - 1)->stageRegionInput(
+                *this, base, bits, level, trigger);
+        };
+        if (Xsstream) {
+            Xsstream->submitRegion = submit;
+        }
+        if (Sstride) {
+            Sstride->submitRegion = submit;
+        }
     }
-    if (Sstride)
-    {
-        Sstride->stridestream_pfFilter_l1 = &this->stridestream_pfFilter_l1;
-        Sstride->stridestream_pfFilter_l2l3 = &this->stridestream_pfFilter_l2l3;
-    }
-    assert(phtSentPrefetch.size() == 0);
-    for(unsigned i = 0; i < 3; i++)
-        phtSentPrefetch.push_back(phtsentInfo());
-    
 }
 
 void
@@ -487,7 +504,6 @@ XSCompositePrefetcher::resetPhtEntry(PhtEntry *pht_entry,
     }
     pht_entry->pc = act_entry->pc;
     pht_entry->contextId = act_entry->contextId;
-    pht_entry->decr_mode = act_entry->inBackwardMode;
 }
 
 bool
@@ -819,16 +835,6 @@ XSCompositePrefetcher::phtLookup(const Base::PrefetchInfo &pfi,
                                  bool late, Addr look_ahead_addr,
                                  bool trigger_access)
 {
-    struct RegionDestinations
-    {
-        Addr regionAddr = 0;
-        uint64_t l1Bits = 0;
-        uint64_t l2Bits = 0;
-        uint64_t l3Bits = 0;
-
-        uint64_t allBits() const { return l1Bits | l2Bits | l3Bits; }
-    };
-
     Addr pc = pfi.getPC();
     Addr vaddr = look_ahead_addr ? look_ahead_addr : pfi.getAddr();
     Addr blk_addr = blockAddress(vaddr);
@@ -861,20 +867,21 @@ XSCompositePrefetcher::phtLookup(const Base::PrefetchInfo &pfi,
                 return false;
             }
 
-            destinations.regionAddr = regionAddress(target_addr);
-            const uint64_t bit = uint64_t(1) << regionOffset(target_addr);
             if (level == 1) {
-                destinations.l1Bits |= bit;
                 stats.smsPhtIssuedL1++;
             } else if (level == 2) {
-                destinations.l2Bits |= bit;
                 stats.smsPhtIssuedL2++;
             } else {
-                destinations.l3Bits |= bit;
                 stats.smsPhtIssuedL3++;
             }
-            sendPFWithFilter(pfi, target_addr, addresses, priority--,
-                             PrefetchSourceType::SPht, level);
+            if (usePFBuffer) {
+                destinations.regionAddr = regionAddress(target_addr);
+                destinations.bits[level - 1] |=
+                    uint64_t(1) << regionOffset(target_addr);
+            } else {
+                sendPFWithFilter(pfi, target_addr, addresses, priority--,
+                                 PrefetchSourceType::SPht, level);
+            }
             return true;
         };
 
@@ -897,39 +904,12 @@ XSCompositePrefetcher::phtLookup(const Base::PrefetchInfo &pfi,
             }
         }
 
-        auto queue_region = [&](unsigned slot,
-                                const RegionDestinations &destinations) {
-            const uint64_t region_bits = destinations.allBits();
-            if (region_bits == 0) {
-                return;
-            }
-            if (phtSentPrefetch[slot].valid) {
-                if (slot == 0) {
-                    stats.smsCurRegionoverride++;
-                } else if (slot == 1) {
-                    stats.smsIncrRegionoverride++;
-                } else {
-                    stats.smsDecrRegionoverride++;
-                }
-            }
-            const uint64_t fixed_level =
-                enableSmsDynamicPrefetchLevel ? 0 : phtPFLevel;
-            phtSentPrefetch[slot] = phtsentInfo(
-                destinations.regionAddr, region_bits, 0, true,
-                pht_entry->decr_mode, secure, fixed_level,
-                &pfi.trigger_info, destinations.l1Bits,
-                destinations.l2Bits, destinations.l3Bits);
-            phtSentPrefetch[slot].trigger.pfSourceType =
-                PrefetchSourceType::SPht;
-        };
-
-        queue_region(0, current);
-        queue_region(1, forward);
-        queue_region(2, backward);
-        if (!phtReqSendEvent.scheduled()) {
-            phtSendEventWrapper();
+        if (usePFBuffer) {
+            stagePhtRegion(PhtRegionKind::Current, current, pfi.trigger_info);
+            stagePhtRegion(PhtRegionKind::Forward, forward, pfi.trigger_info);
+            stagePhtRegion(PhtRegionKind::Backward, backward, pfi.trigger_info);
         }
-        
+
         DPRINTF(XSCompositePrefetcher, "pht entry pattern:\n");
         for (uint8_t i = 0; i < 2 * (regionBlks - 1); i++) {
             DPRINTFR(XSCompositePrefetcher, "%.2f ", pht_entry->hist[i].calcSaturation());
@@ -999,7 +979,6 @@ void
 XSCompositePrefetcher::sendStreamPF(const PrefetchInfo &pfi, Addr pf_tgt_addr, std::vector<AddrPriority> &addresses,
                                     boost::compute::detail::lru_cache<Addr, Addr> &Filter, bool decr, int pf_level)
 {
-    uint64_t region_bit = 0;
     Addr pf_tgt_region = regionAddress(pf_tgt_addr);
     Addr pf_tgt_offset = regionOffset(pf_tgt_addr);
     PrefetchSourceType stream_type = PrefetchSourceType::SStream;
@@ -1010,21 +989,10 @@ XSCompositePrefetcher::sendStreamPF(const PrefetchInfo &pfi, Addr pf_tgt_addr, s
     DPRINTF(XSCompositePrefetcher, "tgt addr: %x, offset: %d ,page: %lx\n", pf_tgt_addr, pf_tgt_offset, pf_tgt_region);
     for (int i = 0; i < regionBlks; i++) {
         Addr cur = pf_tgt_region * regionSize + i * blkSize;
-        region_bit |= (uint64_t(1) << regionOffset(cur));
         sendPFWithFilter(pfi, cur, addresses, regionBlks - i, stream_type, pf_level);
         DPRINTF(XSCompositePrefetcher, "pf addr: %x [%d] pf_level %d\n", cur, i, pf_level);
         fatal_if(i < 0, "i < 0\n");
     }
-    //use for act to insert PFfilter
-    pfi.setTriggerInfo_PFsrc(stream_type);
-    if (pf_level > 1) {
-        stridestream_pfFilter_l2l3.Insert(regionAddress(pf_tgt_addr),
-        region_bit,0,true,decr,pfi.isSecure(),pf_level, &pfi.trigger_info);
-    } else {
-        stridestream_pfFilter_l1.Insert(regionAddress(pf_tgt_addr),
-        region_bit,0,true,decr,pfi.isSecure(),pf_level, &pfi.trigger_info);
-    }
-
     ContextID context_id = pfi.hasContextId() ?
         pfi.contextId() : InvalidContextID;
     Filter.insert(contextKey(pf_tgt_region, context_id), 0);
@@ -1135,32 +1103,60 @@ XSCompositePrefetcher::setPacketReadyCallback(
 bool
 XSCompositePrefetcher::hasPendingPacket()
 {
-    return Queued::hasPendingPacket() ||
-        (enableLLDP && lldp->hasPendingPacket());
+    if (usePFBuffer) {
+        return nextPrefetchReadyTime() <= curTick();
+    } else {
+        return Queued::hasPendingPacket() ||
+            (enableLLDP && lldp->hasPendingPacket());
+    }
 }
 
 PacketPtr
 XSCompositePrefetcher::getPacket()
 {
-    const bool lldpReady = enableLLDP &&
-        lldp->nextPrefetchReadyTime() <= curTick();
-    const bool queuedReady = Queued::nextPrefetchReadyTime() <= curTick();
-    if (lldpReady && (!queuedReady || preferLLDP)) {
-        preferLLDP = false;
-        return lldp->getPacket();
+    if (usePFBuffer) {
+        if (lastLocalTake == cpuCycle()) {
+            return nullptr;
+        }
+        if (const auto selectedPrefetch = selectReadyPrefetch(1)) {
+            lastLocalTake = cpuCycle();
+            auto *pkt = takeReadyPrefetch(selectedPrefetch->source, 1,
+                                          selectedPrefetch->handle);
+            if (pkt) {
+                recordIssuedPrefetch(pkt);
+            }
+            return pkt;
+        }
+        return nullptr;
+    } else {
+        const bool lldpReady = enableLLDP &&
+            lldp->nextPrefetchReadyTime() <= curTick();
+        const bool queuedReady = Queued::nextPrefetchReadyTime() <= curTick();
+        if (lldpReady && (!queuedReady || preferLLDP)) {
+            preferLLDP = false;
+            return lldp->getPacket();
+        }
+        if (queuedReady) {
+            preferLLDP = true;
+            return Queued::getPacket();
+        }
+        return nullptr;
     }
-    if (queuedReady) {
-        preferLLDP = true;
-        return Queued::getPacket();
-    }
-    return nullptr;
 }
 
 Tick
 XSCompositePrefetcher::nextPrefetchReadyTime() const
 {
-    const Tick parent = Queued::nextPrefetchReadyTime();
-    return enableLLDP ? std::min(parent, lldp->nextPrefetchReadyTime()) : parent;
+    if (usePFBuffer) {
+        Tick readyTick = nextOutputReadyTime(1);
+        if (readyTick != MaxTick && lastLocalTake == cpuCycle()) {
+            readyTick = std::max(readyTick, nextCycle());
+        }
+        return readyTick;
+    } else {
+        const Tick parent = Queued::nextPrefetchReadyTime();
+        return enableLLDP ? std::min(parent, lldp->nextPrefetchReadyTime()) : parent;
+    }
 }
 
 lldp::Hint
@@ -1177,103 +1173,253 @@ XSCompositePrefetcher::hintData(const lldp::Hint &hint,
     if (enableLLDP)
         lldp->hintData(hint, demand, data, size);
 }
-bool XSCompositePrefetcher::GetPFRequestsFromBuffer(std::vector<AddrPriority> &addresses) 
+
+void
+XSCompositePrefetcher::processPrefetchBuffers()
 {
-    //here we decide which to send for this cycle
-    //L1 Streamstride>berti>SMS>CMC>learnedBOP>smallBOP>largeBOP
-    //L2 Streamstride>SMS>BOP>TP
-    //first we get 1 L1PF
-    bool L1PFsent = false;
-    if (stridestream_pfFilter_l1.hasPFRequestsInBuffer()){
-        L1PFsent = stridestream_pfFilter_l1.GetPFAddrL1(addresses);
+    insertPendingStreamStrideRegions();
+    issuePrefetchTranslations();
+    if (hasPendingPrefetchBufferWork()) {
+        schedulePrefetchBufferProcessing();
     }
-    if (!L1PFsent && berti->hasPFRequestsInBuffer()){
-        L1PFsent = berti->GetPFRequestsFromBuffer(addresses);
-    }
-    if(!L1PFsent && sms_pfFilter.hasPFRequestsInBuffer()){
-        L1PFsent = sms_pfFilter.GetPFAddrL1(addresses);
-    }
-    if(!L1PFsent && cmc->hasPFRequestsInBuffer()){
-        L1PFsent = cmc->GetPFRequestsFromBuffer(addresses);
-    }
-    if (BOPPFlevel == 1 && !L1PFsent && learnedBOP->hasPFRequestsInBuffer()){
-        L1PFsent = learnedBOP->GetPFRequestsFromBuffer(addresses);
-    }
-    if (BOPPFlevel == 1 && !L1PFsent && smallBOP->hasPFRequestsInBuffer()){
-        L1PFsent = smallBOP->GetPFRequestsFromBuffer(addresses);
-    }
-    if (BOPPFlevel == 1 && !L1PFsent && largeBOP->hasPFRequestsInBuffer()){
-        L1PFsent = largeBOP->GetPFRequestsFromBuffer(addresses);
-    }
-    if (!L1PFsent && spp->hasPFRequestsInBuffer()){
-        L1PFsent = spp->GetPFRequestsFromBuffer(addresses);
-    }
-    if (!L1PFsent && ipcp->hasPFRequestsInBuffer()){
-        L1PFsent = ipcp->GetPFRequestsFromBuffer(addresses);
-    }
-    if (!L1PFsent && Opt->hasPFRequestsInBuffer()){
-        L1PFsent = Opt->GetPFRequestsFromBuffer(addresses);
-    }
-    bool L2PFsent = false;
-    if (stridestream_pfFilter_l2l3.hasPFRequestsInBuffer()){
-        L2PFsent = stridestream_pfFilter_l2l3.GetPFAddrL2(addresses);
-    }
-    if (!L2PFsent && sms_pfFilter.hasPFRequestsInBuffer()){
-        L2PFsent = sms_pfFilter.GetPFAddrL2(addresses);
-    }
-    if (BOPPFlevel == 2 && !L2PFsent && largeBOP->hasPFRequestsInBuffer()){
-        L2PFsent = largeBOP->GetPFRequestsFromBuffer(addresses);
-        addresses.back().pfahead_host = 2;
-        addresses.back().pfahead = true;
-    }
-    if (BOPPFlevel == 2 && !L2PFsent && smallBOP->hasPFRequestsInBuffer()){
-        L2PFsent = smallBOP->GetPFRequestsFromBuffer(addresses);
-        addresses.back().pfahead_host = 2;
-        addresses.back().pfahead = true;
-    }
-    if (BOPPFlevel == 2 && !L2PFsent && learnedBOP->hasPFRequestsInBuffer()){
-        L2PFsent = learnedBOP->GetPFRequestsFromBuffer(addresses);
-        addresses.back().pfahead_host = 2;
-        addresses.back().pfahead = true;
-    }
-    bool L3PFsent = false;
-    L3PFsent = stridestream_pfFilter_l2l3.GetPFAddrL3(addresses);
-    if (!L3PFsent && sms_pfFilter.hasPFRequestsInBuffer()){
-        L3PFsent = sms_pfFilter.GetPFAddrL3(addresses);
-    }
-    return L1PFsent || L2PFsent || L3PFsent;
 }
-bool XSCompositePrefetcher::hasPFRequestsInBuffer() {
-    return sms_pfFilter.hasPFRequestsInBuffer() ||
-            stridestream_pfFilter_l1.hasPFRequestsInBuffer() ||
-            stridestream_pfFilter_l2l3.hasPFRequestsInBuffer() ||
-            largeBOP->hasPFRequestsInBuffer() ||
-            smallBOP->hasPFRequestsInBuffer() ||
-            learnedBOP->hasPFRequestsInBuffer() ||
-            berti->hasPFRequestsInBuffer() ||
-            cmc->hasPFRequestsInBuffer() ||
-            spp->hasPFRequestsInBuffer() ||
-            ipcp->hasPFRequestsInBuffer() ||
-            Opt->hasPFRequestsInBuffer() ;
+
+void
+XSCompositePrefetcher::insertPendingStreamStrideRegions()
+{
+    for (auto *filter : streamStrideFilters) {
+        filter->commitRegionInput(*this);
+    }
 }
-void 
-XSCompositePrefetcher::phtSendEventWrapper(){
-    for(int i=0; i<3; i++){
-        if (phtSentPrefetch[i].valid){
-            sms_pfFilter.Insert(phtSentPrefetch[i].region_addr, phtSentPrefetch[i].region_bits,
-                phtSentPrefetch[i].alias_bits,phtSentPrefetch[i].paddr_valid, phtSentPrefetch[i].decr_mode,
-                phtSentPrefetch[i].is_secure,phtSentPrefetch[i].PFlevel,
-                &phtSentPrefetch[i].trigger, phtSentPrefetch[i].l1_bits,
-                phtSentPrefetch[i].l2_bits, phtSentPrefetch[i].l3_bits);
-            phtSentPrefetch[i].valid = false;
+
+void
+XSCompositePrefetcher::issuePrefetchTranslations()
+{
+    // The three Stream/Stride filters share one TLB port. SMS has its own.
+    for (unsigned offset = 0; offset < streamStrideFilters.size(); ++offset) {
+        const unsigned i = (nextStreamStrideTranslation + offset) %
+            streamStrideFilters.size();
+        if (streamStrideFilters[i]->issueTranslation(*this)) {
+            nextStreamStrideTranslation = (i + 1) % streamStrideFilters.size();
             break;
         }
     }
-    if (!phtReqSendEvent.scheduled()){
-        if(phtSentPrefetch[0].valid || phtSentPrefetch[1].valid || phtSentPrefetch[2].valid)
-            schedule(phtReqSendEvent, nextCycle());
-    }
-        
+    smsFilter.issueTranslation(*this);
 }
+
+bool
+XSCompositePrefetcher::hasPendingPrefetchBufferWork() const
+{
+    return smsFilter.hasPendingTranslation() ||
+        std::any_of(streamStrideFilters.begin(), streamStrideFilters.end(),
+            [](const auto *filter) {
+                return filter->hasRegionInput() || filter->hasPendingTranslation();
+            });
+}
+
+const PrefetchFilter &
+XSCompositePrefetcher::getPrefetchFilter(OutputSource source,
+                                         unsigned destination) const
+{
+    switch (source) {
+      case OutputSource::StreamStride:
+        return *streamStrideFilters.at(destination - 1);
+      case OutputSource::Sms:
+        return smsFilter;
+    }
+    panic("Unknown L1 prefetch output source");
+}
+
+PrefetchFilter &
+XSCompositePrefetcher::getPrefetchFilter(OutputSource source, unsigned destination)
+{
+    return const_cast<PrefetchFilter &>(
+        std::as_const(*this).getPrefetchFilter(source, destination));
+}
+
+Tick
+XSCompositePrefetcher::nextSourceReadyTime(OutputSource source,
+                                           unsigned destination) const
+{
+    return getPrefetchFilter(source, destination).nextPrefetchReadyTime(destination);
+}
+
+Tick
+XSCompositePrefetcher::nextOutputReadyTime(unsigned destination) const
+{
+    Tick readyTick = MaxTick;
+    for (const auto source : outputPriority) {
+        readyTick = std::min(readyTick, nextSourceReadyTime(source, destination));
+    }
+    return readyTick;
+}
+
+std::optional<ReadyPrefetch>
+XSCompositePrefetcher::peekReadyPrefetch(OutputSource source,
+                                         unsigned destination, Tick now) const
+{
+    return getPrefetchFilter(source, destination).peekReadyPrefetch(destination, now);
+}
+
+std::optional<XSCompositePrefetcher::SelectedPrefetch>
+XSCompositePrefetcher::selectReadyPrefetch(unsigned destination) const
+{
+    const Tick now = curTick();
+    for (const auto source : outputPriority) {
+        if (const auto candidate = peekReadyPrefetch(source, destination, now)) {
+            return SelectedPrefetch{source, candidate->handle};
+        }
+    }
+    return std::nullopt;
+}
+
+PacketPtr
+XSCompositePrefetcher::takeReadyPrefetch(OutputSource source, unsigned destination,
+                                         uint64_t handle)
+{
+    return getPrefetchFilter(source, destination).takeReadyPrefetch(
+        *this, destination, handle);
+}
+
+void
+XSCompositePrefetcher::notifyPrefetchReady(Tick)
+{
+    const Tick localReadyTick = nextPrefetchReadyTime();
+    if (localReadyTick != MaxTick) {
+        Queued::notifyPrefetchReady(localReadyTick);
+    }
+    scheduleHints();
+}
+
+void
+XSCompositePrefetcher::scheduleHints()
+{
+    if (!hasHintDownStream()) {
+        return;
+    }
+    const Tick readyTick = std::min(nextOutputReadyTime(2), nextOutputReadyTime(3));
+    if (readyTick == MaxTick && !pendingOffload) {
+        return;
+    }
+    // Run at the next sender edge so both inter-level outputs get one grant
+    // even when translation or training callbacks arrive during this cycle.
+    const Tick when = std::max(nextCycle(), pendingOffload ? curTick() : readyTick);
+    if (!sendHintEvent.scheduled()) {
+        schedule(sendHintEvent, when);
+    } else if (when < sendHintEvent.when()) {
+        reschedule(sendHintEvent, when);
+    }
+}
+
+void
+XSCompositePrefetcher::sendHints()
+{
+    for (unsigned destination : {2, 3}) {
+        Tick &last_hint = destination == 2 ? lastL2Hint : lastL3Hint;
+        if (last_hint == cpuCycle()) {
+            continue;
+        }
+        if (const auto selectedPrefetch = selectReadyPrefetch(destination)) {
+            last_hint = cpuCycle();
+            if (auto *pkt = takeReadyPrefetch(selectedPrefetch->source, destination,
+                                              selectedPrefetch->handle)) {
+                sendPrefetchHint(pkt, destination, curTick());
+            }
+        }
+    }
+    if (pendingOffload && lastL2Hint != cpuCycle()) {
+        pendingOffload = false;
+        if (lastLocalTake != cpuCycle()) {
+            if (const auto selectedPrefetch = selectReadyPrefetch(1)) {
+                lastLocalTake = cpuCycle();
+                lastL2Hint = cpuCycle();
+                if (auto *pkt = takeReadyPrefetch(
+                        selectedPrefetch->source, 1, selectedPrefetch->handle)) {
+                    ++prefetchStats.pfOffloaded;
+                    sendPrefetchHint(pkt, 2, curTick());
+                }
+            }
+        }
+    }
+    scheduleHints();
+}
+
+void
+XSCompositePrefetcher::offloadToDownStream()
+{
+    if (usePFBuffer) {
+        if (selectReadyPrefetch(1)) {
+            pendingOffload = true;
+            scheduleHints();
+        }
+    } else {
+        Queued::offloadToDownStream();
+    }
+}
+
+void
+XSCompositePrefetcher::stagePhtRegion(PhtRegionKind kind,
+                                      RegionDestinations region,
+                                      const TriggerInfo &trigger)
+{
+    if (!hasHintDownStream()) {
+        region.bits[1] = 0;
+        region.bits[2] = 0;
+    }
+    if (!region.allBits()) {
+        return;
+    }
+
+    // A lookup can run before the insert event on the same clock edge.
+    // Grant the old slots before latching any of this lookup's candidates.
+    if (phtRegionInsertEvent.scheduled() &&
+        phtRegionInsertEvent.when() == curTick()) {
+        deschedule(phtRegionInsertEvent);
+        insertNextPhtRegion();
+    }
+
+    auto &slot = pendingPhtRegions[static_cast<size_t>(kind)];
+    if (slot) {
+        switch (kind) {
+          case PhtRegionKind::Current:
+            ++stats.smsCurRegionoverride;
+            break;
+          case PhtRegionKind::Forward:
+            ++stats.smsIncrRegionoverride;
+            break;
+          case PhtRegionKind::Backward:
+            ++stats.smsDecrRegionoverride;
+            break;
+        }
+    }
+    slot.emplace(region, trigger);
+    if (!phtRegionInsertEvent.scheduled()) {
+        const Tick edge = clockEdge();
+        schedule(phtRegionInsertEvent, edge == curTick() ? nextCycle() : edge);
+    }
+}
+
+void
+XSCompositePrefetcher::insertNextPhtRegion()
+{
+    for (auto kind : {PhtRegionKind::Current, PhtRegionKind::Forward,
+                      PhtRegionKind::Backward}) {
+        auto &slot = pendingPhtRegions[static_cast<size_t>(kind)];
+        if (slot) {
+            const auto &region = slot->region;
+            smsFilter.insertRegion(*this, region.regionAddr * regionSize,
+                                   kind == PhtRegionKind::Backward,
+                                   slot->trigger, true, region.bits[0],
+                                   region.bits[1], region.bits[2]);
+            slot.reset();
+            break;
+        }
+    }
+    if (std::any_of(pendingPhtRegions.begin(), pendingPhtRegions.end(),
+                    [](const auto &slot) { return slot.has_value(); })) {
+        schedule(phtRegionInsertEvent, nextCycle());
+    }
+}
+
 }  // prefetch
 }  // gem5

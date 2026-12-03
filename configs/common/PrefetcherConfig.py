@@ -543,13 +543,13 @@ def _configure_l2_composite(prefetcher, prefetcher_name, options):
     if hasattr(options, 'l2_enable_lldp') and hasattr(prefetcher, 'enable_lldp'):
         prefetcher.enable_lldp = options.l2_enable_lldp
 
-def _configure_l2_prefetcher(prefetcher, prefetcher_name, options,
-                             pf_buffer_enabled):
+def _configure_l2_prefetcher(prefetcher, prefetcher_name, options):
     # classic_l2 attaches the real L2 prefetcher directly to the L2 cache.
     # Aligned L2 uses this level only as a forwarder to l2_wrapper.
     if options.classic_l2:
+        _configure_pf_buffer(prefetcher, False)
         _configure_l2_composite(prefetcher, prefetcher_name, options)
-        _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
+        _set_pf_buffer_training_policy(prefetcher, False)
         if options.l1_to_l2_pf_hint:
             prefetcher.queue_size = 64
             prefetcher.max_prefetch_requests_with_pending_translation = 128
@@ -582,6 +582,9 @@ def create_prefetcher(cpu, cache_level, options):
         prefetcher = _get_hwp(prefetcher_name)
         print(f"create_prefetcher at {cache_level}: {prefetcher_name}")
 
+    if prefetcher_name == 'XSCompositePrefetcher':
+        # The default (non-KMH) L1 profile uses Activepage, Berti and Temporal.
+        pf_buffer_enabled = pf_buffer_enabled and options.kmh_align
     _configure_pf_buffer(prefetcher, pf_buffer_enabled)
 
     if prefetcher == NULL:
@@ -634,8 +637,7 @@ def create_prefetcher(cpu, cache_level, options):
         _configure_xs_composite(prefetcher, options, pf_buffer_enabled)
 
     if cache_level == 'l2':
-        _configure_l2_prefetcher(prefetcher, prefetcher_name, options,
-                                 pf_buffer_enabled)
+        _configure_l2_prefetcher(prefetcher, prefetcher_name, options)
 
     if cache_level == 'l2_wrapper':
         _configure_l2_wrapper_prefetcher(prefetcher, prefetcher_name, options,

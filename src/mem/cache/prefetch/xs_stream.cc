@@ -136,38 +136,47 @@ void
 XsStreamPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriority> &addresses,
                                      int prio, PrefetchSourceType src, int pf_degree, int ahead_level, STREAMEntry *entry)
 {
-    uint64_t region_bit = 0;
-    for (int i = 0; i < pf_degree; i++) {
-        Addr pf_addr = addr + i * blkSize;
-        region_bit |= (uint64_t(1) << regionOffset(pf_addr));
+    if (submitRegion) {
+        pfi.setTriggerInfo_PFsrc(src);
+        const Addr region = regionAddress(addr);
+        uint64_t bits = 0;
+        for (int i = 0; i < pf_degree; ++i) {
+            const Addr offset = Addr(i) * blkSize;
+            const Addr block = entry->decrMode ? addr - offset : addr + offset;
+            if (regionAddress(block) != region) {
+                // The RTL vector contains only offsets in the target region.
+                break;
+            }
+            ++prefetchStats.pfGenerated;
+            bits |= uint64_t(1) << regionOffset(block);
+        }
+        submitRegion(region * regionSize, bits, ahead_level, pfi.trigger_info);
+    } else {
+        for (int i = 0; i < pf_degree; i++) {
+            Addr pf_addr = addr + i * blkSize;
 
-        // Count generated prefetch
-        prefetchStats.pfGenerated++;
+            // Count generated prefetch
+            prefetchStats.pfGenerated++;
 
-        Addr filter_key = sharedFilterKey(pfi, pf_addr);
-        if (filter->contains(filter_key)) {
-            DPRINTF(XsStreamPrefetcher, "Skip recently prefetched: %lx\n", pf_addr);
-            // Count filtered prefetch
-            prefetchStats.pfFiltered++;
-        } else {
-            DPRINTF(XsStreamPrefetcher, "Send pf: %lx\n", pf_addr);
-            filter->insert(filter_key, 0);
-            addresses.push_back(AddrPriority(pf_addr, prio, src));
-            streamBlkFilter.insert(filter_key, 0);
-            if (ahead_level > 1) {
-                assert(ahead_level == 2 || ahead_level == 3);
-                addresses.back().pfahead_host = ahead_level;
-                addresses.back().pfahead = true;
+            Addr filter_key = sharedFilterKey(pfi, pf_addr);
+            if (filter->contains(filter_key)) {
+                DPRINTF(XsStreamPrefetcher, "Skip recently prefetched: %lx\n", pf_addr);
+                // Count filtered prefetch
+                prefetchStats.pfFiltered++;
             } else {
-                addresses.back().pfahead = false;
+                DPRINTF(XsStreamPrefetcher, "Send pf: %lx\n", pf_addr);
+                filter->insert(filter_key, 0);
+                addresses.push_back(AddrPriority(pf_addr, prio, src));
+                streamBlkFilter.insert(filter_key, 0);
+                if (ahead_level > 1) {
+                    assert(ahead_level == 2 || ahead_level == 3);
+                    addresses.back().pfahead_host = ahead_level;
+                    addresses.back().pfahead = true;
+                } else {
+                    addresses.back().pfahead = false;
+                }
             }
         }
-    }
-    pfi.setTriggerInfo_PFsrc(src);
-    if (ahead_level > 1) {
-        stridestream_pfFilter_l2l3->Insert(regionAddress(addr), region_bit,0,true,entry->decrMode,pfi.isSecure(),ahead_level, &pfi.trigger_info);
-    } else {
-        stridestream_pfFilter_l1->Insert(regionAddress(addr), region_bit,0,true,entry->decrMode,pfi.isSecure(),ahead_level, &pfi.trigger_info);
     }
 }
 

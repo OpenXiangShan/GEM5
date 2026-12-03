@@ -1236,6 +1236,9 @@ class Base : public ClockedObject
         hintDownStream = down_stream;
     }
     virtual void rxHint(BaseMMU::Translation *dpp) = 0;
+    /** Receive an already translated hint and take ownership of the packet. */
+    virtual void recvPrefetchHint(PacketPtr pkt, unsigned destination,
+                                  Tick ready);
 
     virtual void notifyIns(int ins_num){}
 
