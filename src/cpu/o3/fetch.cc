@@ -368,9 +368,11 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
     ADD_STAT(fetchBufferRefills, statistics::units::Count::get(),
              "Refills caused by the PC leaving valid fetch-buffer bytes"),
     ADD_STAT(splitLineWaitCycles, statistics::units::Cycle::get(),
-             "Fetch cycles waiting for split instructions across cache lines"),
+             "Fetch cycles waiting for fallback split-instruction refetches "
+             "within the same page"),
     ADD_STAT(splitPageWaitCycles, statistics::units::Cycle::get(),
-             "Fetch cycles waiting for split instructions across pages"),
+             "Fetch cycles waiting for fallback split-instruction refetches "
+             "across pages"),
     ADD_STAT(icacheSquashes, statistics::units::Count::get(),
              "Number of outstanding Icache misses that were squashed"),
     ADD_STAT(tlbSquashes, statistics::units::Count::get(),
@@ -3439,15 +3441,15 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
 void
 Fetch::performInstructionFetch(ThreadID tid)
 {
-    if (fetchStatus[tid] != Running)
-        return;
-
     if (isTraceMode()) {
         assert(traceFetch);
         if (traceFetch->maybeStallFetch(tid)) {
             return;
         }
     }
+
+    if (fetchStatus[tid] != Running)
+        return;
 
     // Initialize local variables
     PCStateBase &pc_state = *threads[tid].fetchpc;

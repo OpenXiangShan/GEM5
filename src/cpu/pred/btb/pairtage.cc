@@ -420,7 +420,14 @@ PairTAGE::getSecondBlock(ThreadID tid, FullBTBPrediction &pred)
         return false;
     }
 
-    fillPrediction(entry.block2, entry.modelInfo.block2BranchSize, pred);
+    const auto &block = entry.block2;
+    if (block.taken() &&
+        (block.branchPC < pred.bbStart ||
+         block.branchPC >= pred.getFallThrough(predictWidth))) {
+        return false;
+    }
+
+    fillPrediction(block, entry.modelInfo.block2BranchSize, pred);
     return true;
 }
 
