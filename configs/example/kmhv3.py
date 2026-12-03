@@ -20,6 +20,9 @@ from common.Benchmarks import *
 from common import Simulation
 from common.Caches import *
 from common.xiangshan import *
+from common.ZeusmpValidation import (
+    DIV_MINMAX, MUL_ROUTE, PTW_OFF, SQRT_TIMING, select_zeusmp_checkpoint,
+)
 from util.solver.runtime.integration import maybe_handle_solver_runtime
 
 
@@ -230,7 +233,29 @@ def setKmhV3Params(args, system):
 if __name__ == '__m5_main__':
     FutureClass = None
 
-    args = xiangshan_system_init()
+    args = xiangshan_system_init(zeusmp_validation=True)
+    zeusmp_point = None
+    if args.zeusmp_verified_candidate:
+        try:
+            zeusmp_point = select_zeusmp_checkpoint(args.generic_rv_cpt)
+        except ValueError as exc:
+            fatal(str(exc))
+        if args.num_cpus != 1 or args.smt or args.enable_spmt:
+            fatal("zeusmp verification requires the baseline single-core configuration")
+        os.environ["ZEUSMP_FP_ADD_AVOID_DIV_IQ"] = "1"
+        for key in ("ZEUSMP_FP_ADD_SINGLE_QUEUE", "ZEUSMP_FP_PRODUCER_ROUTE",
+                    "ZEUSMP_DIV_MINMAX_OVERLAP", "ZEUSMP_FP_FMAX_PROBE"):
+            os.environ.pop(key, None)
+        if zeusmp_point in MUL_ROUTE:
+            os.environ["ZEUSMP_FP_PRODUCER_ROUTE"] = "mul"
+        if zeusmp_point in DIV_MINMAX:
+            os.environ["ZEUSMP_DIV_MINMAX_OVERLAP"] = "1"
+        print(
+            f"zeusmp verified profile: point={zeusmp_point} fp_add=1 "
+            f"fp_mul={int(zeusmp_point in MUL_ROUTE)} "
+            f"div_minmax={int(zeusmp_point in DIV_MINMAX)} "
+            f"ptw_nextline={int(zeusmp_point not in PTW_OFF)}"
+        )
 
     assert not args.external_memory_system
 
@@ -253,6 +278,12 @@ if __name__ == '__m5_main__':
         configure_xiangshan_linux_workload(test_sys, args)
     # Set ideal parameters here with the highest priority, over command-line arguments
     setKmhV3Params(args, test_sys)
+    if zeusmp_point is not None:
+        cpu = test_sys.cpu[0]
+        for name, value in SQRT_TIMING.items():
+            setattr(cpu.scheduler, name, value)
+        if zeusmp_point in PTW_OFF:
+            cpu.mmu.dtb.walker.open_nextline = False
 
     root = Root(full_system=True, system=test_sys)
     if maybe_handle_solver_runtime(root, args):

@@ -932,7 +932,7 @@ def configure_kmhv3_rob(cpu, args):
                          else args.rob_total_entry)
 
 
-def xiangshan_system_init(*, smt=False):
+def xiangshan_system_init(*, smt=False, zeusmp_validation=False):
     _warn_if_deprecated_xiangshan_entrypoint()
     # Add args
     parser = argparse.ArgumentParser()
@@ -940,6 +940,11 @@ def xiangshan_system_init(*, smt=False):
     parser.set_defaults(smt=smt)
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
+    if zeusmp_validation:
+        parser.add_argument(
+            "--zeusmp-verified-candidate", action="store_true",
+            help="Run the scoped zeusmp A/B validation profile",
+        )
     parser.add_argument(
         "--enable-value-prediction",
         action="store_true",

@@ -180,6 +180,19 @@ class IssueQue : public SimObject
     std::vector<std::vector<std::pair<int, int>>> intWrRfTPI;
 
     std::vector<int64_t> portBusy;
+    struct DivReservation
+    {
+        DynInstPtr owner;
+        Tick dataTick = 0;
+    };
+    std::vector<DivReservation> divReservations;
+    void releaseNonPipelined(const DynInstPtr& inst);
+    struct SqrtReservation
+    {
+        DynInstPtr owner;
+        Tick nextSelect = 0;
+    };
+    std::vector<SqrtReservation> sqrtReservations;
 
     // TX dynamic port optimization control
     bool enableMainRdpOpt = false;
@@ -279,8 +292,6 @@ class IssueQue : public SimObject
     bool issueHasOlderInsts(const DynInstPtr& replay_inst) const;
 
   public:
-    inline void clearBusy(uint32_t pi) { portBusy.at(pi) = 0; }
-
     IssueQue(const IssueQueParams& params);
     void setIQID(int id) { IQID = id; }
     void setCPU(CPU* cpu);
@@ -357,6 +368,14 @@ class Scheduler : public SimObject
     const int intel_fewops = 4;
     bool old_disp = false;
     const int intRegfileBanks;
+    const unsigned sqrtNormalLatency;
+    const unsigned sqrtEarlyLatency;
+    const unsigned sqrtNormalGap;
+    const unsigned sqrtEarlyGap;
+    bool calibratedSqrt(const DynInstPtr& inst) const;
+    bool sqrtOperandAvailable(const DynInstPtr& inst) const;
+    bool sqrtEarlyFinish(const DynInstPtr& inst) const;
+    unsigned sqrtAcceptGap(const DynInstPtr& inst) const;
 
     /** Load/store pipe counts derived from scheduler issue ports. */
     unsigned loadPipeCount = 0;

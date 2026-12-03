@@ -376,6 +376,8 @@ IssueQue::IssueQue(const IssueQueParams& params)
     }
 
     portBusy.resize(outports, 0);
+    sqrtReservations.resize(outports);
+    divReservations.resize(outports);
 
     intRdRfTPI.resize(outports);
     fpRdRfTPI.resize(outports);
@@ -1194,6 +1196,27 @@ IssueQue::addIfReady(const DynInstPtr& inst)
     }
 }
 
+static bool
+separateDivReservation(const DynInstPtr& inst)
+{
+    static const bool enabled = std::getenv("ZEUSMP_DIV_MINMAX_OVERLAP");
+    return enabled && inst->opClass() == FloatDivOp && !inst->isVector();
+}
+
+void
+IssueQue::releaseNonPipelined(const DynInstPtr& inst)
+{
+    if (inst->issueportid < 0)
+        return;
+    const auto p = inst->issueportid;
+    if (separateDivReservation(inst)) {
+        if (divReservations[p].owner == inst)
+            divReservations[p] = {};
+    } else {
+        portBusy[p] = 0;
+    }
+}
+
 void
 IssueQue::cancel(const DynInstPtr& inst)
 {
@@ -1202,12 +1225,37 @@ IssueQue::cancel(const DynInstPtr& inst)
 
     scheduler->fpCancel(inst);
     inst->setCancel();
+    if (inst->issueportid >= 0 &&
+        sqrtReservations[inst->issueportid].owner == inst) {
+        sqrtReservations[inst->issueportid] = {};
+    }
     if (inst->isScheduled() && !opPipelined[inst->opClass()]) {
         inst->clearScheduled();
-        portBusy[inst->issueportid] = 0;
+        releaseNonPipelined(inst);
     }
 
     iqstats->canceledInst++;
+}
+
+static bool
+zeusmpProbePc(Addr pc)
+{
+    return pc == 0x25488 || pc == 0x254b4 || pc == 0x254da ||
+           pc == 0x254f2 || pc == 0x254fa || pc == 0x2550a;
+}
+
+// Retarget the existing diagnostic to the same result-anchored instances
+// after the FMUL-only dispatch change shifts their absolute time.
+static bool
+zeusmpProbeEvent(Addr pc, OpClass op, Tick tick, bool arb)
+{
+    static const bool fmaxOnly = std::getenv("ZEUSMP_FP_FMAX_PROBE") != nullptr;
+    if (fmaxOnly) {
+        return tick >= 2286300000 && tick <= 2286830000 &&
+               (pc == 0x254fa || (arb && op == FloatDivOp));
+    }
+    return tick >= 2360000000 && tick <= 2373000000 &&
+           (zeusmpProbePc(pc) || (arb && (op == FloatDivOp || op == FloatSqrtOp)));
 }
 
 void
@@ -1230,6 +1278,21 @@ IssueQue::selectInst()
                 continue;
             }
 
+            const auto& sqrt = sqrtReservations[pi];
+            if (sqrt.owner && !sqrt.owner->isSquashed() &&
+                curTick() < sqrt.nextSelect &&
+                (inst->opClass() == FloatDivOp || inst->opClass() == FloatSqrtOp)) {
+                iqstats->portBusy[pi]++;
+                ++it;
+                continue;
+            }
+            // A speculative wakeup alone cannot classify the input bits.
+            if (scheduler->calibratedSqrt(inst) &&
+                !scheduler->sqrtOperandAvailable(inst)) {
+                ++it;
+                continue;
+            }
+
             // The dispatch input becomes selectable only after the enqueue
             // register boundary. Resident entries keep their wakeup timing.
             if (deferNewEnqueueSelection &&
@@ -1243,7 +1306,18 @@ IssueQue::selectInst()
 
             uint32_t lat = scheduler->getOutputDistance(inst);
             uint64_t busy_bit = (lat > 63 ? -1 : (1llu << lat));
-            if (!(portBusy[pi] & busy_bit)) {
+            const auto& div = divReservations[pi];
+            bool divBlocks = bool(div.owner);
+            if (divBlocks && div.dataTick && opPipelined[inst->opClass()] &&
+                inst->opClass() == FloatMiscOp) {
+                const auto name = inst->staticInst->getName();
+                // Match only the fixed-latency operation under investigation.
+                // Keep an empty cycle before the divider's real bypass.
+                const auto data = cpu->clockEdge(Cycles(getIssueStages() + lat));
+                divBlocks = (name != "fmax_d" && name != "fmin_d") ||
+                            data + cpu->clockPeriod() >= div.dataTick;
+            }
+            if (!divBlocks && !(portBusy[pi] & busy_bit)) {
                 DPRINTF(Schedule, "[sn %ld] was selected\n", inst->seqNum);
                 // get regfile write port
                 for (int i = 0; i < inst->numDestRegs(); i++) {
@@ -1289,6 +1363,15 @@ IssueQue::selectInst()
                 break;
             } else {
                 iqstats->portBusy[pi]++;
+                if (zeusmpProbeEvent(inst->pcState().instAddr(), inst->opClass(),
+                                      curTick(), false)) {
+                    std::fprintf(stderr,
+                        "ZEUSMP_FP_BUSY pc=%llx sn=%llu tick=%llu iq=%s port=%d busy_mask=%llx\n",
+                        static_cast<unsigned long long>(inst->pcState().instAddr()),
+                        static_cast<unsigned long long>(inst->seqNum),
+                        static_cast<unsigned long long>(curTick()), iqname.c_str(),
+                        pi, static_cast<unsigned long long>(portBusy[pi]));
+                }
                 if (scheduler->enableFpSpecWakeup && scheduler->fpProducer(inst))
                     scheduler->stats.fpOutputConflicts++;
             }
@@ -1342,8 +1425,21 @@ IssueQue::scheduleInst()
             toIssue->push(inst);
             inst->issueportid = pi;
 
+            if (const auto gap = scheduler->sqrtAcceptGap(inst)) {
+                // Selection runs one tick before the scheduling stage, so
+                // the next eligible selection is one tick before the gap ends.
+                sqrtReservations[pi] = {inst, cpu->clockEdge(Cycles(gap - 1))};
+                DPRINTF(Schedule, "sqrt reserve IQ %s port %d sn %llu gap %u\n",
+                        getName(), pi, inst->seqNum, gap);
+            }
+
             if (!opPipelined[inst->opClass()]) {
-                portBusy[pi] = -1ll;
+                if (separateDivReservation(inst)) {
+                    assert(!divReservations[pi].owner);
+                    divReservations[pi] = {inst, 0};
+                } else {
+                    portBusy[pi] = -1ll;
+                }
             } else if (scheduler->getOutputDistance(inst) > 1 && inst->numDestRegs() > 0) {
                 portBusy[pi] |= 1ll << scheduler->getOutputDistance(inst);
             }
@@ -1351,6 +1447,17 @@ IssueQue::scheduleInst()
             scheduler->fpPublished(inst);
             scheduler->specWakeUpDependents(inst, this);
             cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtIssueArb);
+            // Limit diagnostic output to the result-anchored hsmoc window.
+            if (zeusmpProbeEvent(inst->pcState().instAddr(), inst->opClass(),
+                                  curTick(), true)) {
+                std::fprintf(stderr,
+                    "ZEUSMP_FP_ARB pc=%llx sn=%llu ready=%llu arb=%llu iq=%s port=%d\n",
+                    static_cast<unsigned long long>(inst->pcState().instAddr()),
+                    static_cast<unsigned long long>(inst->seqNum),
+                    static_cast<unsigned long long>(inst->readyTick),
+                    static_cast<unsigned long long>(curTick()),
+                    iqname.c_str(), static_cast<int>(pi));
+            }
         }
         inst->clearArbFailed();
     }
@@ -1368,6 +1475,11 @@ IssueQue::tick()
     enqueuedThisCycle.clear();
 
     scheduleInst();
+    for (auto& sqrt : sqrtReservations) {
+        if (sqrt.owner && (curTick() >= sqrt.nextSelect || sqrt.owner->isSquashed())) {
+            sqrt = {};
+        }
+    }
     processVectorReadyQ();
     inflightIssues.advance();
 
@@ -1539,7 +1651,7 @@ IssueQue::doSquash(SquashInfo squashInfo)
                 (*it)->setIssued();
             }
             if ((*it)->isScheduled() && (*it)->issueportid >= 0 && !opPipelined[(*it)->opClass()]) {
-                portBusy.at((*it)->issueportid) = 0;
+                releaseNonPipelined(*it);
             }
 
             (*it)->setSquashedInIQ();
@@ -1682,11 +1794,20 @@ Scheduler::Scheduler(const SchedulerParams& params)
     : SimObject(params),
       old_disp(params.useOldDisp),
       intRegfileBanks(params.intRegfileBanks),
+      sqrtNormalLatency(params.sqrtNormalLatency),
+      sqrtEarlyLatency(params.sqrtEarlyLatency),
+      sqrtNormalGap(params.sqrtNormalGap),
+      sqrtEarlyGap(params.sqrtEarlyGap),
       stats(this),
       issueQues(params.IQs),
       enableFpSpecWakeup(params.enableFpSpecWakeup),
       enableFpDivSqrtPipelining(params.enableFpDivSqrtPipelining)
 {
+    panic_if(sqrtNormalLatency >= 64 || sqrtEarlyLatency >= 64,
+             "Experimental FSQRT.D latency must be below 64 cycles");
+    panic_if(enableFpDivSqrtPipelining && (sqrtNormalLatency || sqrtEarlyLatency ||
+             sqrtNormalGap || sqrtEarlyGap),
+             "Experimental FSQRT.D timing requires the default DIV/SQRT policy");
     dispTable.resize(MaxThreads, std::vector<IQGroup>(enums::OpClass::Num_OpClass));
     opExecTimeTable.resize(enums::OpClass::Num_OpClass, 1);
     opPipelined.resize(enums::OpClass::Num_OpClass, false);
@@ -1777,6 +1898,40 @@ Scheduler::Scheduler(const SchedulerParams& params)
                 maxWrTypePortId = std::max(maxWrTypePortId, typePortId.first);
                 wrRfportChecker[typePortId.first] += 1;
             }
+        }
+    }
+
+    // Sensitivity experiment: dispatch FloatAddOp away from divider queues;
+    // optionally keep it on fpIQ0 only when testing queue pressure.
+    if (std::getenv("ZEUSMP_FP_ADD_AVOID_DIV_IQ")) {
+        panic_if(params.enableSpMT, "FP add routing probe requires single core scheduling");
+        for (auto &table : dispTable) {
+            auto &addQueues = table[FloatAddOp];
+            const char *single = std::getenv("ZEUSMP_FP_ADD_SINGLE_QUEUE");
+            const auto removed = std::remove_if(addQueues.begin(), addQueues.end(),
+                [single](const IssueQue *queue) {
+                    const auto &name = queue->iqname;
+                    if (name == "fpIQ1" || name == "fpIQ2") return true;
+                    return single && name == "fpIQ3";
+                });
+            addQueues.erase(removed, addQueues.end());
+            panic_if(addQueues.size() != (single ? 1u : 2u),
+                     "Unexpected FP add probe queue count");
+        }
+    }
+
+    // Compare one producer class at a time against the same FP-add routing.
+    if (const char *route = std::getenv("ZEUSMP_FP_PRODUCER_ROUTE")) {
+        panic_if(params.enableSpMT, "FP producer routing probe requires one core");
+        const std::string op(route);
+        panic_if(op != "mul" && op != "misc", "Unknown FP producer routing probe");
+        const auto opClass = op == "mul" ? FloatMultOp : FloatMiscOp;
+        for (auto &table : dispTable) {
+            auto &queues = table[opClass];
+            const auto removed = std::remove_if(queues.begin(), queues.end(),
+                [](const IssueQue *q) { return q->iqname == "fpIQ1" || q->iqname == "fpIQ2"; });
+            queues.erase(removed, queues.end());
+            panic_if(queues.size() != 2u, "Unexpected FP producer routing probe queue count");
         }
     }
 
@@ -2338,6 +2493,11 @@ Scheduler::specWakeUpFromDiv(const DynInstPtr& inst, uint32_t latency)
     const uint32_t cyclesToBypass = latency - 1;
     auto from_issue_queue = inst->issueQue;
     const Tick dataTick = cpu->clockEdge(Cycles(cyclesToBypass));
+    if (separateDivReservation(inst) && inst->issueportid >= 0) {
+        auto& div = from_issue_queue->divReservations[inst->issueportid];
+        if (div.owner == inst)
+            div.dataTick = dataTick;
+    }
     for (auto to : wakeMatrix[from_issue_queue->getId()]) {
         // Consumers must reach the bypass check no earlier than the result.
         const uint32_t lead = std::min(2, to->getIssueStages());
@@ -2640,7 +2800,7 @@ void
 Scheduler::bypassWriteback(const DynInstPtr& inst)
 {
     if (!opPipelined[inst->opClass()] && inst->issueportid >= 0) {
-        inst->issueQue->portBusy[inst->issueportid] = 0;
+        inst->issueQue->releaseNonPipelined(inst);
     }
     cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtBypassVal);
     DPRINTF(Schedule, "[sn:%llu] bypass write\n", inst->seqNum);
@@ -2683,9 +2843,53 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
     }
 }
 
+bool
+Scheduler::calibratedSqrt(const DynInstPtr& inst) const
+{
+    return (sqrtNormalLatency || sqrtEarlyLatency || sqrtNormalGap ||
+            sqrtEarlyGap) && inst->opClass() == FloatSqrtOp &&
+           inst->staticInst->operWid() == 64;
+}
+
+bool
+Scheduler::sqrtOperandAvailable(const DynInstPtr& inst) const
+{
+    const auto src = inst->renamedSrcIdx(0);
+    return src->isFixedMapping() || bypassScoreboard[src->flatIndex()];
+}
+
+bool
+Scheduler::sqrtEarlyFinish(const DynInstPtr& inst) const
+{
+    assert(sqrtOperandAvailable(inst));
+    const uint64_t raw = cpu->peekReg(inst->renamedSrcIdx(0));
+    constexpr uint64_t fractionMask = (1ULL << 52) - 1;
+    // For binary64 the RTL exits early for zero fraction, NaN, infinity,
+    // or negative nonzero operands. A positive subnormal remains normal
+    // for this two-class experiment; its extra init cycle is not modeled.
+    return (raw >> 63) || ((raw >> 52) & 0x7ff) == 0x7ff ||
+           !(raw & fractionMask);
+}
+
+unsigned
+Scheduler::sqrtAcceptGap(const DynInstPtr& inst) const
+{
+    if (!(sqrtNormalGap || sqrtEarlyGap) || !calibratedSqrt(inst)) {
+        return 0;
+    }
+    return sqrtEarlyFinish(inst) ? sqrtEarlyGap : sqrtNormalGap;
+}
+
 uint32_t
 Scheduler::getOpLatency(const DynInstPtr& inst)
 {
+    // ZeUSMP routing experiment: route FP64 min/max to the FP ALU
+    // queues while preserving their original O3 execution latency.
+    if (inst->opClass() == FloatMiscOp) {
+        const auto name = inst->staticInst->getName();
+        if (name == "fmax_d" || name == "fmin_d")
+            return opExecTimeTable[FloatCmpOp];
+    }
     if (enableFpDivSqrtPipelining && !inst->isVector() &&
         (inst->opClass() == FloatDivOp || inst->opClass() == FloatSqrtOp)) {
         // Fixed pipeline timing also applies to special values and subnormals.
@@ -2737,6 +2941,15 @@ Scheduler::getOpLatency(const DynInstPtr& inst)
             return latency.cycles;
         }
     } else if (inst->opClass() == FloatSqrtOp) [[unlikely]] {
+        if ((sqrtNormalLatency || sqrtEarlyLatency) && calibratedSqrt(inst) &&
+            sqrtOperandAvailable(inst)) {
+            const unsigned lat = sqrtEarlyFinish(inst) ? sqrtEarlyLatency :
+                                                         sqrtNormalLatency;
+            if (lat) {
+                assert(lat < 64);
+                return lat;
+            }
+        }
         if (inst->staticInst->operWid() == 32) {
             return 13;
         }
