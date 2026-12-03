@@ -31,9 +31,11 @@
 #include <sstream>
 #include <string>
 
+#include "arch/riscv/decoder.hh"
 #include "arch/riscv/insts/static_inst.hh"
 #include "arch/riscv/utility.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/simple/exec_context.hh"
 #include "cpu/static_inst.hh"
 
 namespace gem5
@@ -41,6 +43,88 @@ namespace gem5
 
 namespace RiscvISA
 {
+
+RegVal
+readVectorLength(ExecContext *xc, const StaticInst *inst, int src)
+{
+    if (dynamic_cast<o3::DynInst *>(xc))
+        return xc->getRegOperand(inst, src);
+    return xc->readMiscReg(MISCREG_VL);
+}
+
+RegVal
+readVectorStart(ExecContext *xc)
+{
+    const RegVal vstart = xc->readMiscReg(MISCREG_VSTART);
+    if (vstart == 0)
+        return 0;
+
+    // Vector configuration instructions clear vstart at commit. Their
+    // consumers can execute while an older instruction delays retirement.
+    if (auto *inst = dynamic_cast<o3::DynInst *>(xc)) {
+        const auto begin = inst->cpu->instList.begin();
+        for (auto it = inst->getInstListIt(); it != begin;) {
+            const auto &older = *--it;
+            if (older->threadNumber == inst->threadNumber &&
+                !older->isSquashed() && older->staticInst->isVectorConfig()) {
+                return 0;
+            }
+        }
+    }
+    return vstart;
+}
+
+VTYPE
+VConfOp::legalizeVtype(VTYPE requested)
+{
+    const float lmul = getVflmul(requested.vlmul);
+    if ((requested >> 8) != 0 || requested.vsew > 3 ||
+        lmul < 0.125f || getSew(requested.vsew) > std::min(lmul, 1.0f) * ELEN) {
+        VTYPE illegal = 0;
+        illegal.vill = 1;
+        return illegal;
+    }
+    return requested;
+}
+
+RegVal
+VConfOp::setVectorConfig(ExecContext *xc, VTYPE vtype, RegVal avl) const
+{
+    if (vlsrcIdx >= 0) {
+        // O3 carries the preceding speculative VTYPE with the instruction.
+        const RegVal old_vtype = dynamic_cast<o3::DynInst *>(xc) ?
+            RegVal(machInst.vtype8) : xc->readMiscReg(MISCREG_VTYPE);
+        if (vtype_VLMAX(old_vtype) != vtype_VLMAX(vtype)) {
+            vtype = 0;
+            vtype.vill = 1;
+        }
+    }
+
+    xc->setMiscReg(MISCREG_VSTART, 0);
+    xc->setMiscReg(MISCREG_VTYPE, vtype);
+    // SimpleCPU stores vector configuration in the architectural CSRs.
+    const bool simple = dynamic_cast<SimpleExecContext *>(xc) != nullptr;
+    RegVal vl = 0;
+    if (vlDestIdx >= 0) {
+        if (vlsrcIdx >= 0 && !vtype.vill) {
+            // The keep-VL form forwards the old length without clamping it.
+            vl = readVectorLength(xc, this, vlsrcIdx);
+        } else if (!vtype.vill) {
+            const uint32_t vlen = xc->readMiscReg(MISCREG_VLENB) * 8;
+            vl = std::min<RegVal>(avl, getVlmax(vtype, vlen));
+        }
+        xc->setMiscReg(MISCREG_VL, vl);
+        if (!simple)
+            xc->setRegOperand(this, vlDestIdx, vl);
+    }
+    if (!simple) {
+        xc->setRegOperand(this, numDestRegs() - 1, vtype);
+    } else if (!vtypeIsImm) {
+        // SimpleCPU needs the resolved VTYPE before decoding its next vset.
+        xc->tcBase()->getDecoderPtr()->as<Decoder>().setVtype(vtype);
+    }
+    return vl;
+}
 
 std::string
 VConfOp::generateDisassembly(Addr pc, const loader::SymbolTable *symtab) const
@@ -65,6 +149,10 @@ VConfOp::generateZimmDisassembly() const
     // VSETIVLI uses ZIMM10 and VSETVLI uses ZIMM11
     uint64_t zimm = (bit31 && bit30) ? zimm10 : zimm11;
 
+    if (earlyVtype.vill) {
+        s << csprintf("%#x", zimm);
+        return s.str();
+    }
     bool frac_lmul = bits(zimm, 2);
     int sew = 1 << (bits(zimm, 5, 3) + 3);
     int lmul = bits(zimm, 1, 0);
