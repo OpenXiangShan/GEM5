@@ -637,15 +637,11 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
         auto *state = pkt->findNextSenderState<Cache::VictimProbeState>();
         assert(state);
         if (state->cleanReceiver) {
-            if (auto *release = victimProbeDcache->takeVictimWriteClean(
-                    pkt, state->cleanRequest)) {
+            if (auto *release =
+                    victimProbeDcache->takeVictimWriteClean(pkt)) {
                 [[maybe_unused]] bool accepted =
                     recvTimingReq(release, port.getId(), state->cleanReceiver);
                 assert(accepted);
-                pkt->setVictimProbeRetry();
-                return;
-            }
-            if (state->cleanRequest) {
                 pkt->setVictimProbeRetry();
                 return;
             }
