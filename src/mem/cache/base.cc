@@ -739,17 +739,16 @@ BaseCache::recvTimingReq(PacketPtr pkt)
     }
 
     if (pkt->cmd == MemCmd::HardPFReq) {
-        if (prefetcher) {
+        // L1 prefetches are generated locally. Forwarded packets are
+        // consumed by a downstream cache's prefetcher.
+        if (cacheLevel != 1 && prefetcher) {
             prefetcher->recvPrefetchFromCache(pkt);
             Tick next_pf_time = std::max(prefetcher->nextPrefetchReadyTime(),
                                          curTick() + cyclesToTicks(Cycles(lookupLatency)));
-            if (next_pf_time != MaxTick) {
-                // A forwarded request can arrive while O3 is idle.
-                if (usesDcachePrefetchMainPipe())
-                    notifyPrefetchReady(next_pf_time);
-                else
-                    schedMemSideSendEvent(next_pf_time);
-            }
+            if (next_pf_time != MaxTick)
+                schedMemSideSendEvent(next_pf_time);
+        } else {
+            pendingDelete.reset(pkt);
         }
         return;
     }
