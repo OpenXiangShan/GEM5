@@ -3365,6 +3365,14 @@ LSQ::dumpStoreBuffer(ThreadID tid) const
 bool
 LSQ::isMisaligned(const DynInstPtr& inst, Addr vaddr, int size)
 {
+    // Trace-driven records represent already-retired non-faulting memory ops
+    // (including AArch64/x86 unaligned 1..16B accesses). Do not inject fake
+    // RISC-V alignment faults; LSQ::pushRequest handles cross-line splits via
+    // SplitDataRequest natively.
+    if (cpu && cpu->isTraceMode()) {
+        return false;
+    }
+
     auto code = inst->isLoad() ? RiscvISA::ExceptionCode::LOAD_ADDR_MISALIGNED
                                               : RiscvISA::ExceptionCode::STORE_ADDR_MISALIGNED;
     if (!inst->isVector() && size > 1 &&

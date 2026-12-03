@@ -45,6 +45,15 @@ demandFetchRange(Addr start, Addr end, unsigned line_size, unsigned capacity)
     return {first, unsigned(size - first)};
 }
 
+// Metadata supplies the instruction semantics. A mapped successor page
+// need not be adjacent, so demand bytes only on the instruction's page.
+inline unsigned
+traceMetadataFetchBytes(Addr pc, unsigned size)
+{
+    return std::min<Addr>(size, RiscvISA::PageBytes -
+                               pc % RiscvISA::PageBytes);
+}
+
 inline unsigned
 riscvInstructionBytes(uint8_t first_byte)
 {

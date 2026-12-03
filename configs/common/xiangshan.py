@@ -90,13 +90,48 @@ def _warn_if_deprecated_xiangshan_entrypoint():
         _warned_deprecated_entrypoint = True
 
 
+def _compute_trace_ptw_reserved_bytes(
+    va_start: int, total_mem_bytes: int, leaf_page_size: int
+) -> int:
+    """Compute minimal 4KiB/2MiB-aligned physical bytes needed for SV39 static
+    page tables covering [va_start, va_start + total_mem_bytes)."""
+    k_page_size = 4 * 1024
+    k_l0_cov = 512 * k_page_size       # 2 MiB
+    k_l1_cov = 512 * k_l0_cov          # 1 GiB
+
+    aligned_start = (va_start // k_page_size) * k_page_size
+    aligned_end = (
+        (va_start + total_mem_bytes + k_page_size - 1) // k_page_size
+    ) * k_page_size
+    if aligned_end <= aligned_start:
+        return k_l0_cov
+
+    first_vpn2 = aligned_start // k_l1_cov
+    last_vpn2 = (aligned_end - 1) // k_l1_cov
+    num_l1_pages = last_vpn2 - first_vpn2 + 1
+
+    num_leaf_pages = 0
+    if leaf_page_size == k_page_size:
+        first_vpn1 = aligned_start // k_l0_cov
+        last_vpn1 = (aligned_end - 1) // k_l0_cov
+        num_leaf_pages = last_vpn1 - first_vpn1 + 1
+
+    total_pt_pages = 1 + num_l1_pages + num_leaf_pages
+    required_bytes = total_pt_pages * k_page_size
+    # Round up to 2 MiB (or 4 KiB for tiny memories) so pt_region_base stays
+    # cleanly aligned and leaves comfortable headroom.
+    gran = k_l0_cov if total_mem_bytes > 2 * k_l0_cov else k_page_size
+    return ((required_bytes + gran - 1) // gran) * gran
+
+
 def _trace_timing_ptw_settings(args: argparse.Namespace):
     enabled = bool(getattr(args, 'trace_timing_ptw', False))
     if not enabled:
-        return False, 0, 0
+        return False, None, 0
 
-    reserved_bytes = int(getattr(args, 'trace_ptw_reserved_bytes', 64 * 1024 * 1024))
-    if reserved_bytes <= 0:
+    raw_reserved = getattr(args, 'trace_ptw_reserved_bytes', None)
+    reserved_bytes = None if raw_reserved is None else int(raw_reserved)
+    if reserved_bytes is not None and reserved_bytes <= 0:
         fatal(f"--trace-ptw-reserved-bytes must be > 0 (got {reserved_bytes})")
 
     page_size = getattr(args, 'trace_ptw_page_size', '4k')
@@ -111,27 +146,31 @@ def _trace_timing_ptw_settings(args: argparse.Namespace):
 
 
 def _apply_trace_timing_ptw_cpu_params(args: argparse.Namespace, cpus, *, shrink_window: bool = True):
-    enabled, reserved_bytes, leaf_page_size = _trace_timing_ptw_settings(args)
+    enabled, explicit_reserved, leaf_page_size = _trace_timing_ptw_settings(args)
     if not enabled:
         return
 
     for cpu in cpus:
+        window_size = int(cpu.traceAddrSize)
+        reserved_bytes = (
+            explicit_reserved
+            if explicit_reserved is not None
+            else _compute_trace_ptw_reserved_bytes(
+                int(cpu.traceAddrBase), window_size, leaf_page_size
+            )
+        )
         cpu.traceTimingPTW = True
         cpu.tracePTReservedBytes = reserved_bytes
         cpu.tracePTLeafPageSize = leaf_page_size
 
-    if not shrink_window:
-        return
-
-    for cpu in cpus:
-        if int(cpu.traceAddrSize) <= reserved_bytes:
-            fatal(
-                "Trace timing PTW requires traceAddrSize > reserved bytes "
-                f"(traceAddrSize=0x{int(cpu.traceAddrSize):x}, "
-                f"reserved=0x{reserved_bytes:x})."
-            )
-
-        cpu.traceAddrSize = int(cpu.traceAddrSize) - reserved_bytes
+        if shrink_window:
+            if window_size <= reserved_bytes:
+                fatal(
+                    "Trace timing PTW requires traceAddrSize > reserved bytes "
+                    f"(traceAddrSize=0x{window_size:x}, "
+                    f"reserved=0x{reserved_bytes:x})."
+                )
+            cpu.traceAddrSize = window_size - reserved_bytes
 
 
 def resolve_linux_cmdline(args: argparse.Namespace, default_cmdline: str) -> str:
@@ -557,8 +596,7 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
             cpu.traceEnableWrongPath = (not args.trace_disable_wrongpath)
             if hasattr(args, 'trace_wrongpath_use_traceinst') and args.trace_wrongpath_use_traceinst:
                 cpu.traceWrongPathUseTraceInst = True
-            # A/B diagnostic: force synthetic encoding even when the trace
-            # records the real instruction bits (tracertl).
+            # Allow diagnostic comparisons with metadata-only TraceRTL replay.
             if getattr(args, 'trace_use_synthetic_enc', False):
                 cpu.traceUseSyntheticEnc = True
 
@@ -585,8 +623,7 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         if bool(getattr(args, 'trace_timing_ptw', False)):
             print(
                 "  Timing PTW: enabled "
-                f"(ptw_page_size={getattr(args, 'trace_ptw_page_size', '4k')}, "
-                f"reserved_bytes=0x{int(getattr(args, 'trace_ptw_reserved_bytes', 0)):x})"
+                f"(ptw_page_size={getattr(args, 'trace_ptw_page_size', '4k')})"
             )
 
     # ruby will overwrite the store_prefetch_train
@@ -639,8 +676,8 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
             _apply_trace_timing_ptw_cpu_params(args, test_sys.cpu)
             if aligned_base is not None:
                 final_size = int(test_sys.cpu[0].traceAddrSize)
-                reserved_bytes = int(getattr(args, 'trace_ptw_reserved_bytes', 0))
                 if bool(getattr(args, 'trace_timing_ptw', False)):
+                    reserved_bytes = int(test_sys.cpu[0].tracePTReservedBytes)
                     print(
                         f"Trace mode: Align trace mapping to mem: base=0x{aligned_base:x}, "
                         f"size=0x{final_size:x} (reserved=0x{reserved_bytes:x})"
@@ -708,8 +745,8 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
             _apply_trace_timing_ptw_cpu_params(args, test_sys.cpu)
             if aligned_base is not None:
                 final_size = int(test_sys.cpu[0].traceAddrSize)
-                reserved_bytes = int(getattr(args, 'trace_ptw_reserved_bytes', 0))
                 if bool(getattr(args, 'trace_timing_ptw', False)):
+                    reserved_bytes = int(test_sys.cpu[0].tracePTReservedBytes)
                     print(
                         f"Trace mode: Align trace mapping to mem: base=0x{aligned_base:x}, "
                         f"size=0x{final_size:x} (reserved=0x{reserved_bytes:x})"
@@ -924,11 +961,6 @@ def build_xiangshan_system(args):
             root_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
             args.dramsim3_ini = os.path.join(root_dir,
                                              'ext/dramsim3/xiangshan_configs/xiangshan_DDR4_8Gb_x8_3200_2ch.ini')
-
-        if bool(getattr(args, 'trace_timing_ptw', False)):
-            print("Trace mode: Timing MMU will be applied for timing-PTW")
-        else:
-            print("Trace mode: FS mode with functional TLB configured to bypass MMU translation issues")
     else:
         config_xiangshan_inputs(args, test_sys)
 

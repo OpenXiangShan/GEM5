@@ -288,7 +288,7 @@ CBP2025TraceReader::parseInstruction(TraceInstruction &instr)
         const Addr mapped_next = mapTracePcToVirtual(raw.nextPc, cfg);
         if (mapped_next >= mapped_pc) {
             const uint64_t delta = mapped_next - mapped_pc;
-            if (delta > 0 && delta <= 8) {
+            if (delta > 0 && delta <= 15) {
                 instr.setInstSizeBytes(static_cast<uint8_t>(delta));
             }
         }
@@ -311,10 +311,13 @@ CBP2025TraceReader::extractRegisterDeps(const CBPInstr &raw, CBPInstClass cls,
                                         TraceInstruction &instr)
 {
     // Anchored mapping table (CBPRegMap.hh; guards the x5 fix-of-fix chain
-    // 89b00fb712 -> a28e34a2cc -> 9d97cbb232).
+    // 89b00fb712 -> a28e34a2cc -> 9d97cbb232). Keep legacy normalized regs
+    // populated alongside lossless raw IDs consumed by TraceStaticInst.
+    instr.setRegAbi(TraceInstruction::RegAbi::CBP2025);
     const bool call_indirect = (cls == CBPInstClass::CALL_IND);
 
     for (auto reg : raw.inRegs) {
+        instr.addRawSrcReg(reg);
         auto mapped = regIsInt(reg)
                           ? CBPRegMap::mapIntReg(reg, call_indirect)
                           : CBPRegMap::mapFpReg(reg);
@@ -326,6 +329,7 @@ CBP2025TraceReader::extractRegisterDeps(const CBPInstr &raw, CBPInstClass cls,
         instr.addSrcReg(mapped);
     }
     for (auto reg : raw.outRegs) {
+        instr.addRawDstReg(reg);
         auto mapped = regIsInt(reg)
                           ? CBPRegMap::mapIntReg(reg, call_indirect)
                           : CBPRegMap::mapFpReg(reg);

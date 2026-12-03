@@ -431,9 +431,9 @@ TraceReader::mapTracePcToVirtual(uint64_t trace_pc, const AddrMapConfig &cfg)
 uint64_t
 TraceReader::mapTraceMemToVirtual(uint64_t trace_addr, const AddrMapConfig &cfg)
 {
-    uint64_t mapped = mapTraceAddressToVirtual(trace_addr, cfg);
-    mapped &= ~static_cast<uint64_t>(0x3);
-    return mapped;
+    // Preserve exact byte-level virtual addresses (including low two bits) so
+    // narrow (1B/2B) and unaligned memory ops keep faithful LSQ/cache offsets.
+    return mapTraceAddressToVirtual(trace_addr, cfg);
 }
 
 bool
@@ -452,16 +452,25 @@ TraceReader::reconcilePendingWithNext(TraceInstruction &pending,
     const bool pending_taken_branch =
         pending.isAnyBranch() && pending.getBranchTaken();
 
-    if (!pending.isAnyBranch() && (next_pc & 0x1)) {
+    const bool metadata_only = !pending.hasRawInstBits();
+    if (!metadata_only && !pending.isAnyBranch() && (next_pc & 0x1)) {
         Addr corrected_pc = curr_pc + 4;
         next.setPC(corrected_pc);
         next_pc = corrected_pc;
     }
 
-    if (!pending_taken_branch && next_pc >= curr_pc) {
+    constexpr uint64_t kMaxVarInstBytes = 15;
+    bool inferred_fallthrough = false;
+    if (!pending_taken_branch && next_pc > curr_pc) {
         const uint64_t delta = next_pc - curr_pc;
-        if (delta > 0 && delta <= 8) {
+        if (metadata_only) {
+            if (delta <= kMaxVarInstBytes) {
+                pending.setInstSizeBytes(static_cast<uint8_t>(delta));
+                inferred_fallthrough = true;
+            }
+        } else if (isApproxFallthrough(curr_pc, next_pc)) {
             pending.setInstSizeBytes(static_cast<uint8_t>(delta));
+            inferred_fallthrough = true;
         }
     }
 
@@ -475,11 +484,11 @@ TraceReader::reconcilePendingWithNext(TraceInstruction &pending,
                 pending.setCtrlFlowChange(true);
                 pending.setCtrlFlowTarget(next_pc);
             }
-        } else if (!isApproxFallthrough(curr_pc, next_pc)) {
+        } else if (!inferred_fallthrough) {
             pending.setCtrlFlowChange(true);
             pending.setCtrlFlowTarget(next_pc);
         }
-    } else if (!isApproxFallthrough(curr_pc, next_pc)) {
+    } else if (!inferred_fallthrough) {
         pending.setCtrlFlowChange(true);
         pending.setCtrlFlowTarget(next_pc);
     }
