@@ -54,6 +54,7 @@
 #include "debug/RubySequencer.hh"
 #include "debug/RubyStats.hh"
 #include "mem/packet.hh"
+#include "mem/packet_access.hh"
 #include "mem/ruby/profiler/Profiler.hh"
 #include "mem/ruby/protocol/PrefetchBit.hh"
 #include "mem/ruby/protocol/RubyAccessMode.hh"
@@ -163,7 +164,7 @@ Sequencer::~Sequencer()
 }
 
 void
-Sequencer::llscLoadLinked(const Addr claddr)
+Sequencer::llscLoadLinked(const Addr claddr, ContextID context)
 {
     fatal_if(m_dataCache_ptr == NULL,
         "%s must have a dcache object to support LLSC requests.", name());
@@ -190,7 +191,7 @@ Sequencer::llscClearMonitor(const Addr claddr)
 }
 
 bool
-Sequencer::llscStoreConditional(const Addr claddr)
+Sequencer::llscStoreConditional(const Addr claddr, ContextID context)
 {
     fatal_if(m_dataCache_ptr == NULL,
         "%s must have a dcache object to support LLSC requests.", name());
@@ -534,7 +535,9 @@ Sequencer::writeCallback(Addr address, DataBlock& data,
             } else {
                 // Store conditionals must first check the monitor
                 // if they will succeed or not
-                success = llscStoreConditional(address);
+                const auto &req = seq_req.pkt->req;
+                success = llscStoreConditional(address, req->hasContextId() ?
+                                               req->contextId() : InvalidContextID);
                 seq_req.pkt->req->setExtraData(success ? 1 : 0);
             }
 
@@ -562,7 +565,7 @@ Sequencer::writeCallback(Addr address, DataBlock& data,
             markRemoved();
             hitCallback(&seq_req, data, success, mach, externalHit,
                         initialRequestTime, forwardRequestTime,
-                        firstResponseTime, !ruby_request);
+                        firstResponseTime, !ruby_request, !noCoales);
             ruby_request = false;
         } else {
             // handle read request
@@ -705,6 +708,15 @@ Sequencer::TBEFullCancel(Addr address)
 }
 
 void
+Sequencer::localAtomicCallback(Addr address, DataBlock& old_data)
+{
+    // CHI has applied the operation to the L1 transaction's data block.
+    auto& request = m_RequestTable.at(address).front();
+    notifyLocalWrite(request.pkt);
+    atomicCallback(address, old_data);
+}
+
+void
 Sequencer::atomicCallback(Addr address, DataBlock& data,
                          const bool externalHit, const MachineType mach,
                          const Cycles initialRequestTime,
@@ -769,7 +781,7 @@ Sequencer::hitCallback(SequencerRequest* srequest, DataBlock& data,
                        const Cycles initialRequestTime,
                        const Cycles forwardRequestTime,
                        const Cycles firstResponseTime,
-                       const bool was_coalesced)
+                       const bool was_coalesced, bool local_write)
 {
     warn_once("Replacement policy updates recently became the responsibility "
               "of SLICC state machines. Make sure to setMRU() near callbacks "
@@ -790,13 +802,16 @@ Sequencer::hitCallback(SequencerRequest* srequest, DataBlock& data,
     // Load-linked handling
     if (type == RubyRequestType_Load_Linked) {
         Addr line_addr = makeLineAddress(request_address);
-        llscLoadLinked(line_addr);
+        llscLoadLinked(line_addr, pkt->req->hasContextId() ?
+                       pkt->req->contextId() : InvalidContextID);
     }
 
     DPRINTF(RubyHitMiss, "Cache %s at %#x\n",
                          externalHit ? "miss" : "hit",
                          printAddress(request_address));
 
+    const bool observe = system->multiContextDifftest() &&
+        system->params().golden_mem_at_write && !pkt->fromCache();
     // update the data unless it is a non-data-carrying flush
     if (RubySystem::getWarmupEnabled()) {
         data.setData(pkt);
@@ -810,19 +825,49 @@ Sequencer::hitCallback(SequencerRequest* srequest, DataBlock& data,
             pkt->setData(
                 data.getData(getOffset(request_address), pkt->getSize()));
 
+           if (observe && !pkt->isWrite())
+               system->getGoldenMemManager()->recordScalarRead(pkt);
+
            if (type == RubyRequestType_ATOMIC_RETURN) {
                DPRINTF(RubySequencer, "ATOMIC RETURN data %s\n", data);
            } else {
                DPRINTF(RubySequencer, "read data %s\n", data);
            }
+        } else if (type == RubyRequestType_ATOMIC_NO_RETURN) {
+            // CHI executes the functor at the cache that owns the data.
+            // There are no result bytes to copy back to the CPU.
         } else if (pkt->req->isSwap()) {
             assert(!pkt->isMaskedWrite());
             std::vector<uint8_t> overwrite_val(pkt->getSize());
             pkt->writeData(&overwrite_val[0]);
             pkt->setData(
                 data.getData(getOffset(request_address), pkt->getSize()));
-            data.setData(&overwrite_val[0],
-                         getOffset(request_address), pkt->getSize());
+            bool write = true;
+            if (pkt->req->isCondSwap()) {
+                const uint64_t expected = pkt->req->getExtraData();
+                if (pkt->getSize() == sizeof(uint64_t)) {
+                    write = pkt->getRaw<uint64_t>() == expected;
+                } else {
+                    panic_if(pkt->getSize() != sizeof(uint32_t),
+                             "Invalid conditional swap size %u", pkt->getSize());
+                    write = pkt->getRaw<uint32_t>() == static_cast<uint32_t>(expected);
+                }
+            }
+            auto *golden = system->getGoldenMemManager();
+            auto *amo = observe && local_write &&
+                golden->inPmem(request_address, pkt->getSize()) ?
+                golden->beginAtomic(pkt) : nullptr;
+            if (write) {
+                data.setData(overwrite_val.data(), getOffset(request_address), pkt->getSize());
+                if (local_write) {
+                    if (observe)
+                        m_controller->recordCoherentWrite(pkt->req, data, false);
+                    notifyLocalWrite(pkt);
+                }
+            }
+            if (amo)
+                std::memcpy(amo->after.data(), data.getData(
+                    getOffset(request_address), pkt->getSize()), pkt->getSize());
             DPRINTF(RubySequencer, "swap data %s\n", data);
         } else if (pkt->isAtomicOp()) {
             // Set the data in the packet to the old value in the cache
@@ -837,6 +882,11 @@ Sequencer::hitCallback(SequencerRequest* srequest, DataBlock& data,
             // Types of stores set the actual data here, apart from
             // failed Store Conditional requests
             data.setData(pkt);
+            if (local_write && pkt->isWrite()) {
+                if (observe)
+                    m_controller->recordCoherentWrite(pkt->req, data, false);
+                notifyLocalWrite(pkt);
+            }
             DPRINTF(RubySequencer, "set data %s\n", data);
         }
     }

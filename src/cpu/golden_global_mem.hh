@@ -27,6 +27,7 @@ namespace gem5
 {
 
 class Packet;
+class Request;
 
 struct AmoDifftestData
 {
@@ -54,6 +55,7 @@ class GoldenGloablMem
 
     void recordScalarRead(Packet *pkt);
     AmoDifftestData *beginAtomic(Packet *pkt);
+    AmoDifftestData *beginAtomic(const Request &req, Addr addr, unsigned size);
     void readGoldenMem(uint64_t addr, void *data, uint64_t len);
     uint64_t pmemReadCheck(uint64_t addr, int len);
     uint64_t pmemRead(uint64_t addr, int len);

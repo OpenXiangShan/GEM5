@@ -295,6 +295,8 @@ class Request
 
         // this request is used for store pf train
         STORE_PF_TRAIN              = 0x0001000000000000,
+        /** A Ruby controller is propagating data already written coherently. */
+        RUBY_CACHE_WRITEBACK        = 0x0002000000000000,
         /**
          * These flags are *not* cleared when a Request object is
          * reused (assigned a new address).

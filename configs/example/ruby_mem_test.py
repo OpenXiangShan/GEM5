@@ -26,6 +26,7 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import m5
+from _m5.core import seedRandom
 from m5.objects import *
 from m5.defines import buildEnv
 from m5.util import addToPath
@@ -44,8 +45,10 @@ parser = argparse.ArgumentParser(
     formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 Options.addNoISAOptions(parser)
 
-parser.add_argument("--maxloads", metavar="N", default=0,
+parser.add_argument("--maxloads", metavar="N", type=int, default=0,
                     help="Stop after N loads")
+parser.add_argument("--random-seed", type=int,
+                    help="Seed the MemTest traffic and Ruby network delays")
 parser.add_argument("--progress", type=int, default=1000,
                     metavar="NLOADS",
                     help="Progress message interval ")
@@ -60,20 +63,17 @@ parser.add_argument("--suppress-func-errors", action="store_true",
 #
 Ruby.define_options(parser)
 
+# Force frequent replacements by default. Larger hierarchies can use the
+# existing command-line options.
+parser.set_defaults(l1d_size="256B", l1i_size="256B", l2_size="512B",
+                    l3_size="1kB", l1d_assoc=2, l1i_assoc=2, l2_assoc=2,
+                    l3_assoc=2)
+if buildEnv["PROTOCOL"] == "CHI":
+    # MemTest has no CPU MMU for the XS prefetch chain.
+    parser.set_defaults(l1d_hwp_type=None, l2_hwp_type=None, l3_hwp_type=None)
 args = parser.parse_args()
-
-#
-# Set the default cache size and associativity to be very small to encourage
-# races between requests and writebacks.
-#
-args.l1d_size="256B"
-args.l1i_size="256B"
-args.l2_size="512B"
-args.l3_size="1kB"
-args.l1d_assoc=2
-args.l1i_assoc=2
-args.l2_assoc=2
-args.l3_assoc=2
+if args.random_seed is not None:
+    seedRandom(args.random_seed)
 
 block_size = 64
 
@@ -134,6 +134,9 @@ for (i, cpu) in enumerate(cpus):
     # Tie the cpu memtester ports to the correct system ports
     #
     cpu.port = system.ruby._cpu_ports[i].in_ports
+    if buildEnv["PROTOCOL"] == "CHI":
+        # Backpressure the bursty source below MemTest's 100-request limit.
+        system.ruby._cpu_ports[i].max_outstanding_requests = 32
 
     #
     # Since the memtester is incredibly bursty, increase the deadlock
@@ -148,8 +151,8 @@ for (i, cpu) in enumerate(cpus):
 root = Root( full_system = False, system = system )
 root.system.mem_mode = 'timing'
 
-# Not much point in this being higher than the L1 latency
-m5.ticks.setGlobalFrequency('1ns')
+# Resolve the sub-nanosecond XS clocks in the CHI test.
+m5.ticks.setGlobalFrequency('1ps' if buildEnv["PROTOCOL"] == "CHI" else '1ns')
 
 # instantiate configuration
 m5.instantiate()
