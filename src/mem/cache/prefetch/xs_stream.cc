@@ -18,6 +18,7 @@ XsStreamPrefetcher::XsStreamPrefetcher(const XsStreamPrefetcherParams &p)
       enableL3StreamPre(p.enable_l3_stream_pre),
       strictActive(p.strict_active),
       l2Depth(p.xs_stream_l2_depth),
+      l3Depth(p.xs_stream_l3_depth),
       stream_array(p.xs_stream_entries, p.xs_stream_entries, p.xs_stream_indexing_policy,
                    p.xs_stream_replacement_policy, STREAMEntry()),
       streamBlkFilter(pfFilterSize)
@@ -73,8 +74,8 @@ XsStreamPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrP
                                    block_addr + l2_depth * blkSize;
         sendPFWithFilter(pfi, pf_stream_l2, addresses, 1, stream_type, L2BLKDEGREE, 2, entry);
         if (enableL3StreamPre) {
-            Addr pf_stream_l3 =
-                decr ? block_addr - (depth << l3Ratio) * blkSize : block_addr + (depth << l3Ratio) * blkSize;
+            const Addr l3_distance = (l3Depth ? l3Depth : (depth << l3Ratio)) * Addr(blkSize);
+            Addr pf_stream_l3 = decr ? block_addr - l3_distance : block_addr + l3_distance;
             sendPFWithFilter(pfi, pf_stream_l3, addresses, 1, stream_type, L3BLKDEGREE, 3, entry);
         }
     }
