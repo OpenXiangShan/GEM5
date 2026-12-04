@@ -147,8 +147,6 @@ CDP::CDPStats::CDPStats(statistics::Group *parent)
       ADD_STAT(pfHitCDP, statistics::units::Count::get(),
                "Number of times demand access hits cdp prefetched block"),
       ADD_STAT(passedFilter, statistics::units::Count::get(), "Number of prefetch requests passed the filter"),
-      candidateInputBusy(this, "sliceInputBusy", statistics::units::Count::get(),
-          "Candidates not sampled by the L2 CDP source input"),
       ADD_STAT(inserted, statistics::units::Count::get(), "Number of prefetches inserted")
 {
     ThrottlingActionDist.init(0, 5, 1).flags(statistics::nozero);
@@ -388,12 +386,6 @@ CDP::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriori
     int prio, PrefetchSourceType pfSource, int pf_depth)
 {
     if (requestBuffer) {
-        const Tick cycle = cpuCycle();
-        if (lastCandidateCycle == cycle) {
-            cdpStats.candidateInputBusy++;
-            return false;
-        }
-        lastCandidateCycle = cycle;
         AddrPriority candidate(addr, prio, pfSource, pfi.trigger_info);
         candidate.depth = pf_depth;
         return requestBuffer->tryInsert(candidate, 2, false);

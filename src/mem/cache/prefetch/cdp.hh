@@ -74,7 +74,6 @@ namespace prefetch
 class CDP : public Queued
 {
     std::optional<PFRequestBuffer> requestBuffer;
-    Tick lastCandidateCycle = MaxTick;
 
     std::vector<bool> enable_prf_filter;
     std::vector<bool> enable_prf_filter2;
@@ -571,7 +570,6 @@ class CDP : public Queued
         statistics::Scalar missNotifyCalled;
         statistics::Scalar pfHitCDP;
         statistics::Scalar passedFilter;
-        statistics::Scalar candidateInputBusy;
         statistics::Scalar inserted;
     } cdpStats;
 };
