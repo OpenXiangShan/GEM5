@@ -96,9 +96,23 @@ jobs:
         if: steps.spec.outputs.requested == 'true'
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request && -f "$BASELINE_DIR/spec.tar.gz" ]]; then
-            tar -xOzf "$BASELINE_DIR/spec.tar.gz" checkpoints.lst > "$RUNNER_TEMP/spec06.lst"
-            exit 0
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            sha=${BASELINE_DIR##*/}
+            # Walk past skipped pushes, stopping at the first commit expected to publish.
+            while [[ ! -f "$BASELINE_ROOT/$sha/spec.tar.gz" &&
+                     "$(git show -s --format=%B "$sha")" == *"[skip ci]"* ]]; do
+              if ! parent=$(git rev-parse --verify "$sha^1" 2>/dev/null); then
+                # Deepen the shallow checkout to find earlier mainline commits.
+                git fetch --no-tags --deepen=16 origin "$sha" || break
+                parent=$(git rev-parse --verify "$sha^1" 2>/dev/null) || break
+              fi
+              sha=$parent
+            done
+            if [[ -f "$BASELINE_ROOT/$sha/spec.tar.gz" ]]; then
+              echo "SPEC_BASELINE_DIR=$BASELINE_ROOT/$sha" >> "$GITHUB_ENV"
+              tar -xOzf "$BASELINE_ROOT/$sha/spec.tar.gz" checkpoints.lst > "$RUNNER_TEMP/spec06.lst"
+              exit 0
+            fi
           fi
           python3 -m util.xs_scripts.ci.pr_slices > "$RUNNER_TEMP/spec06.lst"
 
@@ -121,6 +135,7 @@ jobs:
           CURRENT: ${{ steps.perf.outputs.archive }}
         run: |
           report="$GITHUB_WORKSPACE/util/xs_scripts/ci/pr_ipc.py"
+          spec_base_dir=${SPEC_BASELINE_DIR:-$BASELINE_DIR}
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             python3 "$report" "$CURRENT" >> "$GITHUB_STEP_SUMMARY"
             cd "$CURRENT"
@@ -130,11 +145,14 @@ jobs:
             chmod 644 "$tmp"
             mv -T "$tmp" "$BASELINE_DIR/spec.tar.gz"
             python3 "$GITHUB_WORKSPACE/util/xs_scripts/ci/perf_archive.py" --prune-baselines "$BASELINE_ROOT"
-          elif [[ -f "$BASELINE_DIR/spec.tar.gz" ]]; then
+          elif [[ -f "$spec_base_dir/spec.tar.gz" ]]; then
             base=$(mktemp -d "$RUNNER_TEMP/base.XXXXXX")
-            tar -xzf "$BASELINE_DIR/spec.tar.gz" -C "$base"
+            tar -xzf "$spec_base_dir/spec.tar.gz" -C "$base"
             cmp "$base/checkpoints.lst" "$CURRENT/checkpoints.lst"
             python3 "$report" "$base" "$CURRENT" > spec-ipc.md
+            if [[ "$spec_base_dir" != "$BASELINE_DIR" ]]; then
+              printf '\nUsed an earlier SPEC baseline because the mainline commit `%s` has [skip ci].\n' "${BASELINE_DIR##*/}" >> spec-ipc.md
+            fi
           else
             python3 "$report" "$CURRENT" > spec-ipc.md
             echo -e "\nMainline SPEC baseline unavailable for \`${BASELINE_DIR##*/}\`." >> spec-ipc.md
