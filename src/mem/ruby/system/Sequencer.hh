@@ -96,6 +96,8 @@ class Sequencer : public RubyPort
     void writeCallbackScFail(Addr address,
                         DataBlock& data);
 
+    virtual void finishReadRefill(Addr, const RequestPtr &) {}
+
     // Public Methods
     virtual void wakeup(); // Used only for deadlock detection
     void resetStats() override;

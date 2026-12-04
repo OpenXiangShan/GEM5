@@ -358,6 +358,13 @@ XsPFMetaData getHitBlkXsMetadata(Addr addr, bool is_secure) {
   }
 }
 
+bool pendingDemandRead(Addr addr, RequestPtr req) {
+  TBE tbe := getCurrentActiveTBE(addr);
+  return is_valid(tbe) && tbe.is_req_tbe && tbe.is_from_cpu &&
+         tbe.reqType == CHIRequestType:Load && tbe.is_local_pf == false &&
+         tbe.dataValid == false && tbe.seqReq == req;
+}
+
 bool inMissQueue(Addr addr, bool is_secure) {
   Addr line_addr := makeLineAddress(addr);
   TBE tbe := getCurrentActiveTBE(line_addr);
@@ -906,8 +913,17 @@ MachineID getMiscNodeMachine() {
   return mapAddressToMachine(intToAddress(0), MachineType:MiscNode);
 }
 
+// A request for unique permission is an acquire. An upper cache relinquishes
+// a copy through a writeback, clean write or eviction transaction.
+bool isRelease(CHIRequestType type) {
+  return (type == CHIRequestType:WriteBackFull) ||
+         (type == CHIRequestType:WriteCleanFull) ||
+         (type == CHIRequestType:WriteEvictFull) ||
+         (type == CHIRequestType:Evict);
+}
+
 void copyCacheAndDir(CacheEntry cache_entry, DirEntry dir_entry,
-                     TBE tbe, State initialState) {
+                     TBE tbe, State initialState, bool normal_request) {
   assert(is_valid(tbe));
 
   // have dir entry
@@ -957,8 +973,9 @@ void copyCacheAndDir(CacheEntry cache_entry, DirEntry dir_entry,
   }
 
   // set MRU for accessed block
-  if (is_valid(cache_entry) && ((tbe.is_local_pf || tbe.is_remote_pf) == false)) {
-    cache.setMRU(cache_entry);
+  if (is_valid(cache_entry)) {
+    cache.touchTransaction(cache_entry, normal_request, isRelease(tbe.reqType),
+                           tbe.is_local_pf || tbe.is_remote_pf);
   }
 
   // data is dirty here

@@ -123,6 +123,7 @@ structure (Sequencer, external = "yes") {
                     Cycles, Cycles, Cycles);
 
   void notifyMissCallback(Addr, bool, bool);
+  void finishReadRefill(Addr, RequestPtr);
   void checkL1DRefill(Addr, DataBlock, WriteMask);
   void TBEFullCancel(Addr);
 
@@ -224,6 +225,8 @@ structure (CacheMemory, external = "yes") {
   AbstractCacheEntry getNullEntry();
   AbstractCacheEntry allocate(Addr, AbstractCacheEntry);
   AbstractCacheEntry allocate(Addr, AbstractCacheEntry, bool);
+  AbstractCacheEntry allocate(Addr, AbstractCacheEntry, bool, bool, bool);
+  void touchTransaction(AbstractCacheEntry, bool, bool, bool);
   void allocateVoid(Addr, AbstractCacheEntry);
   void deallocate(Addr);
   AbstractCacheEntry lookup(Addr);
@@ -234,6 +237,7 @@ structure (CacheMemory, external = "yes") {
   void setMRU(Addr, int);
   void setMRU(AbstractCacheEntry);
   void recordRequestType(CacheRequestType, Addr);
+  Cycles xsDemandIssueDelay(Addr);
   bool checkResourceAvailable(CacheResourceType, Addr);
 
   // hardware transactional memory
@@ -283,7 +287,7 @@ structure(RubyPrefetcherProxy, external = "yes") {
     void notifyPfEvict(Addr, bool, XsPFMetaData, RequestorID);
     void completePrefetch(Addr);
     void pfHitInCache(XsPFMetaData);
-    void notifyHitToDownStream(RequestPtr);
+    void notifyHitToDownStream(RequestPtr, DataBlock);
     void offloadToDownStream();
     // SLICC controller must define its own regProbePoints and call
     // this for every RubyPrefetcherProxy object present

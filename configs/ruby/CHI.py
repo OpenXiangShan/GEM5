@@ -49,6 +49,19 @@ def define_options(parser):
         help="NoC config. parameters and bindings. "
         "Required for CustomMesh topology",
     )
+    parser.add_argument("--chi-l2-adapter", choices=("off", "observe", "issue"),
+                        default="off", help="XS private L2 array observation or demand issue timing")
+    parser.add_argument("--chi-l2-replacement", choices=("tree-plru", "xs-drrip"),
+                        help="Private L2 replacement policy (kmhv3 uses xs-drrip)")
+    parser.add_argument("--chi-l1d-refill-hint", action="store_true",
+                        help="Wake the head O3 load one CPU cycle before a full-line L1D refill")
+    parser.add_argument("--chi-kmhv3-timing", nargs="?", const="baseline",
+                        choices=("baseline", "paths"),
+                        help="Use the single-core 3 GHz SimpleNetwork/DDR4 calibration. "
+                             "Use 'paths' with kmhv3_private.py for the shorter "
+                             "private-cache path and longer DRAM read return.")
+    parser.add_argument("--chi-l2-back-invalidate", action="store_true",
+                        help="Invalidate upstream copies on private L2 replacement")
     parser.add_argument("--enable-dvm", default=False, action="store_true")
 
 
@@ -86,7 +99,7 @@ def create_system(
     if options.chi_config:
         chi_defs = read_config_file(options.chi_config)
     elif options.topology == "CustomMesh":
-        m5.fatal("--noc-config must be provided if topology is CustomMesh")
+        m5.fatal("--chi-config must be provided if topology is CustomMesh")
     else:
         # Use the defaults from CHI_config
         from . import CHI_config as chi_defs
@@ -112,7 +125,7 @@ def create_system(
     # data and tag lookups
     class L1ICache(RubyCache):
         level = 1
-        dataAccessLatency = 1
+        dataAccessLatency = 0 if options.chi_kmhv3_timing else 1
         tagAccessLatency = 1
         size = options.l1i_size
         assoc = options.l1i_assoc
@@ -126,14 +139,14 @@ def create_system(
 
     class L2Cache(RubyCache):
         level = 2
-        dataAccessLatency = 13
-        tagAccessLatency = 2
+        dataAccessLatency = 2 if options.chi_kmhv3_timing else 13
+        tagAccessLatency = 1 if options.chi_kmhv3_timing else 2
         size = options.l2_size
         assoc = options.l2_assoc
 
     class HNFCache(RubyCache):
         level = 3
-        dataAccessLatency = 17
+        dataAccessLatency = 5 if options.chi_kmhv3_timing else 17
         tagAccessLatency = 2
         size = options.l3_size
         assoc = options.l3_assoc
@@ -163,8 +176,15 @@ def create_system(
         for cpu in cpus
     ]
 
-    for rnf in ruby_system.rnf:
+    calibrate_paths = options.chi_kmhv3_timing == "paths"
+    for cpu, rnf in zip(cpus, ruby_system.rnf):
         rnf.addPrivL2Cache(L2Cache, options)
+        if calibrate_paths:
+            # Link traversal is already timed by the private router.
+            cpu.l1d.request_latency = 0
+            cpu.l1d.reqOut.allow_zero_latency = True
+            cpu.l2.data_latency = 0
+            cpu.l2.datOut.allow_zero_latency = True
         cpu_sequencers.extend(rnf.getSequencers())
         all_cntrls.extend(rnf.getAllControllers())
         network_nodes.append(rnf)
@@ -224,6 +244,9 @@ def create_system(
         for i in range(options.num_dirs)
     ]
     for snf in ruby_system.snf:
+        if options.chi_kmhv3_timing:
+            for controller in snf.getAllControllers():
+                controller.data_latency = 80 if calibrate_paths else 65
         network_nodes.append(snf)
         network_cntrls.extend(snf.getNetworkSideControllers())
         assert snf.getAllControllers() == snf.getNetworkSideControllers()

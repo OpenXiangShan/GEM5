@@ -11,7 +11,10 @@ namespace gem5::ruby
 class XSSequencer : public Sequencer
 {
   public:
+    PARAMS(XSSequencer);
     explicit XSSequencer(const XSSequencerParams &p);
+    void init() override;
+    void finishReadRefill(Addr line, const RequestPtr &req) override;
 
   protected:
     void notifyLocalWrite(PacketPtr pkt) override;
@@ -19,6 +22,15 @@ class XSSequencer : public Sequencer
     bool llscStoreConditional(Addr address, ContextID context) override;
 
   private:
+    void sendRefillHint(Addr line, const RequestPtr &req);
+    void observeRefill(const Message &message, Tick arrival);
+    struct HintedRead
+    {
+        RequestPtr request;
+        MemResponsePort *port;
+    };
+    std::unordered_map<Addr, HintedRead> hintedReads;
+
     // A cache entry carries the shared monitor bit. These records identify
     // which harts reserved that incarnation of the line.
     std::unordered_map<ContextID, Addr> reservations;
