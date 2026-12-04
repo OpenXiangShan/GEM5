@@ -100,10 +100,6 @@ XSDRRIP::getRRPV(const PacketPtr pkt,
         is_refill = !casted_replacement_data->originBit;
     }
 
-    if (is_refill && is_release && releaseRrpv >= 0) {
-        return static_cast<uint8_t>(releaseRrpv);
-    }
-
     bool is_non_prefetch = !is_prefetch;
 
     // Determine RRPV based on access pattern
@@ -204,8 +200,14 @@ XSDRRIP::reset(const std::shared_ptr<ReplacementData>& replacement_data,
     // Decide which logic to use based on mode and pre-computed set type
     bool use_brrip = useBRRIP(replacement_data);
 
-    // Determine RRPV based on access characteristics and mode
-    casted_replacement_data->rrpv = SatCounter8(2, getRRPV(pkt, replacement_data, use_brrip));
+    // Only insertion may override the policy. A first hit can also
+    // have originBit == false.
+    const bool override_release = releaseRrpv >= 0 && pkt &&
+        (pkt->isWrite() || pkt->isEviction());
+    const uint8_t rrpv = override_release ?
+        static_cast<uint8_t>(releaseRrpv) :
+        getRRPV(pkt, replacement_data, use_brrip);
+    casted_replacement_data->rrpv = SatCounter8(2, rrpv);
 
     casted_replacement_data->valid = true;
 }

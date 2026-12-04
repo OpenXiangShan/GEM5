@@ -84,6 +84,18 @@ class CleanFirstLRUTest : public ::testing::Test
     }
 };
 
+TEST_F(CleanFirstLRUTest, RejectsNonCacheCandidates)
+{
+    LRURPParams params{};
+    params.name = "lru";
+    params.eventq_index = 0;
+    params.clean_first = true;
+    replacement_policy::LRU policy(params);
+    ReplaceableEntry other;
+    EXPECT_ANY_THROW(policy.getVictim({&other}));
+    EXPECT_ANY_THROW(policy.getVictim({&blocks[0], &other}));
+}
+
 TEST_F(CleanFirstLRUTest, DisabledEvictsOldestRegardlessOfDirtyBit)
 {
     checkVictim(false, 0b0001, 0);

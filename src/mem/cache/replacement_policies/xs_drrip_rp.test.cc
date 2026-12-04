@@ -101,6 +101,20 @@ TEST_P(ReleaseRRPVTest, PrefetchRefillRemainsOne)
     EXPECT_EQ(policy->rrpv(data), 1);
 }
 
+TEST_P(ReleaseRRPVTest, FirstReleaseHitAfterDemandRefill)
+{
+    Packet read(std::make_shared<Request>(0x1000, 64, 0, 0), MemCmd::ReadReq);
+    for (const auto cmd : {MemCmd::WritebackDirty, MemCmd::WritebackClean,
+                           MemCmd::CleanEvict, MemCmd::WriteReq}) {
+        Packet hit(std::make_shared<Request>(0x1000, 64, 0, 0), cmd);
+        policy->reset(data, &read);
+        policy->touch(data, &hit);
+        EXPECT_EQ(policy->rrpv(data), params.mode == 0 ? 2U : 3U);
+        policy->touch(data, &hit);
+        EXPECT_EQ(policy->rrpv(data), 0U);
+    }
+}
+
 TEST_P(ReleaseRRPVTest, HitAndReleaseReuseRemainZero)
 {
     Packet release(std::make_shared<Request>(0x1000, 64, 0, 0),
