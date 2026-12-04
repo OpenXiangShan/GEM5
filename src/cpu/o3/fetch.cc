@@ -142,12 +142,8 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
              "\tincrease MaxWidth in src/cpu/o3/limits.hh\n",
              fetchWidth, static_cast<int>(MaxWidth));
     panic_if(enableTwoFetch &&
-             (twoFetchMaxBytes == 0 ||
-              fetchBufferSize < 2 ||
-              twoFetchMaxBytes > fetchBufferSize - 2),
-             "twoFetchMaxBytes (%u) requires a fetch buffer of at least "
-             "%u bytes, but fetchBufferSize is %u",
-             twoFetchMaxBytes, twoFetchMaxBytes + 2, fetchBufferSize);
+             (twoFetchMaxBytes == 0 || twoFetchMaxBytes > 64),
+             "twoFetchMaxBytes must be in [1, 64]");
     panic_if(numFetchTargetThreads == 0 ||
              numFetchTargetThreads > numThreads ||
              numFetchTargetThreads > 2,
@@ -256,12 +252,25 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
 
     traceFetch = std::make_unique<TraceFetch>(*this, params);
 
+    if (useFetchGroups()) {
+        fatal_if(numThreads != 1, "Two fetch requires a single thread");
+        icacheTagRetry = std::make_unique<EventFunctionWrapper>([this] {
+            if (cacheBlocked && !retryPkt.empty() && retryPkt.front()->icacheTagPortRejected)
+                retryPendingIcacheRequests();
+        }, cpu->name() + ".icache_tag_retry");
+    }
+
     if (isTraceMode() && traceFetch && !traceFetch->allowDecoupledFrontend()) {
         fatal("Trace mode requires allowDecoupledFrontend=true for decoupled+BTB-only fetch\n");
     }
 }
 
-Fetch::~Fetch() = default;
+Fetch::~Fetch()
+{
+    if (icacheTagRetry && icacheTagRetry->scheduled())
+        cpu->deschedule(*icacheTagRetry);
+    clearFetchGroup();
+}
 
 Fetch::PredecodeEntry::PredecodeEntry() = default;
 Fetch::PredecodeEntry::~PredecodeEntry() = default;
@@ -443,9 +452,10 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
     ADD_STAT(fetchTargetRequestBlocked, statistics::units::Count::get(),
              "Prepared FTQ heads whose cache request could not be started"),
     ADD_STAT(twoFetchAttempts, statistics::units::Count::get(),
-             "Predicted-taken FTQ boundaries considered for limited two-fetch"),
+             "Fetch-group pair candidates examined"),
     ADD_STAT(twoFetchSuccesses, statistics::units::Count::get(),
-             "FTQ boundaries crossed using the current fetch buffer"),
+             "Paired FTQ boundaries actually crossed during consumption"),
+    ADD_STAT(twoFetchRejected, statistics::units::Count::get(), "Pair rejection reasons"),
     ADD_STAT(traceMetaStores, statistics::units::Count::get(),
              "Number of stored trace metadata records (seqNum -> traceInst)"),
     ADD_STAT(traceMetaCleanupSquashCalls, statistics::units::Count::get(),
@@ -577,13 +587,19 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
         smtblockedCycles
             .init(fetch->numThreads)
             .flags(statistics::total);
+        twoFetchRejected.init(static_cast<unsigned>(two_fetch::Reject::Count));
+        const char *reject_names[] = {
+            "none", "no_next", "range", "link", "size",
+            "page", "cross_page", "bank", "exception"};
+        for (unsigned i = 0; i < static_cast<unsigned>(two_fetch::Reject::Count); ++i)
+            twoFetchRejected.subname(i, reject_names[i]);
         fetchTargetsStartedPerCycle
             .init(0, fetch->numThreads, 1);
         fetchTargetsStartedByThread
             .init(fetch->numThreads)
             .flags(statistics::total);
         fetchLineRequestsCreatedPerCycle
-            .init(0, 2 * fetch->numThreads, 1);
+            .init(0, fetch->enableTwoFetch ? 8 : 2 * fetch->numThreads, 1);
         decodeStallRate
             .flags(statistics::total);
         fetchBubbles
@@ -742,6 +758,8 @@ Fetch::setFetchQueue(TimeBuffer<FetchStruct> *ftb_ptr)
 void
 Fetch::startupStage()
 {
+    if (useFetchGroups() && !cpu->switchedOut())
+        resolveTwoFetchIcache();
     assert(priorityList.empty());
     resetStage();
 
@@ -757,6 +775,7 @@ Fetch::startupStage()
 void
 Fetch::clearStates(ThreadID tid)
 {
+    clearFetchGroup();
     clearResolveQueue(tid);
     setThreadStatus(tid, Running);
     set(threads[tid].fetchpc, cpu->pcState(tid));
@@ -796,6 +815,11 @@ Fetch::clearStates(ThreadID tid)
 void
 Fetch::resetStage()
 {
+    if (icacheTagRetry && icacheTagRetry->scheduled())
+        cpu->deschedule(*icacheTagRetry);
+    groupLineRequestsCreated = 0;
+    groupDrainStop = false;
+    clearFetchGroup();
     numInst = 0;
     interruptPending = false;
     for (auto *pkt : retryPkt) {
@@ -863,13 +887,14 @@ Fetch::resetStage()
 bool
 Fetch::handleMultiCacheLineFetch(Addr vaddr, ThreadID tid, Addr pc)
 {
+    if (useFetchGroups())
+        groupLineRequestsCreated += 2;
     DPRINTF(Fetch, "[tid:%i] Handling multi-cacheline fetch for addr %#x, pc=%#lx\n", tid, vaddr, pc);
     // Transition to WaitingCache state when initiating cache access
     setThreadStatus(tid, WaitingCache);
 
     // Reset cache request state for this thread
     threads[tid].cacheReq.reset();
-    threads[tid].usedForTwoFetch = false;
     threads[tid].cacheReq.baseAddr = vaddr;
     threads[tid].cacheReq.totalSize = fetchBufferSize;
 
@@ -948,12 +973,6 @@ Fetch::processMultiCacheLineCompletion(ThreadID tid, PacketPtr pkt)
         return false;
     }
 
-    if ((cpu->getTea() || cpu->getDip()) && pkt->cacheAccessDepth > 0) {
-        auto &request = threads[tid].cacheReq;
-        request.teaPsv[request.findRequestIndex(pkt->req)] |=
-            TeaEvent::bit(TeaEvent::DR_L1);
-    }
-
     DPRINTF(Fetch, "[tid:%i] Packet successfully matched and stored. Current status: %s\n",
             tid, threads[tid].cacheReq.getStatusSummary().c_str());
 
@@ -977,14 +996,11 @@ Fetch::processMultiCacheLineCompletion(ThreadID tid, PacketPtr pkt)
             const bool sameThreadRetry = queuedTid == tid &&
                 threads[tid].cacheReq.findRequestIndex(queuedPkt->req) != SIZE_MAX;
 
-            if (sameThreadRetry && icachePort.sendTimingReq(queuedPkt)) {
+            if (sameThreadRetry && sendIcachePacket(queuedPkt)) {
                 DPRINTF(Fetch,
                         "[tid:%i] Retrying matching queued I-cache packet %#lx "
                         "after sibling response\n",
                         tid, queuedPkt->req->getVaddr());
-                updateCacheRequestStatusByRequest(tid, queuedPkt->req,
-                                                  CacheWaitResponse);
-                ppFetchRequestSent->notify(queuedPkt->req);
                 retryPkt.erase(retryPkt.begin());
                 if (retryPkt.empty()) {
                     cacheBlocked = false;
@@ -1018,7 +1034,6 @@ Fetch::processMultiCacheLineCompletion(ThreadID tid, PacketPtr pkt)
         memcpy(threads[tid].data, firstPkt->getConstPtr<uint8_t>(), firstPkt->getSize());
         memcpy(threads[tid].data + firstPkt->getSize(), secondPkt->getConstPtr<uint8_t>(), secondPkt->getSize());
     }
-    threads[tid].usedForTwoFetch = false;
     threads[tid].valid = true;
 
     // Clean up the packets
@@ -1033,6 +1048,18 @@ void
 Fetch::processCacheCompletion(PacketPtr pkt)
 {
     ThreadID tid = cpu->contextToThread(pkt->req->contextId());
+    auto &request = threads[tid].cacheReq;
+    const auto index = request.findRequestIndex(pkt->req);
+    if (useFetchGroups() && index == SIZE_MAX) {
+        delete pkt;
+        return;
+    }
+    if ((cpu->getTea() || cpu->getDip()) && pkt->cacheAccessDepth > 0 && index != SIZE_MAX)
+        request.teaPsv[index] |= TeaEvent::bit(TeaEvent::DR_L1);
+    if (fetchGroup) {
+        completeGroupPacket(pkt);
+        return;
+    }
     assert(pkt->req->isMisalignedFetch() && "Only multi-cacheline fetch is supported");
 
     bool allCompleted = processMultiCacheLineCompletion(tid, pkt);
@@ -1086,11 +1113,17 @@ Fetch::processCacheCompletion(PacketPtr pkt)
 void
 Fetch::drainResume()
 {
+    if (useFetchGroups() && groupDrainStop) {
+        groupDrainStop = false;
+        setThreadStatus(0, Running);
+    }
 }
 
 void
 Fetch::drainSanityCheck() const
 {
+    assert(!fetchGroup);
+    assert(!icacheTagRetry || !icacheTagRetry->scheduled());
     assert(isDrained());
     assert(retryPkt.size() == 0);
     assert(!cacheBlocked);
@@ -1107,6 +1140,8 @@ Fetch::drainSanityCheck() const
 bool
 Fetch::isDrained() const
 {
+    if (fetchGroup || (icacheTagRetry && icacheTagRetry->scheduled()))
+        return false;
     /* Make sure that threads are either idle of that the commit stage
      * has signaled that draining has completed by setting the drain
      * stall flag. This effectively forces the pipeline to be disabled
@@ -1138,12 +1173,26 @@ Fetch::takeOverFrom()
 {
     assert(cpu->getInstPort().isConnected());
     resetStage();
-
+    if (useFetchGroups())
+        resolveTwoFetchIcache();
 }
 
 void
 Fetch::drainStall(ThreadID tid)
 {
+    if (!useFetchGroups())
+        return;
+    groupDrainStop = true;
+    if (icacheTagRetry && icacheTagRetry->scheduled())
+        cpu->deschedule(*icacheTagRetry);
+    clearFetchGroup();
+    threads[tid].cacheReq.reset();
+    threads[tid].valid = false;
+    for (auto *pkt : retryPkt)
+        delete pkt;
+    retryPkt.clear();
+    cacheBlocked = false;
+    setThreadStatus(tid, Idle);
 }
 
 void
@@ -1191,7 +1240,6 @@ Fetch::deactivateThread(ThreadID tid)
 
 bool
 Fetch::lookupAndUpdateNextPC(const DynInstPtr &inst, PCStateBase &next_pc,
-                             bool allow_two_fetch,
                              bool &continued_to_next_target,
                              bool &false_hit)
 {
@@ -1238,7 +1286,11 @@ Fetch::lookupAndUpdateNextPC(const DynInstPtr &inst, PCStateBase &next_pc,
 
     // Track how many dynamic instructions were fetched for this (legacy) FTQ/FSQ entry.
     ftqEntryFetchedInsts[tid]++;
+    run_out |=
+        fetchGroup && two_fetch::skippedControl(prediction.taken, prediction.controlPC, curr_pc, next_pc.instAddr());
     false_hit = run_out && prediction.taken && !predict_taken;
+    if (fetchGroup && predict_taken && inst->getInstBytes() != prediction.controlSize)
+        fetchGroup->noCross = true;
     if (false_hit) {
         DPRINTF(DecoupleBP,
                 "False BTB hit at FTQ %lu: stream [%#lx, %#lx) "
@@ -1251,45 +1303,32 @@ Fetch::lookupAndUpdateNextPC(const DynInstPtr &inst, PCStateBase &next_pc,
                                  inst->seqNum, tid, currentLoopIter);
         ftqEntryFetchedInsts[tid] = 0;
         threads[tid].valid = false;
+        clearFetchGroup();
     } else if (run_out) {
-        if (enableTwoFetch && !isTraceMode() &&
-            allow_two_fetch && predict_taken) {
-            ++fetchStats.twoFetchAttempts;
-
-            if (dbpbtb->ftqHasNext(tid)) {
-                const auto next_prediction = dbpbtb->ftqFetchBlock(tid, 1);
-                const bool target_matches =
-                    next_pc.instAddr() == next_prediction.startPC;
-                const bool valid_range =
-                    next_prediction.startPC >= prediction.startPC &&
-                    next_prediction.endPC >= next_prediction.startPC;
-                const bool fits_window = valid_range &&
-                    next_prediction.endPC - prediction.startPC <=
-                        twoFetchMaxBytes;
-                const bool has_fetch_capacity =
-                    numInst < fetchWidth &&
-                    fetchQueue[tid].size() < fetchQueueSize;
-                const bool can_cross_boundary =
-                    !redirectPending[tid] &&
-                    (!checkInterrupt(next_pc.instAddr()) ||
-                     delayedCommit[tid]);
-
-                continued_to_next_target = target_matches && fits_window &&
-                    has_fetch_capacity && can_cross_boundary;
-            }
+        if (fetchGroup && !fetchGroup->noCross &&
+            fetchGroup->current == 0 && fetchGroup->count == 2 &&
+            !two_fetch::controlAlreadyPassed(fetchGroup->blocks[1].taken,
+                fetchGroup->blocks[1].controlPC, next_pc.instAddr()) &&
+            (next_pc.instAddr() == fetchGroup->blocks[1].startPC ||
+             (!prediction.taken && next_pc.instAddr() == fetchGroup->blocks[1].startPC + 2 &&
+              curr_pc + inst->getInstBytes() == next_pc.instAddr())) &&
+            !redirectPending[tid] &&
+            (!checkInterrupt(next_pc.instAddr()) || delayedCommit[tid])) {
+            continued_to_next_target = true;
+            fetchGroup->current = 1;
         }
 
         dbpbtb->consumeFetchTarget(ftqEntryFetchedInsts[tid], tid);
         ftqEntryFetchedInsts[tid] = 0;
         if (continued_to_next_target) {
             dbpbtb->markTwoFetchBlock(tid);
-            threads[tid].usedForTwoFetch = true;
             ++fetchStats.twoFetchSuccesses;
             DPRINTF(DecoupleBP,
                     "2Fetch: continue with FTQ %lu in the current buffer.\n",
                     dbpbtb->ftqFetchBlock(tid).ftqId);
         } else {
             threads[tid].valid = false;
+            clearFetchGroup();
             DPRINTF(DecoupleBP, "Used up fetch targets.\n");
         }
     }
@@ -1360,13 +1399,37 @@ Fetch::validateTranslationRequest(ThreadID tid, const RequestPtr &mem_req)
     }
 
     // Check if request should be processed using new state system
-    if (!isExpectedReq || !hasPendingCacheRequests(tid)) {
+    if (!isExpectedReq || (!fetchGroup && !hasPendingCacheRequests(tid))) {
         DPRINTF(Fetch, "[tid:%i] Ignoring translation completed after squash or unexpected request\n", tid);
         DPRINTF(Fetch, "[tid:%i] Ignoring req addr=%#lx\n", tid, mem_req->getVaddr());
         ++fetchStats.tlbSquashes;
         return false;
     }
 
+    return true;
+}
+
+PacketPtr
+Fetch::createIcachePacket(const RequestPtr &request)
+{
+    auto *pkt = new Packet(request, MemCmd::ReadReq);
+    pkt->dataDynamic(new uint8_t[request->getSize()]);
+    pkt->setSendRightAway();
+    return pkt;
+}
+
+bool
+Fetch::sendIcachePacket(PacketPtr pkt)
+{
+    if (useFetchGroups())
+        pkt->tagReadFail = false;
+    if (!icachePort.sendTimingReq(pkt)) {
+        updateCacheRequestStatusByRequest(cpu->contextToThread(pkt->req->contextId()), pkt->req, CacheWaitRetry);
+        retryIcacheTag(pkt);
+        return false;
+    }
+    updateCacheRequestStatusByRequest(cpu->contextToThread(pkt->req->contextId()), pkt->req, CacheWaitResponse);
+    ppFetchRequestSent->notify(pkt->req);
     return true;
 }
 
@@ -1386,10 +1449,7 @@ Fetch::handleSuccessfulTranslation(ThreadID tid, const RequestPtr &mem_req, Addr
     }
 
     // Build packet here.
-    PacketPtr data_pkt = new Packet(mem_req, MemCmd::ReadReq);
-    data_pkt->dataDynamic(new uint8_t[fetchBufferSize]);
-    // All requests are multi-cacheline, always set send right away
-    data_pkt->setSendRightAway();
+    PacketPtr data_pkt = createIcachePacket(mem_req);
 
     DPRINTF(Fetch, "[tid:%i] Fetching data for addr %#x, pc=%#lx\n",
                 tid, mem_req->getVaddr(), fetchPC);
@@ -1411,7 +1471,7 @@ Fetch::handleSuccessfulTranslation(ThreadID tid, const RequestPtr &mem_req, Addr
     }
 
     // Access the cache.
-    if (!icachePort.sendTimingReq(data_pkt)) {
+    if (!sendIcachePacket(data_pkt)) {
         DPRINTF(Fetch, "[tid:%i] Out of MSHRs!\n", tid);
 
         // Update cache request status using new interface
@@ -1427,11 +1487,7 @@ Fetch::handleSuccessfulTranslation(ThreadID tid, const RequestPtr &mem_req, Addr
         DPRINTF(Activity, "[tid:%i] Activity: Waiting on I-cache response.\n", tid);
         lastIcacheStall[tid] = curTick();
 
-        // Update cache request status using new interface
-        updateCacheRequestStatusByRequest(tid, mem_req, CacheWaitResponse);
         setAllFetchStalls(tid, StallReason::IcacheStall);
-        // Notify Fetch Request probe when a packet containing a fetch request is successfully sent
-        ppFetchRequestSent->notify(mem_req);
     }
 }
 
@@ -1509,6 +1565,9 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req,
                          bool delayed)
 {
     ThreadID tid = cpu->contextToThread(mem_req->contextId());
+    // A cancelled group may finish translating after CPU takeover.
+    if (useFetchGroups() && threads[tid].cacheReq.findRequestIndex(mem_req) == SIZE_MAX)
+        return;
 
     // For multi-cacheline fetch, use the stored base address
     // Both requests should use the same fetchBufferPC
@@ -1533,6 +1592,12 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req,
             TeaEvent::bit(TeaEvent::DR_TLB);
     }
 
+    // Pairing needs all translations before the bank probe and first send.
+    if (fetchGroup) {
+        finishGroupTranslation(threads[tid].cacheReq.findRequestIndex(mem_req), fault);
+        return;
+    }
+
     // Handle translation result
     if (fault == NoFault) {
         handleSuccessfulTranslation(tid, mem_req, fetchPC);
@@ -1549,6 +1614,7 @@ Fetch::doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqN
 {
     DPRINTF(Fetch, "[tid:%i] Squashing, setting PC to: %s. seqNum: %lu\n",
             tid, new_pc, seqNum);
+    clearFetchGroup();
     squashResolveQueue(tid, seqNum);
     // Notify the value predictor at the point the frontend actually stops
     // fetching down the wrong path: instructions fetched after the commit
@@ -1656,8 +1722,11 @@ Fetch::doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqN
 void
 Fetch::flushFetchBuffer()
 {
+    clearFetchGroup();
     for (ThreadID i = 0; i < numThreads; ++i) {
         threads[i].valid = false;
+        if (useFetchGroups() && fetchStatus[i] == WaitingCache && !hasPendingCacheRequests(i))
+            setThreadStatus(i, Running);
     }
 }
 
@@ -1789,6 +1858,8 @@ Fetch::initializeTickState()
     }
 
     handleIEWSignals();
+    if (groupDrainStop)
+        setThreadStatus(0, Idle);
 
     DPRINTF(Fetch, "Running stage.\n");
     return status_change;
@@ -2290,7 +2361,7 @@ Fetch::checkSignalsAndUpdate(ThreadID tid)
     }
 
     // Handle WaitingCache state: check if cache request is complete
-    if (fetchStatus[tid] == WaitingCache &&
+    if (!fetchGroup && fetchStatus[tid] == WaitingCache &&
         threads[tid].cacheReq.getOverallStatus() == AccessComplete) {
         // Cache access completed, transition to Running
         setThreadStatus(tid, Running);
@@ -3306,7 +3377,7 @@ Fetch::getEligibleFetchTargetTid(
     std::array<bool, MaxThreads> eligible;
     eligible.fill(true);
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        eligible[tid] = !redirectPending[tid] && !excluded[tid];
+        eligible[tid] = !groupDrainStop && !redirectPending[tid] && !excluded[tid];
         if (fetchStatus[tid] == Idle || fetchStatus[tid] == Blocked ||
             fetchStatus[tid] == TrapPending ||
             fetchStatus[tid] == WaitingCache) {
@@ -3429,7 +3500,8 @@ Fetch::fetch(bool &status_change)
     }
     fetchStats.fetchTargetsStartedPerCycle.sample(fetch_targets_started);
     fetchStats.fetchLineRequestsCreatedPerCycle.sample(
-        2 * fetch_targets_started);
+        useFetchGroups() ? groupLineRequestsCreated : 2 * fetch_targets_started);
+    groupLineRequestsCreated = 0;
 }
 
 StallReason
@@ -3447,6 +3519,9 @@ Fetch::checkMemoryNeeds(ThreadID tid, PCStateBase &this_pc,
         assert(traceFetch);
         return traceFetch->checkMemoryNeeds(tid, this_pc);
     }
+
+    if (fetchGroup)
+        return supplyGroupBytes(tid, this_pc);
 
     Addr fetch_pc = this_pc.instAddr();
 
@@ -3482,7 +3557,6 @@ Fetch::checkMemoryNeeds(ThreadID tid, PCStateBase &this_pc,
 bool
 Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
                                 StaticInstPtr &curMacroop,
-                                bool allow_two_fetch,
                                 bool &continued_to_next_target)
 {
     auto *dec_ptr = decoder[tid];
@@ -3546,7 +3620,7 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
     // Handle branch prediction and update next_pc for both modes
     bool false_hit = false;
     predictedBranch = lookupAndUpdateNextPC(
-        instruction, *next_pc, allow_two_fetch, continued_to_next_target,
+        instruction, *next_pc, continued_to_next_target,
         false_hit);
 
     if (predictedBranch) {
@@ -3600,6 +3674,8 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
 void
 Fetch::performInstructionFetch(ThreadID tid)
 {
+    if (groupDrainStop)
+        return;
     if (isTraceMode()) {
         assert(traceFetch);
         if (traceFetch->maybeStallFetch(tid)) {
@@ -3635,7 +3711,6 @@ Fetch::performInstructionFetch(ThreadID tid)
             bool continued_to_next_target = false;
             const bool predicted_taken = processSingleInstruction(
                 tid, pc_state, curMacroop,
-                !threads[tid].usedForTwoFetch,
                 continued_to_next_target);
             stopFetchThisCycle =
                 predicted_taken && !continued_to_next_target;
@@ -3790,6 +3865,12 @@ Fetch::sendNextCacheRequest(ThreadID tid, const PCStateBase &pc_state) {
     DPRINTF(Fetch, "[tid:%i] Issuing a pipelined I-cache access for new FSQ entry, "
                   "starting at PC %#x (endPC %#x; original PC %s)\n",
             tid, start_pc, prediction.endPC, pc_state);
+    if (useFetchGroups()) {
+        if (fetchGroup)
+            return false;
+        if (startFetchGroup(tid))
+            return true;
+    }
     return fetchCacheLine(start_pc, tid, pc_state.instAddr());
 }
 
@@ -3811,17 +3892,14 @@ Fetch::retryPendingIcacheRequests()
 {
     while (!retryPkt.empty()) {
         PacketPtr pkt = retryPkt.front();
-        if (!icachePort.sendTimingReq(pkt)) {
+        if (!sendIcachePacket(pkt))
             return;
-        }
-
-        const ThreadID tid = cpu->contextToThread(pkt->req->contextId());
-        updateCacheRequestStatusByRequest(tid, pkt->req, CacheWaitResponse);
-        ppFetchRequestSent->notify(pkt->req);
         retryPkt.erase(retryPkt.begin());
     }
 
     cacheBlocked = false;
+    if (fetchGroup)
+        sendGroupPackets();
 }
 
 void
@@ -3916,7 +3994,7 @@ Fetch::hasPendingCacheRequests(ThreadID tid) const
     // Check for any active cache operations (excluding terminal states)
     CacheRequestStatus overallStatus = threads[tid].cacheReq.getOverallStatus();
     return (overallStatus == TlbWait ||
-            overallStatus == CacheWaitResponse ||
+            overallStatus == CacheReady || overallStatus == CacheWaitResponse ||
             overallStatus == CacheWaitRetry);
 }
 
@@ -3960,6 +4038,7 @@ Fetch::updateCacheRequestStatusByRequest(ThreadID tid, const RequestPtr& req,
 void
 Fetch::cancelAllCacheRequests(ThreadID tid)
 {
+    clearFetchGroup();
     assert(tid < MaxThreads);
 
     DPRINTF(Fetch, "[tid:%d] cancelAllCacheRequests: status before cancel: %s\n",

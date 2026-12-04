@@ -337,6 +337,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
      */
     class CpuSidePort : public CacheResponsePort
     {
+        friend class BaseCache;
+
       protected:
         virtual bool recvTimingSnoopResp(PacketPtr pkt) override;
 
@@ -1687,6 +1689,9 @@ public:
 
     /** Read-only hit probe (no LRU/writeback side effects) for hit-under-blocked. */
     bool probeHit(const PacketPtr pkt) const;
+
+    /** Resolve the directly connected cache without a construction dependency. */
+    static BaseCache *fromCpuSidePort(Port &port);
 
     /** Paired Data SRAM read constraint; no tag-port or replacement update. */
     bool icacheDataConflict(const std::array<std::vector<icache_banks::ReadRange>, 2> &ranges) const;
