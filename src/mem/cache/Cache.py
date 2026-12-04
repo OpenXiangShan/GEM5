@@ -103,6 +103,8 @@ class BaseCache(ClockedObject):
         "downstream backpressure); misses still NAK+retry.")
     write_buffers = Param.Unsigned(8, "Number of write buffers")
     do_fast_writeline = Param.Bool(True, "Write whole line do not read")
+    inclusive_victim_probe = Param.Bool(False,
+        "Invalidate L1D copies of valid L2 victims in timing mode")
 
     is_read_only = Param.Bool(False, "Is this cache read only (e.g. inst)")
     wpu = Param.BaseWpu(NULL, "Way prediction unit")

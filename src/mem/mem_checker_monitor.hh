@@ -70,6 +70,8 @@ class MemCheckerMonitor : public SimObject
     Port &getPort(const std::string &if_name,
                   PortID idx=InvalidPortID) override;
 
+    static Port &getUnmonitoredResponsePort(Port &response_port);
+
     void init() override;
 
   private:
@@ -97,6 +99,8 @@ class MemCheckerMonitor : public SimObject
         MonitorRequestPort(const std::string& _name, MemCheckerMonitor& _mon)
             : RequestPort(_name), mon(_mon)
         { }
+
+        MemCheckerMonitor &getMonitor() const { return mon; }
 
       protected:
 

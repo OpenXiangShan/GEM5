@@ -254,6 +254,39 @@ SnoopFilter::lookupSnoop(Packet* cpkt)
 }
 
 void
+SnoopFilter::finishVictimProbe(const Packet *pkt, const ResponsePort &port)
+{
+    const Addr addr = pkt->getBlockAddr(linesize) |
+        (pkt->isSecure() ? LineSecure : 0);
+    auto it = cachedLocations.find(addr);
+    assert(it != cachedLocations.end());
+    const auto mask = portToMask(port);
+    // A probe selected by an in-flight request is acknowledged without
+    // the port holding the line yet. Keep the requested bit for the
+    // response that will install it, and only drop the holder bit.
+    assert(((it->second.holder | it->second.requested) & mask).any());
+    it->second.holder &= ~mask;
+    eraseIfNullEntry(it);
+}
+
+std::pair<bool, Cycles>
+SnoopFilter::lookupVictimProbe(const Packet *pkt,
+                              const ResponsePort &port) const
+{
+    const Addr addr = pkt->getBlockAddr(linesize) |
+        (pkt->isSecure() ? LineSecure : 0);
+    auto it = cachedLocations.find(addr);
+    const auto mask = portToMask(port);
+    // A request in flight can still install the line in this port, so
+    // it is a transient conflict: report it so the replacement is
+    // deferred until the request completes (or the buffered request
+    // refills the line).
+    return {it != cachedLocations.end() &&
+        ((it->second.holder | it->second.requested) & mask).any(),
+        lookupLatency};
+}
+
+void
 SnoopFilter::updateSnoopResponse(const Packet* cpkt,
                                  const ResponsePort& rsp_port,
                                  const ResponsePort& req_port)
