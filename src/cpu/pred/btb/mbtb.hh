@@ -154,6 +154,19 @@ class MBTB : public TimedBaseBTBPredictor
     /** Get prediction BTBMeta
      *  @return Returns the prediction meta
      */
+    void predictShadow(Addr pc, const boost::dynamic_bitset<> &history,
+                       FullBTBPrediction &pred)
+    {
+        pred.btbEntries = getPredictedEntriesNoSideEffect(
+            pc, pred.tid, pred.asidHash);
+        refreshPredictionMeta(pc, history, pred);
+    }
+
+    SpeculativeCheckpoint saveSpeculativeState(ThreadID tid)
+    {
+        return checkpointState(threadMeta[tid]);
+    }
+
     std::shared_ptr<void> getPredictionMeta(ThreadID tid = 0) override;
 #ifdef UNIT_TEST
     const std::vector<BTBEntry> &predictionStorageEntries(ThreadID tid = 0) const
