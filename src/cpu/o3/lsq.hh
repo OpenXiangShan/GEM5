@@ -1517,6 +1517,9 @@ class LSQ
     DcacheMainPipeSlot dcachePrefetchEntry;
     std::function<bool()> dcachePrefetchReady;
     std::function<DcacheMainPipeRequest()> takeDcachePrefetch;
+    bool dcacheLoadTagWritePending = false;
+
+    bool blocksDcacheLoadTagRead() const { return dcacheLoadTagWritePending; }
 
     bool isDcacheRefillTagWrite() const
     {

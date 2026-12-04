@@ -1345,6 +1345,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
         /** Number of L1 demand reads refused by the tag budget. */
         statistics::Scalar loadTagReadFails;
+        statistics::Scalar loadTagWriteConflicts;
 
         /**
          * Number of times MSHR arbitration failed due to the

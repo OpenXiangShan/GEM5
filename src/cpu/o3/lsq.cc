@@ -75,6 +75,7 @@
 #include "debug/Schedule.hh"
 #include "debug/StoreBuffer.hh"
 #include "debug/TagReadFail.hh"
+#include "debug/TagReadFail.hh"
 #include "debug/Writeback.hh"
 #include "mem/packet.hh"
 #include "mem/packet_access.hh"
@@ -1002,6 +1003,12 @@ LSQ::advanceDcacheMainPipe()
         dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite);
     const auto &s4_data_write =
         dcacheMainPipeStage(DcacheMainPipeStage::S4DataWrite);
+
+    // LoadPipe visits the cache after MainPipe advances. Both read paths
+    // must observe the tag write scheduled at the start of this cycle.
+    dcacheLoadTagWritePending = isDcacheRefillTagWrite();
+    if (dcacheLoadTagWritePending)
+        DPRINTF(TagReadFail, "MainPipe refill tag write\n");
 
     auto &next_s1_data_read =
         next_pipe.at(dcacheMainPipeIndex(DcacheMainPipeStage::S1DataRead));
