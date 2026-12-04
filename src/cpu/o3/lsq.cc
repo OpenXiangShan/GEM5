@@ -909,9 +909,10 @@ LSQ::isDrained() const
     }
 
     return drained && !dcachePrefetchEntry.valid &&
-        dcacheMainPipeRefillQ.empty() &&
         std::none_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
-                     [](const auto &slot) { return slot.valid; });
+                     [](const auto &slot) {
+                         return slot.valid && slot.req.isPrefetch();
+                     });
 }
 
 void
@@ -1493,7 +1494,7 @@ LSQ::notifyDcacheRefill(
     dcacheMainPipeRefillQ.push(
         makeDcacheRefillMainPipeRequest(
             addr, need_data_read, std::move(on_complete)));
-    cpu->wakeCPU(true);
+    cpu->wakeCPU();
     cpu->activityThisCycle();
 }
 
@@ -1514,19 +1515,11 @@ LSQ::setDcachePrefetchSource(
 }
 
 void
-LSQ::clearDcachePrefetchSource()
-{
-    assert(isDrained());
-    dcachePrefetchReady = {};
-    takeDcachePrefetch = {};
-}
-
-void
 LSQ::wakeDcachePrefetch()
 {
     if (!readyDcachePrefetch())
         return;
-    cpu->wakeCPU(true);
+    cpu->wakeCPU();
     cpu->activityThisCycle();
 }
 
@@ -3322,7 +3315,7 @@ LSQ::numStoresToSbuffer(ThreadID tid)
 }
 
 bool
-LSQ::hasDcacheMainPipeWork() const
+LSQ::willWB()
 {
     if (dcachePrefetchEntry.valid || readyDcachePrefetch() ||
         !dcacheMainPipeRefillQ.empty()) {
@@ -3333,15 +3326,6 @@ LSQ::hasDcacheMainPipeWork() const
             return true;
         }
     }
-
-    return false;
-}
-
-bool
-LSQ::willWB()
-{
-    if (hasDcacheMainPipeWork())
-        return true;
 
     if (!sbufferMainPipeReplayQ.empty() && !cacheBlocked()) {
         return true;

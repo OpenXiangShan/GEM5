@@ -146,8 +146,6 @@ class Fetch
             gem5::ThreadContext *tc, BaseMMU::Mode mode) override
         {
             assert(mode == BaseMMU::Execute);
-            assert(fetch->pendingTranslations > 0);
-            --fetch->pendingTranslations;
             fetch->finishTranslation(fault, req, delayed);
             delete this;
         }
@@ -1178,12 +1176,6 @@ class Fetch
      * @return true if there are active cache requests
      */
     bool hasPendingCacheRequests(ThreadID tid) const;
-
-    // Requests already accepted by the memory system can outlive a squash.
-    unsigned pendingTranslations = 0;
-    unsigned pendingIcacheResponses = 0;
-    std::array<bool, MaxThreads> drainStalled{};
-    bool sendIcacheRequest(PacketPtr pkt);
 
 
 

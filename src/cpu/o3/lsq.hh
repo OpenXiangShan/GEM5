@@ -1108,9 +1108,6 @@ class LSQ
     /** Returns the number of stores a specific thread has to write back. */
     int numStoresToSbuffer(ThreadID tid);
 
-    /** Returns whether MainPipe needs another CPU tick. */
-    bool hasDcacheMainPipeWork() const;
-
     /** Returns if the LSQ will write back to memory this cycle. */
     bool willWB();
     /** Returns if the LSQ of a specific thread will write back to memory this
@@ -1512,7 +1509,6 @@ class LSQ
     void setDcachePrefetchSource(
         std::function<bool()> ready,
         std::function<DcacheMainPipeRequest()> take);
-    void clearDcachePrefetchSource();
     void wakeDcachePrefetch();
     bool readyDcachePrefetch() const;
 

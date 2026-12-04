@@ -83,8 +83,6 @@
 namespace gem5
 {
 
-class BaseCache;
-
 template <class>
 class Checker;
 class ThreadContext;
@@ -191,7 +189,6 @@ class CPU : public BaseCPU
 
     /** Check if a system is in a drained state. */
     bool isCpuDrained() const;
-    BaseCache *mainPipeDcache = nullptr;
 
   public:
     /** Constructs a CPU with the given parameters. */
@@ -602,7 +599,7 @@ class CPU : public BaseCPU
     }
 
     /** Wakes the CPU, rescheduling the CPU if it's not already active. */
-    void wakeCPU(bool require_tick = false);
+    void wakeCPU();
 
     virtual void wakeup(ThreadID tid) override;
 

@@ -66,7 +66,6 @@
 #include "debug/Quiesce.hh"
 #include "debug/ValueCommit.hh"
 #include "enums/MemoryMode.hh"
-#include "mem/cache/base.hh"
 #include "sim/async.hh"
 #include "sim/cur_tick.hh"
 #include "sim/full_system.hh"
@@ -680,9 +679,7 @@ CPU::tick()
             DPRINTF(O3CPU, "Switched out!\n");
             // increment stat
             lastRunningCycle = curCycle();
-        } else if (drainState() != DrainState::Draining &&
-                   (!activityRec.active() || _status == Idle) &&
-                   !iew.ldstQueue.hasDcacheMainPipeWork()) {
+        } else if (!activityRec.active() || _status == Idle) {
             DPRINTF(O3CPU, "Idle!\n");
             lastRunningCycle = curCycle();
             cpuStats.timesIdled++;
@@ -703,11 +700,6 @@ void
 CPU::init()
 {
     BaseCPU::init();
-    if (!switchedOut()) {
-        mainPipeDcache = BaseCache::fromRequestPort(getDataPort());
-        if (mainPipeDcache)
-            mainPipeDcache->bindDcacheMainPipe(iew.ldstQueue);
-    }
 
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         // Set noSquashFromTC so that the CPU doesn't squash when initially
@@ -1053,7 +1045,7 @@ CPU::drain()
             }
         }
 
-        wakeCPU(true);
+        wakeCPU();
         activityRec.activity();
 
         DPRINTF(Drain, "CPU not drained\n");
@@ -1132,12 +1124,6 @@ CPU::isCpuDrained() const
         drained = false;
     }
 
-    if (mainPipeDcache &&
-        !mainPipeDcache->dcacheMainPipeMissesDrained(iew.ldstQueue)) {
-        DPRINTF(Drain, "L1D MainPipe miss or refill credit pending.\n");
-        drained = false;
-    }
-
     if (!iew.isDrained()) {
         DPRINTF(Drain, "IEW not drained.\n");
         drained = false;
@@ -1186,10 +1172,6 @@ void
 CPU::switchOut()
 {
     DPRINTF(O3CPU, "Switching out\n");
-    if (mainPipeDcache) {
-        mainPipeDcache->unbindDcacheMainPipe(iew.ldstQueue);
-        mainPipeDcache = nullptr;
-    }
     BaseCPU::switchOut();
 
     activityRec.reset();
@@ -1210,9 +1192,6 @@ CPU::takeOverFrom(BaseCPU *oldCPU)
     rename.takeOverFrom();
     iew.takeOverFrom();
     commit.takeOverFrom();
-    mainPipeDcache = BaseCache::fromRequestPort(getDataPort());
-    if (mainPipeDcache)
-        mainPipeDcache->bindDcacheMainPipe(iew.ldstQueue);
 
     assert(!tickEvent.scheduled());
 
@@ -1691,10 +1670,9 @@ CPU::wakeDependents(const DynInstPtr &inst)
 }
 */
 void
-CPU::wakeCPU(bool require_tick)
+CPU::wakeCPU()
 {
-    // Activity can remain recorded after a quiesced CPU stops ticking.
-    if (tickEvent.scheduled() || (!require_tick && activityRec.active())) {
+    if (activityRec.active() || tickEvent.scheduled()) {
         DPRINTF(Activity, "CPU already running.\n");
         return;
     }
