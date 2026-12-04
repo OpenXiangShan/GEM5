@@ -69,7 +69,7 @@ def setKmhV3Params(args, system):
         if args.enable_spmt:
             cpu.scheduler = KMHV3SpMTScheduler()
         else:
-            cpu.scheduler = KMHV3Scheduler()
+            cpu.scheduler = KMHV3NonPipelinedDivScheduler()
 
         cpu.scheduler.disableAllRegArb()
         for iq in cpu.scheduler.IQs:
