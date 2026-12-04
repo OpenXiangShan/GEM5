@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import sys
 
 from .benchmarks import BenchmarkProfile, resolve_benchmark
 
@@ -116,11 +117,26 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("benchmark_type")
     parser.add_argument("archive", type=Path)
-    args = parser.parse_args()
-    raise SystemExit(
-        summarize_trace_results(
-            resolve_benchmark(args.benchmark_type),
-            args.archive / "spec_all",
-            (args.archive / "passed.lst").read_text().splitlines(),
-        )
+    parser.add_argument(
+        "--summary-json", type=Path, help="Write structured ROI metrics here"
     )
+    args = parser.parse_args()
+    status = summarize_trace_results(
+        resolve_benchmark(args.benchmark_type),
+        args.archive / "spec_all",
+        (args.archive / "passed.lst").read_text().splitlines(),
+    )
+    if args.summary_json:
+        from .trace_metrics import load_or_parse_archive, write_json_atomic
+
+        try:
+            summary = load_or_parse_archive(
+                args.archive, args.benchmark_type, use_cache=False
+            )
+            write_json_atomic(args.summary_json, summary)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(
+                f"Failed to write summary JSON to {args.summary_json}: {error}",
+                file=sys.stderr,
+            )
+    raise SystemExit(status)
