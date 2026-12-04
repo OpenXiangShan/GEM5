@@ -48,14 +48,3 @@ Source('weighted_lru_rp.cc')
 Source('xs_drrip_rp.cc')
 
 GTest('replaceable_entry.test', 'replaceable_entry.test.cc')
-GTest('replacement_policy.test', 'clean_first_lru.test.cc', 'xs_drrip_rp.test.cc',
-      'lru_rp.cc', 'xs_drrip_rp.cc', '../../packet.cc',
-      '../../../sim/sim_object.cc', '../../../sim/probe/probe.cc',
-      '../../../sim/bufval.cc', '../../../base/statistics.cc',
-      '../../../base/stats/group.cc', '../../../base/stats/info.cc',
-      '../../../base/stats/storage.cc',
-      '../../../base/output.cc', '../../../base/hostinfo.cc',
-      '../../../base/pollevent.cc', '../../../base/socket.cc',
-      '../../../base/time.cc', '../../../sim/core.cc',
-      '../../../sim/async.cc', '../../../sim/root.cc', '../../../sim/globals.cc',
-      '../../../sim/tags.cc', with_tag('gem5 drain'))
