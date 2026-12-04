@@ -159,6 +159,26 @@ Walker::retryPtwLevelBlockedStates()
 }
 
 bool
+Walker::shouldDeferNextline() const
+{
+    if (!deferNextlineOnPtwMiss)
+        return false;
+
+    if (hasPendingPtwMiss())
+        return true;
+
+    // A walk can already own a state and still be waiting for a level
+    // slot. Such walks are not in either miss queue.
+    for (const auto *state : currStates) {
+        if (state->waitingForPtwLevel && !state->squashed &&
+            !state->resultStale && state->usePtwLevelLimit()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
 Walker::usePtwLevelLimitForStart(bool from_forward_pre_req,
                                  bool from_back_pre_req,
                                  bool is_prefetch) const
@@ -1849,10 +1869,13 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                             "read_num_pre%#x read_num %#x\n",
                             nextRead, tlbppn, read_num_pre, read_num);
 
+                    // Do not extend the walk with a speculative read
+                    // while another demand is waiting for PTW capacity.
                     const bool can_prefetch =
                         read_num_pre == read_num && nextlineLevel == 0 &&
                         timing && openNextline && autoNextlineSign &&
-                        !entry.fromForwardPreReq && !entry.fromBackPreReq;
+                        !entry.fromForwardPreReq && !entry.fromBackPreReq &&
+                        !walker->shouldDeferNextline();
                     const Addr nextline_base =
                         nextlineVaddr & ~mask(PageShift + L2TLB_BLK_OFFSET);
 
