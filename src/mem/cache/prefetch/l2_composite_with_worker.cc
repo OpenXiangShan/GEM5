@@ -22,6 +22,7 @@ L2CompositeWithWorkerPrefetcher::L2CompositeWithWorkerPrefetcher(const L2Composi
       cmc(p.cmc),
       despacitoStream(p.despacito_stream),
       enableBOP(p.enable_bop),
+      prefetchTrainBopOnly(p.prefetch_train_bop_only),
       enableCDP(p.enable_cdp),
       enableCMC(p.enable_cmc),
       enableDespacitoStream(p.enable_despacito_stream),
@@ -72,17 +73,19 @@ void
 L2CompositeWithWorkerPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses,
                                                    bool late, PrefetchSourceType pf_source, bool miss_repeat)
 {
-    if (enableCMC) {
+    const auto pkt = pfi.trigger_info.pkt;
+    const bool bop_only = prefetchTrainBopOnly && pkt && pkt->req->isPrefetch();
+    if (enableCMC && !bop_only) {
         cmc->doPrefetch(pfi, addresses, late, pf_source, false);
     }
-    if (enableCDP) {
+    if (enableCDP && !bop_only) {
         cdp->calculatePrefetch(pfi, addresses);
     }
-    if (enableBOP) {
+    if (enableBOP && (!bop_only || !pkt->req->isInstFetch())) {
         largeBOP->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::HWP_BOP);
         smallBOP->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::HWP_BOP);
     }
-    if (enableDespacitoStream) {
+    if (enableDespacitoStream && !bop_only) {
         despacitoStream->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::DespacitoStream);
     }
 }
