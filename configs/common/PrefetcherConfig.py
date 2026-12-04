@@ -564,6 +564,8 @@ def _configure_l2_wrapper_prefetcher(prefetcher, prefetcher_name, options,
     if not options.classic_l2:
         _configure_l2_composite(prefetcher, prefetcher_name, options)
         _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
+        if getattr(options, 'l2_wrapper_prefetch_train', False):
+            prefetcher.prefetch_train = True
         if options.l1_to_l2_pf_hint:
             prefetcher.queue_size = 128
             prefetcher.max_prefetch_requests_with_pending_translation = 128

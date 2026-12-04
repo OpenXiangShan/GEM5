@@ -186,6 +186,11 @@ def setKmhV3Params(args, system):
             cpu.dcache.simulate_dcache_refill = True
             cpu.dcache.prefetch_can_offload = False
             set_lsq_bank_conflict_cache_params(cpu, system)
+            prefetcher = cpu.dcache.prefetcher
+            if args.l3cache and isinstance(prefetcher, XSCompositePrefetcher):
+                stream = prefetcher.xsstream
+                stream.enable_l3_stream_pre = True
+                stream.xs_stream_l3_depth = 960
 
     # l2 caches
     if args.l2cache:
@@ -200,8 +205,8 @@ def setKmhV3Params(args, system):
                 system.l2_caches[i].replacement_policy = XSDRRIPRP(mode=2, num_sets=4096)
             else:
                 l2_wrapper = system.l2_wrappers[i]
-                l2_wrapper.data_sram_banks = 1
-                l2_wrapper.dir_sram_banks = 1
+                l2_wrapper.data_sram_banks = 2
+                l2_wrapper.dir_sram_banks = 2
                 l2_wrapper.pipe_dir_write_stage = 3
                 l2_wrapper.dir_read_bypass = False
                 for j in range(args.l2_slices):
@@ -243,6 +248,7 @@ if __name__ == '__m5_main__':
     args.l2_size = '2MB'
     args.l3_size = '32MB'
     args.kmh_align = True   # align prefetcher in RTL, spec06 decrease 1 score
+    args.l2_wrapper_prefetch_train = True
     args.cdp_use_dynamic_degree = False
     args.cdp_accuracy_threshold = 0.05
     args.cdp_use_accuracy_dependent_alignment = False

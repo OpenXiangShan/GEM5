@@ -34,7 +34,8 @@ def run_image(gem5, corpus, image, model, topology):
                     command,
                     stdout=stream,
                     stderr=subprocess.STDOUT,
-                    timeout=120,
+                    # Allow for contention with SPEC simulations on shared CI hosts.
+                    timeout=300,
                 )
             text = log.read_text(errors="replace")
             if (
