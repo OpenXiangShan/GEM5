@@ -1021,3 +1021,60 @@ TEST(TraceInstructionContainers, FixedAndSmallVecInlineAndOverflow)
     EXPECT_EQ(addrs_moved.size(), 1u);
     EXPECT_EQ(addrs_moved.front(), 0x5000u);
 }
+
+TEST(ChampSimTraceReaderTest,
+     PreservesOddPCsAndVariableLengthX86Fallthrough)
+{
+    const std::string path =
+        "champsim_reader_test_x86_odd_varlen.bin";
+    TraceFileGuard guard(path);
+
+    CSInstr taken_br = makeInstr(0x1018, /*is_branch*/true, /*taken*/true);
+    markAsCondBranch(taken_br, /*taken*/true);
+
+    const std::vector<CSInstr> insts = {
+        makeInstr(0x1000),  // 3B -> 0x1003
+        makeInstr(0x1003),  // 1B (odd PC) -> 0x1004
+        makeInstr(0x1004),  // 5B -> 0x1009
+        makeInstr(0x1009),  // 15B (odd PC) -> 0x1018
+        taken_br,           // taken -> odd target 0x2005
+        makeInstr(0x2005),  // odd PC, discontinuity -> 0x3005
+        makeInstr(0x3005),  // tail marker
+    };
+    ASSERT_TRUE(writeTraceFile(path, insts));
+
+    constexpr uint64_t kBase = 0x20000000ULL;
+    constexpr uint64_t kSize = 0x10000ULL;
+    ChampSimTraceReader reader(path, "unit.reader.x86_odd_varlen");
+    reader.setAddressMapping(kBase, kSize, "linear", /*page_align*/true);
+    ASSERT_TRUE(reader.init());
+
+    auto exp_pc = [&](uint64_t raw_pc) {
+        return mapLinear(raw_pc, kBase, kSize, /*page_align*/true);
+    };
+
+    const uint8_t expected_sizes[] = {3, 1, 5, 15};
+    for (int i = 0; i < 4; ++i) {
+        const auto rec = reader.getNextInstruction();
+        ASSERT_TRUE(rec.isValid()) << "idx=" << i;
+        EXPECT_EQ(rec.getPC(), exp_pc(insts[i].ip)) << "idx=" << i;
+        EXPECT_EQ(rec.getInstSizeBytes(), expected_sizes[i])
+            << "idx=" << i;
+        EXPECT_FALSE(rec.isCtrlFlowChange()) << "idx=" << i;
+    }
+
+    const auto br = reader.getNextInstruction();
+    ASSERT_TRUE(br.isValid());
+    EXPECT_EQ(br.getPC(), exp_pc(0x1018));
+    EXPECT_TRUE(br.getBranchTaken());
+    EXPECT_TRUE(br.getHasBranchTarget());
+    EXPECT_EQ(br.getBranchTarget(), exp_pc(0x2005));
+    EXPECT_FALSE(br.isCtrlFlowChange());
+
+    const auto disc = reader.getNextInstruction();
+    ASSERT_TRUE(disc.isValid());
+    EXPECT_EQ(disc.getPC(), exp_pc(0x2005));
+    EXPECT_TRUE(disc.isCtrlFlowChange());
+    EXPECT_TRUE(disc.getHasCtrlFlowTarget());
+    EXPECT_EQ(disc.getCtrlFlowTarget(), exp_pc(0x3005));
+}

@@ -119,14 +119,18 @@ TEST(TraceAddrMap, PcMappingPreservesTwoByteSpacing)
     EXPECT_EQ(pc_a & 0x1, 1u) << "odd PC must stay odd (unaligned)";
 }
 
-TEST(TraceAddrMap, MemMappingAlignsToFourBytes)
+TEST(TraceAddrMap, MemMappingPreservesLowTwoBits)
 {
-    // Current contract (anchored, not endorsed): the memory path masks the
-    // low two bits. If this is ever changed intentionally, update this test
-    // in the same commit.
+    // Byte-level memory offsets (low 2 bits) must be preserved so narrow
+    // (1B/2B) and unaligned trace memory accesses keep accurate LSQ/cache
+    // addresses and store-to-load forwarding granularity.
     const auto cfg = makeConfig(0x30000000, 0x100000, "linear", true);
-    const uint64_t mem = TraceReader::mapTraceMemToVirtual(0x2002, cfg);
-    EXPECT_EQ(mem & 0x3, 0u);
+    const uint64_t mem2 = TraceReader::mapTraceMemToVirtual(0x2002, cfg);
+    const uint64_t mem1 = TraceReader::mapTraceMemToVirtual(0x2001, cfg);
+    const uint64_t mem3 = TraceReader::mapTraceMemToVirtual(0x2003, cfg);
+    EXPECT_EQ(mem2 & 0x3, 2u);
+    EXPECT_EQ(mem1 & 0x3, 1u);
+    EXPECT_EQ(mem3 & 0x3, 3u);
 }
 
 TEST(TraceAddrMap, HashMappingStaysInsideWindow)

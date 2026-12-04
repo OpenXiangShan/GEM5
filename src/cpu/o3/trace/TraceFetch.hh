@@ -45,6 +45,7 @@
 #include "cpu/o3/trace/TraceInstruction.hh"
 #include "cpu/o3/trace/TraceReader.hh"
 #include "cpu/o3/trace/TraceRecoveryRules.hh"
+#include "cpu/o3/trace/TraceStaticInst.hh"
 
 namespace gem5
 {
@@ -109,6 +110,15 @@ class TraceFetch
 
     /** Clear per-instruction pending state after building an instruction. */
     void clearPending();
+
+    /** Whether TraceFetch prepared a direct TraceStaticInst for this fetch. */
+    bool hasPendingTraceStaticInst() const
+    {
+        return pendingTraceStaticInst.get() != nullptr;
+    }
+
+    /** Consume the prepared TraceStaticInst and update PC size/fallthrough. */
+    StaticInstPtr consumePendingTraceStaticInst(PCStateBase &pc);
 
     /** Trace metadata APIs used by CPU/Commit/etc. */
     void storeTraceInstMetadata(InstSeqNum seqNum,
@@ -262,6 +272,10 @@ class TraceFetch
 
     bool pendingTraceValid = false;
     o3::TraceInstruction pendingTraceInstr;
+
+    TraceStaticInstCache traceStaticInstCache;
+    StaticInstPtr pendingTraceStaticInst;
+    uint8_t pendingTraceStaticInstSize = 4;
 
     std::vector<o3::TraceReader::TraceCheckpoint> traceCheckpoints;
     std::vector<InstSeqNum> checkpointSeqNums;
