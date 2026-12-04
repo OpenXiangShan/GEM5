@@ -487,11 +487,10 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
             chooseWrongPathNopSize(tid, this_pc.instAddr());
         fetch.pendingTraceInstructionPc[tid] = this_pc.instAddr();
         fetch.pendingTraceSupplyValid[tid] = true;
-        if (!fetch.traceInstructionBytesReady(
-                tid, this_pc.instAddr(), nop_size)) {
-            fetch.threads[tid].valid = false;
-            return StallReason::IcacheStall;
-        }
+        const auto stall =
+            fetch.ensureInstructionBytes(tid, this_pc.instAddr(), nop_size, nop_size);
+        if (stall != StallReason::NoStall)
+            return stall;
         // RISC-V 32b nop: 0x00000013; 16b compressed nop: 0x0001
         TheISA::MachInst nop = (nop_size == 2)
             ? static_cast<TheISA::MachInst>(0x0001u)
@@ -535,10 +534,11 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
         effective_size_bytes ? effective_size_bytes : 4;
     fetch.pendingTraceInstructionPc[tid] = head_pc;
     fetch.pendingTraceSupplyValid[tid] = true;
-    if (!fetch.traceInstructionBytesReady(tid, head_pc, instruction_size)) {
-        fetch.threads[tid].valid = false;
-        return StallReason::IcacheStall;
-    }
+    const auto stall = fetch.ensureInstructionBytes(
+        tid, head_pc, instruction_size, instruction_size);
+    if (stall != StallReason::NoStall)
+        return stall;
+
     pendingTraceInstr = head;
     if (force_2b) {
         pendingTraceInstr.setInstSizeBytes(2);

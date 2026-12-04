@@ -310,6 +310,7 @@ PairTAGE::trainFirstBlock(const LookupResult &lookup, const BranchPrediction &ex
             entry.confidence = 0;
         }
         entry.block.targetPC = targetPC;
+        entry.modelInfo.branchSize = taken ? exit.branch.size : 0;
         entry.useful = true;
         const auto &ti = lookup.tableIndexes[lookup.provider];
         writeEntry(lookup.provider, ti.index, lookup.providerWay, entry);
@@ -386,6 +387,7 @@ PairTAGE::trainSecondBlock(const LiveEntryInfo &live, const BranchPrediction &ex
     if (entry.b2Valid && entry.block2.branchPC == branchPC) {
         entry.block2.updateCounter(exit.valid);
         entry.block2.targetPC = targetPC;
+        entry.modelInfo.block2BranchSize = exit.valid ? exit.branch.size : 0;
         if (live.firstCorrect && entry.confidence < confidenceSaturate) {
             entry.confidence++;
         }
@@ -418,7 +420,14 @@ PairTAGE::getSecondBlock(ThreadID tid, FullBTBPrediction &pred)
         return false;
     }
 
-    fillPrediction(entry.block2, entry.modelInfo.block2BranchSize, pred);
+    const auto &block = entry.block2;
+    if (block.taken() &&
+        (block.branchPC < pred.bbStart ||
+         block.branchPC >= pred.getFallThrough(predictWidth))) {
+        return false;
+    }
+
+    fillPrediction(block, entry.modelInfo.block2BranchSize, pred);
     return true;
 }
 
@@ -519,6 +528,10 @@ void
 PairTAGE::fillPrediction(const PTAGEBlockInfo &block, uint8_t branchSize,
                          FullBTBPrediction &pred)
 {
+    if (block.taken() && (block.branchPC < pred.bbStart ||
+                         block.branchPC >= pred.getFallThrough(predictWidth)))
+        return;
+
     pred.valid = true;
     pred.btbEntries.clear();
     pred.predTick = curTick();

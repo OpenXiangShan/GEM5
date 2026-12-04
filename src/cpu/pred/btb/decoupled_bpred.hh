@@ -471,8 +471,8 @@ class DecoupledBPUWithBTB : public BPredUnit
     // keep the target: original prediction might be right
     // For memory violation, target continues after squashing
     void nonControlSquash(unsigned fsq_id,
-                          const PCStateBase &inst_pc, const InstSeqNum seq,
-                          ThreadID tid, const unsigned &currentLoopIter);
+                          const PCStateBase &inst_pc, Addr redirect_pc,
+                          const InstSeqNum seq, ThreadID tid, const unsigned &currentLoopIter);
 
     // Not a control. But target is actually disturbed
     void trapSquash(unsigned fsq_id, Addr last_committed_pc,
@@ -490,11 +490,16 @@ class DecoupledBPUWithBTB : public BPredUnit
         assert(ftq.hasTarget(id, tid));
         const auto &target = ftq.get(id, tid);
         return {id, target.startPC, target.predEndPC, target.predTaken,
-                target.predBranchInfo.pc, target.predBranchInfo.target};
+                target.predBranchInfo.pc, target.predBranchInfo.target,
+                static_cast<unsigned>(target.predBranchInfo.size)};
     }
     bool ftqHasNext(ThreadID tid) const
     {
         return ftq.hasTarget(ftq.fetchId(tid) + 1, tid);
+    }
+    bool canFetchAcrossTargets(ThreadID tid) const
+    {
+        return ftqHasNext(tid) || !ftqFull(tid);
     }
     int getTargetTidByFetchQueueSize(const std::array<bool, MaxThreads> &eligible,
                                      unsigned *ineligibleSkips,
