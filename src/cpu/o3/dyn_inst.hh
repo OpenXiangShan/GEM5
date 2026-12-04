@@ -1982,6 +1982,20 @@ class DynInst : public ExecContext, public RefCounted
     RegVal actualValue = 0xdeadbeefULL;
     bool vpMisprediction = false;
     bool vpSupported = false;
+    uint32_t vpObservedLoadLatencyCycles = 0;
+    bool vpObservedCacheHit = false;
+    bool vpTrainInfoValid = false;
+    bool vpCriticalLoad = false;
+
+    void
+    recordVPObservedLoadResult(uint32_t latency_cycles, bool cache_hit,
+            bool critical_load = false)
+    {
+        vpObservedLoadLatencyCycles = latency_cycles;
+        vpObservedCacheHit = cache_hit;
+        vpCriticalLoad = critical_load;
+        vpTrainInfoValid = true;
+    }
 
     bool canLVP(){
         return isLoad() && !isVector() && !isLoadReserved();
