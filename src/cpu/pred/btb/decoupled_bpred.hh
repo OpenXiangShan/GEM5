@@ -65,6 +65,7 @@ class DecoupledBPUWithBTB : public BPredUnit
 
   public:
     typedef DecoupledBPUWithBTBParams Params;
+    using AlternateCheckpoint = TimedBaseBTBPredictor::SpeculativeCheckpoint;
 
     DecoupledBPUWithBTB(const Params &params);
 
@@ -156,6 +157,7 @@ class DecoupledBPUWithBTB : public BPredUnit
     const uint64_t h2pAgeInsts;
     H2PTable h2pTable;
     uint64_t h2pAgeRemaining;
+    bool alternateQuery = false;
 
     const unsigned twoTakenMaxRunAhead;
     const bool twoTakenFilterIndirectCallsAndReturns;
@@ -169,6 +171,8 @@ class DecoupledBPUWithBTB : public BPredUnit
     bool ftqFull(ThreadID tid) const;
     void classifyH2PBranches(FetchTarget &target, FullBTBPrediction &prediction);
     void trainH2P(const BranchOutcome &branch, const FetchTarget &target);
+    AlternateCheckpoint checkpointAlternateState();
+    AlternateCheckpoint enterAlternate(const AlternateCheckpoint &state = {});
 
     bool isThreadActive(ThreadID tid) const;
     bool canStartPrediction(ThreadID tid) const;
@@ -372,6 +376,14 @@ class DecoupledBPUWithBTB : public BPredUnit
      * - Statistics collection
      */
     void tick();
+
+    // A fork is query-local; trained tables and the live FTQ remain shared.
+    // An expired source returns an empty checkpoint. Use only with one thread
+    // and the standard MBTB/TAGE pair; no SMT or UpperBound shadow state.
+    AlternateCheckpoint startAlternate(FetchTargetId targetId,
+        const BranchInfo &branch, bool predictedTaken);
+    FullBTBPrediction predictAlternate(const AlternateCheckpoint &state, Addr pc);
+    void advanceAlternate(AlternateCheckpoint &state, FullBTBPrediction &prediction);
 
     void squash(const InstSeqNum &squashed_sn, ThreadID tid)
     {
