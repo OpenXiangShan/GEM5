@@ -61,6 +61,7 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/mlp_predictor.hh"
 #include "cpu/o3/smt_sched.hh"
+#include "cpu/o3/two_fetch.hh"
 #include "cpu/pc_event.hh"
 #include "cpu/pred/bpred_unit.hh"
 #include "cpu/pred/btb/decoupled_bpred.hh"
@@ -71,6 +72,7 @@
 #include "enums/SMTFetchBlockPolicy.hh"
 #include "enums/SMTFetchPolicy.hh"
 #include "enums/SMTMLPFetchBlockPolicy.hh"
+#include "mem/cache/base.hh"
 #include "mem/packet.hh"
 #include "mem/port.hh"
 #include "sim/eventq.hh"
@@ -224,6 +226,7 @@ class Fetch
     {
         CacheIdle,              // No active request
         TlbWait,               // Waiting for TLB translation completion
+        CacheReady,         // Translated and ready for issue
         CacheWaitResponse,     // Waiting for cache data return
         CacheWaitRetry,        // Waiting for cache retry opportunity
         AccessComplete,        // Access completed, data available
@@ -453,14 +456,12 @@ class Fetch
      * Looks up the branch predictor, gets a prediction, and updates the PC.
      * @param inst The dynamic instruction object.
      * @param next_pc The PC state to update with the prediction.
-     * @param allow_two_fetch Whether this buffer may cross an FTQ boundary.
      * @param continued_to_next_target Whether the current buffer was retained
      *        for the next FTQ target.
      * @param prediction receives the prediction and false-BTB-hit result.
      * @return true if a branch was predicted taken.
      */
     bool lookupAndUpdateNextPC(const DynInstPtr &inst, PCStateBase &next_pc,
-                               bool allow_two_fetch,
                                bool &continued_to_next_target,
                                bool &false_hit);
 
@@ -706,14 +707,12 @@ class Fetch
      * @param tid The thread ID of the instruction.
      * @param pc The current program counter state (will be updated).
      * @param curMacroop The current macro-op being processed (if any).
-     * @param allow_two_fetch Whether this buffer may cross an FTQ boundary.
      * @param continued_to_next_target Whether the current buffer was retained
      *        for the next FTQ target.
      * @return true if a branch was predicted.
      */
     bool processSingleInstruction(ThreadID tid, PCStateBase &pc,
                                   StaticInstPtr &curMacroop,
-                                  bool allow_two_fetch,
                                   bool &continued_to_next_target);
 
     /**
@@ -816,11 +815,47 @@ class Fetch
     /** The width of fetch in instructions. */
     unsigned fetchWidth;
 
-    /** Enable consuming two consecutive FTQ targets from one fetch buffer. */
+    /** Enable requesting and consuming two consecutive FTQ blocks. */
     const bool enableTwoFetch;
 
-    /** Maximum byte window covered by limited two-fetch. */
+    /** Combined effective-byte budget of the two predicted blocks. */
     const unsigned twoFetchMaxBytes;
+    BaseCache *twoFetchIcache = nullptr;
+
+    struct FetchGroup
+    {
+        uint64_t generation = 0;
+        std::array<branch_prediction::btb_pred::FetchBlockPrediction, 2> blocks;
+        std::array<Addr, 2> ends{};
+        std::vector<unsigned> blockMasks;
+        unsigned count = 1;
+        unsigned current = 0;
+        bool finalized = false;
+        bool noCross = false;
+    };
+    std::unique_ptr<FetchGroup> fetchGroup;
+    uint64_t groupGeneration = 0;
+    unsigned groupLineRequestsCreated = 0;
+    bool groupDrainStop = false;
+    std::unique_ptr<EventFunctionWrapper> icacheTagRetry;
+
+    bool useFetchGroups() const;
+    void resolveTwoFetchIcache();
+    void retryIcacheTag(PacketPtr pkt);
+    PacketPtr createIcachePacket(const RequestPtr &request);
+    bool sendIcachePacket(PacketPtr pkt);
+    bool startFetchGroup(ThreadID tid);
+    void clearFetchGroup();
+    void translateGroupFragment(unsigned index);
+    void finishGroupTranslation(unsigned index, const Fault &fault);
+    void finalizeFetchGroup();
+    void sendGroupPackets();
+    void completeGroupPacket(PacketPtr pkt);
+    void updateGroupReady();
+    void rejectGroupPair(two_fetch::Reject reason);
+    bool groupByte(Addr pc, uint8_t &value) const;
+    StallReason supplyGroupBytes(ThreadID tid, PCStateBase &pc);
+    void supplementGroup(Addr pc, unsigned size);
 
     /** The width of decode in instructions. */
     unsigned decodeWidth;
@@ -862,7 +897,8 @@ class Fetch
         /** Number of completed packets received */
         unsigned completedPackets;
         /** Pending events for the two demand cache-line requests. */
-        std::array<uint16_t, 2> teaPsv{};
+        std::vector<uint16_t> teaPsv;
+        std::vector<Fault> faults;
 
         /** Constructor */
         CacheRequest() : baseAddr(0), totalSize(0), completedPackets(0) {}
@@ -898,6 +934,8 @@ class Fetch
                 if (status == AccessFailed) return AccessFailed;
                 if (status == CacheWaitRetry) return CacheWaitRetry;
                 if (status == TlbWait) return TlbWait;
+                if (status == CacheReady)
+                    return CacheReady;
                 if (status == CacheWaitResponse) return CacheWaitResponse;
             }
 
@@ -915,7 +953,8 @@ class Fetch
             baseAddr = 0;
             totalSize = 0;
             completedPackets = 0;
-            teaPsv.fill(0);
+            teaPsv.clear();
+            faults.clear();
         }
 
         /** Add a new request */
@@ -923,6 +962,8 @@ class Fetch
             requests.push_back(req);
             packets.push_back(nullptr);  // Initialize with null packet
             requestStatus.push_back(CacheIdle);  // Initialize status
+            teaPsv.push_back(0);
+            faults.push_back(NoFault);
         }
 
         /** Consume events only from requests supplying instruction bytes. */
@@ -1048,16 +1089,12 @@ class Fetch
         /** Whether the fetch buffer data is valid */
         bool valid;
 
-        /** Whether this buffer has already crossed one FTQ boundary. */
-        bool usedForTwoFetch;
-
         /** Size of the fetch buffer in bytes. Set by Fetch class during init. */
         unsigned size;
 
         /** Constructor initializes buffer with default size */
         FetchBuffer()
-            : data(nullptr), startPC(0), valid(false),
-              usedForTwoFetch(false), size(0)
+            : data(nullptr), startPC(0), valid(false), size(0)
         {
         }
 
@@ -1069,7 +1106,6 @@ class Fetch
         void reset() {
             valid = false;
             startPC = 0;
-            usedForTwoFetch = false;
             // No need to clear data as it will be overwritten
         }
 
@@ -1342,10 +1378,13 @@ class Fetch
         statistics::Scalar fetchTargetThreadNotReady;
         /** Prepared FTQ heads whose cache request could not be started. */
         statistics::Scalar fetchTargetRequestBlocked;
-        /** Predicted-taken FTQ boundaries considered for limited two-fetch. */
+        /** Fetch-group pair candidates examined. */
         statistics::Scalar twoFetchAttempts;
-        /** FTQ boundaries crossed using the current fetch buffer. */
+        /** Paired FTQ boundaries crossed during group consumption. */
         statistics::Scalar twoFetchSuccesses;
+        /** Pair rejection counts by reason. */
+        statistics::Vector twoFetchRejected;
+
 
         // Trace metadata accounting (trace mode)
         /** Number of stored trace metadata records (seqNum -> traceInst). */

@@ -234,10 +234,6 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
         assert(popCount(sliceNum) == 1);
     }
 
-    for (int i = 0; i < getActualSliceNum(); i++) {
-        prevReqCycles.emplace_back(system->maxRequestors(), Cycles{0});
-    }
-
     if (dumpMissPC && cacheLevel) {
         registerExitCallback([this]() {
             if (pcMissCount.empty())
@@ -319,6 +315,10 @@ BaseCache::regenerateBlkAddr(CacheBlk* blk)
 void
 BaseCache::init()
 {
+    // Switched-out CPUs also register requestors during construction.
+    for (int i = 0; i < getActualSliceNum(); i++) {
+        prevReqCycles.emplace_back(system->maxRequestors(), Cycles{0});
+    }
     if (!cpuSidePort.isConnected() || !memSidePort.isConnected())
         fatal("Cache ports on %s are not connected\n", name());
     cpuSidePort.sendRangeChange();
@@ -3588,6 +3588,7 @@ BaseCache::CpuSidePort::recvTimingSnoopResp(PacketPtr pkt)
 bool
 BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
 {
+    pkt->icacheTagPortRejected = false;
     if (cache.system->bypassCaches() || pkt->isExpressSnoop()
         || pkt->isStorePFTrain()) {
         // always let express snoop packets through even if blocked
@@ -3609,6 +3610,7 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
         return false;
     }
     if (!cache.tryAccessTag(pkt)) {
+        pkt->icacheTagPortRejected = pkt->req->isInstFetch();
         DPRINTF(TagReadFail, "tryAccessTag fails addr: %lx\n", pkt->getAddr());
         return false;
     }
@@ -3867,6 +3869,13 @@ WriteAllocator::updateMode(Addr write_addr, unsigned write_size,
         resetDelay(blk_addr);
     }
     nextAddr = write_addr + write_size;
+}
+
+BaseCache *
+BaseCache::fromCpuSidePort(Port &port)
+{
+    auto *cache_port = dynamic_cast<CpuSidePort *>(&port);
+    return cache_port ? &cache_port->cache : nullptr;
 }
 
 bool
