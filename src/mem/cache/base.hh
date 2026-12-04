@@ -48,6 +48,7 @@
 
 #include <sys/types.h>
 
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <queue>
@@ -67,6 +68,7 @@
 #include "mem/cache/cache_blk.hh"
 #include "mem/cache/cache_probe_arg.hh"
 #include "mem/cache/compressors/base.hh"
+#include "mem/cache/icache_banks.hh"
 #include "mem/cache/mshr_queue.hh"
 #include "mem/cache/prefetch/associative_set.hh"
 #include "mem/cache/prefetch/base.hh"
@@ -399,6 +401,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     /** Max Tag read ports for L1 Load/pretche */
     const unsigned tagLoadReadPorts;
+    const unsigned icacheDataBankBytes;
 
     const int sliceNum;
 
@@ -1684,6 +1687,11 @@ public:
 
     /** Read-only hit probe (no LRU/writeback side effects) for hit-under-blocked. */
     bool probeHit(const PacketPtr pkt) const;
+
+    /** Paired Data SRAM read constraint; no tag-port or replacement update. */
+    bool icacheDataConflict(const std::array<std::vector<icache_banks::ReadRange>, 2> &ranges) const;
+    bool supportsICacheBanks() const { return cacheLevel == 1 && isReadOnly && blkSize == 64; }
+
     void incHitUnderBlockServed() { stats.hitUnderBlockServed++; }
 
     // CacheAccessor overrided function
