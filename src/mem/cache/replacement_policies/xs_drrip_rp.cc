@@ -25,10 +25,14 @@ XSDRRIP::XSDRRIP(const Params &p)
     mode(static_cast<Mode>(p.mode)),
     numSets(p.num_sets),
     numWays(p.num_ways),
+    releaseRrpv(p.release_rrpv),
     pselCounter(PSEL_WIDTH, PSEL_THRESHOLD),
     entryCount(0),
     duelingStats(this)
 {
+    fatal_if(releaseRrpv < -1 || releaseRrpv > static_cast<int>(MAX_RRPV),
+             "release_rrpv must be between -1 and %u", MAX_RRPV);
+
     // DRRIP mode requires Set Dueling parameters
     if (mode == DRRIP_MODE) {
         fatal_if(numSets < 4, "DRRIP mode requires at least 4 sets for proper set dueling");
@@ -196,8 +200,14 @@ XSDRRIP::reset(const std::shared_ptr<ReplacementData>& replacement_data,
     // Decide which logic to use based on mode and pre-computed set type
     bool use_brrip = useBRRIP(replacement_data);
 
-    // Determine RRPV based on access characteristics and mode
-    casted_replacement_data->rrpv = SatCounter8(2, getRRPV(pkt, replacement_data, use_brrip));
+    // Only insertion may override the policy. A first hit can also
+    // have originBit == false.
+    const bool override_release = releaseRrpv >= 0 && pkt &&
+        (pkt->isWrite() || pkt->isEviction());
+    const uint8_t rrpv = override_release ?
+        static_cast<uint8_t>(releaseRrpv) :
+        getRRPV(pkt, replacement_data, use_brrip);
+    casted_replacement_data->rrpv = SatCounter8(2, rrpv);
 
     casted_replacement_data->valid = true;
 }

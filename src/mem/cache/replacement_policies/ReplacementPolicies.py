@@ -71,6 +71,8 @@ class LRURP(BaseReplacementPolicy):
     type = 'LRURP'
     cxx_class = 'gem5::replacement_policy::LRU'
     cxx_header = "mem/cache/replacement_policies/lru_rp.hh"
+    clean_first = Param.Bool(
+        False, "Prefer evicting the oldest clean cache block before dirty blocks")
 
 class BIPRP(LRURP):
     type = 'BIPRP'
@@ -164,3 +166,5 @@ class XSDRRIPRP(BaseReplacementPolicy):
     mode = Param.Int(2, "Mode: 0=SRRIP, 1=BRRIP, 2=DRRIP (Set Dueling)")
     num_sets = Param.Int(0, "Number of sets in the cache (required for DRRIP mode)")
     num_ways = Param.Int(Parent.assoc, "Number of ways in each set")
+    release_rrpv = Param.Int(
+        -1, "Override first-use release insertion RRPV; -1 preserves baseline")
