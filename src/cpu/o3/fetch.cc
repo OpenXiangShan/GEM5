@@ -3065,9 +3065,9 @@ Fetch::handleDecodeSquash(ThreadID tid)
 }
 
 DynInstPtr
-Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
+Fetch::createInst(ThreadID tid, StaticInstPtr staticInst,
         StaticInstPtr curMacroop, const PCStateBase &this_pc,
-        const PCStateBase &next_pc, bool trace)
+        const PCStateBase &next_pc)
 {
     // Get a sequence number.
     InstSeqNum seq = cpu->getAndIncrementInstSeq();
@@ -3076,11 +3076,25 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
     arrays.numSrcs = staticInst->numSrcRegs();
     arrays.numDests = staticInst->numDestRegs();
 
-    // Create a new DynInst from the instruction fetched.
+    // Create a dynamic instruction for either fetch or APF replay.
     DynInstPtr instruction = new (arrays) DynInst(
             arrays, staticInst, curMacroop, this_pc, next_pc, seq, cpu);
 
     instruction->setTid(tid);
+
+    instruction->setThreadState(cpu->thread[tid]);
+    instruction->setInstListIt(cpu->addInst(instruction));
+    instruction->fallThruPC = this_pc.getFallThruPC();
+    cpu->perfCCT->createMeta(instruction);
+    return instruction;
+}
+
+DynInstPtr
+Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
+        StaticInstPtr curMacroop, const PCStateBase &this_pc,
+        const PCStateBase &next_pc, bool trace)
+{
+    auto instruction = createInst(tid, staticInst, curMacroop, this_pc, next_pc);
 
     // Attribute each line's events to the first architectural instruction
     // using its bytes, including instructions that span both lines.
@@ -3090,13 +3104,10 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
             instruction->getPC(), instruction->getInstBytes());
     }
 
-    cpu->perfCCT->createMeta(instruction);
     cpu->perfCCT->updateInstPos(instruction->seqNum, PerfRecord::AtFetch);
 
-    instruction->setThreadState(cpu->thread[tid]);
-
     DPRINTF(Fetch, "[tid:%i] Instruction PC %s created [sn:%lli].\n",
-            tid, this_pc, seq);
+            tid, this_pc, instruction->seqNum);
 
     DPRINTF(Fetch, "[tid:%i] Instruction is: %s\n", tid,
             instruction->staticInst->disassemble(this_pc.instAddr()));
@@ -3119,9 +3130,6 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
     instruction->traceData = NULL;
 #endif
 
-    // Add instruction to the CPU's list of instructions.
-    instruction->setInstListIt(cpu->addInst(instruction));
-
     // Write the instruction to the first slot in the queue
     // that heads to decode.
     assert(numInst < fetchWidth);
@@ -3133,8 +3141,6 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
 
     // Keep track of if we can take an interrupt at this boundary
     delayedCommit[tid] = instruction->isDelayedCommit();
-
-    instruction->fallThruPC = this_pc.getFallThruPC();
 
     return instruction;
 }

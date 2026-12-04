@@ -122,7 +122,6 @@ class Fetch
     bool apfInvalidated = false;
     unsigned apfBufferEntries = 0, apfBufferUops = 0, apfWidth = 0;
     unsigned apfGenerationCycles = 0, apfBranchEntries = 0;
-    unsigned apfReplayWidth = 0;
     Cycles apfFetchLatency = Cycles(1);
     std::unique_ptr<RiscvDecoderParams> apfDecoderParams;
     std::unique_ptr<InstDecoder> apfDecoder;
@@ -133,7 +132,6 @@ class Fetch
     DynInstPtr apfRecoverySource;
     std::deque<DynInstPtr> apfReplay;
     uint64_t apfEpoch = 0;
-    unsigned apfReplayThisCycle = 0;
     Tick apfReplayTick = 0;
     void initAPF(const BaseO3CPUParams &params);
     void tickAPF();
@@ -660,6 +658,9 @@ class Fetch
     Addr getTracePCByIndex(uint64_t index);
 
   private:
+    DynInstPtr createInst(ThreadID tid, StaticInstPtr staticInst,
+            StaticInstPtr curMacroop, const PCStateBase &this_pc,
+            const PCStateBase &next_pc);
     DynInstPtr buildInst(ThreadID tid, StaticInstPtr staticInst,
             StaticInstPtr curMacroop, const PCStateBase &this_pc,
             const PCStateBase &next_pc, bool trace);

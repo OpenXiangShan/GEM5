@@ -63,7 +63,6 @@ Fetch::initAPF(const BaseO3CPUParams &params)
     apfWidth = params.apfWidth;
     apfGenerationCycles = params.apfGenerationCycles;
     apfBranchEntries = params.apfBranchEntries;
-    apfReplayWidth = params.renameWidth;
     apfFetchLatency = params.apfFetchLatency;
     fatal_if(!apfBufferEntries || !apfBufferUops || !apfWidth ||
              !apfGenerationCycles || !apfBranchEntries ||
@@ -431,27 +430,18 @@ Fetch::promoteAPF()
         while (path.promotedUops < path.uops.size() &&
                path.uops[path.promotedUops].prediction == index) {
             const auto &uop = path.uops[path.promotedUops++];
-            DynInst::Arrays arrays;
-            arrays.numSrcs = uop.instruction->numSrcRegs();
-            arrays.numDests = uop.instruction->numDestRegs();
-            auto seq = cpu->getAndIncrementInstSeq();
-            DynInstPtr inst = new (arrays) DynInst(arrays, uop.instruction,
-                uop.macroop, uop.pc, uop.nextPC, seq, cpu);
-            inst->setTid(0);
-            inst->setThreadState(cpu->thread[0]);
+            auto inst = createInst(0, uop.instruction, uop.macroop,
+                                   uop.pc, uop.nextPC);
             inst->setFtqId(id);
             inst->setLoopIteration(0);
             inst->setVersion(localSquashVer[0]);
             inst->setPredTaken(uop.taken);
             inst->setPredTarg(uop.nextPC);
-            inst->fallThruPC = uop.pc.getFallThruPC();
             inst->setPredecodeChecked();
             inst->apfReplayed = true;
             if (inst->numSrcRegs() == 0)
                 inst->setCanIssue();
-            inst->setInstListIt(cpu->addInst(inst));
-            cpu->perfCCT->createMeta(inst);
-            cpu->perfCCT->updateInstPos(seq, PerfRecord::AtDecode);
+            cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtDecode);
             apfReplay.push_back(inst);
             assert(apfReplay.size() <= apfBufferUops);
         }
@@ -496,15 +486,9 @@ Fetch::takeAPFReplay(const SquashVersion &version)
     if (apfInvalidated || apfReplay.empty() ||
         version.largerThan(apfReplay.front()->getVersion()))
         return nullptr;
-    if (apfReplayTick != curTick()) {
-        apfReplayTick = curTick();
-        apfReplayThisCycle = 0;
-    }
-    if (apfReplayThisCycle >= apfReplayWidth)
-        return nullptr;
+    apfReplayTick = curTick();
     auto inst = apfReplay.front();
     apfReplay.pop_front();
-    ++apfReplayThisCycle;
     ++apfStats->replayedUops;
     cpu->getDecode()->recordAPFBranch(inst);
     if (!apfReplayPending())

@@ -172,8 +172,6 @@ class DecoupledBPUWithBTB : public BPredUnit
     bool ftqFull(ThreadID tid) const;
     void classifyH2PBranches(FetchTarget &target, FullBTBPrediction &prediction);
     void trainH2P(const BranchOutcome &branch, const FetchTarget &target);
-    void applyAlternatePrediction(AlternatePrediction &prediction,
-                                  FetchTarget &target);
     AlternateCheckpoint enterAlternate(const AlternateCheckpoint &state = {});
 
     bool isThreadActive(ThreadID tid) const;
@@ -183,7 +181,8 @@ class DecoupledBPUWithBTB : public BPredUnit
     void processNewPrediction(ThreadID tid);
     void enqueueSecondBlock(ThreadID tid);
 
-    void enqueuePrediction(ThreadID tid, FullBTBPrediction &pred);
+    void enqueuePrediction(ThreadID tid, FullBTBPrediction &pred,
+                           const AlternatePrediction *alternate = nullptr);
     FetchTarget createFetchTargetEntry(ThreadID tid, Addr startPC, FullBTBPrediction &pred);
 
     void updateHistoryForPrediction(FetchTarget &entry, FullBTBPrediction &pred);

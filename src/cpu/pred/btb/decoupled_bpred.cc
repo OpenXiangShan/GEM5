@@ -1140,11 +1140,18 @@ DecoupledBPUWithBTB::pHistShiftIn(int shamt, bool taken, boost::dynamic_bitset<>
 }
 
 void
-DecoupledBPUWithBTB::enqueuePrediction(ThreadID tid, FullBTBPrediction &pred)
+DecoupledBPUWithBTB::enqueuePrediction(ThreadID tid, FullBTBPrediction &pred,
+                                       const AlternatePrediction *alternate)
 {
     // Capture recovery state before advancing PC and speculative history.
     FetchTarget entry = createFetchTargetEntry(tid, threads[tid].s0PC, pred);
-    threads[tid].s0PC = pred.getTarget(predictWidth);
+    if (alternate) {
+        entry.predEndPC = alternate->predEndPC;
+        entry.fetchInstNum = alternate->fetchInstNum;
+        if (entry.predTaken)
+            entry.predBranchInfo.target = alternate->nextPC;
+    }
+    threads[tid].s0PC = alternate ? alternate->nextPC : pred.getTarget(predictWidth);
     updateHistoryForPrediction(entry, pred);
     fillAheadPipeline(entry);
     entry.enqTick = curTick();
@@ -1579,7 +1586,7 @@ DecoupledBPUWithBTB::resolveAlternateCandidate(const BranchOutcome &branch)
     if (!alternateEnabled || !branch.branch.isCond ||
         !ftq.hasTarget(branch.ftqId, branch.tid))
         return;
-    auto &resolved = ftq.get(branch.ftqId, branch.tid).apfResolvedPCs;
+    auto &resolved = ftq.get(branch.ftqId, branch.tid).apfSkippedPCs;
     if (std::find(resolved.begin(), resolved.end(), branch.branch.pc) == resolved.end())
         resolved.push_back(branch.branch.pc);
 }
@@ -1597,10 +1604,9 @@ DecoupledBPUWithBTB::nextAlternateCandidate(AlternateCandidate &candidate)
             const auto contains = [&](const auto &pcs) {
                 return std::find(pcs.begin(), pcs.end(), branch.pc) != pcs.end();
             };
-            if (contains(target.apfAttemptedPCs) ||
-                contains(target.apfResolvedPCs))
+            if (contains(target.apfSkippedPCs))
                 continue;
-            target.apfAttemptedPCs.push_back(branch.pc);
+            target.apfSkippedPCs.push_back(branch.pc);
             candidate = {id, branch, target.predTaken &&
                          target.predBranchInfo.pc == branch.pc};
             return true;
@@ -1656,22 +1662,12 @@ DecoupledBPUWithBTB::predictAlternate(const AlternateCheckpoint &state,
 }
 
 void
-DecoupledBPUWithBTB::applyAlternatePrediction(AlternatePrediction &prediction,
-                                             FetchTarget &target)
-{
-    updateHistoryForPrediction(target, prediction.prediction);
-    if (!alternateQuery) {
-        threads[0].s0PC = prediction.nextPC;
-    }
-}
-
-void
 DecoupledBPUWithBTB::advanceAlternate(AlternateCheckpoint &state,
                                      AlternatePrediction &prediction)
 {
     auto restore = enterAlternate(state);
     FetchTarget target;
-    applyAlternatePrediction(prediction, target);
+    updateHistoryForPrediction(target, prediction.prediction);
     state = checkpointAlternateState();
     restore();
 }
@@ -1690,20 +1686,14 @@ DecoupledBPUWithBTB::promoteAlternate(AlternatePrediction &prediction)
     auto &pred = prediction.prediction;
     for (auto *component : components)
         component->refreshPredictionMeta(pred.bbStart, threads[0].s0History, pred);
-    auto target = createFetchTargetEntry(0, pred.bbStart, pred);
-    target.predEndPC = prediction.predEndPC;
-    target.fetchInstNum = prediction.fetchInstNum;
-    if (target.predTaken)
-        target.predBranchInfo.target = prediction.nextPC;
-    const auto id = ftq.backId(0) + 1;
-    applyAlternatePrediction(prediction, target);
+    threads[0].s0PC = pred.bbStart;
+    enqueuePrediction(0, pred, &prediction);
     clearPreds(0);
     threads[0].validprediction = false;
     threads[0].numOverrideBubbles = 0;
-    ftq.insert(std::move(target));
     ftq.finishTarget(0);
     dbpBtbStats.ftqEntryEnqueued++;
-    return id;
+    return ftq.backId(0);
 }
 
 }  // namespace btb_pred
