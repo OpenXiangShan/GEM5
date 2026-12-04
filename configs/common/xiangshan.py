@@ -461,6 +461,9 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         test_sys.multi_thread = True
 
     for cpu in test_sys.cpu:
+        if getattr(args, 'disable_split_l1_dtlb', False):
+            cpu.mmu.stb = NULL
+            cpu.mmu.ptb = NULL
         if args.smt:
             cpu.numThreads = 2
         cpu.enableSpMT = args.enable_spmt
@@ -965,6 +968,10 @@ def xiangshan_system_init(*, smt=False):
         action="store_true",
         default=False,
         help="Use BTBTAGEUpperBound in kmhv3 instead of the default BTBTAGE",
+    )
+    parser.add_argument(
+        "--disable-split-l1-dtlb", action="store_true", default=False,
+        help="Use a unified L1 DTLB instead of separate load/store/prefetch TLBs",
     )
     parser.add_argument(
         "--disable-l1-direct-compression",
