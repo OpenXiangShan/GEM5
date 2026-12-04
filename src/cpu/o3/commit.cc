@@ -217,7 +217,7 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
         traceLastHeartbeatIndex[tid] = 0;
         const unsigned capacity = renameWidth *
             (numPreDispatchThreads > 1 ? 2 : 1);
-        fixedbuffer[tid] = boost::circular_buffer<DynInstPtr>(capacity);
+        fixedbuffer[tid] = boost::circular_buffer<RenameInput>(capacity);
     }
     interrupt = NoFault;
 
@@ -1861,6 +1861,7 @@ Commit::commitInsts()
 
                     // Set the doneSeqNum to the youngest committed instruction.
                     toIEW->commitInfo[tid].doneSeqNum = head_inst->seqNum;
+                    toIEW->commitInfo[tid].retiredSeqNum = head_inst->seqNum;
 
                     if (head_inst->getFtqId() > 1) {
                         toIEW->commitInfo[tid].doneFtqId = head_inst->getFtqId() - 1;
@@ -2594,7 +2595,7 @@ Commit::moveInstsToBuffer()
                 panic_if(fixedbuffer[tid].full(),
                          "Commit rename-input buffer overflow for SMT "
                          "thread %u", tid);
-                fixedbuffer[tid].push_back(inst);
+                fixedbuffer[tid].push_back({inst, fromRename->insts[0]->seqNum});
             }
         }
     }
@@ -2618,17 +2619,34 @@ Commit::moveInstsToBuffer()
         rob->setBorrowingDonor(i, donor, this);
     }
 
+    const auto &rab = cpu->getRename()->getRAB();
+    const auto &input = fixedbuffer[0];
+    unsigned window = std::min<unsigned>(renameWidth, input.size());
+    if (rab.capacity() && !input.empty()) {
+        window = 0;
+        unsigned writes = 0;
+        const auto group = input.front().group;
+        for (const auto &lane : input) {
+            if (lane.group != group)
+                break;
+            ++window;
+            if (!lane.inst->isSquashed())
+                writes += lane.inst->rabMappings;
+        }
+        assert(window <= renameWidth);
+        assert(rab.fitsWritePorts(writes) && writes <= rab.reserved());
+    }
+
     // Hybrid is single-threaded. The plan lives only for this invocation:
     // failed admission leaves the window intact and retries reclassify it.
     // Count positions before filtering squash marks; never refill the window.
-    const unsigned hybrid_window = rob->isHybrid() ?
-        std::min<unsigned>(fixedbuffer[0].size(), renameWidth) : 0;
+    const unsigned hybrid_window = rob->isHybrid() ? window : 0;
     std::vector<DynInstPtr> hybrid_insts;
     ROB::HybridPlan hybrid_plan;
     if (rob->isHybrid()) {
         hybrid_insts.reserve(hybrid_window);
         for (unsigned pos = 0; pos < hybrid_window; ++pos) {
-            const auto &inst = fixedbuffer[0][pos];
+            const auto &inst = fixedbuffer[0][pos].inst;
             if (!inst->isSquashed()) {
                 hybrid_insts.push_back(inst);
             }
@@ -2648,8 +2666,9 @@ Commit::moveInstsToBuffer()
     for (int i = 0; i < numThreads; i++) {
         bool robblock = commitStatus[i] == ROBSquashing ||
                         commitStatus[i] == TrapPending;
-        const unsigned allocation = rob->isHybrid() ? hybrid_plan.size() :
+        const unsigned lanes = i == 0 ? window :
             std::min<unsigned>(fixedbuffer[i].size(), renameWidth);
+        const unsigned allocation = rob->isHybrid() ? hybrid_plan.size() : lanes;
         bool block = !rob->canAllocate(i, allocation) || robblock;
         bool active = !block && !fixedbuffer[i].empty();
         StallReason block_reason = StallReason::NoStall;
@@ -2659,7 +2678,7 @@ Commit::moveInstsToBuffer()
             if (auto *dip = cpu->getDip()) {
                 dip->upstreamStall(Dip::ROB);
                 if (!fixedbuffer[i].empty()) {
-                    dip->block(fixedbuffer[i].front(), Dip::ROB);
+                    dip->block(fixedbuffer[i].front().inst, Dip::ROB);
                 }
             }
             block_reason = robInfoFromIEW->iewInfo[i].robHeadStallReason;
@@ -2712,7 +2731,7 @@ Commit::moveInstsToBuffer()
     }
 
     for (const ThreadID tid : selected_tids) {
-        const unsigned insts_to_process =
+        const unsigned insts_to_process = tid == 0 ? window :
             std::min<unsigned>(fixedbuffer[tid].size(), renameWidth);
         const unsigned required_groups = rob->isHybrid() ?
             hybrid_plan.size() : insts_to_process;
@@ -2737,7 +2756,7 @@ Commit::moveInstsToBuffer()
             }
         } else {
             for (unsigned inst_num = 0; inst_num < insts_to_process; ++inst_num) {
-                const DynInstPtr &inst = fixedbuffer[tid].front();
+                const DynInstPtr &inst = fixedbuffer[tid].front().inst;
                 if (!inst->isSquashed() &&
                     commitStatus[tid] != ROBSquashing &&
                     commitStatus[tid] != TrapPending) {
@@ -2794,7 +2813,7 @@ Commit::squashInflightAndUpdateVersion(ThreadID tid)
     {
         InstSeqNum squash_seq = toIEW->commitInfo[tid].doneSeqNum;
         for (auto it = fixedbuffer[tid].begin(); it != fixedbuffer[tid].end(); ) {
-            if ((*it)->seqNum > squash_seq) {
+            if (it->inst->seqNum > squash_seq) {
                 it = fixedbuffer[tid].erase(it);
             } else {
                 ++it;
