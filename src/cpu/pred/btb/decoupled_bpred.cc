@@ -10,6 +10,7 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/trace/TraceBranchTruth.hh"
+#include "cpu/pred/btb/btb_tage_ub.hh"
 #include "cpu/pred/btb/folded_hist.hh"
 #include "cpu/thread_context.hh"
 #include "debug/BTB.hh"
@@ -1125,7 +1126,7 @@ DecoupledBPUWithBTB::pHistShiftIn(int shamt, bool taken, boost::dynamic_bitset<>
     if (shamt == 0) {
         return;
     }
-    if(taken){
+    if (taken) {
         // Calculate path hash
         uint64_t hash = pathHash(pc, target);
 
@@ -1342,18 +1343,25 @@ DecoupledBPUWithBTB::updateHistoryForPrediction(FetchTarget &entry,
     const auto bwhist_update = pred.getBwHistUpdate();
     const auto phist_update = pred.getPHistUpdate();
 
-    // RAS updates its speculative stack, not folded history.
-    if (ras->isEnabled()) {
+    // RAS is part of the normal prediction path only.
+    if (!alternateQuery && ras->isEnabled()) {
         ras->specUpdateState(pred);
     }
 
-    // Update component-local folded histories.
-    for (int i = 0; i < numComponents; i++) {
-        // use old histories to update predictor-local folded histories
-        components[i]->specUpdateGHist(s0History, pred, ghist_update);
-        components[i]->specUpdatePHist(s0PHistory, pred, phist_update);
+    // The alternate path uses only TAGE; the normal path updates all
+    // predictor components.
+    if (alternateQuery) {
+        if (tage->isEnabled()) {
+            tage->specUpdateGHist(s0History, pred, ghist_update);
+            tage->specUpdatePHist(s0PHistory, pred, phist_update);
+        }
+    } else {
+        for (auto *component : components) {
+            component->specUpdateGHist(s0History, pred, ghist_update);
+            component->specUpdatePHist(s0PHistory, pred, phist_update);
+        }
     }
-    if (mgsc->isEnabled()) {
+    if (!alternateQuery && mgsc->isEnabled()) {
         mgsc->specUpdateBwHist(s0BwHistory, pred, bwhist_update);
         mgsc->specUpdateIHist(pred, bwhist_update);
         mgsc->specUpdateLHist(s0LHistory, pred, ghist_update);
@@ -1363,24 +1371,28 @@ DecoupledBPUWithBTB::updateHistoryForPrediction(FetchTarget &entry,
     histShiftIn(ghist_update.shamt, ghist_update.taken, s0History);
 
     // Update history manager and verify TAGE folded history
-    historyManagers[tid].addSpeculativeHist(
-        entry.startPC, entry.history, entry.phistory, ghist_update,
-        phist_update, entry.predBranchInfo, ftq.backId(tid) + 1);
+    if (!alternateQuery)
+        historyManagers[tid].addSpeculativeHist(
+            entry.startPC, entry.history, entry.phistory, ghist_update,
+            phist_update, entry.predBranchInfo, ftq.backId(tid) + 1);
 
-    // Update global backward history
-    histShiftIn(bwhist_update.shamt, bwhist_update.taken, s0BwHistory);
+    // MGSC uses backward and local histories on the normal path only.
+    if (!alternateQuery)
+        histShiftIn(bwhist_update.shamt, bwhist_update.taken, s0BwHistory);
 
     // Update path history
     pHistShiftIn(phist_update.shamt, phist_update.taken, s0PHistory,
                  phist_update.pc, phist_update.target);
 
     // Update local history
-    const Addr localHistoryIndex =
-        mgsc->getPcIndex(pred.bbStart,
-                         log2(mgsc->getNumEntriesFirstLocalHistories()),
-                         pred.asidHash);
-    histShiftIn(ghist_update.shamt, ghist_update.taken,
-        s0LHistory[localHistoryIndex]);
+    if (!alternateQuery) {
+        const Addr localHistoryIndex =
+            mgsc->getPcIndex(pred.bbStart,
+                             log2(mgsc->getNumEntriesFirstLocalHistories()),
+                             pred.asidHash);
+        histShiftIn(ghist_update.shamt, ghist_update.taken,
+            s0LHistory[localHistoryIndex]);
+    }
 
 #ifndef NDEBUG
     checkFoldedHistories(tid, "speculative update");
@@ -1413,23 +1425,33 @@ DecoupledBPUWithBTB::recoverHistoryForSquash(
     // Restore history from the target
     s0History = context.history;
     s0PHistory = context.phistory;
-    s0BwHistory = context.bwhistory;
-    s0LHistory = context.lhistory;
+    if (!alternateQuery) {
+        s0BwHistory = context.bwhistory;
+        s0LHistory = context.lhistory;
+    }
 
-    // RAS recovers its speculative stack, not folded history.
-    if (ras->isEnabled()) {
+    // RAS recovery belongs to the normal squash path.
+    if (!alternateQuery && ras->isEnabled()) {
         ras->recoverState(context, recoveryBranch, actuallyTaken);
     }
-    if (abtb->isEnabled()) {
+    if (!alternateQuery && abtb->isEnabled()) {
         abtb->recoverState(tid);
     }
 
-    // Recover component-local folded histories.
-    for (int i = 0; i < numComponents; ++i) {
-        components[i]->recoverHist(s0History, context, ghistUpdate);
-        components[i]->recoverPHist(s0PHistory, context, phistUpdate);
+    // The alternate path recovers only TAGE; the normal path recovers all
+    // predictor components.
+    if (alternateQuery) {
+        if (tage->isEnabled()) {
+            tage->recoverHist(s0History, context, ghistUpdate);
+            tage->recoverPHist(s0PHistory, context, phistUpdate);
+        }
+    } else {
+        for (auto *component : components) {
+            component->recoverHist(s0History, context, ghistUpdate);
+            component->recoverPHist(s0PHistory, context, phistUpdate);
+        }
     }
-    if (mgsc->isEnabled()) {
+    if (!alternateQuery && mgsc->isEnabled()) {
         mgsc->recoverBwHist(s0BwHistory, context, bwhistUpdate);
         mgsc->recoverIHist(context, bwhistUpdate);
         mgsc->recoverLHist(s0LHistory, context, ghistUpdate);
@@ -1442,29 +1464,30 @@ DecoupledBPUWithBTB::recoverHistoryForSquash(
     pHistShiftIn(phistUpdate.shamt, phistUpdate.taken, s0PHistory,
                  phistUpdate.pc, phistUpdate.target);
 
-    // Update global backward history with actual outcome
-    histShiftIn(bwhistUpdate.shamt, bwhistUpdate.taken, s0BwHistory);
+    if (!alternateQuery)
+        histShiftIn(bwhistUpdate.shamt, bwhistUpdate.taken, s0BwHistory);
 
     // Update local history with actual outcome
-    const Addr localHistoryIndex =
-        mgsc->getPcIndex(context.startPC,
-                         log2(mgsc->getNumEntriesFirstLocalHistories()),
-                         context.asidHash);
-    histShiftIn(ghistUpdate.shamt, ghistUpdate.taken,
-                s0LHistory[localHistoryIndex]);
+    if (!alternateQuery) {
+        const Addr localHistoryIndex =
+            mgsc->getPcIndex(context.startPC,
+                             log2(mgsc->getNumEntriesFirstLocalHistories()),
+                             context.asidHash);
+        histShiftIn(ghistUpdate.shamt, ghistUpdate.taken,
+                    s0LHistory[localHistoryIndex]);
+    }
 
     // Update history manager with appropriate branch info
-    if (squashType == SQUASH_CTRL) {
-        historyManagers[tid].squash(targetId, ghistUpdate,
-                                    phistUpdate, recoveryBranch);
-    } else {
-        historyManagers[tid].squash(targetId, ghistUpdate,
-                                    phistUpdate, BranchInfo());
+    // Shadow work has no FTQ identity until promotion.
+    if (!alternateQuery) {
+        historyManagers[tid].squash(targetId, ghistUpdate, phistUpdate,
+            squashType == SQUASH_CTRL ? recoveryBranch : BranchInfo());
     }
 
     // Perform history consistency checks when not a fast build variant
 #ifndef NDEBUG
-    checkHistories(s0History, s0PHistory, tid);
+    if (!alternateQuery)
+        checkHistories(s0History, s0PHistory, tid);
     const char *reason = squashType == SQUASH_CTRL ? "control squash" :
                          squashType == SQUASH_OTHER ? "non control squash" :
                                                      "trap squash";
@@ -1485,22 +1508,112 @@ DecoupledBPUWithBTB::checkFoldedHistories(ThreadID tid, const char *reason)
             tage->usesPathHistory() ? s0PHistory : s0History, tid,
             reason);
     }
-    if (ittage->isEnabled()) {
+    if (!alternateQuery && ittage->isEnabled()) {
         ittage->checkFoldedHist(s0PHistory, tid, reason);
     }
-    if (microtage->isEnabled()) {
+    if (!alternateQuery && microtage->isEnabled()) {
         microtage->checkFoldedHist(s0PHistory, tid, reason);
     }
-    if (pairtage->isEnabled()) {
+    if (!alternateQuery && pairtage->isEnabled()) {
         pairtage->checkFoldedHist(s0PHistory, tid, reason);
     }
-    if (mgsc->isEnabled()) {
+    if (!alternateQuery && mgsc->isEnabled()) {
         mgsc->checkFoldedHist(s0History, s0PHistory, s0LHistory, tid,
                               reason);
     }
 }
 #endif
 
+
+DecoupledBPUWithBTB::AlternateCheckpoint
+DecoupledBPUWithBTB::checkpointAlternateState()
+{
+    // Shadow queries consume histories, not the main prediction pipeline.
+    auto &thread = threads[0];
+    const std::vector<TimedBaseBTBPredictor::SpeculativeCheckpoint> states{
+        TimedBaseBTBPredictor::checkpointState(thread.s0History,
+            thread.s0PHistory),
+        mbtb->saveSpeculativeState(0),
+        tage->saveSpeculativeState(0)};
+    return [states] {
+        for (const auto &restore : states)
+            restore();
+    };
+}
+
+DecoupledBPUWithBTB::AlternateCheckpoint
+DecoupledBPUWithBTB::enterAlternate(const AlternateCheckpoint &state)
+{
+    auto restore = checkpointAlternateState();
+    if (state)
+        state();
+    alternateQuery = true;
+    return [this, restore] {
+        restore();
+        alternateQuery = false;
+    };
+}
+
+DecoupledBPUWithBTB::AlternateCheckpoint
+DecoupledBPUWithBTB::startAlternate(
+    FetchTargetId targetId, const BranchInfo &branch, bool predictedTaken)
+{
+    fatal_if(numThreads != 1 || !mbtb->isEnabled() || !tage->isEnabled() ||
+             dynamic_cast<BTBTAGEUpperBound *>(tage),
+             "Alternate prediction requires one thread, MBTB and standard TAGE");
+    if (!ftq.hasTarget(targetId, 0))
+        return {};
+    auto restore = enterAlternate();
+    const auto &target = ftq.get(targetId, 0);
+    const bool taken = !predictedTaken;
+    const Addr next = taken ? branch.target : branch.pc + branch.size;
+    PathHistoryUpdate phist;
+    phist.taken = taken;
+    phist.pc = branch.pc;
+    phist.target = next;
+    // Reuse squash recovery to fork the alternate history. The checkpoint
+    // restores the live main-path context after this temporary switch.
+    recoverHistoryForSquash(HistoryRecoveryContext(target), targetId,
+        target.getGHistUpdateDuringSquash(branch.pc, true, taken),
+        target.getBwHistUpdateDuringSquash(branch.pc, true, taken, next),
+        phist, branch, taken, SQUASH_CTRL);
+    auto shadow = checkpointAlternateState();
+    restore();
+    return shadow;
+}
+
+FullBTBPrediction
+DecoupledBPUWithBTB::predictAlternate(const AlternateCheckpoint &state,
+                                      Addr pc)
+{
+    panic_if(!state, "Alternate prediction requires a valid fork checkpoint");
+    FullBTBPrediction pred;
+    auto restore = enterAlternate(state);
+    pred.bbStart = pc;
+    pred.tid = 0;
+    pred.asidHash = getThreadAsidHash(0);
+    pred.predTick = curTick();
+    pred.predSource = numStages - 1;
+    // Ideal final-stage query: bypass early-stage timing/teacher updates.
+    if (mbtb->isEnabled())
+        mbtb->predictShadow(pc, threads[0].s0History, pred);
+    if (tage->isEnabled())
+        tage->predictShadow(pc, threads[0].s0History, pred);
+    restore();
+    return pred;
+}
+
+void
+DecoupledBPUWithBTB::advanceAlternate(AlternateCheckpoint &state,
+                                     FullBTBPrediction &prediction)
+{
+    panic_if(!state, "Alternate history requires a valid fork checkpoint");
+    auto restore = enterAlternate(state);
+    FetchTarget target;
+    updateHistoryForPrediction(target, prediction);
+    state = checkpointAlternateState();
+    restore();
+}
 
 }  // namespace btb_pred
 
