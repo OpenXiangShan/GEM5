@@ -169,8 +169,22 @@ pybind_init_stats(py::module_ &m_native)
     py::class_<statistics::VectorInfo, statistics::Info,
                std::unique_ptr<statistics::VectorInfo, py::nodelete>>(
                     m, "VectorInfo")
-        .def_readwrite("subnames", &statistics::VectorInfo::subnames)
-        .def_readwrite("subdescs", &statistics::VectorInfo::subdescs)
+        .def_property("subnames",
+            [](const statistics::VectorInfo &info) {
+                return info.subnames.values();
+            },
+            [](statistics::VectorInfo &info,
+               const std::vector<std::string> &values) {
+                info.subnames.assign(values);
+            })
+        .def_property("subdescs",
+            [](const statistics::VectorInfo &info) {
+                return info.subdescs.values();
+            },
+            [](statistics::VectorInfo &info,
+               const std::vector<std::string> &values) {
+                info.subdescs.assign(values);
+            })
         .def_property_readonly("size",
             [](const statistics::VectorInfo &info) { return info.size(); })
         .def_property_readonly("value",
