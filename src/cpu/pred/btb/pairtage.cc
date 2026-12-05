@@ -381,14 +381,15 @@ PairTAGE::trainSecondBlock(const LiveEntryInfo &live, const BranchPrediction &ex
     const Addr branchPC = exit.valid ? exit.branch.pc : 0;
     PTAGEEntry entry = live.entry;
 
-    // A second block naming the right exit is strengthened; anything else
-    // is replaced by the block that actually followed the first one
+    // A matching exit strengthens the pair unless its target changed.
     if (entry.b2Valid && entry.block2.branchPC == branchPC) {
-        entry.block2.updateCounter(exit.valid);
-        entry.block2.targetPC = targetPC;
-        if (live.firstCorrect && entry.confidence < confidenceSaturate) {
+        if (entry.block2.targetPC != targetPC) {
+            entry.confidence = 0;
+        } else if (live.firstCorrect && entry.confidence < confidenceSaturate) {
             entry.confidence++;
         }
+        entry.block2.updateCounter(exit.valid);
+        entry.block2.targetPC = targetPC;
         pairTageStats.trainSecondStrengthen++;
     } else {
 

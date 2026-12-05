@@ -81,7 +81,10 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
                p.h2p_counter_threshold),
       h2pAgeRemaining(p.h2p_age_insts),
       twoTakenMaxRunAhead(p.twoTakenMaxRunAhead),
+      twoTakenFilterIndirectCallsAndReturns(
+          p.twoTakenFilterIndirectCallsAndReturns),
       dbpBtbStats(this, p.numStages, p.ftq_size, p.predictWidth, maxInstsNum, p.numThreads),
+      twoTakenStats(this),
       profiler(p.enableBpuProfiler
                    ? std::make_unique<BPUProfiler>(name(), maxInstsNum)
                    : nullptr)
@@ -611,8 +614,16 @@ DecoupledBPUWithBTB::processNewPrediction(ThreadID tid)
     printTarget(ftq.back(tid));
     dbpBtbStats.ftqEntryEnqueued++;
 
-    // A second block may follow the first in the same cycle.
-    enqueueSecondBlock(tid);
+    if (!pairtage->isEnabled()) {
+        return;
+    }
+    if (pairtage->isFirstPhase(tid)) {
+        twoTakenStats.firstblockEnqueued++;
+        enqueueSecondBlock(tid);
+    } else {
+        recordTwoTakenBlockEnqueue(ftq.back(tid),
+                                  TwoTakenBlockKind::OrdinarySecond);
+    }
 }
 
 void
@@ -622,7 +633,7 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
 
     // Only a first block the final prediction agrees with may carry a
     // second block: an overridden one drops it, as the RTL flushes both
-    if (!pairtage->isEnabled() || thread.finalPred.predSource != 0) {
+    if (thread.finalPred.predSource != 0) {
         return;
     }
 
@@ -639,19 +650,22 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
         return;
     }
 
-    // Not enqueue 2 Taken when FTQ has enough entries since the second block
-    // cause MPKI increase and no improvement in this circumstance.
+    // Enqueue the second block only if the FTQ needs it and has room.
     assert(ftq.fetchId(tid) <= ftq.backId(tid) + 1);
     const unsigned runAhead = ftq.backId(tid) + 1 - ftq.fetchId(tid);
-    if (twoTakenMaxRunAhead && runAhead > twoTakenMaxRunAhead) {
-        dbpBtbStats.secondBlockRunAhead++;
+    if ((twoTakenMaxRunAhead && runAhead > twoTakenMaxRunAhead) ||
+        ftqFull(tid)) {
+        twoTakenStats.secondBlockFtqBlocked++;
         return;
     }
 
-    // Without room for both, the second block waits for the next cycle
-    if (ftqFull(tid)) {
-        dbpBtbStats.secondBlockFtqFull++;
-        return;
+    // Leave these target predictions to RAS and ITTAGE in the normal phase.
+    if (twoTakenFilterIndirectCallsAndReturns && !secondPred.btbEntries.empty()) {
+        const auto &branch = secondPred.btbEntries.front().branch;
+        if (branch.isReturn || (branch.isIndirect && branch.isCall)) {
+            twoTakenStats.secondBlockTypeFiltered++;
+            return;
+        }
     }
 
     // Every component records the meta the second block recovers from
@@ -662,13 +676,15 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
 
     // TODO: Currently the ABTB's ahead history is not updated for the second
     // which maybe a expected behavior due to the physical timing constraints.
+    recordTwoTakenBlockEnqueue(ftq.back(tid), TwoTakenBlockKind::TwoTakenFirst);
     enqueuePrediction(tid, secondPred);
     ftq.back(tid).isTwoTakenBlock = true;
+    recordTwoTakenBlockEnqueue(ftq.back(tid), TwoTakenBlockKind::TwoTakenSecond);
     DPRINTF(DecoupleBP, "Inserted second block %lu starting at PC %#lx\n",
             ftq.backId(tid), ftq.back(tid).startPC);
     printTarget(ftq.back(tid));
     dbpBtbStats.ftqEntryEnqueued++;
-    dbpBtbStats.secondBlockEnqueued++;
+    twoTakenStats.secondBlockEnqueued++;
 }
 
 /** Build branch identity, preferring trace facts over static decode. */
@@ -862,6 +878,10 @@ DecoupledBPUWithBTB::notifyInstCommit(const DynInstPtr &inst)
     auto &target = ftq.get(inst->ftqId, inst->threadNumber);
     target.commitInstNum++;
     target.commitInstBytes += inst->getInstBytes();
+    if (target.twoTakenBlockKind != TwoTakenBlockKind::None &&
+        (!inst->isMicroop() || inst->isLastMicroop())) {
+        target.committedEndPC = inst->getNPC();
+    }
 
     if (enableH2PTable && --h2pAgeRemaining == 0) {
         h2pTable.age();
