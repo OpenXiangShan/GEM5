@@ -41,6 +41,7 @@
 
 #include "cpu/o3/thread_context.hh"
 
+#include "arch/riscv/regs/misc.hh"
 #include "arch/vecregs.hh"
 #include "config/the_isa.hh"
 #include "debug/O3CPU.hh"
@@ -147,6 +148,7 @@ void
 ThreadContext::clearArchRegs()
 {
     cpu->isa[thread->threadId()]->clear();
+    cpu->setRenamedVL(threadId(), readMiscRegNoEffect(RiscvISA::MISCREG_VL));
 }
 
 RegVal
