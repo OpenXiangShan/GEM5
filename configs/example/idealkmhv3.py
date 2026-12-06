@@ -45,6 +45,9 @@ def make_value_predictor(vp_type):
         # fixed-priority arbiter's table (after IdealConstantLVP and EgDiff),
         # so the default --vp-arb=fixed-priority already applies its
         # predictions.
+        #
+        # The confidence-dynamics solver search disables SafeStride so the
+        # global gate does not mask the per-entry confidence policy.
         return EStride(
             ways=3,
             strideWidth=20,
@@ -52,6 +55,11 @@ def make_value_predictor(vp_type):
             logESTBEntrys=7,
             logMaxConfidence=13,
             thresholdPercent=0.35,
+            # 0 keeps the legacy automatic decrement, which is 128 at
+            # logMaxConfidence=13.  The confidence solver search overrides
+            # this with explicit values.
+            confidenceDecrement=0,
+            enableSafeStride=False,
             safeStridePenalty=1024,
             safeStrideBonusLoad=8,
             safeStrideBonusOther=4,

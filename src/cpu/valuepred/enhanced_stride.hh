@@ -119,6 +119,9 @@ class EStride : public VPUnit
     const int logMaxConfidence;
     const int MAXCONFIDENCE;
     const int confidenceThreshold;
+    // Absolute confidence decrement on a stride misprediction.  A value of 0
+    // keeps the legacy half-scale decrement.
+    const int confidenceDecrement;
     std::vector<InflightWindow> inflightWindows;
     const bool enableTimeMsgInUpdate;
 

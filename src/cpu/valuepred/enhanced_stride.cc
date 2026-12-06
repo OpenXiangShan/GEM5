@@ -128,6 +128,7 @@ EStride::EStride(const Params &params)
       logMaxConfidence(params.logMaxConfidence),
       MAXCONFIDENCE(1 << logMaxConfidence),
       confidenceThreshold(static_cast<int>(params.thresholdPercent * MAXCONFIDENCE)),
+      confidenceDecrement(params.confidenceDecrement),
       inflightWindows(),
       enableTimeMsgInUpdate(params.enableTimeMsgInUpdate),
       enableSafeStride(params.enableSafeStride),
@@ -144,6 +145,8 @@ EStride::EStride(const Params &params)
     gem5_assert(tagWidth, "EStride tagWidth must > 0 \n");
     gem5_assert(logESTBEntrys, "EStride logESTBEntrys must > 0 \n");
     gem5_assert(logMaxConfidence, "EStride logMaxConfidence must > 0 \n");
+    gem5_assert(confidenceDecrement >= 0,
+                "EStride confidenceDecrement must be >= 0 \n");
     gem5_assert(params.inflightWindowTagLength, "EStride inflightWindowTagLength must > 0 \n");
 
     // init stats
@@ -171,7 +174,9 @@ EStride::EStride(const Params &params)
     DPRINTF(EStride, "================================== EStride Params ==================================\n");
     DPRINTF(EStride, "ways: %7d | strideWidth: %7d bits | tagWidth %7d bits\n", ways, strideWidth, tagWidth);
     DPRINTF(EStride, "EStride table entrys: %7d\n", entryCounts);
-    DPRINTF(EStride, "MAXCONFIDENCE: %7d | confidenceThreshold %7d\n", MAXCONFIDENCE, confidenceThreshold);
+    DPRINTF(EStride, "MAXCONFIDENCE: %7d | confidenceThreshold %7d | "
+            "confidenceDecrement %7d%s\n", MAXCONFIDENCE, confidenceThreshold,
+            confidenceDecrement, confidenceDecrement == 0 ? " (legacy)" : "");
     DPRINTF(EStride, "inflightWindowTagLength: %7d \n", params.inflightWindowTagLength);
     DPRINTF(EStride, "enableTimeMsgInUpdate(need pmu support): %s\n", enableTimeMsgInUpdate ? "yes" : "no");
     DPRINTF(EStride, "enableSafeStride: %s | penalty %d | bonus load %d other %d | saturation %d\n",
@@ -498,7 +503,9 @@ EStride::doUpdate(const UpdateContext &updateContext)
 
                 DPRINTF(EStride, "error stride\n");
                 esstats.strideNotEquals[way][index]++;
-                int confDec = (1 << ((logMaxConfidence + 1) / 2));
+                int confDec = confidenceDecrement > 0
+                                  ? confidenceDecrement
+                                  : (1 << ((logMaxConfidence + 1) / 2));
                 if (entry.confidence - confDec > 0) {
                     entry.confidence -= confDec;
                 } else {
