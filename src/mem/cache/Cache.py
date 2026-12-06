@@ -162,7 +162,7 @@ class BaseCache(ClockedObject):
 
     cache_level = Param.Unsigned(0, "Cache level (L1 is 1, L2 is 2, etc.)")
 
-    tag_load_read_ports = Param.Unsigned(3, "Legacy L1 read tag budget")
+    tag_load_read_ports = Param.Unsigned(3, "Total tag read ports for load/prefetcher(in L1 Cache)")
 
     num_slices = Param.Int(-1, "slice number (-1 is disable)")
 
