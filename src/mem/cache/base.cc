@@ -946,7 +946,7 @@ BaseCache::recvTimingReq(PacketPtr pkt)
 
     if (prefetcher && !usesDcachePrefetchMainPipe()) {
         // track time of availability of next prefetch, if any
-        Tick next_pf_time = nextPrefetchReadyTime();
+        const Tick next_pf_time = prefetcher->nextPrefetchReadyTime();
         if (next_pf_time != MaxTick) {
             schedMemSideSendEvent(next_pf_time);
         }
@@ -982,7 +982,7 @@ void
 BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
 {
     if (!lsq || dcacheMainPipeLSQ == lsq || cacheLevel != 1 ||
-        !(simulateDcacheRefill || (prefetcher && !isReadOnly))) {
+        !(simulateDcacheRefill || (prefetcher && usesDcachePrefetchMainPipe()))) {
         return;
     }
 
@@ -990,7 +990,7 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
              "%s: DCache fake mainpipe LSQ owner already set\n",
              name().c_str());
     dcacheMainPipeLSQ = lsq;
-    if (usesDcachePrefetchMainPipe()) {
+    if (prefetcher && usesDcachePrefetchMainPipe()) {
         lsq->setDcachePrefetchSource(
             [this] {
                 // Give ready misses and writebacks priority and leave room
@@ -1041,7 +1041,8 @@ BaseCache::schedulePrefetch(Tick ready)
 void
 BaseCache::notifyPrefetchReady(Tick ready)
 {
-    if (!usesDcachePrefetchMainPipe() || ready == MaxTick)
+    if (!usesDcachePrefetchMainPipe() || !dcacheMainPipeLSQ ||
+        ready == MaxTick)
         return;
 
     // O3 can stop ticking when idle. Notify it when a queued packet is ready.
@@ -1061,8 +1062,6 @@ BaseCache::wakeDcacheMainPipePrefetch()
         notifyPrefetchReady(ready);
         return;
     }
-    if (canOffloadPrefetch())
-        schedMemSideSendEvent(clockEdge());
     dcacheMainPipeLSQ->wakeDcachePrefetch();
 }
 
@@ -1151,10 +1150,10 @@ BaseCache::onMSHRCapacityReleased(bool was_full, bool waiting_for_capacity)
 
     // A blocked PFQ head may outlive O3's last scheduled tick.
     if (usesDcachePrefetchMainPipe()) {
-        if (waiting_for_capacity && hasMSHRCapacityForPrefetch(1))
+        if (prefetcher && waiting_for_capacity && hasMSHRCapacityForPrefetch(1))
             notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
     } else if (prefetcher && hasMSHRCapacityForPrefetch() && !isBlocked()) {
-        const Tick ready = nextPrefetchReadyTime();
+        const Tick ready = prefetcher->nextPrefetchReadyTime();
         if (ready != MaxTick)
             schedMemSideSendEvent(std::max(ready, clockEdge()));
     }
@@ -1710,20 +1709,7 @@ BaseCache::getNextQueueEntry()
     assert(!miss_mshr && !wq_entry);
     if (prefetcher && !usesDcachePrefetchMainPipe() &&
         hasMSHRCapacityForPrefetch() && !isBlocked()) {
-        // If we have a miss queue slot, we can try a prefetch
-        bool has_pending_pkt = prefetcher->hasPendingPacket();
-        PacketPtr pkt = nullptr;
-        if (cacheLevel == 1) {
-            // load & prefetch share a limited number of cache tag read ports
-            if (has_pending_pkt && tagAccessCheck()) {
-                pkt = prefetcher->getPacket();
-            } else if (has_pending_pkt) {
-                stats.prefetchTagReadFails++;
-            }
-        } else {
-            pkt = prefetcher->getPacket();
-        }
-        if (pkt) {
+        if (auto *pkt = prefetcher->getPacket()) {
             bool hit = false;
             if (auto *mshr = handlePrefetch(pkt, hit))
                 return mshr;
@@ -1732,7 +1718,9 @@ BaseCache::getNextQueueEntry()
         }
     }
 
-    if (canOffloadPrefetch()) {
+    if (prefetcher && !usesDcachePrefetchMainPipe() &&
+        (!hasMSHRCapacityForPrefetch() || isBlocked()) &&
+        prefetcher->hasHintDownStream() && Prefetch_CanOffload) {
         DPRINTF(HWPrefetch, "Offloading prefetch to downstream cache\n");
         prefetcher->offloadToDownStream();
     }
@@ -2894,7 +2882,7 @@ BaseCache::nextQueueReadyTime() const
     // Will signal once enoguh MSHRs are deallocated
     if (prefetcher && !usesDcachePrefetchMainPipe() &&
         hasMSHRCapacityForPrefetch() && !isBlocked()) {
-        nextReady = std::min(nextReady, nextPrefetchReadyTime());
+        nextReady = std::min(nextReady, prefetcher->nextPrefetchReadyTime());
     }
 
     return nextReady;
@@ -3373,7 +3361,7 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
     ADD_STAT(squashedDemandHits, statistics::units::Count::get(),
              "number of squashed inst block demand hits"),
     ADD_STAT(loadTagReadFails, statistics::units::Count::get(),
-             "number of load Tag read fail because of prefetcher"),
+             "L1 reads refused by the tag budget"),
     ADD_STAT(MSHRArbFails,statistics::units::Count::get(),
              "number of MSHR arbitration fails (one miss per cycle)"),
     ADD_STAT(DcacheRefillTimes, statistics::units::Count::get(),
@@ -3388,8 +3376,6 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "number of MSHR Alias fails (VA diff)"),
     ADD_STAT(FindHitInWriteBuffer, statistics::units::Count::get(),
              "number of hits in write buffer when missing in cache"),
-    ADD_STAT(prefetchTagReadFails, statistics::units::Count::get(),
-             "number of prefetch req Tag read fail because of load"),
     ADD_STAT(dataExpansions, statistics::units::Count::get(),
              "number of data expansions"),
     ADD_STAT(dataContractions, statistics::units::Count::get(),
@@ -3918,7 +3904,7 @@ BaseCache::CacheReqPacketQueue::sendDeferredPacket()
     if (!waitingOnRetry) {
         to_schedule = to_schedule ? to_schedule : cache.nextQueueReadyTime();
         schedSendEvent(to_schedule);
-        if (entry && cache.usesDcachePrefetchMainPipe() &&
+        if (cache.prefetcher && cache.usesDcachePrefetchMainPipe() &&
             !cache.mshrQueue.getNext() && !cache.writeBuffer.getNext()) {
             cache.notifyPrefetchReady(cache.prefetcher->nextPrefetchReadyTime());
         }

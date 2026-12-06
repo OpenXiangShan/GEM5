@@ -1343,7 +1343,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
         /** Number of demand hits that accessed squashed inst blocks. */
         statistics::Scalar squashedDemandHits;
 
-        /** Number of load Tag read fail because of prefetcher. */
+        /** Number of L1 reads refused by the tag budget. */
         statistics::Scalar loadTagReadFails;
 
         /**
@@ -1361,9 +1361,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
         statistics::Scalar MSHRAliasFails;
 
         statistics::Scalar FindHitInWriteBuffer;
-
-        /** Number of prefetch req Tag read fail because of load. */
-        mutable statistics::Scalar prefetchTagReadFails;
 
         /** Number of data expansions. */
         statistics::Scalar dataExpansions;
@@ -1573,22 +1570,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
         }
     }
 
-    Tick nextPrefetchReadyTime() const
-    {
-        Tick rdy_time = prefetcher->nextPrefetchReadyTime();
-        if (cacheLevel == 1) {
-            if (curTick() >= rdy_time && freeTagLoadReadPorts == 0) {
-                // no free tag read ports for prefetcher this cycle, try in next cycle.
-                stats.prefetchTagReadFails++;
-                return nextCycle();
-            } else {
-                return rdy_time;
-            }
-        } else {
-            return rdy_time;
-        }
-    }
-
     bool tagAccessCheck()
     {
         Cycles currentCycle = curCycle();
@@ -1667,12 +1648,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     EventFunctionWrapper dcachePrefetchReadyEvent;
     bool usesDcachePrefetchMainPipe() const
     {
-        return dcacheMainPipeLSQ && prefetcher && !isReadOnly;
-    }
-    bool canOffloadPrefetch() const
-    {
-        return prefetcher && (!hasMSHRCapacityForPrefetch() || isBlocked()) &&
-            prefetcher->hasHintDownStream() && Prefetch_CanOffload;
+        return cacheLevel == 1 && !isReadOnly;
     }
     void schedulePrefetch(Tick ready);
     void onMSHRCapacityReleased(bool was_full, bool waiting_for_capacity);
