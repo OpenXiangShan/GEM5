@@ -1673,12 +1673,12 @@ CPU::wakeDependents(const DynInstPtr &inst)
 }
 */
 void
-CPU::wakeCPU()
+CPU::wakeCPU(bool force_tick)
 {
-    // Recorded activity can outlive the tick while a prefetch is ready.
-    const bool tick_pending = tickEvent.scheduled() && !tickEvent.squashed();
-    if (tick_pending || ((activityRec.active() || tickEvent.scheduled()) &&
-                         !iew.ldstQueue.readyDcachePrefetch())) {
+    // The PFQ event can reach an idle CPU with recorded activity or a
+    // squashed tick. Ordinary callers keep the activity check.
+    if ((!force_tick && activityRec.active()) ||
+        (tickEvent.scheduled() && (!force_tick || !tickEvent.squashed()))) {
         DPRINTF(Activity, "CPU already running.\n");
         return;
     }

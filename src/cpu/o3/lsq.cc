@@ -1084,17 +1084,11 @@ LSQ::advanceDcacheMainPipe()
             // reading or writing the data array.
             entry = {true, takeDcachePrefetch()};
             entry.req.setKey = getDcacheSetKey(entry.req.addr);
-            DPRINTF(HWPrefetch, "MainPipe entry received %#x\n", entry.req.addr);
         }
-        if (entry.valid) {
-            if (canEnterDcacheMainPipe(entry.req, next_pipe)) {
-                DPRINTF(HWPrefetch, "MainPipe S0 accepted %#x\n", entry.req.addr);
-                next_s1_data_read = std::move(entry);
-                entry = {};
-            } else {
-                DPRINTF(HWPrefetch, "MainPipe S0 held %#x at entry\n",
-                        entry.req.addr);
-            }
+        if (entry.valid && canEnterDcacheMainPipe(entry.req, next_pipe)) {
+            DPRINTF(HWPrefetch, "MainPipe S0 accepted %#x\n", entry.req.addr);
+            next_s1_data_read = std::move(entry);
+            entry = {};
         }
     }
 
@@ -1525,7 +1519,7 @@ LSQ::wakeDcachePrefetch()
 {
     if (!readyDcachePrefetch())
         return;
-    cpu->wakeCPU();
+    cpu->wakeCPU(/*force_tick=*/true);
     cpu->activityThisCycle();
 }
 
