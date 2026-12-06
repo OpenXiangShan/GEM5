@@ -1140,16 +1140,15 @@ BaseCache::releaseDcacheMainPipeMSHRCredit()
     assert(dcacheMainPipeHeldMSHRCredits > 0);
     --dcacheMainPipeHeldMSHRCredits;
 
-    if (was_full && !dcacheMainPipeEffectiveMSHRFull()) {
-        clearBlocked(Blocked_NoMSHRs);
-    }
-
-    schedulePrefetchAfterMSHRRelease(waiting_for_capacity);
+    onMSHRCapacityReleased(was_full, waiting_for_capacity);
 }
 
 void
-BaseCache::schedulePrefetchAfterMSHRRelease(bool waiting_for_capacity)
+BaseCache::onMSHRCapacityReleased(bool was_full, bool waiting_for_capacity)
 {
+    if (was_full && !dcacheMainPipeEffectiveMSHRFull())
+        clearBlocked(Blocked_NoMSHRs);
+
     // A blocked PFQ head may outlive O3's last scheduled tick.
     if (usesDcachePrefetchMainPipe()) {
         if (waiting_for_capacity && hasMSHRCapacityForPrefetch(1))
@@ -1367,11 +1366,7 @@ BaseCache::recvTimingResp(PacketPtr pkt)
                 !hasMSHRCapacityForPrefetch(1);
             notify_dcache_refill(true);
             mshrQueue.deallocate(mshr);
-            if (was_full && !dcacheMainPipeEffectiveMSHRFull()) {
-                clearBlocked(Blocked_NoMSHRs);
-            }
-
-            schedulePrefetchAfterMSHRRelease(waiting_for_capacity);
+            onMSHRCapacityReleased(was_full, waiting_for_capacity);
         }
 
         // if we used temp block, check to see if its valid and then clear it

@@ -1675,7 +1675,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
             prefetcher->hasHintDownStream() && Prefetch_CanOffload;
     }
     void schedulePrefetch(Tick ready);
-    void schedulePrefetchAfterMSHRRelease(bool waiting_for_capacity);
+    void onMSHRCapacityReleased(bool was_full, bool waiting_for_capacity);
     void notifyPrefetchReady(Tick ready) override;
     void wakeDcacheMainPipePrefetch();
     // Takes ownership of pkt. hit reports a local cache hit.
