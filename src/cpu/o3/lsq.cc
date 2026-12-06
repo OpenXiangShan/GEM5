@@ -908,10 +908,7 @@ LSQ::isDrained() const
         drained = false;
     }
 
-    return drained && !dcacheMainPipeSkid.valid &&
-        dcacheMainPipeRefillQ.empty() &&
-        std::none_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
-                     [](const auto &slot) { return slot.valid; });
+    return drained && !hasDcachePrefetchInFlight();
 }
 
 void
@@ -1083,18 +1080,16 @@ LSQ::advanceDcacheMainPipe()
     }
 
     auto &skid = dcacheMainPipeSkid;
-    // RTL in.ready depends on occupancy at the start of the cycle.
-    // A buffered request keeps its place even when a refill arrives.
+    // RTL in.ready is low for the whole cycle if the skid starts full.
     const bool buffered = skid.valid;
-    if (buffered) {
-        DPRINTF(HWPrefetch, "MainPipe skid pending refill=%d prefetch=%d\n",
-                !dcacheMainPipeRefillQ.empty(), readyDcachePrefetch());
-    } else if (!dcacheMainPipeRefillQ.empty()) {
-        skid = {true, std::move(dcacheMainPipeRefillQ.front())};
-        dcacheMainPipeRefillQ.pop();
-    } else if (readyDcachePrefetch()) {
-        skid = {true, takeDcachePrefetch()};
-        skid.req.setKey = getDcacheSetKey(skid.req.addr);
+    if (!buffered) {
+        if (!dcacheMainPipeRefillQ.empty()) {
+            skid = {true, std::move(dcacheMainPipeRefillQ.front())};
+            dcacheMainPipeRefillQ.pop();
+        } else if (readyDcachePrefetch()) {
+            skid = {true, takeDcachePrefetch()};
+            skid.req.setKey = getDcacheSetKey(skid.req.addr);
+        }
     }
 
     // StoreBuffer is the last source to offer. Draining does not reopen
@@ -1347,6 +1342,9 @@ LSQ::tryIssueDcacheMainPipeSkid(DcacheMainPipeBufferedPipe &pipe, bool buffered)
     else if (req.isStoreBuffer())
         ++stats.dcacheMainPipeStoreEnter;
 
+    if (req.isPrefetch())
+        DPRINTF(HWPrefetch, "MainPipe S0 accepted %#x\n", req.addr);
+
     auto &s1 = pipe.at(dcacheMainPipeIndex(DcacheMainPipeStage::S1DataRead));
     s1 = std::exchange(skid, {});
 }
@@ -1452,7 +1450,7 @@ LSQ::notifyDcacheRefill(
     dcacheMainPipeRefillQ.push(
         makeDcacheRefillMainPipeRequest(
             addr, need_data_read, std::move(on_complete)));
-    cpu->wakeCPU(true);
+    cpu->wakeCPU();
     cpu->activityThisCycle();
 }
 
@@ -1461,6 +1459,16 @@ LSQ::readyDcachePrefetch() const
 {
     return dcachePrefetchReady && !cpu->switchedOut() &&
         cpu->drainState() == DrainState::Running && dcachePrefetchReady();
+}
+
+bool
+LSQ::hasDcachePrefetchInFlight() const
+{
+    return (dcacheMainPipeSkid.valid && dcacheMainPipeSkid.req.isPrefetch()) ||
+        std::any_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
+                    [](const auto &slot) {
+                        return slot.valid && slot.req.isPrefetch();
+                    });
 }
 
 void
@@ -1473,19 +1481,11 @@ LSQ::setDcachePrefetchSource(
 }
 
 void
-LSQ::clearDcachePrefetchSource()
-{
-    assert(isDrained());
-    dcachePrefetchReady = {};
-    takeDcachePrefetch = {};
-}
-
-void
 LSQ::wakeDcachePrefetch()
 {
     if (!readyDcachePrefetch())
         return;
-    cpu->wakeCPU(true);
+    cpu->wakeCPU(/*force_tick=*/true);
     cpu->activityThisCycle();
 }
 
@@ -2339,10 +2339,7 @@ LSQ::recvReqRetry()
     iewStage->cacheUnblocked();
     cacheBlocked(false);
 
-    if (!retryReplayStoreBuffer()) {
-        retryBlockedStoreBuffer();
-    }
-
+    // StoreBuffer retries at writeback, after this cycle's input arbitration.
     for (ThreadID tid : *activeThreads) {
         thread[tid].recvRetry();
     }
@@ -3285,7 +3282,7 @@ LSQ::numStoresToSbuffer(ThreadID tid)
 }
 
 bool
-LSQ::hasDcacheMainPipeWork() const
+LSQ::willWB()
 {
     if (dcacheMainPipeSkid.valid || readyDcachePrefetch() ||
         !dcacheMainPipeRefillQ.empty()) {
@@ -3296,15 +3293,6 @@ LSQ::hasDcacheMainPipeWork() const
             return true;
         }
     }
-
-    return false;
-}
-
-bool
-LSQ::willWB()
-{
-    if (hasDcacheMainPipeWork())
-        return true;
 
     if (!sbufferMainPipeReplayQ.empty() && !cacheBlocked()) {
         return true;

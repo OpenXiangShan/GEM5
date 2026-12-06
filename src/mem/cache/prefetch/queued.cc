@@ -963,9 +963,8 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
 
     // Squash queued prefetches if demand miss to same line
     if (queueSquash) {
+        bool removed_head = false;
         PrefetchInfo blk_pfi(pfi, blk_addr);
-        const bool squash_head =
-            !pfq.empty() && pfq.front().pfInfo.sameAddr(blk_pfi);
         auto itr = pfq.begin();
         while (itr != pfq.end()) {
             if (itr->pfInfo.sameAddr(blk_pfi)) {
@@ -975,6 +974,7 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
                         blockAddress(itr->pfInfo.getAddr()));
                 late_in_pfq = true;  // hit in pf queue
                 late_pfq_src = itr->pfInfo.getXsMetadata().prefetchSource;
+                removed_head |= itr == pfq.begin();
                 delete itr->pkt;
                 itr = pfq.erase(itr);
                 statsQueued.pfRemovedDemand++;
@@ -982,7 +982,7 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
                 ++itr;
             }
         }
-        if (squash_head && !pfq.empty() && cache)
+        if (removed_head && !pfq.empty() && cache)
             cache->notifyPrefetchReady(pfq.front().tick);
     }
 
