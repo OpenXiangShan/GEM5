@@ -1661,6 +1661,7 @@ class LSQ
         statistics::Vector sbufferMissForward;
         statistics::Vector sbufferDcacheReqBlocked;
         statistics::Vector sbufferDcacheReqBlockedByMainPipe;
+        statistics::Scalar dcacheMainPipePrefetchS0Accept;
         statistics::Scalar dcacheMainPipeRefillEnter;
         statistics::Scalar dcacheMainPipeStoreEnter;
         statistics::Scalar dcacheMainPipeStoreBlockedByRefill;

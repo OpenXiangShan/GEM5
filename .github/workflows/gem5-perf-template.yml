@@ -143,6 +143,24 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Export matched prefetch stats
+        if: ${{ success() }}
+        env:
+          ARCHIVE: ${{ steps.perf.outputs.archive }}
+        run: |
+          python3 util/xs_scripts/ci/pr1351_export_prefetch.py \
+            /nfs/home/share/gem5_ci/performance_data/spec06-rva23-novec-gcc16-0.3c/20261202_122436_abe8177f_kmhv3_run2528 \
+            "$ARCHIVE" prefetch-measurement
+          cp "$ARCHIVE/score.txt" prefetch-measurement/instrumented-score.txt
+
+      - name: Upload matched prefetch stats
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr1351-prefetch-measurement
+          path: prefetch-measurement/
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Upload score artifact
         if: ${{ always() && steps.perf.outputs.archive != '' }}
         continue-on-error: true
