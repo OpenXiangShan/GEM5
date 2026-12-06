@@ -1361,6 +1361,12 @@ class BaseCache : public ClockedObject, public CacheAccessor
         /** Number of MSHR Alias fails (VA diff) . */
         statistics::Scalar MSHRAliasFails;
 
+        statistics::Scalar mainPipePfDequeue;
+        statistics::Scalar mainPipePfS2Attempts;
+        statistics::Scalar mainPipePfS2CapacityReject;
+        statistics::Scalar mainPipePfS2BandwidthReject;
+        statistics::Scalar mainPipePfNewMSHR;
+
         statistics::Scalar FindHitInWriteBuffer;
 
         /** Number of data expansions. */

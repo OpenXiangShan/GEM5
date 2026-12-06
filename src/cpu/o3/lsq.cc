@@ -466,6 +466,8 @@ LSQ::LSQStats::LSQStats(statistics::Group *parent, unsigned num_threads)
       ADD_STAT(sbufferDcacheReqBlockedByMainPipe,
                statistics::units::Count::get(),
                "Number of sbuffer write requests blocked by fake dcache mainpipe"),
+      ADD_STAT(dcacheMainPipePrefetchS0Accept, statistics::units::Count::get(),
+               "Number of L1D prefetches accepted at MainPipe S0"),
       ADD_STAT(dcacheMainPipeRefillEnter, statistics::units::Count::get(),
                "Number of refill requests accepted by fake dcache mainpipe"),
       ADD_STAT(dcacheMainPipeStoreEnter, statistics::units::Count::get(),
@@ -1092,6 +1094,7 @@ LSQ::advanceDcacheMainPipe()
             entry.req.setKey = getDcacheSetKey(entry.req.addr);
         }
         if (entry.valid && canEnterDcacheMainPipe(entry.req, next_pipe)) {
+            ++stats.dcacheMainPipePrefetchS0Accept;
             DPRINTF(HWPrefetch, "MainPipe S0 accepted %#x\n", entry.req.addr);
             next_s1_data_read = std::move(entry);
             entry = {};
