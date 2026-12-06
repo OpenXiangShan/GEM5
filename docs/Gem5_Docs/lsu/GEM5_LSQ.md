@@ -59,7 +59,7 @@
 
 采用 fake MainPipe 的 L1D 复用原取包接口，把已就绪的预取交给 LSQ 的单项暂存。回填、预取和 StoreBuffer 按这个顺序竞争入口；tag 写入、同 set 冲突或 S1 无空间时，已取出的包留在暂存等待。预取在 S2 查 tag 和可读权限，命中到 S3 结束，不写数据。已有同块 MSHR 或写缓冲时丢弃重复请求；新的 miss 通过现有 MSHR 门槛后，由经典缓存发送。
 
-可写 L1 的 timing 预取由 O3 LSQ MainPipe 消费，不依赖 refill 开关。绑定前的请求留在 PFQ，绑定后参与仲裁。预取不扣旧 tag 额度，普通读保留原检查。队首到期且无就绪 MSHR 或写回时，出队还会为到 S2 之前的资源竞争保留一格 MSHR 余量。资源恢复时重新检查 PFQ。此版本面向固定 O3 CPU 的时序仿真。L1D 预取仍须通过 MainPipe 的入口仲裁，其他缓存由自己的发送器消费预取。GEM5 使用一个按需事件处理 O3 空闲停 tick；fake MainPipe 不模拟 RTL 的共享 skid 或 S1 tag 响应锁存。
+可写 L1 与 O3 LSQ 绑定后，timing 预取由 MainPipe 消费，不依赖 refill 开关。未绑定的缓存沿用经典发送路径和 tag 预算。MainPipe 预取不扣旧 tag 额度，普通读保留原检查。队首到期且无就绪 MSHR 或写回时，出队还会为到 S2 之前的资源竞争保留一格 MSHR 余量。资源恢复时重新检查 PFQ。此版本面向固定 O3 CPU 的时序仿真。L1D 预取仍须通过 MainPipe 的入口仲裁，其他缓存由自己的发送器消费预取。GEM5 使用一个按需事件处理 O3 空闲停 tick；fake MainPipe 不模拟 RTL 的共享 skid 或 S1 tag 响应锁存。
 
 ## lsq向cache发送读请求流程
 ### **1. 指令被插入 Load Queue**
