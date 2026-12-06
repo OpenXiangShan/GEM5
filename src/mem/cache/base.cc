@@ -215,10 +215,7 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
     if (prefetcher) {
         prefetcher->setParentInfo(system, getProbeManager(), this, getBlockSize());
         prefetcher->setPacketReadyCallback([this](Tick ready) {
-            if (usesDcachePrefetchMainPipe())
-                notifyPrefetchReady(ready);
-            else
-                schedMemSideSendEvent(std::max(ready, clockEdge()));
+            schedulePrefetch(std::max(ready, clockEdge()));
         });
     }
 
@@ -743,15 +740,10 @@ BaseCache::recvTimingReq(PacketPtr pkt)
     if (pkt->cmd == MemCmd::HardPFReq) {
         if (prefetcher) {
             prefetcher->recvPrefetchFromCache(pkt);
-            // schedule a prefetch
-            Tick next_pf_time = std::max(prefetcher->nextPrefetchReadyTime(),
-                                         curTick() + cyclesToTicks(Cycles(lookupLatency)));
-            if (next_pf_time != MaxTick) {
-                if (usesDcachePrefetchMainPipe())
-                    notifyPrefetchReady(next_pf_time);
-                else
-                    schedMemSideSendEvent(next_pf_time);
-            }
+            const Tick ready = std::max(prefetcher->nextPrefetchReadyTime(),
+                curTick() + cyclesToTicks(Cycles(lookupLatency)));
+            if (ready != MaxTick)
+                schedulePrefetch(ready);
         }
         return;
     }
@@ -1038,6 +1030,15 @@ BaseCache::drainResume()
 }
 
 void
+BaseCache::schedulePrefetch(Tick ready)
+{
+    if (usesDcachePrefetchMainPipe())
+        notifyPrefetchReady(ready);
+    else
+        schedMemSideSendEvent(ready);
+}
+
+void
 BaseCache::notifyPrefetchReady(Tick ready)
 {
     if (!usesDcachePrefetchMainPipe() || ready == MaxTick)
@@ -1143,6 +1144,12 @@ BaseCache::releaseDcacheMainPipeMSHRCredit()
         clearBlocked(Blocked_NoMSHRs);
     }
 
+    schedulePrefetchAfterMSHRRelease(waiting_for_capacity);
+}
+
+void
+BaseCache::schedulePrefetchAfterMSHRRelease(bool waiting_for_capacity)
+{
     // A blocked PFQ head may outlive O3's last scheduled tick.
     if (usesDcachePrefetchMainPipe()) {
         if (waiting_for_capacity && hasMSHRCapacityForPrefetch(1))
@@ -1364,18 +1371,7 @@ BaseCache::recvTimingResp(PacketPtr pkt)
                 clearBlocked(Blocked_NoMSHRs);
             }
 
-            if (waiting_for_capacity && hasMSHRCapacityForPrefetch(1))
-                notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
-
-            // Request the bus for a prefetch if this deallocation freed enough
-            // MSHRs for a prefetch to take place
-            if (prefetcher && !usesDcachePrefetchMainPipe() &&
-                hasMSHRCapacityForPrefetch() && !isBlocked()) {
-                Tick next_pf_time =
-                    std::max(nextPrefetchReadyTime(), clockEdge());
-                if (next_pf_time != MaxTick)
-                    schedMemSideSendEvent(next_pf_time);
-            }
+            schedulePrefetchAfterMSHRRelease(waiting_for_capacity);
         }
 
         // if we used temp block, check to see if its valid and then clear it
