@@ -908,11 +908,7 @@ LSQ::isDrained() const
         drained = false;
     }
 
-    return drained && !dcachePrefetchEntry.valid &&
-        std::none_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
-                     [](const auto &slot) {
-                         return slot.valid && slot.req.isPrefetch();
-                     });
+    return drained && !hasDcachePrefetchInFlight();
 }
 
 void
@@ -1505,6 +1501,16 @@ LSQ::readyDcachePrefetch() const
         cpu->drainState() == DrainState::Running && dcachePrefetchReady();
 }
 
+bool
+LSQ::hasDcachePrefetchInFlight() const
+{
+    return dcachePrefetchEntry.valid ||
+        std::any_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
+                    [](const auto &slot) {
+                        return slot.valid && slot.req.isPrefetch();
+                    });
+}
+
 void
 LSQ::setDcachePrefetchSource(
     std::function<bool()> ready, std::function<DcacheMainPipeRequest()> take)
@@ -1519,7 +1525,7 @@ LSQ::wakeDcachePrefetch()
 {
     if (!readyDcachePrefetch())
         return;
-    cpu->wakeCPU();
+    cpu->wakeCPU(/*force_tick=*/true);
     cpu->activityThisCycle();
 }
 

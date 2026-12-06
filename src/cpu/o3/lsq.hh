@@ -1511,6 +1511,7 @@ class LSQ
         std::function<DcacheMainPipeRequest()> take);
     void wakeDcachePrefetch();
     bool readyDcachePrefetch() const;
+    bool hasDcachePrefetchInFlight() const;
 
     std::queue<DcacheMainPipeRequest> dcacheMainPipeRefillQ;
     DcacheMainPipeBufferedPipe dcacheMainPipe = {};
