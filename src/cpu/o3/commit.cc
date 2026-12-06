@@ -110,8 +110,6 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
         static std::vector<DynInstPtr> debug_insts;
 
         for (ThreadID tid = 0; tid < numThreads; tid++) {
-            if (cpu->switchedOut() || cpu->drainState() == DrainState::Drained)
-                continue;
             if (cpu->curCycle() - this->lastCommitCycle[tid] > 40000) {
                 if (traceMaybeExitOnPipelineDrainFromStuckCheck()) {
                     return;
@@ -634,8 +632,6 @@ Commit::drainResume()
 {
     drainPending = false;
     drainImminent = false;
-    for (ThreadID tid = 0; tid < numThreads; ++tid)
-        lastCommitCycle[tid] = cpu->curCycle();
 }
 
 void

@@ -75,7 +75,6 @@
 #include "debug/Schedule.hh"
 #include "debug/StoreBuffer.hh"
 #include "debug/TagReadFail.hh"
-#include "debug/TagReadFail.hh"
 #include "debug/Writeback.hh"
 #include "mem/packet.hh"
 #include "mem/packet_access.hh"
@@ -909,10 +908,7 @@ LSQ::isDrained() const
         drained = false;
     }
 
-    return drained && !dcachePrefetchEntry.valid &&
-        dcacheMainPipeRefillQ.empty() &&
-        std::none_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
-                     [](const auto &slot) { return slot.valid; });
+    return drained && !hasDcachePrefetchInFlight();
 }
 
 void
@@ -1094,17 +1090,11 @@ LSQ::advanceDcacheMainPipe()
             // reading or writing the data array.
             entry = {true, takeDcachePrefetch()};
             entry.req.setKey = getDcacheSetKey(entry.req.addr);
-            DPRINTF(HWPrefetch, "MainPipe entry received %#x\n", entry.req.addr);
         }
-        if (entry.valid) {
-            if (canEnterDcacheMainPipe(entry.req, next_pipe)) {
-                DPRINTF(HWPrefetch, "MainPipe S0 accepted %#x\n", entry.req.addr);
-                next_s1_data_read = std::move(entry);
-                entry = {};
-            } else {
-                DPRINTF(HWPrefetch, "MainPipe S0 held %#x at entry\n",
-                        entry.req.addr);
-            }
+        if (entry.valid && canEnterDcacheMainPipe(entry.req, next_pipe)) {
+            DPRINTF(HWPrefetch, "MainPipe S0 accepted %#x\n", entry.req.addr);
+            next_s1_data_read = std::move(entry);
+            entry = {};
         }
     }
 
@@ -1500,7 +1490,7 @@ LSQ::notifyDcacheRefill(
     dcacheMainPipeRefillQ.push(
         makeDcacheRefillMainPipeRequest(
             addr, need_data_read, std::move(on_complete)));
-    cpu->wakeCPU(true);
+    cpu->wakeCPU();
     cpu->activityThisCycle();
 }
 
@@ -1509,6 +1499,16 @@ LSQ::readyDcachePrefetch() const
 {
     return dcachePrefetchReady && !cpu->switchedOut() &&
         cpu->drainState() == DrainState::Running && dcachePrefetchReady();
+}
+
+bool
+LSQ::hasDcachePrefetchInFlight() const
+{
+    return dcachePrefetchEntry.valid ||
+        std::any_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
+                    [](const auto &slot) {
+                        return slot.valid && slot.req.isPrefetch();
+                    });
 }
 
 void
@@ -1521,19 +1521,11 @@ LSQ::setDcachePrefetchSource(
 }
 
 void
-LSQ::clearDcachePrefetchSource()
-{
-    assert(isDrained());
-    dcachePrefetchReady = {};
-    takeDcachePrefetch = {};
-}
-
-void
 LSQ::wakeDcachePrefetch()
 {
     if (!readyDcachePrefetch())
         return;
-    cpu->wakeCPU(true);
+    cpu->wakeCPU(/*force_tick=*/true);
     cpu->activityThisCycle();
 }
 
@@ -3329,7 +3321,7 @@ LSQ::numStoresToSbuffer(ThreadID tid)
 }
 
 bool
-LSQ::hasDcacheMainPipeWork() const
+LSQ::willWB()
 {
     if (dcachePrefetchEntry.valid || readyDcachePrefetch() ||
         !dcacheMainPipeRefillQ.empty()) {
@@ -3340,15 +3332,6 @@ LSQ::hasDcacheMainPipeWork() const
             return true;
         }
     }
-
-    return false;
-}
-
-bool
-LSQ::willWB()
-{
-    if (hasDcacheMainPipeWork())
-        return true;
 
     if (!sbufferMainPipeReplayQ.empty() && !cacheBlocked()) {
         return true;

@@ -53,13 +53,15 @@
 5. 将指令插入提交队列，等待提交。
 6. 检查是否发生分支预测错误
 
-## L1D 硬件预取查询
+## L1D 硬件预取走 MainPipe
 
-香山 [RTL PR #5997](https://github.com/OpenXiangShan/XiangShan/pull/5997) 将硬件预取的 L1D 查询从 LoadPipe 迁到 MainPipe。原 GEM5 在下层发送仲裁中取预取包，和普通 load 共用每拍 tag 查询额度；即使最终在 L1 命中，也要先通过 MSHR 门槛。
+香山 RTL 将 L1D 硬件预取的查询从 LoadPipe 移到 DCache MainPipe。GEM5 将可写 L1 的预取交给 MainPipe。该配置使用固定 O3，LSQ 绑定后开始消费 PFQ，绑定前的候选留在队列中。其他缓存继续使用 classic cache sender。设计来源见 [香山 RTL #5997](https://github.com/OpenXiangShan/XiangShan/pull/5997)。
 
-采用 fake MainPipe 的 L1D 复用原取包接口，把已就绪的预取交给 LSQ 的单项暂存。回填、预取和 StoreBuffer 按这个顺序竞争入口；tag 写入、同 set 冲突或 S1 无空间时，已取出的包留在暂存等待。预取在 S2 查 tag 和可读权限，命中到 S3 结束，不写数据。已有同块 MSHR 或写缓冲时丢弃重复请求；新的 miss 通过现有 MSHR 门槛后，由经典缓存发送。
+1. **PFQ → S0**。`BaseCache::registerDcacheMainPipeLSQ()` 注册就绪和取包回调。队首就绪且没有可立即发送的 MSHR 或写回时，LSQ 才会在预留一格 MSHR 容量后取包。入口按 refill、预取、StoreBuffer 的顺序仲裁。S0 暂时无法接收时，已取出的预取保存在单项暂存槽。
+2. **S2 → 下层缓存**。`BaseCache::handlePrefetch()` 查询 tag 和可读权限。命中在 S3 结束，查询不读写数据阵列。已有同块 MSHR 或写缓冲时丢弃重复请求。新 miss 通过容量和每拍分配检查后，由 classic cache sender 向下层发送。KMHV3 的 16 项配置下，计入 refill 持有的额度后，有效占用在 PFQ 出队时须 `<8`，在 S2 分配时须 `<9`。硬件预取出队不扣 `tag_load_read_ports`。这个参数在本版本仍限制符合条件的 L1 读请求。预取 miss 和 demand 仍共享每拍 MSHR 分配仲裁。
+3. **PFQ 变化与 O3 唤醒**。`Queued` 在入队或取消原队首后，通过 `CacheAccessor::notifyPrefetchReady()` 报告当前队首就绪时间。`BaseCache` 只为已绑定的 MainPipe 安排唤醒。事件触发时重新检查队首，若新队首更晚便重挂事件。容量恢复或发送队列让出后也会重新检查。`LSQ::wakeDcachePrefetch()` 在预取满足出队条件时恢复 O3 tick。只要仍有可出队或已接收的预取，O3 就会继续调度 tick。已有的 `packetReady` 回调也用于 classic 发送，普通 PFQ 的通知通过上述专用入口传递。
 
-O3 在初始化和 CPU 切换时把 L1D 绑定到 LSQ MainPipe，不依赖 refill 开关。未绑定的缓存由自己的发送器消费预取。普通 load 和经典 L1 预取沿用原有的每拍 tag 查询额度；接入 MainPipe 的 L1D 预取不扣这项额度。L1D 预取参与 MainPipe 的入口仲裁。PFQ 就绪时按需调度 O3 tick，已接收的请求继续推进直到离开 MainPipe。共享 skid 由 #1394 跟踪。
+共享 skid 的仲裁和排空规则由 [#1394](https://github.com/OpenXiangShan/GEM5/pull/1394) 建模。标量 load 的 tag 访问规则由 [#1433](https://github.com/OpenXiangShan/GEM5/pull/1433) 建模。
 
 ## lsq向cache发送读请求流程
 ### **1. 指令被插入 Load Queue**
