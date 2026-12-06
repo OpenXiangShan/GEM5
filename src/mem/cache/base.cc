@@ -1003,6 +1003,7 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
                 PacketPtr pkt = prefetcher->getPacket();
                 panic_if(!pkt, "%s: ready L1D prefetch source returned no packet",
                          name());
+                ++stats.mainPipePfDequeue;
                 notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
                 o3::LSQ::DcacheMainPipeRequest req;
                 req.source = o3::LSQ::DcacheMainPipeSource::Prefetch;
@@ -1013,6 +1014,7 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
                 req.onS2Issue = [this, packet](Tick) {
                     using Result = o3::LSQ::DcacheMainPipeS2Result;
                     bool hit = false;
+                    ++stats.mainPipePfS2Attempts;
                     handlePrefetch(packet->release(), hit);
                     return hit ? Result::GoToS3 : Result::ExitPipe;
                 };
@@ -1095,17 +1097,21 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
 
     if (main_pipe) {
         if (!hasMSHRCapacityForPrefetch()) {
+            ++stats.mainPipePfS2CapacityReject;
             DPRINTF(HWPrefetch,
                     "MainPipe prefetch %#x rejected: MSHR capacity\n", addr);
             return nullptr;
         }
         if (!tryAcquireMSHRCycle()) {
+            ++stats.mainPipePfS2BandwidthReject;
             DPRINTF(HWPrefetch,
                     "MainPipe prefetch %#x rejected: MSHR bandwidth\n", addr);
             return nullptr;
         }
     }
 
+    if (main_pipe)
+        ++stats.mainPipePfNewMSHR;
     DPRINTF(HWPrefetch, "%s prefetch %#x allocated MSHR\n",
             main_pipe ? "MainPipe" : "Classic", addr);
     assert(pkt->req->requestorId() < system->maxRequestors());
@@ -3374,6 +3380,16 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "number of L1D refill events skipped without an LSQ target"),
     ADD_STAT(MSHRAliasFails, statistics::units::Count::get(),
              "number of MSHR Alias fails (VA diff)"),
+    ADD_STAT(mainPipePfDequeue, statistics::units::Count::get(),
+             "Instrumented MainPipe prefetch: Dequeue"),
+    ADD_STAT(mainPipePfS2Attempts, statistics::units::Count::get(),
+             "Instrumented MainPipe prefetch: S2Attempts"),
+    ADD_STAT(mainPipePfS2CapacityReject, statistics::units::Count::get(),
+             "Instrumented MainPipe prefetch: S2CapacityReject"),
+    ADD_STAT(mainPipePfS2BandwidthReject, statistics::units::Count::get(),
+             "Instrumented MainPipe prefetch: S2BandwidthReject"),
+    ADD_STAT(mainPipePfNewMSHR, statistics::units::Count::get(),
+             "Instrumented MainPipe prefetch: NewMSHR"),
     ADD_STAT(FindHitInWriteBuffer, statistics::units::Count::get(),
              "number of hits in write buffer when missing in cache"),
     ADD_STAT(dataExpansions, statistics::units::Count::get(),
