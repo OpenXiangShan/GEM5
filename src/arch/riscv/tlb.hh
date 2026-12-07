@@ -35,6 +35,7 @@
 #include <array>
 #include <cstdint>
 #include <list>
+#include <optional>
 #include <vector>
 
 #include "arch/generic/tlb.hh"
@@ -44,6 +45,7 @@
 #include "arch/riscv/regs/misc.hh"
 #include "arch/riscv/utility.hh"
 #include "base/statistics.hh"
+#include "mem/cache/replacement_policies/replaceable_entry.hh"
 #include "mem/request.hh"
 #include "params/RiscvTLB.hh"
 #include "sim/sim_object.hh"
@@ -52,11 +54,18 @@ namespace gem5
 {
 
 class ThreadContext;
+struct RiscvTLBL2Params;
+
+namespace replacement_policy
+{
+class Base;
+}
 
 /* To maintain compatibility with other architectures, we'll
    simply create an ITLB and DTLB that will point to the real TLB */
 namespace RiscvISA {
 
+class TlbReplacementPolicy;
 class Walker;
 
 class TLB : public BaseTLB
@@ -64,6 +73,8 @@ class TLB : public BaseTLB
     typedef std::list<TlbEntry *> EntryList;
 
   protected:
+    void initL2Replacement(int level, replacement_policy::Base *policy);
+
     bool is_dtlb;
     bool is_L1tlb;
     bool isStage2;
@@ -403,20 +414,38 @@ class TLB : public BaseTLB
     std::vector<EntryList *> l2Freelist;
 
   private:
+    // Replacement data belongs to a physical slot or PTE line, independent
+    // of the translation currently stored there.
+    struct ReplacementTable
+    {
+        ReplacementTable(replacement_policy::Base *policy, size_t units);
+
+        void reset(size_t unit, uint64_t sequence);
+        void touch(size_t unit, uint64_t sequence);
+        void invalidate(size_t unit);
+        size_t getVictim();
+        size_t getVictim(const std::vector<ReplaceableEntry *> &candidates);
+
+        replacement_policy::Base *const policy;
+        const TlbReplacementPolicy *const tlbPolicy;
+        std::vector<ReplaceableEntry> entries;
+    };
+
+    ReplacementTable l1Replacement;
+    std::array<std::optional<ReplacementTable>, L_L2sp3> l2Replacement;
+
+    ReplacementTable &l2ReplacementFor(int level);
+    size_t l2ReplacementUnit(const TlbEntry *entry, int level) const;
+    void touchL1(TlbEntry &entry);
+
     uint64_t nextSeq() { return ++lruSeq; }
     /** The L2 TLB this TLB's walkers share (ourselves when isStage2). */
     TLB *sharedL2() { return (isStage2 || isTheSharedL2) ?
             this : static_cast<TLB *>(nextLevel()); }
-    void updateL2TLBSeq(TlbEntryTrie *Trie_l2, Addr vpn, Addr step,
-                        uint16_t asid, uint8_t translateMode,
-                        unsigned prefix_width);
-
-
-    void evictLRU();
     void evictForwardPre();
     void evictBackPre();
 
-    void l2TLBEvictLRU(int l2TLBlevel, Addr vaddr);
+    void evictL2(int level, Addr vaddr);
 
     void remove(size_t idx);
     void removeForwardPre(size_t idx);
@@ -443,6 +472,12 @@ class TLB : public BaseTLB
                       BaseMMU::Translation *translation, BaseMMU::Mode mode,
                       bool &delayed, bool from_miss_queue = false);
 
+};
+
+class TLBL2 : public TLB
+{
+  public:
+    TLBL2(const RiscvTLBL2Params &p);
 };
 
 } // namespace RiscvISA

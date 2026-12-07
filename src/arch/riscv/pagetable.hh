@@ -218,7 +218,7 @@ struct TlbEntry : public Serializable
 
     TlbEntryTrie::Handle trieHandle;
 
-    // A sequence number to keep track of LRU.
+    // L1 compressed lookup order (serialized), also used by prefetch buffers.
     uint64_t lruSeq;
 
     uint64_t level;

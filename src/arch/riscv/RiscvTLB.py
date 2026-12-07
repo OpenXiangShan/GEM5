@@ -33,6 +33,7 @@ from m5.proxy import *
 
 from m5.objects.BaseTLB import BaseTLB
 from m5.objects.ClockedObject import ClockedObject
+from m5.objects.TlbReplacementPolicies import TlbLRURP
 
 class RiscvPagetableWalker(ClockedObject):
     type = 'RiscvPagetableWalker'
@@ -77,6 +78,13 @@ class RiscvTLB(BaseTLB):
     l2tlb_l3_size = Param.Int(16, "l2TLB_l3 size")
     l2tlb_l0_size = Param.Int(256, "l2TLB_l0 size")
     l2tlb_sp_size = Param.Int(16, "l2TLB_sp size")
+
+    replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "L1 TLB replacement policy")
+
+    private_l2_replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "Policy shared by the banks of an embedded L2 TLB")
+
     enable_l1_direct_compression = Param.Bool(
         False, "enable L1 direct one-stage TLB compression")
     regulation_num = Param.Int(70000, "train nextline num")
@@ -95,5 +103,22 @@ class RiscvTLB(BaseTLB):
     initial_forward_pre_precision_value = Param.Bool(False,"initial value of forward_pre_precision")
 
 class RiscvTLBL2(RiscvTLB):
+    type = 'RiscvTLBL2'
+    cxx_class = 'gem5::RiscvISA::TLBL2'
+    cxx_header = 'arch/riscv/tlb.hh'
+
     is_L1tlb = False
     is_the_sharedL2 = True
+
+    private_l2_replacement_policy = NULL
+
+    l2_l3_replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "L2 TLB L3 replacement policy")
+    l2_l2_replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "L2 TLB L2 replacement policy")
+    l2_l1_replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "L2 TLB L1 replacement policy")
+    l2_l0_replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "L2 TLB L0 replacement policy")
+    l2_sp_replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "L2 TLB shared superpage replacement policy")
