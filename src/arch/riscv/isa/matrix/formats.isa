@@ -115,7 +115,7 @@ def format MatrixLsuOp(tile0, tile1, limit0, limit1,
 def format MatrixCSRDispatch(code, *flags) {{
     iop = InstObjParams(name, Name, 'CSROp', code, flags)
     header_output = BasicDeclare.subst(iop)
-    decoder_output = BasicConstructor.subst(iop)
+    decoder_output = CSRConstructor.subst(iop)
     exec_output = CSRExecute.subst(iop)
     # All seven XSAI identification/size CSRs are read-only. CSRRW[I]
     # always writes. For the other four forms rs1 and zimm share a field.

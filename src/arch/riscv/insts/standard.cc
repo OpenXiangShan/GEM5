@@ -92,6 +92,15 @@ CSROp::ordering() const
     }
 
     switch (csr) {
+#if GEM5_ENABLE_MATRIX
+      // Renamed tile reads have their own decoder. Keep the remaining
+      // Matrix CSR reads serialized as before.
+      case CSR_XMCSR:
+      case CSR_XMXRM ... CSR_XMSATEN:
+      case CSR_XTLENB ... CSR_XALENB:
+      case CSR_MSYNC:
+        return Ordering::Serialized;
+#endif
       case CSR_MIREG: case CSR_SIREG: case CSR_VSIREG:
       case CSR_MTOPI: case CSR_STOPI: case CSR_VSTOPI:
       case CSR_MTOPEI: case CSR_STOPEI: case CSR_VSTOPEI:
