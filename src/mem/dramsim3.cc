@@ -97,7 +97,9 @@ DRAMsim3::startup()
 }
 
 void
-DRAMsim3::resetStats() {
+DRAMsim3::resetStats()
+{
+    AbstractMemory::resetStats();
     wrapper.resetStats();
 }
 
