@@ -72,7 +72,10 @@
 #include "mem/cache/mshr.hh"
 #include "mem/cache/prefetch/associative_set_impl.hh"
 #include "mem/cache/queue_entry.hh"
+#include "mem/cache/tags/base_set_assoc.hh"
 #include "mem/cache/tags/compressed_tags.hh"
+#include "mem/cache/tags/indexing_policies/set_associative.hh"
+#include "mem/cache/tags/indexing_policies/vipt_set_associative.hh"
 #include "mem/cache/tags/super_blk.hh"
 #include "mem/packet.hh"
 #include "mem/request.hh"
@@ -191,9 +194,25 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
       forceHit(p.force_hit),
       simulateDcacheRefill(p.simulate_dcache_refill),
       doFastWriteline(p.do_fast_writeline),
+      streamStoreL2ReserveWays(p.stream_store_l2_reserve_ways),
       Prefetch_CanOffload(p.prefetch_can_offload)
 {
     hitUnderBlock = p.hit_under_block;
+
+    fatal_if(streamStoreL2ReserveWays < -1 ||
+             streamStoreL2ReserveWays > assoc,
+             "%s: invalid STREAM L2 way reserve", name());
+    if (streamStoreL2ReserveWays >= 0) {
+        const auto *index = tags->getIndexingPolicy();
+        fatal_if(cacheLevel != 2 || !doFastWriteline || compressor ||
+                 writeAllocator || !dynamic_cast<BaseSetAssoc *>(tags) ||
+                 dynamic_cast<CompressedTags *>(tags) ||
+                 !dynamic_cast<const SetAssociative *>(index) ||
+                 dynamic_cast<const VIPTSetAssociative *>(index),
+                 "%s: STREAM way reserve needs an uncompressed L2 "
+                 "with physical set indexing and fast whole-line writes",
+                 name());
+    }
 
     // the MSHR queue has no reserve entries as we check the MSHR
     // queue on every single allocation, whereas the write queue has
@@ -513,6 +532,55 @@ BaseCache::handleTimingReqHit(PacketPtr pkt, CacheBlk *blk, Tick request_time, b
     }
 }
 
+bool
+BaseCache::shouldForwardStreamStore(PacketPtr pkt, const CacheBlk *blk,
+                                    const MSHR *self)
+{
+    if (pkt->cmd != MemCmd::WriteStreamReq ||
+        cacheLevel >= pkt->streamingStoreTargetLevel ||
+        (blk && blk->isValid())) {
+        return false;
+    }
+    if (streamStoreL2ReserveWays < 0) {
+        return true;
+    }
+
+    const auto *index = tags->getIndexingPolicy();
+    const auto set = index->extractSet(pkt->getAddr());
+    const auto entries = index->getPossibleEntries(pkt->getAddr());
+    const auto ways = tags->getWayAllocationMax();
+    int empty = 0;
+    for (const auto *entry : entries) {
+        if (entry->getWay() < ways)
+            empty += !static_cast<const CacheBlk *>(entry)->isValid();
+    }
+
+    // Misses that will install a nonresident line already have a claim on
+    // a way. Count local STREAM misses as well as reads, but not LLC writes.
+    const int pending = mshrQueue.countAllocated([&](const MSHR &mshr) {
+        if (&mshr == self || !mshr.hasTargets() || !mshr.allocOnFill() ||
+            mshr.isUncacheable() || mshr.isStreamForward || mshr.isCleaning() ||
+            (mshr.inService && mshr.isForward) ||
+            index->extractSet(mshr.blkAddr) != set) {
+            return false;
+        }
+        const auto tag = tags->extractTag(mshr.blkAddr);
+        return std::none_of(entries.begin(), entries.end(),
+            [&](const ReplaceableEntry *entry) {
+                return static_cast<const CacheBlk *>(entry)->matchTag(
+                    tag, mshr.isSecure);
+            });
+    });
+    if (empty - pending <= streamStoreL2ReserveWays) {
+        ++stats.streamingStoreSetBypass;
+        if (empty > streamStoreL2ReserveWays)
+            ++stats.streamingStoreSetBypassPending;
+        return true;
+    }
+    ++stats.streamingStoreSetAdmit;
+    return false;
+}
+
 void
 BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
                                Tick forward_time, Tick request_time)
@@ -649,7 +717,9 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
             // Here we are using forward_time, modelling the latency of
             // a miss (outbound) just as forwardLatency, neglecting the
             // lookupLatency component.
-            allocateMissBuffer(pkt, forward_time);
+            const bool forward = shouldForwardStreamStore(pkt, blk);
+            auto *new_mshr = allocateMissBuffer(pkt, forward_time);
+            new_mshr->isStreamForward = forward;
 
         }
     }
@@ -1047,10 +1117,9 @@ BaseCache::recvTimingResp(PacketPtr pkt)
     DPRINTF(Cache, "%s: Handling response %s\n", __func__,
             pkt->print());
 
-    // if this is a write, we should be looking at an uncacheable
-    // write
-    if (pkt->isWrite() && pkt->cmd != MemCmd::LockedRMWWriteResp) {
-        assert(pkt->req->isUncacheable());
+    // Cacheable WriteResp packets belong to forwarded streaming MSHRs.
+    if (pkt->isWrite() && pkt->cmd != MemCmd::LockedRMWWriteResp &&
+        pkt->req->isUncacheable()) {
         outstandingUncacheableWrites.erase(pkt);
         handleUncacheableWriteResp(pkt);
         return;
@@ -1164,7 +1233,7 @@ BaseCache::recvTimingResp(PacketPtr pkt)
 
     // Don't want to promote the Locked RMW Read until
     // the locked write comes in
-    if (!mshr->hasLockedRMWReadTarget()) {
+    if (!mshr->isStreamForward && !mshr->hasLockedRMWReadTarget()) {
         if (blk && blk->isValid() && pkt->isClean() && !pkt->isInvalidate()) {
             // The block was marked not readable while there was a pending
             // cache maintenance operation, restore its flag.
@@ -1186,7 +1255,10 @@ BaseCache::recvTimingResp(PacketPtr pkt)
         }
     }
 
+    assert(!pkt->isWrite() || pkt->cmd == MemCmd::LockedRMWWriteResp ||
+           mshr->isStreamForward);
     serviceMSHRTargets(mshr, pkt, blk);
+    mshr->isStreamForward = false;
 
     bool dcache_refill_notified = false;
     auto notify_dcache_refill = [&](bool hold_mshr_credit) {
@@ -1216,6 +1288,10 @@ BaseCache::recvTimingResp(PacketPtr pkt)
             // outstanding.. see comment in timingAccess()
             if (blk) {
                 blk->clearCoherenceBits(CacheBlk::ReadableBit);
+            }
+            if (streamStoreL2ReserveWays >= 0) {
+                mshr->isStreamForward = shouldForwardStreamStore(
+                    mshr->getTarget()->pkt, blk, mshr);
             }
             mshrQueue.markPending(mshr);
             schedMemSideSendEvent(clockEdge() + pkt->payloadDelay);
@@ -2314,6 +2390,10 @@ BaseCache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
         DPRINTF(Cache, "final cache read lat %lu\n", lat);
 
         satisfyRequest(pkt, blk);
+        if (pkt->cmd == MemCmd::WriteStreamReq) {
+            lat += ticksToCycles(pkt->snoopDelay);
+            pkt->snoopDelay = 0;
+        }
         assert(!blk->needInvalidate());
         if (exclusiveCacheInvalidate(pkt->fromCache(), blk)) {
             blk->setPendingInvalidate();
@@ -2850,12 +2930,16 @@ BaseCache::sendMSHRQueuePacket(MSHR* mshr)
 
     // either a prefetch that is not present upstream, or a normal
     // MSHR request, proceed to get the packet to send downstream
+    const bool allow_stream_forward =
+        streamStoreL2ReserveWays < 0 || mshr->isStreamForward;
     PacketPtr pkt = createMissPacket(tgt_pkt, blk, mshr->needsWritable(),
-                                     mshr->isWholeLineWrite());
+                                     mshr->isWholeLineWrite(),
+                                     allow_stream_forward);
 
-    mshr->isForward = (pkt == nullptr);
+    mshr->isStreamForward = pkt && pkt->cmd == MemCmd::WriteStreamReq;
+    mshr->isForward = pkt == nullptr || mshr->isStreamForward;
 
-    if (mshr->isForward) {
+    if (!pkt) {
         // not a cache block request, but a response is expected
         // make copy of current packet to forward, keep current
         // copy for response handling
@@ -2894,6 +2978,10 @@ BaseCache::sendMSHRQueuePacket(MSHR* mshr)
         // so, we know it is dirty, and we can determine if it is
         // being passed as Modified, making our MSHR the ordering
         // point
+        if (mshr->isStreamForward) {
+            ++stats.streamingStoreForwardRequests;
+            stats.streamingStoreForwardBytes += pkt->getSize();
+        }
         bool pending_modified_resp = !pkt->hasSharers() &&
             pkt->cacheResponding();
         markInService(mshr, pending_modified_resp);
@@ -3250,6 +3338,16 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "number of replacements"),
     ADD_STAT(bytesRecv, statistics::units::Count::get(),
              "number of bytes received from lower cache."),
+    ADD_STAT(streamingStoreForwardRequests, statistics::units::Count::get(),
+             "Streaming full-line writes forwarded without local allocation"),
+    ADD_STAT(streamingStoreSetAdmit, statistics::units::Count::get(),
+             "LLC-eligible STREAM misses admitted by the L2 set budget"),
+    ADD_STAT(streamingStoreSetBypass, statistics::units::Count::get(),
+             "LLC-eligible STREAM misses bypassing a pressured L2 set"),
+    ADD_STAT(streamingStoreSetBypassPending, statistics::units::Count::get(),
+             "Set bypasses that would admit without in-flight fills"),
+    ADD_STAT(streamingStoreForwardBytes, statistics::units::Byte::get(),
+             "Streaming payload bytes forwarded to the next cache"),
     ADD_STAT(multimshr, statistics::units::Count::get(),
              "this cycle needs visit multi slice l2 cacheblock"),
     ADD_STAT(multicacheline, statistics::units::Count::get(),
@@ -3640,6 +3738,24 @@ bool
 BaseCache::CpuSidePort::recvTimingReq(PacketPtr pkt)
 {
     assert(pkt->isRequest());
+
+    if (cache.level() == 1 && !cache.isReadOnly &&
+        !cache.system->bypassCaches() && pkt->isDcacheMainPipeStreamReq()) {
+        assert(pkt->isDcacheMainPipeSbufferReq());
+        assert(pkt->cmd == MemCmd::WriteReq);
+        pkt->clearDcacheMainPipeStreamMiss();
+        const auto *blk = cache.tags->findBlock(pkt->getAddr(),
+                                              pkt->isSecure());
+        if (!blk || !blk->isValid()) {
+            // S2 has paid the MainPipe tag lookup. Return ownership to the
+            // LSQ for a direct L2 write, without access() side effects or an
+            // L1 MSHR allocation. This outcome does not require a port retry.
+            pkt->setDcacheMainPipeStreamMiss();
+            return false;
+        }
+        // A resident shared line still follows the ordinary L1 write path
+        // to obtain permission; tag presence, not writability, selects L1.
+    }
 
     if (cache.system->bypassCaches()) {
         // Just forward the packet if caches are disabled.

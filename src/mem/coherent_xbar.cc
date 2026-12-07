@@ -229,8 +229,10 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     // the request
     const bool is_destination = isDestination(pkt);
 
+    // A streaming write invalidates this branch from L2 after acquiring
+    // ownership. Snooping here could discard dirty data on a rejected send.
     const bool snoop_caches = !system->bypassCaches() &&
-        pkt->cmd != MemCmd::WriteClean;
+        pkt->cmd != MemCmd::WriteClean && pkt->cmd != MemCmd::WriteStreamReq;
     if (snoop_caches) {
         assert(pkt->snoopDelay == 0);
 

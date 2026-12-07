@@ -129,6 +129,10 @@ class MSHR : public QueueEntry, public Printable
     /** True if the entry is just a simple forward from an upper level */
     bool isForward;
 
+    // A forwarded full-line write returns only an acknowledgement. Later
+    // CPU targets must issue again rather than consume a data-less response.
+    bool isStreamForward = false;
+
     class Target : public QueueEntry::Target
     {
       public:

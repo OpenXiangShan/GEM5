@@ -107,6 +107,10 @@ class BaseCache(ClockedObject):
         "downstream backpressure); misses still NAK+retry.")
     write_buffers = Param.Unsigned(8, "Number of write buffers")
     do_fast_writeline = Param.Bool(True, "Write whole line do not read")
+    stream_store_l2_reserve_ways = Param.Int(
+        -1, "Empty ways to leave for reads on an LLC-eligible STREAM miss"
+        " (-1 uses the requested target unconditionally)"
+    )
 
     is_read_only = Param.Bool(False, "Is this cache read only (e.g. inst)")
     wpu = Param.BaseWpu(NULL, "Way prediction unit")

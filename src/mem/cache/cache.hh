@@ -146,7 +146,8 @@ class Cache : public BaseCache
 
     PacketPtr createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
                                bool needs_writable,
-                               bool is_whole_line_write) const override;
+                               bool is_whole_line_write,
+                               bool allow_stream_forward = true) const override;
 
     /**
      * Send up a snoop request and find cached copies. If cached copies are

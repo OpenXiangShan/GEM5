@@ -121,6 +121,12 @@ MemCmd::commandInfo[] =
     /* WriteLineReq */
     { {IsWrite, NeedsWritable, IsRequest, NeedsResponse, HasData},
             WriteResp, "WriteLineReq" },
+    /* WriteStreamReq */
+    { {IsWrite, NeedsWritable, IsRequest, NeedsResponse, HasData},
+            WriteResp, "WriteStreamReq" },
+    /* WriteStreamInvalidateReq */
+    { {NeedsWritable, IsInvalidate, IsRequest},
+            InvalidCmd, "WriteStreamInvalidateReq" },
     /* UpgradeReq */
     { {IsInvalidate, NeedsWritable, IsUpgrade, IsRequest, NeedsResponse,
             FromCache}, UpgradeResp, "UpgradeReq" },

@@ -80,6 +80,17 @@ void
 Cache::satisfyRequest(PacketPtr pkt, CacheBlk *blk,
                       bool deferred_response, bool pending_downgrade)
 {
+    if (pkt->cmd == MemCmd::WriteStreamReq) {
+        assert(blk && blk->isSet(CacheBlk::WritableBit));
+        // The L2 owns the full new line and write permission now. Only at
+        // this point may old local dirty copies (including pending fills)
+        // be discarded. This snoop carries neither old nor replacement data.
+        Packet invalidate(pkt->req, MemCmd::WriteStreamInvalidateReq, blkSize);
+        invalidate.setExpressSnoop();
+        cpuSidePort.sendTimingSnoopReq(&invalidate);
+        assert(!invalidate.cacheResponding());
+        pkt->snoopDelay += invalidate.headerDelay;
+    }
     BaseCache::satisfyRequest(pkt, blk);
 
     if (pkt->isRead()) {
@@ -540,9 +551,26 @@ Cache::recvTimingReq(PacketPtr pkt)
 PacketPtr
 Cache::createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
                         bool needsWritable,
-                        bool is_whole_line_write) const
+                        bool is_whole_line_write,
+                        bool allow_stream_forward) const
 {
     is_whole_line_write &= doFastWriteline;
+    // Streaming data is already complete; only obtain ownership downstream.
+    if (cpu_pkt->cmd == MemCmd::WriteStreamReq) {
+        assert(cpu_pkt->getSize() == blkSize && !cpu_pkt->isMaskedWrite());
+        assert(cpu_pkt->getOffset(blkSize) == 0);
+        if (allow_stream_forward &&
+            level() < cpu_pkt->streamingStoreTargetLevel &&
+            (!blk || !blk->isValid())) {
+            // Keep a separate payload until the lower cache acknowledges it.
+            // The MSHR and normal memory-side port bound forwarding capacity.
+            auto *forward = new Packet(cpu_pkt, true, false);
+            forward->allocate();
+            forward->setData(cpu_pkt->getConstPtr<uint8_t>());
+            return forward;
+        }
+        is_whole_line_write = true;
+    }
 
     // should never see evictions here
     assert(!cpu_pkt->isEviction());
@@ -846,7 +874,9 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
             // cannot actually be determined until examining the stored MSHR
             // state. We "catch up" with that logic here, which is duplicated
             // from above.
-            if (tgt_pkt->cmd == MemCmd::WriteLineReq) {
+            if (tgt_pkt->cmd == MemCmd::WriteLineReq ||
+                (tgt_pkt->cmd == MemCmd::WriteStreamReq &&
+                 !mshr->isStreamForward)) {
                 assert(!is_error);
                 assert(blk);
                 assert(blk->isSet(CacheBlk::WritableBit));
@@ -858,9 +888,13 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
             // present and valid and in addition the response in not
             // forwarding data to the cache above (we didn't fill
             // either); otherwise we use the packet data.
-            if (blk && blk->isValid() &&
+            if (!mshr->isStreamForward && blk && blk->isValid() &&
                 (!mshr->isForward || !pkt->hasData())) {
                 satisfyRequest(tgt_pkt, blk, true, mshr->hasPostDowngrade());
+                if (tgt_pkt->cmd == MemCmd::WriteStreamReq) {
+                    completion_time += tgt_pkt->snoopDelay;
+                    tgt_pkt->snoopDelay = 0;
+                }
 
                 // How many bytes past the first request is this one
                 int transfer_offset =
@@ -1298,11 +1332,13 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
             // we no longer have the block, and will not respond, but a
             // packet was allocated in MSHR::handleSnoop and we have
             // to delete it
-            assert(pkt->needsResponse());
+            assert(pkt->needsResponse() ||
+                   pkt->cmd == MemCmd::WriteStreamInvalidateReq);
 
             // we have passed the block to a cache upstream, that
             // cache should be responding
-            assert(pkt->cacheResponding());
+            assert(pkt->cacheResponding() ||
+                   pkt->cmd == MemCmd::WriteStreamInvalidateReq);
 
             delete pkt;
         }
@@ -1418,7 +1454,8 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
     }
 
     if (!respond && is_deferred) {
-        assert(pkt->needsResponse());
+        assert(pkt->needsResponse() ||
+                   pkt->cmd == MemCmd::WriteStreamInvalidateReq);
         delete pkt;
     }
 

@@ -32,7 +32,7 @@ def setPtwLevelLimitParams(args, tlb):
     tlb.walker.ptw_miss_queue_size = args.ptw_miss_queue_size
 
 def setKmhV3Params(args, system):
-    for cpu in system.cpu:
+    for cpu_index, cpu in enumerate(system.cpu):
 
         # fetch (idealfetch not care)
         cpu.mmu.itb.enable_l1_direct_compression = args.enable_l1_direct_compression
@@ -183,6 +183,12 @@ def setKmhV3Params(args, system):
             cpu.dcache.mshrs = 16
             cpu.dcache.do_fast_writeline = True
             cpu.dcache.simulate_dcache_refill = True
+            if args.l2cache:
+                cpu.sbufferStreaming = True
+                cpu.sbufferStreamMaxLevel = 3 if args.l3cache else 2
+                cpu.sbufferStreamL3Threshold = '1MiB' if args.l3cache else '0B'
+                cpu.streaming_store_port = (
+                    system.tol2bus_list[cpu_index].cpu_side_ports)
             cpu.dcache.prefetch_can_offload = False
             set_lsq_bank_conflict_cache_params(cpu, system)
             prefetcher = cpu.dcache.prefetcher

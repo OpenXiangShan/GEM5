@@ -263,6 +263,18 @@ class BaseO3CPU(BaseCPU):
     LoadCompletionWidth = Param.Unsigned(8, "Number of loads to complete per cycle")
     StoreCompletionWidth = Param.Unsigned(4, "Number of stores to complete per cycle")
 
+    streaming_store_port = RequestPort("Whole-line streaming writes to L2")
+    sbufferStreaming = Param.Bool(False, "Enable coverage-based streaming stores")
+    sbufferStreamGoodThreshold = Param.Unsigned(4, "Full-line events to enter streaming")
+    sbufferStreamBadThreshold = Param.Unsigned(8, "Partial-line events to reset streaming")
+    sbufferStreamMaxPending = Param.Unsigned(16, "Maximum outstanding streaming writes")
+    sbufferStreamL3Threshold = Param.MemorySize(
+        "0B", "Accepted L2 offload bytes before targeting L3; 0 disables"
+    )
+    sbufferStreamMaxLevel = Param.Unsigned(
+        2, "Deepest connected streaming destination, set by cache topology"
+    )
+
     SbufferEntries = Param.Unsigned(16, "Number of store buffer entries")
     sbufferReleaseOnMiss = Param.Bool(
         True, "Release store buffer entries when a miss is accepted by L1D")

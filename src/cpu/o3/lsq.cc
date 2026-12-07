@@ -100,8 +100,10 @@ LSQ::StoreBufferEntry::reset(ThreadID tid, InstSeqNum seq_num,
 {
     std::fill(validMask.begin(), validMask.begin() + offset, false);
 
+    validBytes = 0;
     for (int i = 0; i < size; i++) {
         validMask[offset + i] = mask[i];
+        validBytes += mask[i];
     }
 
     std::fill(validMask.begin() + offset + size, validMask.end(), false);
@@ -126,6 +128,7 @@ LSQ::StoreBufferEntry::merge(uint64_t offset, uint8_t *datas, uint64_t size,
     for (uint64_t i = 0; i < size; ++i) {
         if (mask[i]) {
             blockDatas[offset + i] = datas[i];
+            validBytes += !validMask[offset + i];
             validMask[offset + i] = true;
         }
     }
@@ -347,6 +350,21 @@ LSQ::StoreBuffer::getEvict()
 }
 
 LSQ::StoreBufferEntry *
+LSQ::StoreBuffer::getStreamingEvict(const StreamingStoreDetector *detectors)
+{
+    // Bounded by the physical SBuffer capacity; coverage is maintained at merge.
+    for (auto it = lru_index.rbegin(); it != lru_index.rend(); ++it) {
+        auto *entry = data_vec[*it];
+        if (detectors[entry->tid].active() && entry->fullLine()) {
+            const int index = *it;
+            lru_index.erase(std::find(lru_index.begin(), lru_index.end(), index));
+            return entry;
+        }
+    }
+    return nullptr;
+}
+
+LSQ::StoreBufferEntry *
 LSQ::StoreBuffer::getEvict(const bool *eligible_tids,
                            const InstSeqNum *eligible_seq,
                            size_t num_threads)
@@ -450,6 +468,37 @@ LSQ::LSQStats::LSQStats(statistics::Group *parent, unsigned num_threads)
                "Per-thread store buffer evictions due to timeout"),
       ADD_STAT(sbufferDcacheReqFire, statistics::units::Count::get(),
                "Number of sbuffer write requests accepted by dcache"),
+      ADD_STAT(streamingStoreL1Probes, statistics::units::Count::get(),
+               "Streaming candidate tag probes issued from MainPipe S2"),
+      ADD_STAT(streamingStoreL1MissProbes, statistics::units::Count::get(),
+               "Streaming tag probes finding no resident L1 line, including "
+               "retries"),
+      ADD_STAT(streamingStoreL1Requests, statistics::units::Count::get(),
+               "Streaming candidates accepted through the resident L1 path"),
+      ADD_STAT(streamingStoreRequests, statistics::units::Count::get(),
+               "Whole-line writes accepted through the direct L2 port"),
+      ADD_STAT(streamingStoreBytes, statistics::units::Byte::get(),
+               "Payload bytes accepted through the direct L2 port"),
+      ADD_STAT(streamingStoreL2Requests, statistics::units::Count::get(),
+               "Accepted target-L2 offloads before L3 promotion"),
+      ADD_STAT(streamingStoreL2Bytes, statistics::units::Byte::get(),
+               "Payload bytes accepted as target-L2 offloads"),
+      ADD_STAT(streamingStoreL3Requests, statistics::units::Count::get(),
+               "Accepted direct-port writes targeting L3 on L2 misses"),
+      ADD_STAT(streamingStoreL3ModeEnter, statistics::units::Count::get(),
+               "Coverage detector transitions into L3 streaming"),
+      ADD_STAT(streamingStoreL3ModeExit, statistics::units::Count::get(),
+               "L3 streaming resets on poor coverage or timeout"),
+      ADD_STAT(streamingStoreRetries, statistics::units::Count::get(),
+               "Direct L2 sends rejected by downstream flow control"),
+      ADD_STAT(streamingStoreCreditBlocked, statistics::units::Count::get(),
+               "Direct L2 attempts waiting for a pending-write credit"),
+      ADD_STAT(streamingStoreSameLineBlocked, statistics::units::Count::get(),
+               "Direct L2 attempts waiting for an older same-line write"),
+      ADD_STAT(streamingStoreModeEnter, statistics::units::Count::get(),
+               "Coverage detector transitions into streaming"),
+      ADD_STAT(streamingStoreModeExit, statistics::units::Count::get(),
+               "Coverage detector resets on poor coverage or timeout"),
       ADD_STAT(sbufferMissEntriesReleased, statistics::units::Count::get(),
                "Store buffer entries released on L1D miss acceptance"),
       ADD_STAT(sbufferMissPending, statistics::units::Count::get(),
@@ -631,6 +680,8 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       sbufferEvictThreshold(params.SbufferEvictThreshold),
       sbufferEntries(params.SbufferEntries),
       sbufferReleaseOnMiss(params.sbufferReleaseOnMiss),
+      sbufferStreaming(params.sbufferStreaming),
+      sbufferStreamMaxPending(params.sbufferStreamMaxPending),
       storeBufferInactiveThreshold(params.storeBufferInactiveThreshold),
       maxStoreBufferEntriesAcceptedFromSQPerCycle(
           params.MaxStoreBufferEntriesAcceptedFromSQPerCycle),
@@ -671,9 +722,25 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       RARQEntries(params.RARQEntries),
       RAWQEntries(params.RAWQEntries),
       dcachePort(this, cpu_ptr),
+      streamingStorePort(this, cpu_ptr),
       numThreads(params.numThreads)
 {
     assert(numThreads > 0 && numThreads <= MaxThreads);
+    panic_if(sbufferStreaming && (!params.sbufferStreamGoodThreshold ||
+        !params.sbufferStreamBadThreshold || !sbufferStreamMaxPending),
+        "Streaming store thresholds and pending capacity must be nonzero");
+    panic_if(sbufferStreaming && params.sbufferStreamL3Threshold &&
+                 params.sbufferStreamMaxLevel < 3,
+             "L3 streaming requires a connected L3 cache");
+    const uint64_t line_bytes = cpu->cacheLineSize();
+    const uint64_t l3_threshold_lines =
+        params.sbufferStreamL3Threshold / line_bytes +
+        (params.sbufferStreamL3Threshold % line_bytes != 0);
+    for (auto &detector : streamDetector) {
+        detector = StreamingStoreDetector(params.sbufferStreamGoodThreshold,
+                                          params.sbufferStreamBadThreshold,
+                                          l3_threshold_lines);
+    }
     // Initialize LSQ borrowing state for LQ and SQ separately
     for (ThreadID tid = 0; tid < MaxThreads; ++tid) {
         lqBorrowingDonor[tid] = false;
@@ -856,6 +923,8 @@ LSQ::recordStoreBufferEviction(StoreBufferEvictCause cause, ThreadID tid)
 {
     assert(tid < numThreads);
     switch (cause) {
+      case StoreBufferEvictCause::Streaming:
+        break;
       case StoreBufferEvictCause::Flush:
         stats.sbufferEvictDuetoFlush[tid]++;
         break;
@@ -1681,7 +1750,6 @@ LSQ::processWriteback()
 
     storeBufferWriteback();
 
-
     // Output backpressure is independent from SQ->SBuffer enqueue ready.
     // Continue offering entries that can allocate or merge; the blocked
     // eviction/replay is retried by its own path below.
@@ -1747,10 +1815,12 @@ LSQ::processWriteback()
         }
         bool has_thread_offloaded = false;
         for (ThreadID tid = 0; tid < numThreads; ++tid) {
-            thread[(nextStoreBufferInsertTid + tid) % numThreads].offloadToStoreBuffer(offload_quota[(nextStoreBufferInsertTid + tid) % numThreads], offload_fail);
-            has_thread_offloaded |= ((offload_quota[(nextStoreBufferInsertTid + tid) % numThreads] != 0) 
-                                    && !(offload_fail[(nextStoreBufferInsertTid + tid) % numThreads]));
-            
+            const ThreadID insert_tid = (nextStoreBufferInsertTid + tid) %
+                numThreads;
+            thread[insert_tid].offloadToStoreBuffer(offload_quota[insert_tid],
+                                                   offload_fail);
+            has_thread_offloaded |= offload_quota[insert_tid] != 0 &&
+                                    !offload_fail[insert_tid];
         }
 
         for (ThreadID tid = 0; tid < numThreads; ++tid) {
@@ -1863,6 +1933,15 @@ LSQ::storeBufferWriteback()
             }
         }
 
+        // Preserve flush/pressure/timeout priority for older partial lines.
+        if (!cause && sbufferStreaming) {
+            entry = storeBuffer.getStreamingEvict(streamDetector);
+            if (entry) {
+                cause = StoreBufferEvictCause::Streaming;
+                trigger_tid = entry->tid;
+            }
+        }
+
         if (cause) {
             if (!entry) {
                 if (enableSpMT) {
@@ -1904,6 +1983,27 @@ LSQ::storeBufferWriteback()
             entry->request->sbuffer_entry = entry;
             entry->request->addReq(entry->blockVaddr, entry->blockPaddr,
                                    entry->validMask);
+            if (sbufferStreaming) {
+                auto &detector = streamDetector[entry->tid];
+                const bool was_active = detector.active();
+                const bool was_l3_active = detector.l3Active();
+                if (*cause == StoreBufferEvictCause::Timeout)
+                    detector.reset();
+                const bool full_line = entry->fullLine();
+                detector.observe(full_line);
+                if (!was_active && detector.active())
+                    ++stats.streamingStoreModeEnter;
+                if (was_active && !detector.active())
+                    ++stats.streamingStoreModeExit;
+                if (!was_l3_active && detector.l3Active())
+                    ++stats.streamingStoreL3ModeEnter;
+                if (was_l3_active && !detector.l3Active())
+                    ++stats.streamingStoreL3ModeExit;
+                entry->request->streamingCandidate =
+                    full_line && detector.active();
+                entry->request->streamingTargetLevel =
+                    detector.l3Active() ? 3 : 2;
+            }
             entry->request->buildPackets();
             bool success = entry->request->sendPacketToCache();
             if (!success) {
@@ -1928,18 +2028,17 @@ LSQ::retryReplayStoreBuffer()
         return false;
     }
 
-    // The front replay has priority, but a failed timing send must wait for the
-    // cache retry before it can re-enter the fake pipe.
-    if (cacheBlocked()) {
-        return true;
-    }
-
+    // The front replay has priority. Ordinary L1 writes wait for cache retry;
+    // a streaming tag miss needs no L1 MSHR and can use the independent port.
     auto *entry = sbufferMainPipeReplayQ.front();
     assert(entry);
     assert(entry->replayQueued);
     assert(!entry->inDcacheMainPipe);
     assert(!entry->sending);
     assert(entry->request);
+    if (cacheBlocked() && !entry->request->streamingCandidate) {
+        return true;
+    }
 
     bool success = entry->request->sendPacketToCache();
     if (!success) {
@@ -2013,6 +2112,7 @@ LSQ::issueSbufferPacketFromDcacheMainPipe(PacketPtr data_pkt, Tick issue_tick)
 
     data_pkt->sendTick = issue_tick;
     data_pkt->clearDcacheMainPipeSbufferHit();
+    data_pkt->clearDcacheMainPipeStreamMiss();
     data_pkt->setDcacheMainPipeSbufferReq();
     data_pkt->setLSQPtr(this);
 
@@ -2036,12 +2136,28 @@ LSQ::issueSbufferPacketFromDcacheMainPipe(PacketPtr data_pkt, Tick issue_tick)
     }
     if (!compatible) {
         result = DcacheMainPipeS2Result::Blocked;
-    } else if (!cacheBlocked() && cachePortAvailable(false)) {
+    } else if ((!cacheBlocked() || request->streamingCandidate) &&
+               cachePortAvailable(false)) {
+        if (request->streamingCandidate)
+            ++stats.streamingStoreL1Probes;
         if (!dcachePort.sendTimingReq(data_pkt)) {
             result = DcacheMainPipeS2Result::Blocked;
-            // A same-line SBuffer merge failure is replayed through S0 and
-            // does not mean that the cache port is unavailable.
-            cache_got_blocked = !data_pkt->sbufferMergeFailed;
+            if (data_pkt->isDcacheMainPipeStreamMiss()) {
+                ++stats.streamingStoreL1MissProbes;
+                cachePortBusy(false);
+                data_pkt->sbufferMergeTarget = nullptr;
+                data_pkt->cmd = MemCmd::WriteStreamReq;
+                if (sendStreamingStore(request)) {
+                    ++stats.dcacheMainPipeStoreS2MissExit;
+                    return DcacheMainPipeS2Result::ExitPipe;
+                }
+                // A failed L2 send replays from S0 and checks residency again.
+                data_pkt->cmd = MemCmd::WriteReq;
+            } else {
+                // A same-line merge failure is owned by the SBuffer replay
+                // queue and does not block the cache port.
+                cache_got_blocked = !data_pkt->sbufferMergeFailed;
+            }
         }
     } else {
         result = DcacheMainPipeS2Result::Blocked;
@@ -2057,6 +2173,10 @@ LSQ::issueSbufferPacketFromDcacheMainPipe(PacketPtr data_pkt, Tick issue_tick)
     }
 
     if (result == DcacheMainPipeS2Result::GoToS3) {
+        if (request->streamingCandidate) {
+            ++stats.streamingStoreL1Requests;
+            streamDetector[request->sbuffer_entry->tid].acceptedStream();
+        }
         ++stats.sbufferDcacheReqFire[request->sbuffer_entry->tid];
         cachePortBusy(false);
         request->_numOutstandingPackets = 1;
@@ -2091,6 +2211,91 @@ LSQ::issueSbufferPacketFromDcacheMainPipe(PacketPtr data_pkt, Tick issue_tick)
     }
 
     return result;
+}
+
+bool
+LSQ::sendStreamingStore(SbufferRequest *request)
+{
+    lastSbufferSendBlockedByMainPipe = false;
+    panic_if(!streamingStorePort.isConnected(),
+             "Streaming stores require a connection to the coherent L2 bus");
+    auto *entry = request->sbuffer_entry;
+    assert(entry && !entry->sending && entry->inDcacheMainPipe);
+    assert(request->streamingCandidate);
+    assert(request->mainPacket()->isDcacheMainPipeStreamMiss());
+    assert(request->mainPacket()->cmd == MemCmd::WriteStreamReq);
+    if (streamingStorePending >= sbufferStreamMaxPending) {
+        ++stats.streamingStoreCreditBlocked;
+        return false;
+    }
+    // Cross-path ordering: never overtake a store still in L1D or L2.
+    if (sbufferMissRequests.count(entry->blockPaddr)) {
+        ++stats.streamingStoreSameLineBlocked;
+        return false;
+    }
+    if (streamingStorePortBlocked ||
+        lastStreamingStoreSendCycle == cpu->curCycle())
+        return false;
+    auto *pkt = request->mainPacket();
+    pkt->sendTick = curTick();
+    if (!streamingStorePort.sendTimingReq(pkt)) {
+        streamingStorePortBlocked = true;
+        ++stats.streamingStoreRetries;
+        return false;
+    }
+    lastStreamingStoreSendCycle = cpu->curCycle();
+    ++streamingStorePending;
+    ++stats.streamingStoreRequests;
+    stats.streamingStoreBytes += cpu->cacheLineSize();
+    auto &detector = streamDetector[entry->tid];
+    const bool was_l3_active = detector.l3Active();
+    if (pkt->streamingStoreTargetLevel == 3) {
+        ++stats.streamingStoreL3Requests;
+        detector.acceptedStream();
+    } else {
+        ++stats.streamingStoreL2Requests;
+        stats.streamingStoreL2Bytes += cpu->cacheLineSize();
+        detector.acceptedL2Offload();
+    }
+    if (!was_l3_active && detector.l3Active())
+        ++stats.streamingStoreL3ModeEnter;
+    DPRINTF(StoreBuffer,
+            "[tid:%u] Accepted streaming offload target=L%u block=%#lx\n",
+            entry->tid, pkt->streamingStoreTargetLevel, entry->blockPaddr);
+    request->_numOutstandingPackets = 1;
+    entry->inDcacheMainPipe = false;
+    entry->sending = true;
+    // Reuse the finite pending domain for forwarding and fence/drain tracking.
+    // The separate credit limit bounds requests outside the physical SBuffer.
+    release_sbuffer_miss_entry(request);
+    return true;
+}
+
+LSQ::StreamingStorePort::StreamingStorePort(LSQ *lsq, CPU *cpu)
+    : RequestPort(cpu->name() + ".streaming_store_port"), lsq(lsq)
+{}
+
+bool
+LSQ::StreamingStorePort::recvTimingResp(PacketPtr pkt)
+{
+    assert(lsq->streamingStorePending);
+    --lsq->streamingStorePending;
+    return lsq->recvTimingResp(pkt);
+}
+
+void
+LSQ::StreamingStorePort::recvFunctionalCustomSignal(PacketPtr pkt, int sig)
+{
+    lsq->recvFunctionalCustomSignal(pkt, sig);
+}
+
+void
+LSQ::StreamingStorePort::recvReqRetry()
+{
+    lsq->streamingStorePortBlocked = false;
+    // This retry belongs to L2 writes, not the independent L1D load port.
+    lsq->cpu->wakeCPU();
+    lsq->cpu->activityThisCycle();
 }
 
 void
@@ -4136,6 +4341,10 @@ LSQ::SbufferRequest::buildPackets()
 {
     if (_packets.size() == 0) {
         PacketPtr pkt = Packet::createWrite(_reqs[0]);
+        if (streamingCandidate) {
+            pkt->setDcacheMainPipeStreamReq();
+            pkt->streamingStoreTargetLevel = streamingTargetLevel;
+        }
         pkt->dataStatic(_data);
         pkt->senderState = this;
         _packets.push_back(pkt);
@@ -4248,9 +4457,9 @@ LSQ::SbufferRequest::sendPacketToCache()
     // classic-cache timing request is issued by the fake S2 callback.
     bool success = lsq->sbufferEnterDcacheMainPipe(_packets.at(0));
     DPRINTF(StoreBuffer,
-            "Sbuffer Req::sendPacketToCache: entry[%#x] %s dcache "
-            "mainpipe\n",
-            _packets[0]->getAddr(), success ? "entered" : "blocked before");
+            "Sbuffer Req::sendPacketToCache: entry[%#x] %s dcache mainpipe%s\n",
+            _packets[0]->getAddr(), success ? "entered" : "blocked before",
+            streamingCandidate ? " (streaming candidate)" : "");
 
     return success;
 }

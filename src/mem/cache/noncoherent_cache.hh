@@ -120,7 +120,8 @@ class NoncoherentCache : public BaseCache
      */
     PacketPtr createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
                                bool needs_writable,
-                               bool is_whole_line_write) const override;
+                               bool is_whole_line_write,
+                               bool allow_stream_forward = true) const override;
 
     [[nodiscard]] PacketPtr evictBlock(CacheBlk *blk) override;
 

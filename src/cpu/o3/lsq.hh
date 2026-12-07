@@ -69,6 +69,7 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/dyn_inst_xsmeta.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/streaming_store.hh"
 #include "cpu/utils.hh"
 #include "enums/SMTLSQMode.hh"
 #include "enums/SMTQueuePolicy.hh"
@@ -101,7 +102,8 @@ class LSQ
         Flush,
         Full,
         SQFull,
-        Timeout
+        Timeout,
+        Streaming
     };
 
     enum class StoreBufferBlockCause
@@ -161,6 +163,19 @@ class LSQ
         virtual bool isSnooping() const { return true; }
     };
 
+    /** Non-caching requestor: coherence snoops still reach the normal L1D. */
+    class StreamingStorePort : public RequestPort
+    {
+      private:
+        LSQ *lsq;
+
+      public:
+        StreamingStorePort(LSQ *lsq, CPU *cpu);
+        bool recvTimingResp(PacketPtr pkt) override;
+        void recvFunctionalCustomSignal(PacketPtr pkt, int sig) override;
+        void recvReqRetry() override;
+    };
+
     class StoreBufferEntry
     {
       public:
@@ -171,6 +186,8 @@ class LSQ
         Addr blockPaddr;
         std::vector<uint8_t> blockDatas;
         std::vector<bool> validMask;
+        unsigned validBytes = 0;
+        bool fullLine() const { return validBytes == validMask.size(); }
         bool sending;
         bool inDcacheMainPipe;
         // Blocked at fake MainPipe S2 and waits to re-enter from S0.
@@ -256,6 +273,7 @@ class LSQ
         StoreBufferEntry *get(ThreadID tid, uint64_t addr) const;
         void update(int index);
         StoreBufferEntry *getEvict();
+        StoreBufferEntry *getStreamingEvict(const StreamingStoreDetector *detectors);
         StoreBufferEntry *getEvict(const bool *eligible_tids,
                                    const InstSeqNum *eligible_seq,
                                    size_t num_threads);
@@ -862,6 +880,9 @@ class LSQ
       public:
         StoreBufferEntry* sbuffer_entry=nullptr;
         std::unique_ptr<StoreBufferEntry> releasedEntry;
+        // Frozen detector decision; the MainPipe selects L1 or L2 at S2.
+        bool streamingCandidate = false;
+        unsigned streamingTargetLevel = 2;
         SbufferRequest(CPU* cpu, LSQUnit* port, Addr blockpaddr, uint8_t* data);
         virtual ~SbufferRequest();
 
@@ -1379,6 +1400,7 @@ class LSQ
     void cachePortBusy(bool is_load);
 
     RequestPort &getDataPort() { return dcachePort; }
+    RequestPort &getStreamingStorePort() { return streamingStorePort; }
 
     bool enableLdMissReplay() const { return _enableLdMissReplay; }
     bool enablePipeNukeCheck() const { return _enablePipeNukeCheck; }
@@ -1529,6 +1551,13 @@ class LSQ
     const uint32_t sbufferEvictThreshold;
     const uint32_t sbufferEntries;
     const bool sbufferReleaseOnMiss;
+    const bool sbufferStreaming;
+    const unsigned sbufferStreamMaxPending;
+    StreamingStoreDetector streamDetector[MaxThreads];
+    bool streamingStorePortBlocked = false;
+    unsigned streamingStorePending = 0;
+    uint64_t lastStreamingStoreSendCycle = UINT64_MAX;
+    bool sendStreamingStore(SbufferRequest *request);
     const uint64_t storeBufferInactiveThreshold;
     const uint32_t maxStoreBufferEntriesAcceptedFromSQPerCycle;
     StoreBuffer storeBuffer;
@@ -1638,6 +1667,21 @@ class LSQ
         statistics::Vector sbufferEvictDuetoTimeout;
         /** Handshake-level sbuffer to dcache request outcomes. */
         statistics::Vector sbufferDcacheReqFire;
+        statistics::Scalar streamingStoreL1Probes;
+        statistics::Scalar streamingStoreL1MissProbes;
+        statistics::Scalar streamingStoreL1Requests;
+        statistics::Scalar streamingStoreRequests;
+        statistics::Scalar streamingStoreBytes;
+        statistics::Scalar streamingStoreL2Requests;
+        statistics::Scalar streamingStoreL2Bytes;
+        statistics::Scalar streamingStoreL3Requests;
+        statistics::Scalar streamingStoreL3ModeEnter;
+        statistics::Scalar streamingStoreL3ModeExit;
+        statistics::Scalar streamingStoreRetries;
+        statistics::Scalar streamingStoreCreditBlocked;
+        statistics::Scalar streamingStoreSameLineBlocked;
+        statistics::Scalar streamingStoreModeEnter;
+        statistics::Scalar streamingStoreModeExit;
         statistics::Vector sbufferMissEntriesReleased;
         statistics::AverageVector sbufferMissPending;
         statistics::Vector sbufferMissSameLineReplay;
@@ -1704,6 +1748,7 @@ class LSQ
 
     /** Data port. */
     DcachePort dcachePort;
+    StreamingStorePort streamingStorePort;
 
     /** The LSQ units for individual threads. */
     std::vector<LSQUnit> thread;

@@ -517,6 +517,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     {
         return clusivity == enums::mostly_incl ||
             cmd == MemCmd::WriteLineReq ||
+            cmd == MemCmd::WriteStreamReq ||
             cmd == MemCmd::ReadReq ||
             cmd == MemCmd::WriteReq ||
             cmd.isPrefetch() ||
@@ -785,11 +786,18 @@ class BaseCache : public ClockedObject, public CacheAccessor
      * even if the request in cpu_pkt doesn't indicate that.
      * @param is_whole_line_write True if there are writes for the
      * whole line
+     * @param allow_stream_forward Whether an LLC-eligible stream miss may
+     * bypass the local cache
      * @return A packet send to the memory below
      */
     virtual PacketPtr createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
                                        bool needs_writable,
-                                       bool is_whole_line_write) const = 0;
+                                       bool is_whole_line_write,
+                                       bool allow_stream_forward = true) const = 0;
+
+    /** Latch the routing decision before a new STREAM miss can merge targets. */
+    bool shouldForwardStreamStore(PacketPtr pkt, const CacheBlk *blk,
+                                  const MSHR *self = nullptr);
 
     /**
      * Determine if clean lines should be written back or not. In
@@ -1307,6 +1315,12 @@ class BaseCache : public ClockedObject, public CacheAccessor
         /** Number of bytes received */
         statistics::Scalar bytesRecv;
 
+        statistics::Scalar streamingStoreForwardRequests;
+        statistics::Scalar streamingStoreSetAdmit;
+        statistics::Scalar streamingStoreSetBypass;
+        statistics::Scalar streamingStoreSetBypassPending;
+        statistics::Scalar streamingStoreForwardBytes;
+
         /** Number of Cycles of the arriving interval between two requests. */
         std::vector<std::unique_ptr<statistics::VectorDistribution>> reqArriveInterval;
         /**number of visit multi slice l2 cacheblock times*/
@@ -1680,6 +1694,7 @@ public:
      * This cache should allocate a block on a line-sized write miss.
      */
     const bool doFastWriteline = false;
+    const int streamStoreL2ReserveWays;
 
     /** When true, serve clean read hits even while the cache is blocked
      * (MSHR-exhausted / downstream backpressure). Misses still NAK+retry. */

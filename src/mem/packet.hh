@@ -104,6 +104,8 @@ class MemCmd
         SoftPFResp,
         HardPFResp,
         WriteLineReq,
+        WriteStreamReq,        // Full-line data to a lower cache; no L1 fill
+        WriteStreamInvalidateReq, // Discard overwritten local copies, no data
         UpgradeReq,
         SCUpgradeReq,           // Special "weak" upgrade for StoreCond
         UpgradeResp,
@@ -266,7 +268,7 @@ class MemCmd
     isDemand() const
     {
         return (cmd == ReadReq || cmd == WriteReq ||
-                cmd == WriteLineReq || cmd == ReadExReq ||
+                cmd == WriteLineReq || cmd == WriteStreamReq || cmd == ReadExReq ||
                 cmd == ReadCleanReq || cmd == ReadSharedReq ||
                 cmd == StorePFTrain);
     }
@@ -382,13 +384,15 @@ class Packet : public Printable
         // Record whether the fake-mainpipe StoreBuffer access hit in L1D.
         DCACHE_MAINPIPE_SBUFFER_HIT = 0x00200000,
 
+        // L1-local write notification, delivered only to the owning CPU.
+        LOCAL_WRITE_SNOOP = 0x00400000,
+        LOCAL_WRITE_SNOOP_SENT = 0x00800000,
 
         FIRST_ISSUE_SCALAR_LOAD = 0x01000000,
 
-        // L1-local write notification, delivered only to the owning CPU.
-        LOCAL_WRITE_SNOOP = 0x00400000,
-        LOCAL_WRITE_SNOOP_SENT = 0x00800000
-
+        // Probe a streaming candidate at L1D before selecting its write path.
+        DCACHE_MAINPIPE_STREAM_REQ = 0x02000000,
+        DCACHE_MAINPIPE_STREAM_MISS = 0x04000000
     };
 
     Flags flags;
@@ -851,6 +855,17 @@ class Packet : public Printable
     bool localWriteSnoopSent() const
     { return flags.isSet(LOCAL_WRITE_SNOOP_SENT); }
 
+    void setDcacheMainPipeStreamReq()
+    { flags.set(DCACHE_MAINPIPE_STREAM_REQ); }
+    bool isDcacheMainPipeStreamReq() const
+    { return flags.isSet(DCACHE_MAINPIPE_STREAM_REQ); }
+    void setDcacheMainPipeStreamMiss()
+    { flags.set(DCACHE_MAINPIPE_STREAM_MISS); }
+    bool isDcacheMainPipeStreamMiss() const
+    { return flags.isSet(DCACHE_MAINPIPE_STREAM_MISS); }
+    void clearDcacheMainPipeStreamMiss()
+    { flags.clear(DCACHE_MAINPIPE_STREAM_MISS); }
+
     void setLSQPtr(o3::LSQ *lsq) { lsqPtr = lsq; }
     o3::LSQ *getLSQPtr() const { return lsqPtr; }
 
@@ -1075,6 +1090,7 @@ class Packet : public Printable
            payloadDelay(pkt->payloadDelay),
            senderState(pkt->senderState)
     {
+        streamingStoreTargetLevel = pkt->streamingStoreTargetLevel;
         if (!clear_flags)
             flags.set(pkt->flags & COPY_FLAGS);
 
@@ -1685,6 +1701,10 @@ class Packet : public Printable
      */
     HtmCacheFailure getHtmTransactionFailedInCacheRC() const;
 
+    // A WriteStreamReq may skip allocation on misses above this level.
+    // Resident lines still use the ordinary local write/permission path.
+    unsigned streamingStoreTargetLevel = 2;
+
     bool missOnLatePf{false};
 
     bool coalescingMSHR{false};
@@ -1698,7 +1718,7 @@ class Packet : public Printable
     bool tagReadFail = false;
 
     bool fromBOP() const { return pfSource == PrefetchSourceType::HWP_BOP; }
-    
+
     PrefetchSourceType getPFSource() const { return static_cast<PrefetchSourceType>(pfSource); }
     int getPFDepth() const { return pfDepth; }
 };

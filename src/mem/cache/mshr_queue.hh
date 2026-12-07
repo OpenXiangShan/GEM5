@@ -138,6 +138,16 @@ class MSHRQueue : public Queue<MSHR>
         return numEntries;
     }
 
+    template <typename Predicate>
+    int countAllocated(Predicate matches) const
+    {
+        int count = 0;
+        for (const MSHR *mshr : allocatedList) {
+            count += matches(*mshr);
+        }
+        return count;
+    }
+
     bool isFullWithExtraAllocated(int extra) const
     {
         return allocated + extra >= numEntries - numReserve;

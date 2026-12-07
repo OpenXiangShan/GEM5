@@ -335,6 +335,7 @@ MSHR::allocate(Addr blk_addr, unsigned blk_size, PacketPtr target,
     order = _order;
     assert(target);
     isForward = false;
+    isStreamForward = false;
     wasWholeLineWrite = false;
     sbufferStoreOrigin = target->isDcacheMainPipeSbufferReq();
     _isUncacheable = target->req->isUncacheable();
@@ -372,7 +373,8 @@ MSHR::markInService(bool pending_modified_resp)
     assert(!inService);
 
     inService = true;
-    pendingModified = targets.needsWritable || pending_modified_resp;
+    pendingModified = !isStreamForward &&
+        (targets.needsWritable || pending_modified_resp);
     postInvalidate = postDowngrade = false;
 
     if (!downstreamPending) {
@@ -383,7 +385,7 @@ MSHR::markInService(bool pending_modified_resp)
     // if the line is not considered a whole-line write when sent
     // downstream, make sure it is also not considered a whole-line
     // write when receiving the response, and vice versa
-    wasWholeLineWrite = isWholeLineWrite();
+    wasWholeLineWrite = !isStreamForward && isWholeLineWrite();
 }
 
 
@@ -438,7 +440,7 @@ MSHR::allocateTarget(PacketPtr pkt, Tick whenReady, Counter _order,
     //   another read request that will downgrade our writable block
     //   to non-writable (Shared or Owned)
     PacketPtr tgt_pkt = targets.front().pkt;
-    if (pkt->req->isCacheMaintenance() ||
+    if (isStreamForward || pkt->req->isCacheMaintenance() ||
         tgt_pkt->req->isCacheMaintenance() ||
         !deferredTargets.empty() ||
         (inService &&
@@ -690,6 +692,20 @@ MSHR::extractServiceableTargets(PacketPtr pkt)
 {
     TargetList ready_targets;
     ready_targets.init(blkAddr, blkSize);
+    if (isStreamForward) {
+        // Deferred targets can be promoted as a group between transactions.
+        // A forwarded stream's acknowledgement can retire only its first CPU
+        // target; later reads/writes must make their own downstream request.
+        auto first_deferred = deferredTargets.begin();
+        auto it = std::next(targets.begin());
+        while (it != targets.end()) {
+            auto current = it++;
+            if (current->source != Target::FromSnoop)
+                deferredTargets.splice(first_deferred, targets, current);
+        }
+        targets.populateFlags();
+        deferredTargets.populateFlags();
+    }
     deferLoadsBehindSbufferStores();
 
     if (targets.empty()) {

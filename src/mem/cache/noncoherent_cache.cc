@@ -146,7 +146,8 @@ NoncoherentCache::recvTimingReq(PacketPtr pkt)
 PacketPtr
 NoncoherentCache::createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
                                    bool needs_writable,
-                                   bool is_whole_line_write) const
+                                   bool is_whole_line_write,
+                                   bool allow_stream_forward) const
 {
     // We also fill for writebacks from the coherent caches above us,
     // and they do not need responses

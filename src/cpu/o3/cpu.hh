@@ -663,6 +663,14 @@ class CPU : public BaseCPU
         return fetch.getInstPort();
     }
 
+    Port &
+    getPort(const std::string &if_name, PortID idx = InvalidPortID) override
+    {
+        if (if_name == "streaming_store_port")
+            return iew.ldstQueue.getStreamingStorePort();
+        return BaseCPU::getPort(if_name, idx);
+    }
+
     /** Get the dcache port (used to find block size for translations). */
     Port &
     getDataPort() override
