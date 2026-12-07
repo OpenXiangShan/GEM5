@@ -498,6 +498,9 @@ class DynInst : public ExecContext, public RefCounted
     ssize_t sqIdx = -1;
     typename LSQUnit::SQIterator sqIt;
 
+    Addr mdpPhysicalIP = 0;
+    bool mdpPhysicalIPValid = false;
+
     /** PHAST metadata carried by each load. */
     struct MemDepInfo
     {

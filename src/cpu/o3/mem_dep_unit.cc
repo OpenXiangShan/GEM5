@@ -40,6 +40,7 @@
 #include "cpu/o3/inst_queue.hh"
 #include "cpu/o3/issue_queue.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/ssbench_mdp.hh"
 #include "debug/MemDepUnit.hh"
 #include "params/BaseO3CPU.hh"
 
@@ -186,6 +187,7 @@ MemDepUnit::takeOverFrom()
     storeBarrierSNs.clear();
     depPred.clear();
     phastPred.clear();
+    if (ssbenchMDP) ssbenchMDP->clear();
 }
 
 void
@@ -305,7 +307,10 @@ MemDepUnit::insert(const DynInstPtr &inst, const BranchHistory &branchHistory)
                                 std::begin(storeBarrierSNs),
                                 std::end(storeBarrierSNs));
     } else if (inst->isLoad()) {
-        if (enablePHASTMDP) {
+        if (ssbenchMDP) {
+            producing_stores = ssbenchMDP->predict(inst, strict_wait);
+            mdp_pred = strict_wait || !producing_stores.empty();
+        } else if (enablePHASTMDP) {
             phast_pred = phastPred.checkInst(inst->pcState().instAddr(),
                                              inst->seqNum, branchHistory,
                                              inst->isLoad());
@@ -418,7 +423,9 @@ MemDepUnit::insert(const DynInstPtr &inst, const BranchHistory &branchHistory)
         DPRINTF(MemDepUnit, "Inserting store/atomic PC %s [sn:%lli].\n",
                 inst->pcState(), inst->seqNum);
 
-        if (enablePHASTMDP) {
+        if (ssbenchMDP) {
+            // Candidate uses the existing virtual SQ instead of LFST.
+        } else if (enablePHASTMDP) {
             phastPred.insertStore(inst->pcState().instAddr(), inst->seqNum,
                                   inst->threadNumber);
         } else {
@@ -445,7 +452,9 @@ MemDepUnit::insertNonSpec(const DynInstPtr &inst)
         DPRINTF(MemDepUnit, "Inserting store/atomic PC %s [sn:%lli].\n",
                 inst->pcState(), inst->seqNum);
 
-        if (enablePHASTMDP) {
+        if (ssbenchMDP) {
+            // Candidate uses the existing virtual SQ instead of LFST.
+        } else if (enablePHASTMDP) {
             phastPred.insertStore(inst->pcState().instAddr(), inst->seqNum,
                                   inst->threadNumber);
         } else {
@@ -697,7 +706,9 @@ MemDepUnit::squash(const InstSeqNum &squashed_num, ThreadID tid)
     }
 
     // Tell the dependency predictor to squash as well.
-    if (enablePHASTMDP) {
+    if (ssbenchMDP) {
+        ssbenchMDP->squash(squashed_num);
+    } else if (enablePHASTMDP) {
         phastPred.squash(squashed_num, tid);
     } else {
         depPred.squash(squashed_num, tid);
@@ -724,7 +735,9 @@ MemDepUnit::violation(InstSeqNum store_seq_num, Addr store_pc,
         violating_load->memDepInfo.violationCounted = true;
     }
 
-    if (enablePHASTMDP) {
+    if (ssbenchMDP) {
+        ssbenchMDP->violation(violating_load, store_pc);
+    } else if (enablePHASTMDP) {
         if (violating_load->memDepInfo.violationTrained ||
             violating_load->memDepInfo.storeQueueDistance < 0) {
             return;
@@ -748,7 +761,10 @@ MemDepUnit::issue(const DynInstPtr &inst)
     DPRINTF(MemDepUnit, "Issuing instruction PC %#x [sn:%lli].\n",
             inst->pcState().instAddr(), inst->seqNum);
 
-    if (enablePHASTMDP) {
+    if (ssbenchMDP) {
+        if (inst->isStore() || inst->isAtomic())
+            ssbenchMDP->storeAddress(inst);
+    } else if (enablePHASTMDP) {
         phastPred.issued(inst->pcState().instAddr(), inst->seqNum,
                          inst->isStore());
     } else {
@@ -760,6 +776,7 @@ MemDepUnit::issue(const DynInstPtr &inst)
 void
 MemDepUnit::commit(const DynInstPtr &inst)
 {
+    if (ssbenchMDP) ssbenchMDP->commit(inst);
     if (!inst->isLoad() || !inst->memDepInfo.predicted) {
         return;
     }

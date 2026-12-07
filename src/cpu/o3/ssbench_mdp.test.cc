@@ -1,0 +1,139 @@
+/* Copyright (c) 2026. All rights reserved. */
+#include <gtest/gtest.h>
+
+#include "cpu/o3/ssbench_mdp_model.hh"
+
+namespace gem5 { namespace o3 {
+using Model = SSBenchMDPModel;
+using Kind = Model::Kind;
+
+TEST(SSBenchMDP, OffBypassesAllocationAndPrediction)
+{
+    Model m(Kind::Off);
+    EXPECT_FALSE(m.enabled());
+    EXPECT_FALSE(m.train(12, 24, true).allocated);
+    EXPECT_FALSE(m.predict(12, 24));
+    EXPECT_EQ(m.find(12, 24), nullptr);
+}
+
+TEST(SSBenchMDP, IntelByteIndexAliasAndStateMachine)
+{
+    Model m(Kind::Intel);
+    EXPECT_EQ(m.setIndex(0x102), 258);
+    EXPECT_EQ(m.setIndex(0x302), 258);
+    EXPECT_NE(m.setIndex(0x100), m.setIndex(0x102));
+    EXPECT_TRUE(m.train(0x102, 0, true).allocated);
+    EXPECT_EQ(m.find(0x302)->counter, 15);
+    EXPECT_TRUE(m.predict(0x302));
+    m.train(0x302, 0, true);
+    EXPECT_EQ(m.find(0x102)->counter, 15);
+    for (int i = 0; i < 14; ++i) m.train(0x102, 0, false);
+    EXPECT_TRUE(m.predict(0x102));
+    m.train(0x102, 0, false);
+    EXPECT_FALSE(m.predict(0x102));
+    EXPECT_EQ(m.find(0x102)->counter, 0);
+}
+
+TEST(SSBenchMDP, ZenPhysicalStrideHashAndTag)
+{
+    for (unsigned bit = 0; bit < 12; ++bit)
+        for (unsigned block = 0; block < 4; ++block)
+            EXPECT_EQ(Model::zenHash(1ULL << (bit + 12 * block)), 1U << bit);
+    EXPECT_EQ(Model::zenHash((1ULL << 6) | (1ULL << 18)), 0);
+    Model m(Kind::Zen5);
+    EXPECT_TRUE(m.physicalIP());
+    EXPECT_EQ(m.setIndex(0x42), 2);
+    EXPECT_EQ(m.loadTag(0x42), 4);
+    m.train(0x42, 0, true);
+    EXPECT_EQ(m.find(0x52), nullptr); // same set, different tag
+    EXPECT_NE(m.find(0x42000), nullptr); // exact hash alias
+}
+
+TEST(SSBenchMDP, ZenDelayedActivationSaturationAndDecay)
+{
+    Model m(Kind::Zen5);
+    const int counts[] = {14, 28, 42, 58, 60};
+    for (int c : counts) {
+        m.train(0x10, 0, true);
+        EXPECT_EQ(m.find(0x10)->counter, c);
+        EXPECT_EQ(m.predict(0x10), c > 28);
+    }
+    for (int i = 0; i < 32; ++i) m.train(0x10, 0, false);
+    EXPECT_EQ(m.find(0x10)->counter, 28);
+    EXPECT_FALSE(m.predict(0x10));
+    m.train(0x10, 0, false); // upd0t=0, retain cold-start evidence
+    EXPECT_EQ(m.find(0x10)->counter, 28);
+}
+
+TEST(SSBenchMDP, ZenNLRUPublishedFingerprints)
+{
+    const unsigned expected[4][4] = {
+        {0, 1, 2, 3}, {1, 2, 3, 0}, {2, 0, 3, 1}, {3, 0, 1, 2}};
+    for (unsigned i = 0; i < 4; ++i) {
+        Model m(Kind::Zen5);
+        // Initial rank names x0..x3; reproduce all Table I access permutations.
+        m.touch(0, i);
+        for (unsigned j = 0; j < 4; ++j)
+            EXPECT_EQ(m.ranks(0)[j], expected[i][j]);
+    }
+}
+
+TEST(SSBenchMDP, ZenReplacementIsSetLocal)
+{
+    Model m(Kind::Zen5);
+    for (unsigned i = 0; i < 4; ++i) m.train(i * 16, 0, true);
+    m.train(1, 0, true);
+    EXPECT_TRUE(m.train(64, 0, true).evicted);
+    EXPECT_NE(m.find(1), nullptr);
+    unsigned survivors = 0;
+    for (unsigned i = 0; i < 4; ++i) survivors += m.find(i * 16) != nullptr;
+    EXPECT_EQ(survivors, 3);
+}
+
+TEST(SSBenchMDP, AppleLoadHashStoreIdentityAndState)
+{
+    Model m(Kind::Apple);
+    EXPECT_EQ(Model::appleHash((1ULL << 7) | (1ULL << 14)), 0);
+    EXPECT_NE(Model::appleHash(1ULL << 13), 0); // bit13 is not XORed
+    EXPECT_EQ(Model::appleHash(1ULL << 20), 0); // no high-PC hash input
+    m.train(0x100, 0x200, true);
+    EXPECT_TRUE(m.predict(0x100, 0x200));
+    EXPECT_FALSE(m.predict(0x100, 0x204));
+    EXPECT_EQ(m.find(0x100, 0x200)->counter, 3);
+    m.train(0x100, 0x200, true);
+    EXPECT_EQ(m.find(0x100, 0x200)->counter, 4);
+    for (int i = 0; i < 20; ++i) m.train(0x100, 0x200, true);
+    EXPECT_EQ(m.find(0x100, 0x200)->counter, 7);
+    for (int i = 0; i < 7; ++i) m.train(0x100, 0x200, false);
+    EXPECT_FALSE(m.predict(0x100, 0x200));
+}
+
+TEST(SSBenchMDP, AppleLRUPreservesRecentlyUsedPair)
+{
+    Model m(Kind::Apple);
+    for (unsigned i = 0; i < 65; ++i) m.train(i * 4, 0x200, true);
+    ASSERT_TRUE(m.predict(0, 0x200));
+    EXPECT_TRUE(m.train(65 * 4, 0x200, true).evicted);
+    EXPECT_NE(m.find(0, 0x200), nullptr);
+    EXPECT_EQ(m.find(4, 0x200), nullptr);
+}
+
+TEST(SSBenchMDP, XSExactPairDelayedActivationAndDecay)
+{
+    Model m(Kind::XS);
+    m.train(0x100, 0x200, true);
+    EXPECT_TRUE(m.predict(0x100, 0x200)); // 2 > 1: first violation captured
+    m.train(0x100, 0x200, false);
+    EXPECT_FALSE(m.predict(0x100, 0x200)); // decay immediately releases noise
+    m.train(0x100, 0x200, true);
+    EXPECT_EQ(m.find(0x100, 0x200)->counter, 3);
+    EXPECT_TRUE(m.predict(0x100, 0x200));
+    EXPECT_FALSE(m.predict(0x100, 0x204));
+    EXPECT_FALSE(m.predict(0x100 + (1ULL << 32), 0x200));
+    m.train(0x100, 0x204, true);
+    EXPECT_TRUE(m.predict(0x100, 0x204));
+    m.clear();
+    EXPECT_FALSE(m.predict(0x100, 0x200));
+}
+
+} } // namespace gem5::o3

@@ -60,6 +60,7 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/ssbench_mdp.hh"
 #include "cpu/o3/trace/TraceFetch.hh"
 #include "cpu/pred/btb/decoupled_bpred.hh"
 #include "cpu/valuepred/example_value_predictor_metadata.hh"
@@ -3074,6 +3075,19 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
             arrays, staticInst, curMacroop, this_pc, next_pc, seq, cpu);
 
     instruction->setTid(tid);
+    if (cpu->ssbenchMDP && cpu->ssbenchMDP->physicalIP() &&
+        (instruction->isLoad() || instruction->isStore())) {
+        const Addr pc = this_pc.instAddr();
+        for (const auto &req : threads[tid].cacheReq.requests) {
+            if (req->hasPaddr() && pc >= req->getVaddr() &&
+                pc < req->getVaddr() + req->getSize()) {
+                instruction->mdpPhysicalIP = req->getPaddr() + pc - req->getVaddr();
+                instruction->mdpPhysicalIPValid = true;
+                break;
+            }
+        }
+    }
+
 
     // Attribute each line's events to the first architectural instruction
     // using its bytes, including instructions that span both lines.

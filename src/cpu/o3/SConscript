@@ -51,6 +51,8 @@ if env['CONF']['TARGET_ISA'] != 'null':
     Source('lsq.cc')
     Source('mlp_predictor.cc')
     Source('lsq_unit.cc')
+    SimObject('SSBenchMDP.py', sim_objects=['SSBenchMDP'])
+    Source('ssbench_mdp.cc')
     Source('mem_dep_unit.cc')
     Source('phast.cc')
     Source('regfile.cc')
@@ -268,3 +270,5 @@ else:
           # Stats Root is required when constructing statistics::Group in tests
           '../../sim/root.cc',
           with_tag('gem5 trace'))
+
+GTest('ssbench_mdp.test', 'ssbench_mdp.test.cc')
