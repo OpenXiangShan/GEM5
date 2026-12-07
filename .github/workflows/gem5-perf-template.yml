@@ -143,6 +143,43 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Export per-slice PFQ wake coverage
+        if: ${{ steps.perf.outputs.archive != '' }}
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.perf.outputs.archive }}
+        run: |
+          python3 - <<'PYTHON'
+          import csv
+          from os import environ
+          from pathlib import Path
+          archive = Path(environ['ARCHIVE'])
+          fields = ('simInsts', 'simTicks', 'system.cpu.timesIdled',
+                    'system.cpu.idleCycles', 'system.cpu.quiesceCycles',
+                    'system.cpu.pfqWakeRunningTick', 'system.cpu.pfqWakeOrdinary',
+                    'system.cpu.pfqWakeNeedsForceActivity', 'system.cpu.pfqWakeNeedsForceSquash',
+                    'system.cpu.pfqIdleContinuedReady', 'system.cpu.pfqIdleContinuedInFlight')
+          with (archive / 'pfq-wake-coverage.csv').open('w', newline='') as out:
+              writer = csv.writer(out)
+              writer.writerow(('slice', 'phase', *fields))
+              for name in (archive / 'passed.lst').read_text().splitlines():
+                  stats = archive / 'spec_all' / name / 'm5out/stats.txt'
+                  dumps = stats.read_text().split('End Simulation Statistics')
+                  for index, dump in enumerate(dumps[:-1]):
+                      values = dict(line.split()[:2] for line in dump.splitlines()
+                                    if line.split() and line.split()[0] in fields)
+                      assert all(key in values for key in fields if '.pfq' in key), stats
+                      writer.writerow((name, index, *(values.get(key, '0') for key in fields)))
+          PYTHON
+
+      - name: Upload PFQ wake coverage
+        if: ${{ steps.perf.outputs.archive != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pfq-wake-coverage
+          path: ${{ steps.perf.outputs.archive }}/pfq-wake-coverage.csv
+          if-no-files-found: error
+
       - name: Upload score artifact
         if: ${{ always() && steps.perf.outputs.archive != '' }}
         continue-on-error: true

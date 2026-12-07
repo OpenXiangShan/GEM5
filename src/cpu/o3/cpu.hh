@@ -691,6 +691,12 @@ class CPU : public BaseCPU
         CPU &owner;
 
         /** Stat for total number of times the CPU is descheduled. */
+        statistics::Scalar pfqWakeRunningTick;
+        statistics::Scalar pfqWakeOrdinary;
+        statistics::Scalar pfqWakeNeedsForceActivity;
+        statistics::Scalar pfqWakeNeedsForceSquash;
+        statistics::Scalar pfqIdleContinuedReady;
+        statistics::Scalar pfqIdleContinuedInFlight;
         statistics::Scalar timesIdled;
         /** Stat for total number of cycles the CPU spends descheduled. */
         statistics::Scalar idleCycles;

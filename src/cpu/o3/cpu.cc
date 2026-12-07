@@ -369,6 +369,18 @@ CPU::regProbePoints()
 CPU::CPUStats::CPUStats(CPU *cpu)
     : statistics::Group(cpu),
       owner(*cpu),
+      ADD_STAT(pfqWakeRunningTick, statistics::units::Count::get(),
+               "PFQ wakes that found an already scheduled valid tick"),
+      ADD_STAT(pfqWakeOrdinary, statistics::units::Count::get(),
+               "PFQ wakes that could use the original wakeCPU"),
+      ADD_STAT(pfqWakeNeedsForceActivity, statistics::units::Count::get(),
+               "PFQ wakes requiring force because of retained activity without a tick"),
+      ADD_STAT(pfqWakeNeedsForceSquash, statistics::units::Count::get(),
+               "PFQ wakes requiring force because the scheduled tick was squashed"),
+      ADD_STAT(pfqIdleContinuedReady, statistics::units::Count::get(),
+               "Otherwise idle ticks that continued with a ready PFQ request"),
+      ADD_STAT(pfqIdleContinuedInFlight, statistics::units::Count::get(),
+               "Otherwise idle ticks that continued with an accepted prefetch"),
       ADD_STAT(timesIdled, statistics::units::Count::get(),
                "Number of times that the entire CPU went into an idle state "
                "and unscheduled itself"),
@@ -676,13 +688,19 @@ CPU::tick()
 
     // A suspended thread can still have MainPipe prefetch work.
     if (!tickEvent.scheduled()) {
+        const bool otherwise_idle = _status != SwitchedOut &&
+            (!activityRec.active() || _status == Idle);
+        const bool ready = otherwise_idle && iew.ldstQueue.readyDcachePrefetch();
+        const bool in_flight = otherwise_idle && iew.ldstQueue.hasDcachePrefetchInFlight();
+        if (ready)
+            ++cpuStats.pfqIdleContinuedReady;
+        if (in_flight)
+            ++cpuStats.pfqIdleContinuedInFlight;
         if (_status == SwitchedOut) {
             DPRINTF(O3CPU, "Switched out!\n");
             // increment stat
             lastRunningCycle = curCycle();
-        } else if ((!activityRec.active() || _status == Idle) &&
-                   !iew.ldstQueue.readyDcachePrefetch() &&
-                   !iew.ldstQueue.hasDcachePrefetchInFlight()) {
+        } else if (otherwise_idle && !ready && !in_flight) {
             DPRINTF(O3CPU, "Idle!\n");
             lastRunningCycle = curCycle();
             cpuStats.timesIdled++;
@@ -1677,6 +1695,16 @@ CPU::wakeCPU(bool force_tick)
 {
     // The PFQ event can reach an idle CPU with recorded activity or a
     // squashed tick. Ordinary callers keep the activity check.
+    if (force_tick) {
+        if (tickEvent.scheduled() && !tickEvent.squashed())
+            ++cpuStats.pfqWakeRunningTick;
+        else if (tickEvent.squashed())
+            ++cpuStats.pfqWakeNeedsForceSquash;
+        else if (activityRec.active())
+            ++cpuStats.pfqWakeNeedsForceActivity;
+        else
+            ++cpuStats.pfqWakeOrdinary;
+    }
     if ((!force_tick && activityRec.active()) ||
         (tickEvent.scheduled() && (!force_tick || !tickEvent.squashed()))) {
         DPRINTF(Activity, "CPU already running.\n");
