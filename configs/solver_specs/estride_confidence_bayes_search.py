@@ -68,6 +68,7 @@ class EStrideConfidenceBayesSearch(SolveSpec):
     objective = Maximize.score_txt("Estimated Int score per GHz")
 
     # 4 candidates are evaluated concurrently (max_parallel_trials=4), with
-    # 16 workloads per trial.  40 trials give the GP roughly 30 model-guided
-    # points after the initial design and the config-default baseline.
-    stop = Stop(max_trials=40, no_improve_trials=12, timeout_hours=30)
+    # 16 workloads per trial.  32 trials match the proven EStride Bayes run
+    # budget and give the GP 24 model-guided points after the initial design
+    # and the config-default baseline.
+    stop = Stop(max_trials=32, no_improve_trials=12, timeout_hours=30)
