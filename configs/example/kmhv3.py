@@ -186,7 +186,8 @@ def setKmhV3Params(args, system):
             if args.l2cache:
                 cpu.sbufferStreaming = True
                 cpu.sbufferStreamMaxLevel = 3 if args.l3cache else 2
-                cpu.sbufferStreamL3Threshold = '1MiB' if args.l3cache else '0B'
+                # 4096 full-line events correspond to 256 KiB at 64 B per line.
+                cpu.sbufferStreamL3GoodThreshold = 4096 if args.l3cache else 0
                 cpu.streaming_store_port = (
                     system.tol2bus_list[cpu_index].cpu_side_ports)
             cpu.dcache.prefetch_can_offload = False

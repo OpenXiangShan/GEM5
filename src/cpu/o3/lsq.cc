@@ -480,7 +480,7 @@ LSQ::LSQStats::LSQStats(statistics::Group *parent, unsigned num_threads)
       ADD_STAT(streamingStoreBytes, statistics::units::Byte::get(),
                "Payload bytes accepted through the direct L2 port"),
       ADD_STAT(streamingStoreL2Requests, statistics::units::Count::get(),
-               "Accepted target-L2 offloads before L3 promotion"),
+               "Accepted direct-port writes targeting L2"),
       ADD_STAT(streamingStoreL2Bytes, statistics::units::Byte::get(),
                "Payload bytes accepted as target-L2 offloads"),
       ADD_STAT(streamingStoreL3Requests, statistics::units::Count::get(),
@@ -729,17 +729,13 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
     panic_if(sbufferStreaming && (!params.sbufferStreamGoodThreshold ||
         !params.sbufferStreamBadThreshold || !sbufferStreamMaxPending),
         "Streaming store thresholds and pending capacity must be nonzero");
-    panic_if(sbufferStreaming && params.sbufferStreamL3Threshold &&
+    panic_if(sbufferStreaming && params.sbufferStreamL3GoodThreshold &&
                  params.sbufferStreamMaxLevel < 3,
              "L3 streaming requires a connected L3 cache");
-    const uint64_t line_bytes = cpu->cacheLineSize();
-    const uint64_t l3_threshold_lines =
-        params.sbufferStreamL3Threshold / line_bytes +
-        (params.sbufferStreamL3Threshold % line_bytes != 0);
     for (auto &detector : streamDetector) {
         detector = StreamingStoreDetector(params.sbufferStreamGoodThreshold,
                                           params.sbufferStreamBadThreshold,
-                                          l3_threshold_lines);
+                                          params.sbufferStreamL3GoodThreshold);
     }
     // Initialize LSQ borrowing state for LQ and SQ separately
     for (ThreadID tid = 0; tid < MaxThreads; ++tid) {
@@ -2247,18 +2243,13 @@ LSQ::sendStreamingStore(SbufferRequest *request)
     ++streamingStorePending;
     ++stats.streamingStoreRequests;
     stats.streamingStoreBytes += cpu->cacheLineSize();
-    auto &detector = streamDetector[entry->tid];
-    const bool was_l3_active = detector.l3Active();
+    streamDetector[entry->tid].acceptedStream();
     if (pkt->streamingStoreTargetLevel == 3) {
         ++stats.streamingStoreL3Requests;
-        detector.acceptedStream();
     } else {
         ++stats.streamingStoreL2Requests;
         stats.streamingStoreL2Bytes += cpu->cacheLineSize();
-        detector.acceptedL2Offload();
     }
-    if (!was_l3_active && detector.l3Active())
-        ++stats.streamingStoreL3ModeEnter;
     DPRINTF(StoreBuffer,
             "[tid:%u] Accepted streaming offload target=L%u block=%#lx\n",
             entry->tid, pkt->streamingStoreTargetLevel, entry->blockPaddr);

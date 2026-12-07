@@ -268,8 +268,8 @@ class BaseO3CPU(BaseCPU):
     sbufferStreamGoodThreshold = Param.Unsigned(4, "Full-line events to enter streaming")
     sbufferStreamBadThreshold = Param.Unsigned(8, "Partial-line events to reset streaming")
     sbufferStreamMaxPending = Param.Unsigned(16, "Maximum outstanding streaming writes")
-    sbufferStreamL3Threshold = Param.MemorySize(
-        "0B", "Accepted L2 offload bytes before targeting L3; 0 disables"
+    sbufferStreamL3GoodThreshold = Param.Unsigned(
+        0, "Full-line events to allow targeting L3; 0 disables"
     )
     sbufferStreamMaxLevel = Param.Unsigned(
         2, "Deepest connected streaming destination, set by cache topology"
