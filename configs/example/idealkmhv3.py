@@ -72,6 +72,7 @@ def setKmhV3IdealParams(args, system):
         cpu.squashWidth = 8
         cpu.phyregReleaseWidth = 8
         configure_kmhv3_rob(cpu, args)
+        cpu.numRABEntries = 352
         cpu.smtBorrowDonorReserveEntries = args.smt_rob_donor_entry
         cpu.smtBorrowBaseReserveEntries = args.smt_rob_base_entry
         cpu.smtBorrowDonorHoldCycles = args.smt_rob_donor_hold_cycles

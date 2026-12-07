@@ -110,6 +110,7 @@ def setKmhV3Params(args, system):
         cpu.squashWidth = 8
         cpu.phyregReleaseWidth = 8
         configure_kmhv3_rob(cpu, args)
+        cpu.numRABEntries = 352
         cpu.robWalkPolicy = args.rob_walk_policy
 
         if args.enable_value_prediction:
