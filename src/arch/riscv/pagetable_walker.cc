@@ -170,8 +170,8 @@ Walker::shouldDeferNextline() const
     // A walk can already own a state and still be waiting for a level
     // slot. Such walks are not in either miss queue.
     for (const auto *state : currStates) {
-        if (state->waitingForPtwLevel && !state->squashed &&
-            !state->resultStale && state->usePtwLevelLimit()) {
+        if (state->waitingForPtwLevel && !state->resultStale &&
+            state->usePtwLevelLimit() && !state->allRequestorSquashed()) {
             return true;
         }
     }
