@@ -5,6 +5,7 @@
 #include <map>
 #include <vector>
 
+#include "base/statistics.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/ssbench_mdp_model.hh"
 #include "sim/sim_object.hh"

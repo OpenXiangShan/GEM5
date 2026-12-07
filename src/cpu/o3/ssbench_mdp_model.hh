@@ -123,7 +123,9 @@ class SSBenchMDPModel
             e = &entries[base + victim];
             result = {true, e->valid};
             *e = {loadTag(load), pairs() ? store : 0, 0, true};
-            touch(set, victim);
+            auto &r = order[set];
+            r.erase(std::find(r.begin(), r.end(), victim));
+            r.insert(r.begin(), victim);
         }
         e->counter = profile().update(e->counter, dependent);
         return result;

@@ -71,10 +71,14 @@ TEST(SSBenchMDP, ZenNLRUPublishedFingerprints)
         {0, 1, 2, 3}, {1, 2, 3, 0}, {2, 0, 3, 1}, {3, 0, 1, 2}};
     for (unsigned i = 0; i < 4; ++i) {
         Model m(Kind::Zen5);
-        // Initial rank names x0..x3; reproduce all Table I access permutations.
-        m.touch(0, i);
+        // Insert x3,x2,x1,x0, then access xi as in Table I.
+        for (int x = 3; x >= 0; --x) m.train(x * 16, 0, true);
+        ASSERT_NE(m.find(i * 16), nullptr);
+        m.predict(i * 16);
         for (unsigned j = 0; j < 4; ++j)
-            EXPECT_EQ(m.ranks(0)[j], expected[i][j]);
+            EXPECT_EQ(3 - m.ranks(0)[j], expected[i][j]);
+        m.train(64, 0, true);
+        EXPECT_EQ(m.find(expected[i][3] * 16), nullptr);
     }
 }
 
