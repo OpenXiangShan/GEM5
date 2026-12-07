@@ -50,6 +50,8 @@ jobs:
                       assert measured, (tag, cp, [row.get('simInsts') for row in rows])
                       row = measured[-1]
                       writer.writerow({'slice': cp, **{key: row[key] for key in counts}})
+                      if cp.startswith('sphinx3_') or (coverage == '1.0c' and cp in ('zeusmp_47363', 'zeusmp_263')):
+                          shutil.copyfile(archive / 'spec_all' / cp / 'm5out/stats.txt', out / (cp + '.stats.txt'))
               print(f'{tag}: {len(passed)} paired measurements, {archive}')
           PY
       - uses: actions/upload-artifact@v7
