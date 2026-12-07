@@ -183,11 +183,14 @@ def setKmhV3Params(args, system):
             cpu.dcache.mshrs = 16
             cpu.dcache.do_fast_writeline = True
             cpu.dcache.simulate_dcache_refill = True
-            if args.l2cache:
-                cpu.sbufferStreaming = True
+            if args.l2cache and not args.ruby:
+                mode = args.stream_store_offload
+                cpu.sbufferStreaming = mode != "off"
                 cpu.sbufferStreamMaxLevel = 3 if args.l3cache else 2
                 # 4096 full-line events correspond to 256 KiB at 64 B per line.
-                cpu.sbufferStreamL3GoodThreshold = 4096 if args.l3cache else 0
+                cpu.sbufferStreamL3GoodThreshold = (
+                    4096 if args.l3cache and mode in ("auto", "llc") else 0
+                )
                 cpu.streaming_store_port = (
                     system.tol2bus_list[cpu_index].cpu_side_ports)
             cpu.dcache.prefetch_can_offload = False
@@ -244,7 +247,7 @@ def setKmhV3Params(args, system):
 if __name__ == '__m5_main__':
     FutureClass = None
 
-    args = xiangshan_system_init()
+    args = xiangshan_system_init(kmhv3_stream_offload=True)
 
     assert not args.external_memory_system
 

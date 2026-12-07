@@ -946,7 +946,7 @@ def configure_kmhv3_rob(cpu, args):
                          else args.rob_total_entry)
 
 
-def xiangshan_system_init(*, smt=False):
+def xiangshan_system_init(*, smt=False, kmhv3_stream_offload=False):
     _warn_if_deprecated_xiangshan_entrypoint()
     # Add args
     parser = argparse.ArgumentParser()
@@ -954,6 +954,18 @@ def xiangshan_system_init(*, smt=False):
     parser.set_defaults(smt=smt)
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
+    if kmhv3_stream_offload:
+        parser.add_argument(
+            "--stream-store-offload",
+            choices=("auto", "off", "l2", "llc"),
+            default="auto",
+            help=(
+                "Select STREAM store offload for all cores: auto (default) "
+                "uses LLC if present, otherwise L2; off disables offload; "
+                "l2 stops at L2; llc allows forwarding L2 misses to LLC "
+                "after the full-line event threshold. Read prefetch is unchanged."
+            ),
+        )
     parser.add_argument(
         "--enable-value-prediction",
         action="store_true",
@@ -1268,6 +1280,12 @@ def xiangshan_system_init(*, smt=False):
     if '--ruby' in sys.argv:
         Ruby.define_options(parser)
     args = parser.parse_args()
+
+    if kmhv3_stream_offload and args.stream_store_offload in ("l2", "llc"):
+        if args.ruby or args.external_memory_system:
+            parser.error("--stream-store-offload requires classic caches")
+        if args.stream_store_offload == "llc" and args.no_l3cache:
+            parser.error("--stream-store-offload=llc requires an LLC")
 
     if args.enable_dip is None:
         args.enable_dip = not args.smt
