@@ -97,7 +97,7 @@ def setKmhV3IdealParams(args, system):
                             predictors=[
                                 IdealConstantLVP(),
                                 # ExampleValuePredictor(),
-                                # EStride(logMaxConfidence=13, thresholdPercent=0.35)
+                                EStride()
                                 # EgDiff(),
                             ],
                             arb=CVPConfidenceArb(counterBits=6)
