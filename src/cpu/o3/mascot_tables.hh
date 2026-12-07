@@ -66,7 +66,7 @@ class MascotTables
             return p;
         p.active = true;
         for (unsigned b = 0; b < Banks; ++b) {
-            const uint64_t h = history[b];
+            const uint64_t h = b == 0 ? 0 : history[b];
             auto &key = p.keys[b];
             key.set = fold((pc >> 1) ^ h, indexBits(b));
             key.tag = fold((pc >> 1) ^ (h >> 1) ^ (h << 7), tagBits[b]);
