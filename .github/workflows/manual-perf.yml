@@ -1,61 +1,63 @@
 name: Manual Performance Test
-run-name: PR1446 archived performance comparison
+run-name: ZeusMP PRs full SPEC06 archive audit
 on:
   workflow_dispatch:
-    inputs:
-      include_spec:
-        type: boolean
-        default: false
 permissions:
   contents: read
 jobs:
-  recover:
+  audit:
     runs-on: [self-hosted, node]
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
-      - name: Verify and export measured windows
+      - name: Export profiles and validate measured windows
         shell: bash
-        env:
-          INCLUDE_SPEC: ${{ inputs.include_spec }}
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-          root=/nfs/home/share/gem5_ci/performance_data
-          rows=(zeusmp-base:1.0c:23ae0fd2:2580:47186680797:26
-                zeusmp-pr:1.0c:f62e78c93:2634:47852297524:26
-                sphinx-base:1.0c:23ae0fd24d:2630:47851271105:1
-                sphinx-pr:1.0c:f62e78c93:2635:47852305655:1)
-          if [[ "$INCLUDE_SPEC" == true ]]; then
-            rows+=(spec-base:0.3c:23ae0fd2:2637:47860560537:145
-                   spec-pr:0.3c:f62e78c93:2636:47852314053:145)
-          fi
-          for row in "${rows[@]}"; do
-            IFS=: read -r label profile sha number id count <<< "$row"
-            hits=("$root/spec06-rva23-novec-gcc16-$profile"/*_"$sha"*_kmhv3_run"$number")
-            test "${#hits[@]}" -eq 1
-            src=${hits[0]}
-            dst="comparison/$label"
-            grep -Fx "workflow_run_id: $id" "$src/metadata.txt"
-            grep -Fx "coverage: Scorable $count/$count selected workloads." "$src/metadata.txt"
-            test "$(wc -l <"$src/passed.lst")" -eq "$count"
-            mkdir -p "$dst"
-            cp "$src/metadata.txt" "$src/checkpoints.lst" "$src/passed.lst" "$src/score.txt" "$src/cluster.json" "$dst/"
-            printf 'slice,cycles,insts,ipc\n' >"$dst/measured.csv"
-            while IFS= read -r slice; do
-              stats="$src/spec_all/$slice/m5out/stats.txt"
-              awk -v slice="$slice" '
-                /Begin Simulation Statistics/ {cycles=""; insts=""; ipc=""}
-                $1 == "system.cpu.numCycles" {cycles=$2}
-                $1 == "simInsts" {insts=$2}
-                $1 == "system.cpu.ipc" {ipc=$2}
-                END {if (!cycles || !ipc || insts < 19999936 || insts > 20000064) exit 1;
-                     printf "%s,%s,%s,%s\n", slice, cycles, insts, ipc}
-              ' "$stats" >>"$dst/measured.csv"
-            done <"$src/passed.lst"
-          done
+          python3 - <<'PY'
+          import json, re, shutil
+          from pathlib import Path
+          root = Path('/nfs/home/share/gem5_ci/performance_data/spec06-rva23-novec-gcc16-1.0c')
+          rows = (
+              ('baseline', 2649, '23ae0fd24d70cf51890d76b8dc7302f9b98f4868', 47876005422),
+              ('1446', 2650, 'f62e78c933b7615d8bce3692b6bffa3b925d7410', 47876231253),
+              ('1447-native', 2651, '31ecfe0c1460dd69a98f2a995fd4ee32fb867763', 47876241673),
+              ('1445', 2652, '993a6c4657a3baa45a7461d09f0dff4f164e6ae6', 47876678345),
+              ('1447-current', 2653, '7eda3713102a66f5eba0fea6ad5f27329c1f1e57', 47877097011),
+          )
+          evidence = Path('audit')
+          expected = None
+          original_json = Path('/nfs/home/share/checkpoints_profiles/spec06_gcc16_rva23_novec_260820/json/checkpoints_all.json')
+          for label, num, sha, run in rows:
+              source, = root.glob(f'*_{sha[:8]}*_kmhv3_run{num}')
+              md = dict(line.split(': ', 1) for line in (source/'metadata.txt').read_text().splitlines() if ': ' in line)
+              assert md['commit'] == sha and int(md['workflow_run_id']) == run, md
+              assert md['benchmark_type'] == 'spec06-rva23-novec-gcc16-1.0c', md
+              assert md['config_path'] == 'configs/example/kmhv3.py', md
+              assert md['ref_so'].endswith('/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc/normal-dedup/riscv64-nemu-interpreter-so'), md
+              assert md['extra_args'] == '--warmup-insts-no-switch=20000000 --maxinsts=40000000 --enable-mem-dedup', md
+              lists = tuple((source/n).read_bytes() for n in ('cluster.json', 'checkpoints.lst', 'passed.lst'))
+              assert json.loads(lists[0]) == json.loads(original_json.read_bytes()), label
+              if expected is None:
+                  expected = lists
+              assert lists == expected, label
+              passed = lists[-1].decode().splitlines()
+              assert len(set(passed)) == len(passed) == len(lists[1].splitlines()), label
+              assert md['coverage'] == f'Scorable {len(passed)}/{len(passed)} selected workloads.', md
+              target = evidence/label
+              target.mkdir(parents=True)
+              for n in ('cluster.json', 'checkpoints.lst', 'passed.lst', 'metadata.txt', 'score.txt'):
+                  shutil.copyfile(source/n, target/n)
+              with (target/'measured.csv').open('w') as out:
+                  print('slice,cycles,instructions', file=out)
+                  for w in passed:
+                      stats = (source/'spec_all'/w/'m5out/stats.txt').read_text().rsplit('Begin Simulation Statistics', 1)[-1]
+                      c, = re.findall(r'^system\.cpu\.numCycles\s+(\d+)', stats, re.M)
+                      i, = re.findall(r'^simInsts\s+(\d+)', stats, re.M)
+                      assert abs(int(i) - 20_000_000) <= 256 and int(c) > 0, (label,w,c,i)
+                      print(f'{w},{c},{i}', file=out)
+              print(f'{label}: {len(passed)} paired windows, {source}')
+          PY
       - uses: actions/upload-artifact@v7
         with:
-          name: pr1446-archived-comparison
-          path: comparison/
+          name: full-spec06-archive-audit
+          path: audit/
           if-no-files-found: error
-          retention-days: 30
