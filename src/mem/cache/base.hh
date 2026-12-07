@@ -1360,6 +1360,12 @@ class BaseCache : public ClockedObject, public CacheAccessor
         /** Number of MSHR Alias fails (VA diff) . */
         statistics::Scalar MSHRAliasFails;
 
+        statistics::Scalar lbmPfReadyChecks;
+        statistics::Scalar lbmPfCap;
+        statistics::Scalar lbmPfMiss;
+        statistics::Scalar lbmPfWb;
+        statistics::Scalar lbmPfExtraOnly;
+        statistics::Scalar lbmPfExtraNoArb;
         statistics::Scalar mainPipePfDequeue;
         statistics::Scalar mainPipePfS2Attempts;
         statistics::Scalar mainPipePfS2CapacityReject;
@@ -1650,6 +1656,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     const bool forceHit;
     const bool simulateDcacheRefill;
+    Tick lbmLastPfReadyTick = MaxTick;
     o3::LSQ *dcacheMainPipeLSQ = nullptr;
     EventFunctionWrapper dcachePrefetchReadyEvent;
     bool usesDcachePrefetchMainPipe() const

@@ -43,6 +43,7 @@
  * Definition of BaseCache functions.
  */
 
+#include <cstdlib>
 #include "mem/cache/base.hh"
 
 #include <algorithm>
@@ -995,9 +996,24 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
             [this] {
                 // Give ready misses and writebacks priority and leave room
                 // for an allocation before this prefetch reaches S2.
-                return prefetcher->nextPrefetchReadyTime() <= curTick() &&
-                    hasMSHRCapacityForPrefetch(1) &&
-                    !mshrQueue.getNext() && !writeBuffer.getNext();
+                if (prefetcher->nextPrefetchReadyTime() > curTick())
+                    return false;
+                static const int reserve = std::getenv("GEM5_LBM_NO_EXTRA_PREFETCH_RESERVE") ? 0 : 1;
+                const bool cap = !hasMSHRCapacityForPrefetch(reserve);
+                const bool miss = mshrQueue.getNext();
+                const bool wb = writeBuffer.getNext();
+                if (lbmLastPfReadyTick != curTick()) {
+                    lbmLastPfReadyTick = curTick();
+                    ++stats.lbmPfReadyChecks;
+                    if (cap) ++stats.lbmPfCap;
+                    if (miss) ++stats.lbmPfMiss;
+                    if (wb) ++stats.lbmPfWb;
+                    if (cap && !hasMSHRCapacityForPrefetch(1) && hasMSHRCapacityForPrefetch())
+                        ++stats.lbmPfExtraOnly;
+                    if (cap && !miss && !wb && hasMSHRCapacityForPrefetch())
+                        ++stats.lbmPfExtraNoArb;
+                }
+                return !cap && !miss && !wb;
             },
             [this] {
                 PacketPtr pkt = prefetcher->getPacket();
@@ -3380,6 +3396,18 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "number of L1D refill events skipped without an LSQ target"),
     ADD_STAT(MSHRAliasFails, statistics::units::Count::get(),
              "number of MSHR Alias fails (VA diff)"),
+    ADD_STAT(lbmPfReadyChecks, statistics::units::Count::get(),
+             "PFQ readiness diagnosis: ReadyChecks"),
+    ADD_STAT(lbmPfCap, statistics::units::Count::get(),
+             "PFQ readiness diagnosis: Cap"),
+    ADD_STAT(lbmPfMiss, statistics::units::Count::get(),
+             "PFQ readiness diagnosis: Miss"),
+    ADD_STAT(lbmPfWb, statistics::units::Count::get(),
+             "PFQ readiness diagnosis: Wb"),
+    ADD_STAT(lbmPfExtraOnly, statistics::units::Count::get(),
+             "PFQ readiness diagnosis: ExtraOnly"),
+    ADD_STAT(lbmPfExtraNoArb, statistics::units::Count::get(),
+             "PFQ readiness diagnosis: ExtraNoArb"),
     ADD_STAT(mainPipePfDequeue, statistics::units::Count::get(),
              "Instrumented MainPipe prefetch: Dequeue"),
     ADD_STAT(mainPipePfS2Attempts, statistics::units::Count::get(),
