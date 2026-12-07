@@ -1,5 +1,5 @@
 name: Manual Performance Test
-run-name: PR1447 export completed performance statistics
+run-name: PR1447 export native FALU latency statistics
 on:
   workflow_dispatch:
 permissions:
@@ -20,9 +20,12 @@ jobs:
           destination = Path('pr1447-results')
           data = [
               ('zeusmp-base', '1.0c', 2580, 47186680797, '23ae0fd24d70cf51890d76b8dc7302f9b98f4868', 26),
-              ('zeusmp-pr', '1.0c', 2639, 47861730215, '7eda3713102a66f5eba0fea6ad5f27329c1f1e57', 26),
+              ('zeusmp-pr', '1.0c', 2646, 47871596810, '31ecfe0c1460dd69a98f2a995fd4ee32fb867763', 26),
               ('spec06-base', '0.3c', 2637, 47860560537, '23ae0fd24d70cf51890d76b8dc7302f9b98f4868', 145),
-              ('spec06-pr', '0.3c', 2640, 47861740950, '7eda3713102a66f5eba0fea6ad5f27329c1f1e57', 145),
+              ('spec06-pr', '0.3c', 2648, 47871612951, '31ecfe0c1460dd69a98f2a995fd4ee32fb867763', 145),
+              ('sphinx3-base', '1.0c', 2641, 47869329453, '23ae0fd24d70cf51890d76b8dc7302f9b98f4868', 18),
+              ('sphinx3-pr', '1.0c', 2647, 47871605407, '31ecfe0c1460dd69a98f2a995fd4ee32fb867763', 18),
+              ('sphinx3-preserved-latency', '1.0c', 2642, 47869339897, '7eda3713102a66f5eba0fea6ad5f27329c1f1e57', 18),
           ]
           for tag, coverage, number, runid, sha, size in data:
               profile = root / f'spec06-rva23-novec-gcc16-{coverage}'
