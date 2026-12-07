@@ -360,7 +360,6 @@ IssueQue::IssueQue(const IssueQueParams& params)
       vectorStoreSplitStates(params.vectorSplitUnits),
       vectorReadyQEvent([this]() { processVectorReadyQ(); },
                         csprintf("%s.vectorReadyQEvent", params.name)),
-      trackFpDividerSeparately(params.trackFpDividerSeparately),
       selector(params.sel)
 {
     panic_if(vectorSplitUnits == 0,
