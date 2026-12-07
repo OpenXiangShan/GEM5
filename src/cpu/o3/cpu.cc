@@ -674,15 +674,12 @@ CPU::tick()
         dip->tick();
     }
 
-    // A suspended thread can still have MainPipe prefetch work.
     if (!tickEvent.scheduled()) {
         if (_status == SwitchedOut) {
             DPRINTF(O3CPU, "Switched out!\n");
             // increment stat
             lastRunningCycle = curCycle();
-        } else if ((!activityRec.active() || _status == Idle) &&
-                   !iew.ldstQueue.readyDcachePrefetch() &&
-                   !iew.ldstQueue.hasDcachePrefetchInFlight()) {
+        } else if (!activityRec.active() || _status == Idle) {
             DPRINTF(O3CPU, "Idle!\n");
             lastRunningCycle = curCycle();
             cpuStats.timesIdled++;
@@ -1673,12 +1670,9 @@ CPU::wakeDependents(const DynInstPtr &inst)
 }
 */
 void
-CPU::wakeCPU(bool force_tick)
+CPU::wakeCPU()
 {
-    // The PFQ event can reach an idle CPU with recorded activity or a
-    // squashed tick. Ordinary callers keep the activity check.
-    if ((!force_tick && activityRec.active()) ||
-        (tickEvent.scheduled() && (!force_tick || !tickEvent.squashed()))) {
+    if (activityRec.active() || tickEvent.scheduled()) {
         DPRINTF(Activity, "CPU already running.\n");
         return;
     }
@@ -1693,7 +1687,7 @@ CPU::wakeCPU(bool force_tick)
         baseStats.numCycles += cycles;
     }
 
-    scheduleTickEvent(Cycles(0));
+    schedule(tickEvent, clockEdge());
 }
 
 void

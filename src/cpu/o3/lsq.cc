@@ -1519,7 +1519,7 @@ LSQ::wakeDcachePrefetch()
 {
     if (!readyDcachePrefetch())
         return;
-    cpu->wakeCPU(/*force_tick=*/true);
+    cpu->wakeCPU();
     cpu->activityThisCycle();
 }
 

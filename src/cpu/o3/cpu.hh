@@ -598,8 +598,8 @@ class CPU : public BaseCPU
         activityRec.deactivateStage(idx);
     }
 
-    /** Force a tick only from the asynchronous PFQ ready event. */
-    void wakeCPU(bool force_tick = false);
+    /** Wakes the CPU, rescheduling the CPU if it's not already active. */
+    void wakeCPU();
 
     virtual void wakeup(ThreadID tid) override;
 
