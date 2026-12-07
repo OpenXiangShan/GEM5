@@ -90,6 +90,20 @@ VPUnit::valueMispredicted(const VPMispredictionInfo &mispInfo,
     (void)record;
 }
 
+void
+VPUnit::fetchInstruction(const VPFetchInfo &fetchInfo)
+{
+    (void)fetchInfo;
+}
+
+void
+VPUnit::recoveryApplied(const VPRecoveryInfo &recoveryInfo,
+        VPPredictionRecord *record)
+{
+    (void)recoveryInfo;
+    (void)record;
+}
+
 /** Ignore per-instruction commit notifications by default. */
 void
 VPUnit::commitInstruction(const VPCommitInfo &commitInfo)

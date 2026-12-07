@@ -99,6 +99,7 @@ def setKmhV3IdealParams(args, system):
                                 # ExampleValuePredictor(),
                                 EStride()
                                 # EgDiff(),
+                                # VTAGE(),
                             ],
                             arb=CVPConfidenceArb(counterBits=6)
                         )
