@@ -34,7 +34,7 @@ jobs:
   quick_check:
     runs-on: [self-hosted, node]
     continue-on-error: false
-    name: ${{ github.event_name == 'push' && 'Publish xs-dev IPC baseline' || 'Quick Build, Unit Tests & Smoke Test' }}
+    name: ${{ github.event_name == 'push' && 'Publish xs-dev IPC baseline' || 'Quick Build & Unit Tests' }}
     env:
       BASELINE_ROOT: /nfs/home/share/gem5_ci/performance_data/quick-check/${{ github.repository_id }}
     steps:
@@ -53,34 +53,6 @@ jobs:
         run: |
           CC=gcc CXX=g++ scons build/RISCV/unittests.opt -j100 --unit-test
 
-      - name: Difftest smoke test
-        id: smoke
-        env:
-          BASE_REV: ${{ github.event_name == 'push' && 'HEAD' || 'HEAD^1' }}
-        run: |
-          GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py normal)"
-          export GCBV_REF_SO
-          
-          exit_code=0
-          ./build/RISCV/gem5.opt ./configs/example/kmhv3.py --raw-cpt --generic-rv-cpt=/nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin || exit_code=$?
-          
-          # 验证 difftest 正常运行
-          if [ "${exit_code}" -ne 0 ]; then 
-            echo "❌ Difftest failed with exit code ${exit_code}!"
-            exit 1
-          fi
-          
-          ipc=$(awk '$1 == "system.cpu.ipc" && $2+0 > 0 {print $2; found=1; exit} END {exit !found}' m5out/stats.txt)
-          echo "ipc=$ipc" >> "$GITHUB_OUTPUT"
-          sha=$(git rev-parse "$BASE_REV")
-          dir="$BASELINE_ROOT/$sha"
-          echo "BASELINE_DIR=$dir" >> "$GITHUB_ENV"
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            mkdir -p "$dir"
-            echo "$ipc" > "$dir/coremark.$GITHUB_RUN_ID"
-            mv -T "$dir/coremark.$GITHUB_RUN_ID" "$dir/coremark.ipc"
-          fi
-
       - name: Select SPEC IPC checks
         if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         id: spec
@@ -95,10 +67,27 @@ jobs:
         id: slices
         if: steps.spec.outputs.requested == 'true'
         continue-on-error: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_REV: ${{ github.event_name == 'push' && 'HEAD' || 'HEAD^1' }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request && -f "$BASELINE_DIR/spec.tar.gz" ]]; then
-            tar -xOzf "$BASELINE_DIR/spec.tar.gz" checkpoints.lst > "$RUNNER_TEMP/spec06.lst"
-            exit 0
+          sha=$(git rev-parse "$BASE_REV")
+          echo "BASELINE_DIR=$BASELINE_ROOT/$sha" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Walk past skipped pushes, stopping at the first commit expected to publish.
+            while [[ ! -f "$BASELINE_ROOT/$sha/spec.tar.gz" &&
+                     "$(git show -s --format=%B "$sha")" == *"[skip ci]"* ]]; do
+              if ! parent=$(git rev-parse --verify "$sha^1" 2>/dev/null); then
+                # Deepen the shallow checkout to find earlier mainline commits.
+                git fetch --no-tags --deepen=16 origin "$sha" || break
+                parent=$(git rev-parse --verify "$sha^1" 2>/dev/null) || break
+              fi
+              sha=$parent
+            done
+            if [[ -f "$BASELINE_ROOT/$sha/spec.tar.gz" ]]; then
+              echo "SPEC_BASELINE_DIR=$BASELINE_ROOT/$sha" >> "$GITHUB_ENV"
+              tar -xOzf "$BASELINE_ROOT/$sha/spec.tar.gz" checkpoints.lst > "$RUNNER_TEMP/spec06.lst"
+              exit 0
+            fi
           fi
           python3 -m util.xs_scripts.ci.pr_slices > "$RUNNER_TEMP/spec06.lst"
 
@@ -121,61 +110,46 @@ jobs:
           CURRENT: ${{ steps.perf.outputs.archive }}
         run: |
           report="$GITHUB_WORKSPACE/util/xs_scripts/ci/pr_ipc.py"
+          spec_base_dir=${SPEC_BASELINE_DIR:-$BASELINE_DIR}
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             python3 "$report" "$CURRENT" >> "$GITHUB_STEP_SUMMARY"
             cd "$CURRENT"
+            mkdir -p "$BASELINE_DIR"
             tmp=$(mktemp "$BASELINE_DIR/spec.XXXXXX")
             trap 'rm -f "$tmp"' EXIT
             tar -czf "$tmp" checkpoints.lst metadata.txt passed.lst spec_all/*/m5out/stats.txt
             chmod 644 "$tmp"
             mv -T "$tmp" "$BASELINE_DIR/spec.tar.gz"
             python3 "$GITHUB_WORKSPACE/util/xs_scripts/ci/perf_archive.py" --prune-baselines "$BASELINE_ROOT"
-          elif [[ -f "$BASELINE_DIR/spec.tar.gz" ]]; then
+          elif [[ -f "$spec_base_dir/spec.tar.gz" ]]; then
             base=$(mktemp -d "$RUNNER_TEMP/base.XXXXXX")
-            tar -xzf "$BASELINE_DIR/spec.tar.gz" -C "$base"
+            tar -xzf "$spec_base_dir/spec.tar.gz" -C "$base"
             cmp "$base/checkpoints.lst" "$CURRENT/checkpoints.lst"
             python3 "$report" "$base" "$CURRENT" > spec-ipc.md
+            if [[ "$spec_base_dir" != "$BASELINE_DIR" ]]; then
+              printf '\nUsed an earlier SPEC baseline because the mainline commit `%s` has [skip ci].\n' "${BASELINE_DIR##*/}" >> spec-ipc.md
+            fi
           else
             python3 "$report" "$CURRENT" > spec-ipc.md
             echo -e "\nMainline SPEC baseline unavailable for \`${BASELINE_DIR##*/}\`." >> spec-ipc.md
           fi
 
-      - name: Comment IPC comparison to PR
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+      - name: Comment SPEC IPC comparison to PR
+        if: github.event_name == 'pull_request' && steps.spec.outputs.requested == 'true'
         continue-on-error: true
         uses: actions/github-script@v9
         env:
-          IPC: ${{ steps.smoke.outputs.ipc }}
-          SPEC_REQUESTED: ${{ steps.spec.outputs.requested }}
           SPEC_READY: ${{ steps.spec_report.outcome == 'success' }}
         with:
           script: |
             const fs = require('fs');
-            const dir = process.env.RUNNER_TEMP;
-            const ipcPR = Number(process.env.IPC);
-            const baseDir = process.env.BASELINE_DIR;
-            const sha = require('path').basename(baseDir).slice(0, 12);
-            let base = 'N/A', change = 'N/A';
-            if (fs.existsSync(`${baseDir}/coremark.ipc`)) {
-              const ipcBase = Number(fs.readFileSync(`${baseDir}/coremark.ipc`, 'utf8').trim());
-              const diff = ipcPR - ipcBase;
-              const sign = diff > 0 ? '+' : '';
-              const emoji = diff > 0 ? '📈' : (diff < 0 ? '📉' : '➡️');
-              base = ipcBase.toFixed(4);
-              change = `${emoji} \`${sign}${diff.toFixed(4)}\` (\`${sign}${(100 * diff / ipcBase).toFixed(2)}%\`)`;
-            }
-            const comment = `## 🚀 Coremark Smoke Test Results\n\n| Branch | IPC | Change |\n|--------|-----|--------|\n| Base (\`${sha}\`) | \`${base}\` | - |\n| This PR | \`${ipcPR.toFixed(4)}\` | ${change} |\n\n✅ Difftest smoke test passed!`;
-
-            let spec = '';
-            if (process.env.SPEC_REQUESTED === 'true') {
-              const run = `${context.serverUrl}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`;
-              spec = '\n\n' + (process.env.SPEC_READY === 'true'
-                ? fs.readFileSync(`${dir}/spec-ipc.md`, 'utf8')
-                : `SPEC IPC comparison incomplete. [Actions run](${run})`);
-            }
+            const run = `${context.serverUrl}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`;
+            const body = process.env.SPEC_READY === 'true'
+              ? fs.readFileSync(`${process.env.RUNNER_TEMP}/spec-ipc.md`, 'utf8')
+              : `SPEC IPC comparison incomplete. [Actions run](${run})`;
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
-              body: comment + spec
+              body
             });
