@@ -20,6 +20,7 @@ TEST(PGMDP, MinimumExecutionsAndFrozenROI)
     EXPECT_TRUE(profile.bypass(0x100));
     EXPECT_FALSE(profile.bypass(0x104));
     EXPECT_EQ(profile.annotatedPCs(), 1);
+    EXPECT_EQ(profile.annotatedLoads(), std::unordered_set<uint64_t>({0x100}));
     EXPECT_EQ(profile.profiledPCs(), 2);
     for (int i = 0; i < 1000; ++i) {
         profile.recordStore(0x800, 8);
@@ -30,6 +31,7 @@ TEST(PGMDP, MinimumExecutionsAndFrozenROI)
     EXPECT_TRUE(profile.bypass(0x100));
     EXPECT_FALSE(profile.bypass(0x108));
     EXPECT_EQ(profile.loadSamples(), 199);
+    EXPECT_EQ(profile.annotatedLoads(), std::unordered_set<uint64_t>({0x100}));
 }
 
 TEST(PGMDP, FivePercentBoundaryAndByteOverlap)

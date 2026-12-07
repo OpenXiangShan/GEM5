@@ -88,6 +88,7 @@ class PGMDP
     uint64_t profiledPCs() const { return frozen ? staticPCs : profile.size(); }
     uint64_t loadSamples() const { return samples; }
     uint64_t nearLoadSamples() const { return nearSamples; }
+    const std::unordered_set<uint64_t> &annotatedLoads() const { return labels; }
 
     /** The same frozen label guards SSIT/LFST training after a rollback. */
     template<class Predictor>

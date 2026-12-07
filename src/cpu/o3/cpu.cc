@@ -47,6 +47,7 @@
 #include <limits>
 
 #include "arch/riscv/regs/misc.hh"
+#include "base/output.hh"
 #include "config/the_isa.hh"
 #include "cpu/activity.hh"
 #include "cpu/checker/cpu.hh"
@@ -1547,8 +1548,18 @@ CPU::instDone(ThreadID tid, const DynInstPtr &inst)
             fprintf(stderr, "Will trigger stat dump and reset\n");
             statistics::schedStatEvent(true, true, curTick(), 0);
             scheduleInstStop(tid,0,"Will trigger stat dump and reset");
-            if (pgMDP)
+            if (pgMDP) {
                 pgMDP->freeze();
+                const auto &labels = pgMDP->annotatedLoads();
+                std::vector<uint64_t> pcs(labels.begin(), labels.end());
+                std::sort(pcs.begin(), pcs.end());
+                auto file = simout.create("pgmdp_labels.txt", false, true);
+                auto &out = *file->stream();
+                out << "# Frozen load PCs at native warmup end\n" << std::hex;
+                for (auto pc : pcs)
+                    out << "0x" << pc << '\n';
+                simout.close(file);
+            }
             warmup_done = true;
         }
     }
