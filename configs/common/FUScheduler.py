@@ -300,19 +300,6 @@ class KMHV3Scheduler(Scheduler):
             for port in iq.oports:
                 port.rp.clear()
 
-class KMHV3NonPipelinedDivScheduler(KMHV3Scheduler):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        # These ports are reserved by non-pipelined division. Keep the
-        # shared scheduler's full ALU capabilities for other configurations.
-        for iq in self.IQs:
-            if iq.name not in ("fpIQ1", "fpIQ2"):
-                continue
-            alu = iq.oports[0].fu[0]
-            alu.opList = [op for op in alu.opList
-                          if str(op.opClass) != "FloatAdd"]
-
-
 class KMHV3SpMTScheduler(Scheduler):
     __intIQs = [
         IssueQue(name='intIQ0', inports=2, size=16, oports=[

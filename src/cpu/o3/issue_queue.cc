@@ -359,6 +359,7 @@ IssueQue::IssueQue(const IssueQueParams& params)
       vectorStoreSplitStates(params.vectorSplitUnits),
       vectorReadyQEvent([this]() { processVectorReadyQ(); },
                         csprintf("%s.vectorReadyQEvent", params.name)),
+      trackFpDividerSeparately(params.trackFpDividerSeparately),
       selector(params.sel)
 {
     panic_if(vectorSplitUnits == 0,
@@ -376,6 +377,8 @@ IssueQue::IssueQue(const IssueQueParams& params)
     }
 
     portBusy.resize(outports, 0);
+    if (trackFpDividerSeparately)
+        fpDividers.resize(outports);
 
     intRdRfTPI.resize(outports);
     fpRdRfTPI.resize(outports);
@@ -1194,6 +1197,28 @@ IssueQue::addIfReady(const DynInstPtr& inst)
     }
 }
 
+bool
+IssueQue::usesSeparateFpDivider(const DynInstPtr& inst) const
+{
+    const auto op = inst->opClass();
+    return trackFpDividerSeparately && !inst->isVector() &&
+           (op == FloatDivOp || op == FloatSqrtOp) && !opPipelined[op];
+}
+
+void
+IssueQue::clearBusy(const DynInstPtr& inst)
+{
+    const auto port = inst->issueportid;
+    if (usesSeparateFpDivider(inst)) {
+        auto& divider = fpDividers[port];
+        // A squashed operation may finish after a replacement reserves the FU.
+        if (divider.owner == inst->seqNum)
+            divider = {};
+    } else {
+        portBusy[port] = 0;
+    }
+}
+
 void
 IssueQue::cancel(const DynInstPtr& inst)
 {
@@ -1204,7 +1229,7 @@ IssueQue::cancel(const DynInstPtr& inst)
     inst->setCancel();
     if (inst->isScheduled() && !opPipelined[inst->opClass()]) {
         inst->clearScheduled();
-        portBusy[inst->issueportid] = 0;
+        clearBusy(inst);
     }
 
     iqstats->canceledInst++;
@@ -1243,7 +1268,15 @@ IssueQue::selectInst()
 
             uint32_t lat = scheduler->getOutputDistance(inst);
             uint64_t busy_bit = (lat > 63 ? -1 : (1llu << lat));
-            if (!(portBusy[pi] & busy_bit)) {
+            const bool separate_divider = usesSeparateFpDivider(inst);
+            uint64_t busy = portBusy[pi];
+            if (trackFpDividerSeparately) {
+                const auto& divider = fpDividers[pi];
+                busy |= divider.writeback;
+                if (separate_divider && divider.owner != 0)
+                    busy = ~uint64_t{0};
+            }
+            if (!(busy & busy_bit)) {
                 DPRINTF(Schedule, "[sn %ld] was selected\n", inst->seqNum);
                 // get regfile write port
                 for (int i = 0; i < inst->numDestRegs(); i++) {
@@ -1342,7 +1375,11 @@ IssueQue::scheduleInst()
             toIssue->push(inst);
             inst->issueportid = pi;
 
-            if (!opPipelined[inst->opClass()]) {
+            if (usesSeparateFpDivider(inst)) {
+                const auto distance = scheduler->getOutputDistance(inst);
+                assert(distance < 64 && fpDividers[pi].owner == 0);
+                fpDividers[pi] = {inst->seqNum, uint64_t{1} << distance};
+            } else if (!opPipelined[inst->opClass()]) {
                 portBusy[pi] = -1ll;
             } else if (scheduler->getOutputDistance(inst) > 1 && inst->numDestRegs() > 0) {
                 portBusy[pi] |= 1ll << scheduler->getOutputDistance(inst);
@@ -1374,6 +1411,8 @@ IssueQue::tick()
     for (auto& t : portBusy) {
         t = t >> 1;
     }
+    for (auto& divider : fpDividers)
+        divider.writeback >>= 1;
 }
 
 bool
@@ -1539,7 +1578,7 @@ IssueQue::doSquash(SquashInfo squashInfo)
                 (*it)->setIssued();
             }
             if ((*it)->isScheduled() && (*it)->issueportid >= 0 && !opPipelined[(*it)->opClass()]) {
-                portBusy.at((*it)->issueportid) = 0;
+                clearBusy(*it);
             }
 
             (*it)->setSquashedInIQ();
@@ -2640,7 +2679,7 @@ void
 Scheduler::bypassWriteback(const DynInstPtr& inst)
 {
     if (!opPipelined[inst->opClass()] && inst->issueportid >= 0) {
-        inst->issueQue->portBusy[inst->issueportid] = 0;
+        inst->issueQue->clearBusy(inst);
     }
     cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtBypassVal);
     DPRINTF(Schedule, "[sn:%llu] bypass write\n", inst->seqNum);
