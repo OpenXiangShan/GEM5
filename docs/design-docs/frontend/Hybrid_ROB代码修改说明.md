@@ -96,11 +96,13 @@ ROB trace 记录分配 id、成员 slot、移除原因、保留边界及降级�
 
 ## 6. 建模边界
 
-`BaseO3CPU` 的单线程 RAB 默认 `numRABEntries=352`，`kmhv3.py` 和 `idealkmhv3.py` 均继承此默认值。设为 `0` 会同时绕过 RAB 容量准入和映射写口宽度限制，但仍保留单线程映射占用及峰值统计；因此与 `0` 对比不能只归因于容量。研究容量影响时，应使用足够大的正容量作为参照，保留写口宽度模型和注册许可。SMT 不限制容量，也不记录 RAB 映射。
+`BaseO3CPU` 的单线程 RAB 默认值为 `numRABEntries=0`。`kmhv2.py` 和普通 `se.py` 继承该值。全系统配置 `kmhv3.py` 和 `idealkmhv3.py` 显式设置为 352 项，适用于包括 Hybrid 在内的单线程 ROB 策略。SE 模式下，`se.py --ideal-kmhv3` 也显式设置为 352 项。
+
+设为 `0` 会同时关闭 RAB 容量限制和每周期映射写口限制，单线程仍记录映射占用及峰值。若要单独衡量容量的影响，应使用足够大的正容量作为对照，以保留相同的写口宽度和准入规则。SMT 不限制容量，也不记录 RAB 映射。
 
 Rename 统计整数、浮点和向量目的映射，ROB 实际接收指令时才计入占用；包含 move elimination、重复物理映射和内部临时映射，写零寄存器、Misc、RMisc（包括 VL/VTYPE）和 CC 不计入。正容量按昆明湖 V3 `Rab.scala` 的两级准入规则，本拍入队后、回收前采样空位，许可下一拍使用。ROB 入队至少留 `renameWidth` 个空位，向 ROB 发出新一批指令至少留 `2 * renameWidth` 个；等于门槛可通过，门关闭时零写入指令也不能绕过。正容量小于两组宽度会在启动时报错。
 
-gem5 在 Rename 输出端使用 Dispatch 许可，在 ROB 插入端使用普通入队许可。Rename 可暂存一组已重命名指令等待许可，先发送暂存组，再接收替换组；暂存映射仍到 ROB 接收时才计入占用。正容量下，多目的指令按映射数占用写口，必要时按指令边界拆批；单条不可拆分且超过写口宽度的指令须独占一批，且映射必须放得下。沿用原有 commit/squash 序号边界回收；ROB 恢复时不入队，未复刻独立 RAB walk 状态机或严格的每拍回收带宽。
+gem5 在 Rename 输出端使用 Dispatch 许可，在 ROB 插入端使用普通入队许可。Rename 可暂存一组已重命名指令等待许可，先发送暂存组，再接收替换组；暂存映射仍到 ROB 接收时才计入占用。正容量下，多目的指令按映射数占用写口，必要时按指令边界拆批；单条指令需要的映射写入数若超过 `renameWidth`，Rename 会报错并终止模拟。沿用原有 commit/squash 序号边界回收；ROB 恢复时不入队，未复刻独立 RAB walk 状态机或严格的每拍回收带宽。
 
 `rename.rabPeakOccupancy` 记录统计窗口内的最大实际占用（含窗口起点）。有 Rename 输入等待且最终停顿原因归为 `RABFull` 时，`rename.stallEvents::RABFull` 每周期最多计一次，同时记录线程 0 的分布项；单线程运行的 `rename.smtStallEvents_RABFull::0` 与总计数相等。该停顿原因包含 RAB 准入和映射写口宽度反压。Rename debug trace 记录 ROB 入队时的映射数和占用。
 

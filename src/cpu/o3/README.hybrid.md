@@ -88,12 +88,16 @@ sequence prefix is propagated consistently to Rename, IQ, and LSQ.
 
 ## Single-thread RAB capacity
 
-`BaseO3CPU` defaults to `numRABEntries=352`. Both `kmhv3.py` and
-`idealkmhv3.py` inherit this default for every single-thread ROB policy,
-including Hybrid. With `renameWidth=8`, use
-`--param='system.cpu[0].numRABEntries=16'` for capacity pressure. Zero
-bypasses both the capacity and mapping write-width limits while preserving
-single-thread occupancy accounting. To isolate capacity effects, compare
+`BaseO3CPU` defaults to `numRABEntries=0`. The KMHv2 configuration
+(`kmhv2.py`) and the default SE profile (`se.py`) inherit this value.
+The full-system configurations `kmhv3.py` and `idealkmhv3.py` explicitly
+set the capacity to 352 entries for all single-thread ROB policies, including
+Hybrid. The SE profile selected by `se.py --ideal-kmhv3` also sets it to 352.
+
+A value of zero disables both the RAB capacity limit and the per-cycle limit
+on mapping writes. Single-thread runs still track occupancy. With
+`renameWidth=8`, use `--param='system.cpu[0].numRABEntries=16'` for
+capacity pressure. To isolate capacity effects, compare
 against a large positive capacity so both runs enforce the same write width.
 SMT runs do not track RAB mappings.
 
