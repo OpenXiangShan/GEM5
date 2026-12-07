@@ -394,6 +394,8 @@ class Queued : public Base
         return pfq.empty() ? MaxTick : pfq.front().tick;
     }
 
+    void traceLbmHead(unsigned mask) const;
+
     void printQueue(const std::list<DeferredPacket> &queue) const;
 
   protected:

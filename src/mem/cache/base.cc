@@ -43,6 +43,8 @@
  * Definition of BaseCache functions.
  */
 
+#include "sim/lbm_line_trace.hh"
+
 #include <cstdlib>
 #include "mem/cache/base.hh"
 
@@ -72,6 +74,7 @@
 #include "mem/cache/compressors/base.hh"
 #include "mem/cache/mshr.hh"
 #include "mem/cache/prefetch/associative_set_impl.hh"
+#include "mem/cache/prefetch/queued.hh"
 #include "mem/cache/queue_entry.hh"
 #include "mem/cache/tags/compressed_tags.hh"
 #include "mem/cache/tags/super_blk.hh"
@@ -728,6 +731,11 @@ BaseCache::recvTimingReq(PacketPtr pkt)
 
     registerDcacheMainPipeLSQ(pkt->getLSQPtr());
 
+    if (lbmtrace::active && usesDcachePrefetchMainPipe() &&
+        pkt->isRead() && pkt->req->hasPC() && !pkt->req->isInstFetch() &&
+        pkt->cmd != MemCmd::HardPFReq && !pkt->isStorePFTrain()) {
+        lbmtrace::event("demand", pkt, blkSize, 0, 0, pkt->req->getPC());
+    }
     calReqInterval(pkt);
 
     if (pkt->isStorePFTrain()) {
@@ -1002,6 +1010,15 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
                 const bool cap = !hasMSHRCapacityForPrefetch(reserve);
                 const bool miss = mshrQueue.getNext();
                 const bool wb = writeBuffer.getNext();
+                if (lbmtrace::active) {
+                    auto *queued = dynamic_cast<prefetch::Queued *>(prefetcher);
+                    if (queued) {
+                        const unsigned mask = (cap ? 1 : 0) | (miss ? 2 : 0) |
+                            (wb ? 4 : 0) |
+                            (!hasMSHRCapacityForPrefetch() ? 8 : 0);
+                        queued->traceLbmHead(mask);
+                    }
+                }
                 if (lbmLastPfReadyTick != curTick()) {
                     lbmLastPfReadyTick = curTick();
                     ++stats.lbmPfReadyChecks;
@@ -1019,6 +1036,7 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
                 PacketPtr pkt = prefetcher->getPacket();
                 panic_if(!pkt, "%s: ready L1D prefetch source returned no packet",
                          name());
+                lbmtrace::event("dequeue", pkt, blkSize);
                 ++stats.mainPipePfDequeue;
                 notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
                 o3::LSQ::DcacheMainPipeRequest req;
@@ -1104,6 +1122,8 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
         late = "write buffer";
     }
     if (late) {
+        if (main_pipe)
+            lbmtrace::event(late, pkt, blkSize);
         if (source == PrefetchSourceType::SStream)
             prefetcher->streamPflate();
         DPRINTF(HWPrefetch, "%s prefetch %#x hit in %s\n",
@@ -1113,12 +1133,14 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
 
     if (main_pipe) {
         if (!hasMSHRCapacityForPrefetch()) {
+            lbmtrace::event("capacity", pkt, blkSize);
             ++stats.mainPipePfS2CapacityReject;
             DPRINTF(HWPrefetch,
                     "MainPipe prefetch %#x rejected: MSHR capacity\n", addr);
             return nullptr;
         }
         if (!tryAcquireMSHRCycle()) {
+            lbmtrace::event("bandwidth", pkt, blkSize);
             ++stats.mainPipePfS2BandwidthReject;
             DPRINTF(HWPrefetch,
                     "MainPipe prefetch %#x rejected: MSHR bandwidth\n", addr);
@@ -1126,8 +1148,10 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
         }
     }
 
-    if (main_pipe)
+    if (main_pipe) {
+        lbmtrace::event("allocate", pkt, blkSize);
         ++stats.mainPipePfNewMSHR;
+    }
     DPRINTF(HWPrefetch, "%s prefetch %#x allocated MSHR\n",
             main_pipe ? "MainPipe" : "Classic", addr);
     assert(pkt->req->requestorId() < system->maxRequestors());

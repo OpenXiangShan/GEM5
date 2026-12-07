@@ -14,41 +14,39 @@ jobs:
       - uses: ./.github/actions/build-dramsim
       - name: Build GEM5 fast
         shell: bash
-        run: |
-          set -euo pipefail
-          export GEM5_HOME="$PWD"
-          export GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py normal)"
-          bash util/pgo/basic_pgo_new.sh
-      - name: Run paired lbm with NEMU Difftest
+        run: CC=clang CXX=clang++ scons build/RISCV/gem5.fast --linker=gold -j64
+      - name: Trace paired lbm windows with NEMU Difftest
         shell: bash
         run: |
           set -euo pipefail
-          run_lbm() {
+          cpt=/nfs/home/share/checkpoints_profiles/spec06_gcc16_rva23_novec_260820/checkpoint/lbm/6382/_6382_0.375486_memory_.zstd
+          ref=/nfs/home/share/gem5_ci/ref/releases/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc/normal-dedup/riscv64-nemu-interpreter-so
+          run_slice() {
             local variant=$1
             shift
-            env "$@" python3 -m util.xs_scripts.ci.run_perf_ci \
-              --config-path configs/example/kmhv3.py \
-              --benchmark-type spec06-rva23-novec-gcc16-0.3c \
-              --specific-benchmarks lbm --local-jobs 1 \
-              --archive-root "$RUNNER_TEMP/lbm-${GITHUB_RUN_ID}/$variant"
+            local out="$PWD/evidence/$variant"
+            mkdir -p "$out"
+            env GEM5_LBM_LINE_TRACE=1 "$@" build/RISCV/gem5.fast -d "$out" \
+              configs/example/kmhv3.py --generic-rv-cpt="$cpt" --enable-mem-dedup \
+              --enable-difftest --difftest-ref-so="$ref" \
+              --warmup-insts-no-switch=20000000 --maxinsts=20500000 \
+              --enable-arch-db --arch-db-dump-lifetime --arch-db-file="$out/life.sqlite" \
+              >"$out/simulator.out" 2>"$out/simulator.err"
+            grep '^LBM,' "$out/simulator.err" > "$out/events.csv"
+            sed -i '/^LBM,/d' "$out/simulator.err"
+            grep -F 'a thread reached the max instruction count' "$out/simulator.out"
+            grep -F 'for difftest' "$out/simulator.out" "$out/simulator.err"
+            test -s "$out/life.sqlite"
           }
-          run_lbm control & control=$!
-          run_lbm reserve0 GEM5_LBM_NO_EXTRA_PREFETCH_RESERVE=1 & experiment=$!
-          wait "$control"
-          wait "$experiment"
-          mkdir evidence
-          for variant in control reserve0; do
-            shopt -s nullglob
-            archives=("$RUNNER_TEMP/lbm-${GITHUB_RUN_ID}/$variant"/spec06-rva23-novec-gcc16-0.3c/*)
-            test "${#archives[@]}" = 1
-            grep -Fx lbm_6382 "${archives[0]}/passed.lst"
-            slice="${archives[0]}/spec_all/lbm_6382"
-            cp "$slice/m5out/stats.txt" "evidence/$variant.stats.txt"
-            cp "$slice/m5out/config.ini" "evidence/$variant.config.ini"
-            cp "$slice/log.txt" "evidence/$variant.log.txt"
-          done
+          run_slice control & control_pid=$!
+          run_slice reserve0 GEM5_LBM_NO_EXTRA_PREFETCH_RESERVE=1 & reserve_pid=$!
+          failure=0
+          wait "$control_pid" || failure=1
+          wait "$reserve_pid" || failure=1
+          exit "$failure"
       - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
         with:
-          name: lbm-pfq-ab
+          name: lbm-line-perfcct
           path: evidence/
           if-no-files-found: error

@@ -40,6 +40,8 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "sim/lbm_line_trace.hh"
+
 #include "cpu/o3/cpu.hh"
 
 #include <algorithm>
@@ -1502,6 +1504,7 @@ CPU::instDone(ThreadID tid, const DynInstPtr &inst)
             statistics::schedStatEvent(true, true, curTick(), 0);
             scheduleInstStop(tid,0,"Will trigger stat dump and reset");
             warmup_done = true;
+            lbmtrace::active = lbmtrace::requested;
         }
     }
 

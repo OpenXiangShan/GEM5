@@ -1,3 +1,5 @@
+#include "sim/lbm_line_trace.hh"
+
 #include "cpu/o3/perfCCT.hh"
 
 #include "cpu/o3/dyn_inst.hh"
@@ -106,7 +108,7 @@ PerfCCT::updateInstMeta(InstSeqNum sn, const InstDetail detail, const uint64_t v
 void
 PerfCCT::commitMeta(InstSeqNum sn)
 {
-    if (!enableCCT) [[likely]] {
+    if (!enableCCT || (lbmtrace::requested && !lbmtrace::active)) [[likely]] {
         return;
     }
     auto meta = getMeta(sn);

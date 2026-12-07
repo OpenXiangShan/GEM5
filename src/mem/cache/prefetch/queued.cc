@@ -35,6 +35,8 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "sim/lbm_line_trace.hh"
+
 #include "mem/cache/prefetch/queued.hh"
 
 #include <algorithm>
@@ -974,6 +976,11 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
                         blockAddress(itr->pfInfo.getAddr()));
                 late_in_pfq = true;  // hit in pf queue
                 late_pfq_src = itr->pfInfo.getXsMetadata().prefetchSource;
+                if (lbmtrace::active && cache && cache->level() == 1 &&
+                    !pkt->req->isInstFetch()) {
+                    lbmtrace::event("cancel", itr->pkt, blkSize, itr->tick, 0,
+                                    pkt->req->hasPC() ? pkt->req->getPC() : 0);
+                }
                 removed_head |= itr == pfq.begin();
                 delete itr->pkt;
                 itr = pfq.erase(itr);
@@ -1128,6 +1135,14 @@ Queued::admitIncomingPrefetchPacket(const PacketPtr &pkt)
         source = pkt->getPFSource();
     }
     return admitPfControlCandidate(source);
+}
+
+void
+Queued::traceLbmHead(unsigned mask) const
+{
+    if (!pfq.empty())
+        lbmtrace::event("head", pfq.front().pkt, blkSize, pfq.front().tick,
+                        mask);
 }
 
 PacketPtr
@@ -1642,6 +1657,8 @@ Queued::addToQueue(std::list<DeferredPacket> &queue,
                 queue.size(), it->pfInfo.getAddr());
         statsQueued.pfRemovedFull_srcs[it->pfInfo.getXsMetadata().prefetchSource]++;
 
+        if (lbmtrace::active && &queue == &pfq && cache && cache->level() == 1)
+            lbmtrace::event("evict", it->pkt, blkSize, it->tick);
         if (&queue == &pfq || !it->ongoingTranslation){
             delete it->pkt;
             queue.erase(it);
@@ -1682,8 +1699,11 @@ Queued::addToQueue(std::list<DeferredPacket> &queue,
         }
     }
 
-    if (&queue == &pfq && !pfq.empty() && cache)
+    if (&queue == &pfq && !pfq.empty() && cache) {
+        if (lbmtrace::active && cache->level() == 1)
+            lbmtrace::event("enqueue", dpp.pkt, blkSize, dpp.tick);
         cache->notifyPrefetchReady(pfq.front().tick);
+    }
 
     if (debug::HWPrefetchQueue)
         printQueue(queue);
@@ -1709,6 +1729,8 @@ Queued::offloadToDownStream()
             DPRINTF(HWPrefetch, "Offload prefetch for %#x.\n", dpp_it->pkt->getAddr());
             // down stream must copy it instead of store its pointer
             hintDownStream->rxHint(&(*dpp_it));
+            if (lbmtrace::active && cache && cache->level() == 1)
+                lbmtrace::event("offload", dpp_it->pkt, blkSize, dpp_it->tick);
             dpp_it = pfq.erase(dpp_it);
         } else {
             dpp_it++;
