@@ -462,6 +462,7 @@ def setKmhV3IdealParams(args, system):
         cpu.phyregReleaseWidth = 12
         cpu.RobCompressPolicy = 'kmhv3'
         cpu.numROBEntries = 160
+        cpu.numRABEntries = 352
         cpu.CROB_instPerGroup = 2 # 1 if not using ROB compression
         cpu.enableDispatchStage = True
         cpu.numDQEntries = [8, 8, 8]
