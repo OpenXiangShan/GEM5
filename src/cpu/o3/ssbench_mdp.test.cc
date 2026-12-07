@@ -103,6 +103,8 @@ TEST(SSBenchMDP, AppleLoadHashStoreIdentityAndState)
     m.train(0x100, 0x200, true);
     EXPECT_TRUE(m.predict(0x100, 0x200));
     EXPECT_FALSE(m.predict(0x100, 0x204));
+    EXPECT_EQ(m.producerPCs(0x100), std::vector<uint64_t>({0x200}));
+    EXPECT_TRUE(m.producerPCs(0x104).empty());
     EXPECT_EQ(m.find(0x100, 0x200)->counter, 3);
     m.train(0x100, 0x200, true);
     EXPECT_EQ(m.find(0x100, 0x200)->counter, 4);

@@ -42,7 +42,7 @@ class SSBenchMDP : public SimObject
     struct Context
     {
         Addr key = 0, address = 0;
-        unsigned size = 0;
+        unsigned size = 0, pendingStores = 0;
         uint64_t waitStart = 0;
         bool resolved = false, trained = false, waited = false;
         bool waitActive = false, delayed = false;

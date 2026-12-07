@@ -58,6 +58,8 @@ SSBenchMDP::predict(const DynInstPtr &inst, bool &strict)
     }
     std::vector<InstSeqNum> producers;
     bool predicted = !model.pairs() && model.predict(c.key);
+    const auto predictedPCs = model.pairs() ? model.producerPCs(c.key) :
+                                            std::vector<uint64_t>{};
     // The virtual SQ is bounded (kmhv3: 128 entries). Keep address outcomes
     // separately from scheduling so training also covers squashed violations.
     if (inst->sqIt._cq) {
@@ -67,7 +69,9 @@ SSBenchMDP::predict(const DynInstPtr &inst, bool &strict)
             if (st->seqNum >= inst->seqNum) break;
             const bool ready = it->addrReady();
             const bool pairPrediction = model.pairs() &&
-                model.predict(c.key, st->pcState().instAddr());
+                std::find(predictedPCs.begin(), predictedPCs.end(),
+                          st->pcState().instAddr()) != predictedPCs.end();
+            c.pendingStores += !ready;
             c.stores.push_back({st->seqNum, st->pcState().instAddr(),
                                st->physEffAddr, st->effSize, ready,
                                predicted || pairPrediction, false});
@@ -102,25 +106,17 @@ void
 SSBenchMDP::resolve(Context &c)
 {
     if (!c.resolved || c.trained) return;
-    if (std::any_of(c.stores.begin(), c.stores.end(),
-                    [](const Store &s) { return !s.resolved; })) return;
+    if (c.pendingStores) return;
     // Aggregate all live instances per store PC. Apple store selection is
     // not recovered by SSBench: full store PC is an explicit assumption.
-    std::vector<Addr> seen;
+    std::map<Addr, bool> pairOutcomes;
     for (auto it = c.stores.rbegin(); it != c.stores.rend(); ++it) {
         const bool dep = overlap(c.address, c.size, it->address, it->size);
         c.dependent |= dep && (physicalIP() || model.pairs() || it->delayed);
-        if (model.pairs() &&
-            std::find(seen.begin(), seen.end(), it->pc) == seen.end()) {
-            seen.push_back(it->pc);
-            const bool pairDependent = std::any_of(
-                c.stores.begin(), c.stores.end(), [&](const Store &s) {
-                    return s.pc == it->pc &&
-                        overlap(c.address, c.size, s.address, s.size);
-                });
-            feedback(c, it->pc, pairDependent);
-        }
+        if (model.pairs()) pairOutcomes[it->pc] |= dep;
     }
+    for (const auto &[pc, dependent] : pairOutcomes)
+        feedback(c, pc, dependent);
     // Intel only updates when a preceding delayed store exists; AMD also
     // updates lone loads. The exact commercial feedback cycle is unknown.
     if (!model.pairs() && (physicalIP() || c.delayed))
@@ -173,13 +169,16 @@ SSBenchMDP::storeAddress(const DynInstPtr &inst)
     if (!inst->effAddrValid() || inst->getFault() != NoFault) return;
     for (auto &[seq, c] : contexts) {
         if (seq <= inst->seqNum || (c.trained && !c.waitActive)) continue;
-        for (auto &s : c.stores) {
-            if (s.seq == inst->seqNum) {
-                s.address = inst->physEffAddr;
-                s.size = inst->effSize;
-                s.resolved = true;
-            }
-        }
+        auto store = std::lower_bound(c.stores.begin(), c.stores.end(),
+            inst->seqNum, [](const Store &s, InstSeqNum seq) {
+                return s.seq < seq;
+            });
+        if (store == c.stores.end() || store->seq != inst->seqNum ||
+            store->resolved) continue;
+        store->address = inst->physEffAddr;
+        store->size = inst->effSize;
+        store->resolved = true;
+        --c.pendingStores;
         finishWait(c);
         resolve(c);
     }

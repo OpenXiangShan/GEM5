@@ -108,6 +108,20 @@ class SSBenchMDPModel
         touch(index / ways, index % ways);
         return profile().predicts(e->counter);
     }
+    std::vector<uint64_t> producerPCs(uint64_t load)
+    {
+        std::vector<uint64_t> result;
+        const unsigned set = setIndex(load), base = set * ways;
+        for (unsigned w = 0; w < ways; ++w) {
+            const auto &e = entries[base + w];
+            if (e.valid && e.load == loadTag(load) &&
+                profile().predicts(e.counter)) {
+                result.push_back(e.store);
+                touch(set, w);
+            }
+        }
+        return result;
+    }
     Update train(uint64_t load, uint64_t store, bool dependent)
     {
         if (!enabled()) return {};
