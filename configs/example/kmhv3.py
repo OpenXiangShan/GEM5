@@ -133,6 +133,7 @@ def setKmhV3Params(args, system):
         cpu.phyregReleaseWidth = 8
         cpu.RobCompressPolicy = 'none'
         cpu.numROBEntries = 352
+        cpu.numRABEntries = 352
         cpu.CROB_instPerGroup = 2 # 1 if not using ROB compression
         cpu.robWalkPolicy = args.rob_walk_policy
 
