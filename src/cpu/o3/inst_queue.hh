@@ -302,6 +302,8 @@ class InstructionQueue
                    const DynInstPtr &faulting_load,
                    const BranchHistory &branchHistory);
 
+    void setMascot(Mascot *predictor) { memDepUnit[0].setMascot(predictor); }
+
     bool usesPHAST(ThreadID tid) const { return memDepUnit[tid].usesPHAST(); }
 
     /** Updates the memory dependence predictor when a load commits. */

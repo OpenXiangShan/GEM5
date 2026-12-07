@@ -2209,7 +2209,7 @@ LSQUnit::commitLoad()
     DPRINTF(LSQUnit, "Committing head load instruction, PC %s, [sn:%lu]\n",
             inst->pcState(), inst->seqNum);
 
-    if (inst->memDepInfo.predicted) {
+    if (inst->memDepInfo.predicted || inst->memDepInfo.mascot) {
         iewStage->instQueue.commit(inst);
     }
 
@@ -3550,6 +3550,28 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
             load_idx - 1, load_inst->sqIt._idx, storeQueue.head() - 1,
             request->mainReq()->getPaddr(), request->isSplit() ? " split" :
             "");
+
+    if (load_inst->memDepInfo.mascot && request->isNormalLd()) {
+        auto &actual = load_inst->memDepInfo.mascot->actualDistance;
+        const Addr addr = request->mainReq()->getPaddr();
+        const unsigned size = request->mainReq()->getSize();
+        // Observe all overlaps, including partial forwarding and correctly
+        // ordered dependencies that never trigger a violation. Youngest wins.
+        for (auto st = storeQueue.begin(); st != storeQueue.end(); ++st) {
+            if (!st->valid() || !st->instruction() || !st->addrReady())
+                continue;
+            const auto &producer = st->instruction();
+            if (producer->seqNum >= load_inst->seqNum)
+                break;
+            if (size && producer->effSize &&
+                producer->physEffAddr <= addr + size - 1 &&
+                addr <= producer->physEffAddr + producer->effSize - 1) {
+                const unsigned distance = load_inst->sqIt - st;
+                if (!actual || distance < actual)
+                    actual = distance;
+            }
+        }
+    }
 
     // Replay-based MDP gates a load before any forwarding/cache access when
     // the predictor says it must wait for older store addresses.  A replay

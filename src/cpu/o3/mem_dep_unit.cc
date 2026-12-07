@@ -40,6 +40,7 @@
 #include "cpu/o3/inst_queue.hh"
 #include "cpu/o3/issue_queue.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/mascot.hh"
 #include "debug/MemDepUnit.hh"
 #include "params/BaseO3CPU.hh"
 
@@ -305,7 +306,29 @@ MemDepUnit::insert(const DynInstPtr &inst, const BranchHistory &branchHistory)
                                 std::begin(storeBarrierSNs),
                                 std::end(storeBarrierSNs));
     } else if (inst->isLoad()) {
-        if (enablePHASTMDP) {
+        if (mascotPred) {
+            auto &context = inst->memDepInfo.mascot;
+            context = std::make_unique<MascotContext>();
+            context->prediction = mascotPred->predict(
+                inst->pcState().instAddr(), inst->seqNum, branchHistory);
+            const unsigned distance = context->prediction.distance;
+            if (distance && inst->sqIt._cq &&
+                inst->sqIt.idx() >= inst->sqIt._cq->head() + distance) {
+                auto store = inst->sqIt - distance;
+                if (store.dereferenceable() && store->valid() &&
+                    store->instruction() &&
+                    store->instruction()->seqNum < inst->seqNum) {
+                    producing_stores.push_back(store->instruction()->seqNum);
+                    if (store->addrReady()) {
+                        inst->memDepInfo.predStoreAddrs.first =
+                            store->instruction()->effAddr;
+                        inst->memDepInfo.predStoreSizes.first =
+                            store->instruction()->effSize;
+                    }
+                }
+            }
+            mdp_pred = !producing_stores.empty();
+        } else if (enablePHASTMDP) {
             phast_pred = phastPred.checkInst(inst->pcState().instAddr(),
                                              inst->seqNum, branchHistory,
                                              inst->isLoad());
@@ -348,6 +371,14 @@ MemDepUnit::insert(const DynInstPtr &inst, const BranchHistory &branchHistory)
             store_entries.push_back((*hash_it).second);
             DPRINTF(MemDepUnit, "Producer found\n");
         }
+    }
+
+    if (mascotPred && inst->memDepInfo.mascot &&
+        inst->memDepInfo.mascot->prediction.distance) {
+        if (store_entries.empty())
+            ++mascotPred->stats.unmappedPredictions;
+        else
+            ++mascotPred->stats.mappedPredictions;
     }
 
     if (enablePHASTMDP && phast_table_hit &&
@@ -724,6 +755,15 @@ MemDepUnit::violation(InstSeqNum store_seq_num, Addr store_pc,
         violating_load->memDepInfo.violationCounted = true;
     }
 
+    if (mascotPred) {
+        auto &context = violating_load->memDepInfo.mascot;
+        if (context && violating_load->memDepInfo.storeQueueDistance >= 0) {
+            context->actualDistance =
+                violating_load->memDepInfo.storeQueueDistance + 1;
+            mascotPred->update(*context, true);
+        }
+        return;
+    }
     if (enablePHASTMDP) {
         if (violating_load->memDepInfo.violationTrained ||
             violating_load->memDepInfo.storeQueueDistance < 0) {
@@ -760,6 +800,23 @@ MemDepUnit::issue(const DynInstPtr &inst)
 void
 MemDepUnit::commit(const DynInstPtr &inst)
 {
+    if (mascotPred && inst->memDepInfo.mascot) {
+        auto &context = *inst->memDepInfo.mascot;
+        // A predicted producer may leave the SQ before the load accesses it.
+        // Retain its observed address for the same commit-time check used by
+        // the native predictors, while preferring a younger observed store.
+        const auto &info = inst->memDepInfo;
+        if (info.predStoreSizes.first && inst->effSize &&
+            info.predStoreAddrs.first <= inst->effAddr + inst->effSize - 1 &&
+            inst->effAddr <= info.predStoreAddrs.first +
+                             info.predStoreSizes.first - 1) {
+            const auto distance = context.prediction.distance;
+            if (distance && (!context.actualDistance ||
+                             distance < context.actualDistance))
+                context.actualDistance = distance;
+        }
+        mascotPred->update(context, false);
+    }
     if (!inst->isLoad() || !inst->memDepInfo.predicted) {
         return;
     }

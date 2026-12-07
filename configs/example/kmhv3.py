@@ -63,6 +63,8 @@ def setKmhV3Params(args, system):
         cpu.numPhysFloatRegs = 256
         cpu.enable_storeSet_train = True
         cpu.EnablePHASTMDP = False
+        if args.mascot != "off":
+            cpu.mascot = Mascot(cpu=cpu, compact=args.mascot == "compact")
 
         # dispatch
         cpu.enableDispatchStage = False

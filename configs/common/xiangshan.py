@@ -1271,6 +1271,11 @@ def xiangshan_system_init(*, smt=False):
         help="SMT IQ watermark for fpIQ/vecIQ (entries reserved per thread)",
     )
 
+    parser.add_argument(
+        "--mascot", choices=["off", "v1", "compact"], default="off",
+        help="Enable MASCOT MDP; default preserves native Store Sets",
+    )
+
     # Add the ruby specific and protocol specific args
     if '--ruby' in sys.argv:
         Ruby.define_options(parser)

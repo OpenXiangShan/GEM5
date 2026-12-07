@@ -75,6 +75,7 @@ struct BaseO3CPUParams;
 namespace o3
 {
 
+class Mascot;
 class CPU;
 class InstructionQueue;
 
@@ -121,6 +122,8 @@ class MemDepUnit
 
     /** Sets the pointer to the IQ. */
     void setIQ(InstructionQueue *iq_ptr);
+
+    void setMascot(Mascot *predictor) { mascotPred = predictor; }
 
     bool usesPHAST() const { return enablePHASTMDP; }
 
@@ -246,6 +249,7 @@ class MemDepUnit
      */
     StoreSet depPred;
     PHAST phastPred;
+    Mascot *mascotPred = nullptr;
 
     /** Sequence numbers of outstanding load barriers. */
     std::unordered_set<InstSeqNum> loadBarrierSNs;

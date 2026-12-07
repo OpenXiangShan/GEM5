@@ -66,6 +66,7 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/dyn_inst_xsmeta.hh"
 #include "cpu/o3/lsq_unit.hh"
+#include "cpu/o3/mascot_tables.hh"
 #include "cpu/o3/replay_events.hh"
 #include "cpu/op_class.hh"
 #include "cpu/reg_class.hh"
@@ -530,6 +531,7 @@ class DynInst : public ExecContext, public RefCounted
 
         /** True after the RAW violation has trained PHAST once. */
         bool violationTrained = false;
+        std::unique_ptr<MascotContext> mascot;
     } memDepInfo;
 
     /** Predicted producing stores (for replay-based MDP). */
