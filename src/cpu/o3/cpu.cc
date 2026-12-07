@@ -1493,7 +1493,7 @@ CPU::configurePGMDP(unsigned distance, uint64_t min_executions,
 {
     fatal_if(!warmupInstCount || numThreads != 1,
              "PG-MDP warmup profiling requires native warmup and one thread");
-    fatal_if(params().EnablePHASTMDP || !distance || !min_executions ||
+    fatal_if(iew.instQueue.usesPHAST(0) || !distance || !min_executions ||
              max_near_percent > 100 || pgMDP,
              "Invalid PG-MDP Store Sets configuration");
     pgMDP = std::make_unique<PGMDP>(distance, min_executions, max_near_percent);
