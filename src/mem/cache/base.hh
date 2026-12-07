@@ -668,13 +668,14 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     bool dcacheMainPipeEffectiveMSHRFull() const;
     bool dcacheMainPipeCanPrefetch() const;
+    bool dcacheMainPipeCanBorrowReserved() const;
     void registerDcacheMainPipeLSQ(o3::LSQ *lsq);
+    void holdDcacheMainPipeMSHRCredit(MSHR *mshr);
+    void scheduleDcacheMainPipeMSHRCreditRelease(Tick tick, MSHR *mshr);
+    void releaseDcacheMainPipeMSHRCredit(MSHR *mshr);
 
     /** Notify sibling harts when a successful L1 write changes their data. */
     void notifyLocalWrite(PacketPtr pkt);
-    void holdDcacheMainPipeMSHRCredit();
-    void scheduleDcacheMainPipeMSHRCreditRelease(Tick tick);
-    void releaseDcacheMainPipeMSHRCredit();
 
     /**
      * Handles a response (cache line fill/write ack) from the bus.
@@ -1422,9 +1423,11 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     MSHR *allocateMissBuffer(PacketPtr pkt, Tick time, bool sched_send = true)
     {
+        mshrQueue.observeDemandMiss(pkt);
         MSHR *mshr = mshrQueue.allocate(pkt->getBlockAddr(blkSize), blkSize,
                                         pkt, time, order++,
-                                        allocOnFill(pkt->cmd));
+                                        allocOnFill(pkt->cmd),
+                                        dcacheMainPipeCanBorrowReserved());
 
         if (dcacheMainPipeEffectiveMSHRFull()) {
             setBlocked((BlockedCause)MSHRQueue_MSHRs);

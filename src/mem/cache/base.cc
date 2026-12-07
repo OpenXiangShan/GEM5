@@ -139,7 +139,8 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
     : ClockedObject(p),
       cpuSidePort (p.name + ".cpu_side_port", *this, "CpuSidePort"),
       memSidePort(p.name + ".mem_side_port", this, "MemSidePort"),
-      mshrQueue("MSHRs", p.mshrs, 0, p.demand_mshr_reserve, p.name),
+      mshrQueue("MSHRs", p.mshrs, 0, p.demand_mshr_reserve, p.name,
+                p.mshr_reserve_by_index),
       writeBuffer("write buffer", p.write_buffers, p.mshrs, p.name),
       tags(p.tags),
       tagLoadReadPorts(p.tag_load_read_ports),
@@ -592,6 +593,7 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
                 // buffer and to schedule an event to the queued
                 // port and also takes into account the additional
                 // delay of the xbar.
+                mshrQueue.observeDemandMiss(pkt);
                 mshr->allocateTarget(pkt, forward_time, order++,
                                      allocOnFill(pkt->cmd));
                 if (mshr->getNumTargets() >= numTarget) {
@@ -964,7 +966,14 @@ bool
 BaseCache::dcacheMainPipeCanPrefetch() const
 {
     return mshrQueue.canPrefetchWithExtraAllocated(
-        dcacheMainPipeHeldMSHRCredits);
+        dcacheMainPipeHeldMSHRCredits, dcacheMainPipeCanBorrowReserved());
+}
+
+bool
+BaseCache::dcacheMainPipeCanBorrowReserved() const
+{
+    return mshrQueue.canBorrowReserved(
+        dcacheMainPipeLSQ && dcacheMainPipeLSQ->lqEmpty());
 }
 
 void
@@ -981,26 +990,28 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
 }
 
 void
-BaseCache::holdDcacheMainPipeMSHRCredit()
+BaseCache::holdDcacheMainPipeMSHRCredit(MSHR *mshr)
 {
+    mshrQueue.holdEntry(mshr);
     ++dcacheMainPipeHeldMSHRCredits;
 }
 
 void
-BaseCache::scheduleDcacheMainPipeMSHRCreditRelease(Tick tick)
+BaseCache::scheduleDcacheMainPipeMSHRCreditRelease(Tick tick, MSHR *mshr)
 {
     Event *event = new EventFunctionWrapper(
-        [this] { releaseDcacheMainPipeMSHRCredit(); },
+        [this, mshr] { releaseDcacheMainPipeMSHRCredit(mshr); },
         name() + ".dcache_mainpipe_mshr_credit_release", true);
     schedule(event, std::max(tick, curTick()));
 }
 
 void
-BaseCache::releaseDcacheMainPipeMSHRCredit()
+BaseCache::releaseDcacheMainPipeMSHRCredit(MSHR *mshr)
 {
     const bool was_full = dcacheMainPipeEffectiveMSHRFull();
     assert(dcacheMainPipeHeldMSHRCredits > 0);
     --dcacheMainPipeHeldMSHRCredits;
+    mshrQueue.releaseHeldEntry(mshr);
 
     if (was_full && !dcacheMainPipeEffectiveMSHRFull()) {
         clearBlocked(Blocked_NoMSHRs);
@@ -1185,11 +1196,11 @@ BaseCache::recvTimingResp(PacketPtr pkt)
 
         dcache_refill_notified = true;
         if (hold_mshr_credit) {
-            holdDcacheMainPipeMSHRCredit();
+            holdDcacheMainPipeMSHRCredit(mshr);
             dcache_refill_lsq->notifyDcacheRefill(
                 dcache_refill_addr, dcache_refill_need_data_read,
-                [this](Tick tick) {
-                    scheduleDcacheMainPipeMSHRCreditRelease(tick);
+                [this, mshr](Tick tick) {
+                    scheduleDcacheMainPipeMSHRCreditRelease(tick, mshr);
                 });
         } else {
             dcache_refill_lsq->notifyDcacheRefill(

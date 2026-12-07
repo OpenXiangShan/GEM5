@@ -45,10 +45,12 @@
 #ifndef __MEM_CACHE_MSHR_QUEUE_HH__
 #define __MEM_CACHE_MSHR_QUEUE_HH__
 
+#include <memory>
 #include <string>
 
 #include "base/types.hh"
 #include "mem/cache/mshr.hh"
+#include "mem/cache/mshr_reservation.hh"
 #include "mem/cache/queue.hh"
 #include "mem/packet.hh"
 
@@ -67,6 +69,7 @@ class MSHRQueue : public Queue<MSHR>
      * Prevent prefetcher from taking all mshr entries
      */
     const int demandReserve;
+    std::unique_ptr<MSHRReservation> reservation;
 
     /** Tick at which the current occupancy accounting window starts. */
     Tick occupancyStartTick;
@@ -88,7 +91,8 @@ class MSHRQueue : public Queue<MSHR>
      * demand accesses.
      */
     MSHRQueue(const std::string &_label, int num_entries, int reserve,
-              int demand_reserve, std::string cache_name);
+              int demand_reserve, std::string cache_name,
+              bool reserve_by_index = false);
 
     /**
      * Allocates a new MSHR for the request and size. This places the request
@@ -106,12 +110,19 @@ class MSHRQueue : public Queue<MSHR>
      * @pre There are free entries.
      */
     MSHR *allocate(Addr blk_addr, unsigned blk_size, PacketPtr pkt,
-                   Tick when_ready, Counter order, bool alloc_on_fill);
+                   Tick when_ready, Counter order, bool alloc_on_fill,
+                   bool borrow_reserved = false);
 
     /**
      * Deallocate a MSHR and its targets
      */
     void deallocate(MSHR *mshr) override;
+
+    /** Retain the same physical ID until the fake refill pipe releases it. */
+    void holdEntry(MSHR *mshr);
+    void releaseHeldEntry(MSHR *mshr);
+    void observeDemandMiss(PacketPtr pkt);
+    bool canBorrowReserved(bool lq_empty) const;
 
     /** Reset the occupancy integration window to start at @p now. */
     void resetOccupancyStats(Tick now);
@@ -132,8 +143,13 @@ class MSHRQueue : public Queue<MSHR>
         return allocated + extra >= numEntries - numReserve;
     }
 
-    bool canPrefetchWithExtraAllocated(int extra) const
+    bool canPrefetchWithExtraAllocated(
+        int extra, bool borrow_reserved = false) const
     {
+        if (reservation) {
+            // Held entries already retain their IDs in the reservation map.
+            return reservation->findFree(true, borrow_reserved) >= 0;
+        }
         // @todo we may want to revisit the +1, currently added to
         // keep regressions unchanged
         return allocated + extra < numEntries -

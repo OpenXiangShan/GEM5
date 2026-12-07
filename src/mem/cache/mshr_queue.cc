@@ -44,6 +44,7 @@
 
 #include "mem/cache/mshr_queue.hh"
 
+#include <algorithm>
 #include <cassert>
 
 #include "debug/MSHR.hh"
@@ -55,9 +56,13 @@ namespace gem5
 
 MSHRQueue::MSHRQueue(const std::string &_label,
                      int num_entries, int reserve,
-                     int demand_reserve, std::string cache_name = "")
+                     int demand_reserve, std::string cache_name,
+                     bool reserve_by_index)
     : Queue<MSHR>(_label, num_entries, reserve, cache_name + ".mshr_queue"),
       demandReserve(demand_reserve),
+      reservation(reserve_by_index ?
+          std::make_unique<MSHRReservation>(num_entries, demand_reserve) :
+          nullptr),
       occupancyStartTick(curTick()),
       occupancyLastUpdate(curTick()),
       occupancyEntryTicks(0)
@@ -76,12 +81,24 @@ MSHRQueue::updateOccupancyStats(Tick now)
 
 MSHR *
 MSHRQueue::allocate(Addr blk_addr, unsigned blk_size, PacketPtr pkt,
-                    Tick when_ready, Counter order, bool alloc_on_fill)
+                    Tick when_ready, Counter order, bool alloc_on_fill,
+                    bool borrow_reserved)
 {
     assert(!freeList.empty());
-    MSHR *mshr = freeList.front();
+    auto free_it = freeList.begin();
+    if (reservation) {
+        const int id = reservation->findFree(pkt->cmd.isHWPrefetch(),
+                                              borrow_reserved);
+        panic_if(id < 0, "%s: no eligible MSHR ID", name());
+        free_it = std::find(freeList.begin(), freeList.end(), &entries[id]);
+        assert(free_it != freeList.end());
+        reservation->allocate(id);
+        DPRINTF(MSHR, "Allocating MSHR ID %d for %s, borrow reserved: %d\n",
+                id, pkt->cmdString(), borrow_reserved);
+    }
+    MSHR *mshr = *free_it;
     assert(mshr->getNumTargets() == 0);
-    freeList.pop_front();
+    freeList.erase(free_it);
 
     DPRINTF(MSHR, "Allocating new MSHR. Number in use will be %lu/%lu\n",
             allocatedList.size() + 1, numEntries);
@@ -101,9 +118,40 @@ MSHRQueue::deallocate(MSHR* mshr)
 
     DPRINTF(MSHR, "Deallocating all targets: %s", mshr->print());
     updateOccupancyStats(curTick());
+    if (reservation)
+        reservation->deallocate(mshr - entries.data());
     Queue<MSHR>::deallocate(mshr);
     DPRINTF(MSHR, "MSHR deallocated. Number in use: %lu/%lu\n",
             allocatedList.size(), numEntries);
+}
+
+void
+MSHRQueue::holdEntry(MSHR *mshr)
+{
+    if (reservation)
+        reservation->hold(mshr - entries.data());
+}
+
+void
+MSHRQueue::releaseHeldEntry(MSHR *mshr)
+{
+    if (reservation)
+        reservation->releaseHeld(mshr - entries.data());
+}
+
+void
+MSHRQueue::observeDemandMiss(PacketPtr pkt)
+{
+    if (reservation && pkt->isDemand() && !pkt->req->isUncacheable() &&
+        !pkt->req->isCacheMaintenance()) {
+        reservation->observeDemandMiss(pkt->isWrite());
+    }
+}
+
+bool
+MSHRQueue::canBorrowReserved(bool lq_empty) const
+{
+    return reservation && reservation->canBorrowReserved(lq_empty);
 }
 
 void

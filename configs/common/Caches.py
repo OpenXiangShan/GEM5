@@ -89,7 +89,9 @@ class L1_DCache(L1Cache):
 
     force_hit = False
 
-    demand_mshr_reserve = 6
+    # RTL MissQueue: nMaxPrefetchEntry = nMissEntries - 2.
+    demand_mshr_reserve = 2
+    mshr_reserve_by_index = True
 
     # Per-cycle MSHR arbitration for L1 DCache.
     # -1 means unlimited (disabled); set to 1/2/... to enable.
