@@ -197,6 +197,7 @@ namespace RiscvISA
 
             Request::Flags tlbflags;
             bool waitingForPtwLevel;
+            Tick ptwLevelWaitStart = 0;
             int reservedPtwLevel;
             int blockedPtwLevel;
             Addr blockedPtwRead;
@@ -322,6 +323,11 @@ namespace RiscvISA
         {
             WalkerStats(statistics::Group *parent);
 
+            statistics::Scalar ptwQueueEnqueues;
+            statistics::Scalar ptwLevelWaits;
+            statistics::Scalar ptwLevelWaitCycles;
+            statistics::Scalar ptwNextlineSuppressed;
+            statistics::Scalar ptwNextlineIssued;
             statistics::Scalar ptwMemCount;
             statistics::Scalar ptwMemCycle;
             statistics::Formula ptwAvgMemLatency;

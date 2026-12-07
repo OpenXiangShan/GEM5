@@ -1,107 +1,64 @@
 name: Manual Performance Test
-run-name: ${{ format('{0} - {1} - {2}{3} - {4} - {5} [{6}]', inputs.note || 'Manual Performance Test', inputs.configuration, startsWith(inputs.benchmark_type, 'custom') && inputs.checkpoint_path && format('{0} [{1}]', inputs.benchmark_type, inputs.checkpoint_path) || inputs.benchmark_type, inputs.specific_benchmarks && format(' ({0})', inputs.specific_benchmarks) || '', inputs.branch || github.ref_name, inputs.extra_args || 'no-extra-args', inputs.distributed_servers && 'distributed' || 'local') }}
-
+run-name: PR1445 PTW counters (three cases, one build)
 on:
   workflow_dispatch:
-    inputs:
-      note:
-        description: 'Title prefix for this manual perf run'
-        required: false
-        type: string
-        default: 'Manual Performance Test'
-      configuration:
-        description: 'Choose Kunminghu configuration'
-        required: true
-        type: choice
-        default: 'idealkmhv3.py'
-        options:
-          - 'kmhv2.py'
-          - 'kmhv3.py'
-          - 'idealkmhv3.py'
-          - 'smt_idealkmhv3.py'
-      benchmark_type:
-        description: 'Benchmark coverage type'
-        required: true
-        type: choice
-        default: 'spec06-rva23-novec-gcc16-1.0c'
-        options:
-          - spec06-rva23-novec-gcc16-0.3c
-          - spec06-rva23-novec-gcc16-1.0c
-          - gcc12-spec06-smt-0.3c
-          - gcc12-spec06-smt-1.0c
-          - gcc12-spec06-smt-int-1.0c
-          - h-spec06-0.3c
-          - h-spec06-1.0c
-          - gcc12-spec06-0.8c
-          - gcc12-spec06-1.0c
-          - xscc-spec06-1.0c
-          - gcc16-spec17-smt-1.0c
-          - spec17-1.0c
-          - spec06-rvv-1.0c
-          - spec06int-rvv-0.8c
-          - gcc15-spec26-0.3c
-          - gcc15-spec26-1.0c
-          - trace-google
-          - trace-google-0.3c
-          - trace-cbp
-          - trace-cbp-0.3c
-          - custom
-          - custom-spec06
-          - custom-spec17
-          - custom-spec26
-      checkpoint_path:
-        description: 'Custom profile/checkpoint directory (custom auto-detects SPEC06/17/26 from path; all JSON points run by default)'
-        required: false
-        type: string
-        default: ''
-      json_path:
-        description: 'Custom weights JSON (empty: discover checkpoints_all.json or cluster-0-0.json in the profile)'
-        required: false
-        type: string
-        default: ''
-      specific_benchmarks:
-        description: 'Specific benchmarks to run (comma-separated, eg. "mcf,gcc"), leave empty to run all'
-        required: false
-        type: string
-        default: ''
-      extra_args:
-        description: 'Extra gem5 args appended to config runs, e.g. --l1d-enable-lldp, --l2-enable-lldp, --l1d-hwp-type=MultiPrefetcher, or --enable-dynamic-pf=True'
-        required: false
-        type: string
-        default: ''
-      gcbv_ref_so:
-        description: 'Custom single-core REF (empty: pinned REF with memdedup; custom dedup REF also needs --enable-mem-dedup in extra_args)'
-        required: false
-        type: string
-        default: ''
-      distributed_servers:
-        description: 'Optional distributed server list. Use default for the shared CI pool; leave empty to run locally'
-        required: false
-        type: string
-        default: ''
-      distributed_jobs_per_server:
-        description: 'Distributed jobs per server'
-        required: false
-        type: number
-        default: 32
-      branch:
-        description: 'Branch, tag or SHA to test (leave empty for current branch)'
-        required: false
-        type: string
-
+permissions:
+  contents: read
 jobs:
-  perf_test:
-    uses: ./.github/workflows/gem5-perf-template.yml
-    with:
-      config_path: ${{ contains(inputs.benchmark_type, '-smt-') && 'configs/example/smt_idealkmhv3.py' || format('configs/example/{0}', inputs.configuration) }}
-      benchmark_type: ${{ inputs.benchmark_type }}
-      checkpoint_path: ${{ inputs.checkpoint_path }}
-      json_path: ${{ inputs.json_path }}
-      specific_benchmarks: ${{ inputs.specific_benchmarks }}
-      extra_args: ${{ inputs.extra_args }}
-      gcbv_ref_so: ${{ inputs.gcbv_ref_so }}
-      distributed_servers: ${{ inputs.distributed_servers }}
-      distributed_jobs_per_server: ${{ fromJSON(github.event.inputs.distributed_jobs_per_server || '32') }}
-      pr_sha: ${{ inputs.branch || github.sha }}
-      check_result: true
-      timeout_minutes: 720
+  measure:
+    runs-on: [self-hosted, node]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-dramsim
+      - name: Build GEM5 fast
+        shell: bash
+        run: |
+          export GEM5_HOME="$PWD"
+          GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py normal)"
+          export GCBV_REF_SO
+          bash util/pgo/basic_pgo_new.sh
+      - name: Measure per-walker wait and suppressed prefetch counts
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          ref=/nfs/home/share/gem5_ci/ref/releases/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc/normal-dedup/riscv64-nemu-interpreter-so
+          mkdir -p ptw-counters
+          pids=()
+          for item in off:False:False dtb:False:True both:True:True; do
+            IFS=: read -r label itb dtb <<< "$item"
+            out="$PWD/ptw-counters/$label"
+            mkdir -p "$out"
+            extra="--warmup-insts-no-switch=20000000 --maxinsts=40000000 --enable-mem-dedup --param=system.cpu[0].mmu.itb.walker.defer_nextline_on_ptw_miss=$itb --param=system.cpu[0].mmu.dtb.walker.defer_nextline_on_ptw_miss=$dtb"
+            env -u GITHUB_OUTPUT python3 -m util.xs_scripts.ci.run_perf_ci \
+              --config-path configs/example/kmhv3.py \
+              --benchmark-type spec06-rva23-novec-gcc16-1.0c \
+              --specific-benchmarks zeusmp_263,zeusmp_65779,zeusmp_47363 \
+              --gcbv-ref-so "$ref" --local-jobs 3 --archive-root "$out" \
+              --extra-args="$extra" >"$out/run.log" 2>&1 &
+            pids+=("$!")
+          done
+          result=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || result=1
+          done
+          for log in ptw-counters/*/run.log; do
+            tail -n 16 "$log"
+          done
+          exit "$result"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pr1445-ptw-counters
+          path: |
+            ptw-counters/*/run.log
+            ptw-counters/**/metadata.txt
+            ptw-counters/**/checkpoints.lst
+            ptw-counters/**/passed.lst
+            ptw-counters/**/m5out/stats.txt
+            ptw-counters/**/m5out/config.ini
+          if-no-files-found: error
+          retention-days: 30

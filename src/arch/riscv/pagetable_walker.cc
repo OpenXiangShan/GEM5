@@ -81,6 +81,16 @@ namespace RiscvISA {
 
 Walker::WalkerStats::WalkerStats(statistics::Group *parent)
     : statistics::Group(parent),
+      ADD_STAT(ptwQueueEnqueues, statistics::units::Count::get(),
+               "PTW miss queue insertions, including requeues"),
+      ADD_STAT(ptwLevelWaits, statistics::units::Count::get(),
+               "PTW walks blocked by a level slot"),
+      ADD_STAT(ptwLevelWaitCycles, statistics::units::Cycle::get(),
+               "Sum of level wait cycles for states that resumed"),
+      ADD_STAT(ptwNextlineSuppressed, statistics::units::Count::get(),
+               "Next-line PTE cache misses suppressed by demand priority"),
+      ADD_STAT(ptwNextlineIssued, statistics::units::Count::get(),
+               "Next-line PTE reads initiated"),
       ADD_STAT(ptwMemCount, statistics::units::Count::get(),
                "Number of PTW memory requests sent"),
       ADD_STAT(ptwMemCycle, statistics::units::Cycle::get(),
@@ -280,6 +290,7 @@ Walker::enqueuePtwMiss(ThreadContext *tc, BaseMMU::Translation *translation,
     entry.translation = translation;
     entry.req = req;
     entry.mode = mode;
+    ++stats.ptwQueueEnqueues;
 
     if (!front && ptwMissQueue.size() >= ptwMissQueueSize) {
         ptwMissQueueWaiters.push_back(entry);
@@ -936,6 +947,8 @@ Walker::WalkerState::startWalk(Addr ppn, int f_level, bool from_l2tlb,
         const int resource_level = currentPtwResourceLevel();
         if (!walker->reservePtwLevel(this, resource_level)) {
             waitingForPtwLevel = true;
+            ptwLevelWaitStart = curTick();
+            ++walker->stats.ptwLevelWaits;
             blockedPtwLevel = resource_level;
             DPRINTF(PageTableWalker,
                     "PTW level%d busy, defer initial read for %#lx\n",
@@ -1874,17 +1887,22 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                     const bool can_prefetch =
                         read_num_pre == read_num && nextlineLevel == 0 &&
                         timing && openNextline && autoNextlineSign &&
-                        !entry.fromForwardPreReq && !entry.fromBackPreReq &&
-                        !walker->shouldDeferNextline();
+                        !entry.fromForwardPreReq && !entry.fromBackPreReq;
+                    const bool suppress =
+                        can_prefetch && walker->shouldDeferNextline();
                     const Addr nextline_base =
                         nextlineVaddr & ~mask(PageShift + L2TLB_BLK_OFFSET);
 
                     // A resident L0 PTE line needs no additional read.
-                    if (can_prefetch &&
+                    const bool would_issue = can_prefetch &&
                         !walker->l2tlb->lookupL2TLB(
                             nextline_base, satp.asid, BaseMMU::Read,
                             /*hidden=*/true, L_L2L0, /*sign_used=*/false,
-                            direct)) {
+                            direct);
+                    if (would_issue && suppress)
+                        ++walker->stats.ptwNextlineSuppressed;
+                    if (would_issue && !suppress) {
+                        ++walker->stats.ptwNextlineIssued;
                         nextline = true;
                         nextState = Translate;
                         nextlineEntry.vaddr = nextlineVaddr;
@@ -2019,6 +2037,8 @@ Walker::WalkerState::waitForPtwLevel(int target_level, Addr next_read,
         return false;
 
     waitingForPtwLevel = true;
+    ptwLevelWaitStart = curTick();
+    ++walker->stats.ptwLevelWaits;
     blockedPtwLevel = target_level;
     blockedPtwRead = next_read;
     blockedPtwReadSize = read_size;
@@ -2081,6 +2101,8 @@ Walker::WalkerState::retryBlockedPtwLevel()
             "Resume blocked PTW level%d read %#lx for vaddr %#lx\n",
             blockedPtwLevel, read->getAddr(), mainReq->getVaddr());
 
+    walker->stats.ptwLevelWaitCycles +=
+        walker->ticksToCycles(curTick() - ptwLevelWaitStart);
     waitingForPtwLevel = false;
     blockedPtwLevel = -1;
     blockedPtwRead = 0;
