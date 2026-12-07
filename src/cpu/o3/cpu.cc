@@ -1459,9 +1459,58 @@ CPU::addInst(const DynInstPtr &inst)
     return --(instList.end());
 }
 
+CPU::PGMDPStats::PGMDPStats(CPU *cpu)
+    : statistics::Group(cpu, "pgmdp"),
+      ADD_STAT(loadQueries, statistics::units::Count::get(),
+               "Actual load MDP lookups, excluding barriers and PG bypasses"),
+      ADD_STAT(bypassedLoads, statistics::units::Count::get(),
+               "Frozen annotated loads bypassing MDP lookup"),
+      ADD_STAT(suppressedUpdates, statistics::units::Count::get(),
+               "Violation training calls suppressed for annotated loads"),
+      ADD_STAT(taggedViolations, statistics::units::Count::get(),
+               "Distinct annotated dynamic loads reporting a RAW violation"),
+      ADD_STAT(annotatedPCs, statistics::units::Count::get(),
+               "Static load PCs frozen at warmup end"),
+      ADD_STAT(profiledPCs, statistics::units::Count::get(),
+               "Static load PCs observed in warmup"),
+      ADD_STAT(profileLoadSamples, statistics::units::Count::get(),
+               "Architectural warmup load samples"),
+      ADD_STAT(profileNearLoads, statistics::units::Count::get(),
+               "Warmup loads overlapping the last threshold stores"),
+      ADD_STAT(frozen, statistics::units::Count::get(),
+               "Whether annotations have been frozen")
+{
+    annotatedPCs.functor([cpu] { return cpu->pgMDP->annotatedPCs(); });
+    profiledPCs.functor([cpu] { return cpu->pgMDP->profiledPCs(); });
+    profileLoadSamples.functor([cpu] { return cpu->pgMDP->loadSamples(); });
+    profileNearLoads.functor([cpu] { return cpu->pgMDP->nearLoadSamples(); });
+    frozen.functor([cpu] { return cpu->pgMDP->isFrozen(); });
+}
+
+void
+CPU::configurePGMDP(unsigned distance, uint64_t min_executions,
+                    unsigned max_near_percent)
+{
+    fatal_if(!warmupInstCount || numThreads != 1,
+             "PG-MDP warmup profiling requires native warmup and one thread");
+    fatal_if(params().EnablePHASTMDP || !distance || !min_executions ||
+             max_near_percent > 100 || pgMDP,
+             "Invalid PG-MDP Store Sets configuration");
+    pgMDP = std::make_unique<PGMDP>(distance, min_executions, max_near_percent);
+    pgMDPStats = std::make_unique<PGMDPStats>(this);
+}
+
 void
 CPU::instDone(ThreadID tid, const DynInstPtr &inst)
 {
+    if (pgMDP && !pgMDP->isFrozen() && inst->effAddrValid() &&
+        inst->getFault() == NoFault) {
+        if (inst->isStore() || inst->isAtomic())
+            pgMDP->recordStore(inst->physEffAddr, inst->effSize);
+        else if (inst->isLoad() && !inst->isDataPrefetch())
+            pgMDP->recordLoad(inst->pcState().instAddr(), inst->physEffAddr,
+                              inst->effSize);
+    }
     if (!inst->isMicroop() || inst->isLastMicroop()) {
         thread[tid]->numInst++;
         thread[tid]->threadStats.numInsts++;
@@ -1498,6 +1547,8 @@ CPU::instDone(ThreadID tid, const DynInstPtr &inst)
             fprintf(stderr, "Will trigger stat dump and reset\n");
             statistics::schedStatEvent(true, true, curTick(), 0);
             scheduleInstStop(tid,0,"Will trigger stat dump and reset");
+            if (pgMDP)
+                pgMDP->freeze();
             warmup_done = true;
         }
     }

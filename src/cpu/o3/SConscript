@@ -30,6 +30,9 @@ import sys
 
 Import('*')
 
+GTest('pg_mdp.test', 'pg_mdp.test.cc', 'store_set.cc',
+      with_tag('gem5 trace'))
+
 if env['CONF']['TARGET_ISA'] != 'null':
     SimObject('FuncScheduler.py', sim_objects=['FUPool', 'SpecWakeupChannel',
               'IssuePort', 'IssueQue', 'BaseSelector', 'PAgeSelector', 'Scheduler'])

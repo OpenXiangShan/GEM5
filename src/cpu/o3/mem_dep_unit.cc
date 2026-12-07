@@ -304,7 +304,12 @@ MemDepUnit::insert(const DynInstPtr &inst, const BranchHistory &branchHistory)
         producing_stores.insert(std::end(producing_stores),
                                 std::begin(storeBarrierSNs),
                                 std::end(storeBarrierSNs));
+    } else if (inst->isLoad() && cpu->pgMDP &&
+               cpu->pgMDP->bypass(inst->pcState().instAddr())) {
+        ++cpu->pgMDPStats->bypassedLoads;
     } else if (inst->isLoad()) {
+        if (cpu->pgMDPStats)
+            ++cpu->pgMDPStats->loadQueries;
         if (enablePHASTMDP) {
             phast_pred = phastPred.checkInst(inst->pcState().instAddr(),
                                              inst->seqNum, branchHistory,
@@ -721,6 +726,9 @@ MemDepUnit::violation(InstSeqNum store_seq_num, Addr store_pc,
         } else {
             ++stats.mdpUnpredictedViolations;
         }
+        if (cpu->pgMDP &&
+            cpu->pgMDP->bypass(violating_load->pcState().instAddr()))
+            ++cpu->pgMDPStats->taggedViolations;
         violating_load->memDepInfo.violationCounted = true;
     }
 
@@ -738,7 +746,12 @@ MemDepUnit::violation(InstSeqNum store_seq_num, Addr store_pc,
         violating_load->memDepInfo.violationTrained = true;
         ++stats.phastViolationUpdates;
     } else {
-        depPred.violation(store_pc, violating_load->pcState().instAddr());
+        if (!cpu->pgMDP) {
+            depPred.violation(store_pc, violating_load->pcState().instAddr());
+        } else if (!cpu->pgMDP->train(depPred, store_pc,
+                                     violating_load->pcState().instAddr())) {
+            ++cpu->pgMDPStats->suppressedUpdates;
+        }
     }
 }
 

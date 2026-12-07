@@ -63,6 +63,12 @@ def setKmhV3Params(args, system):
         cpu.numPhysFloatRegs = 256
         cpu.enable_storeSet_train = True
         cpu.EnablePHASTMDP = False
+        if args.ssit_size is not None:
+            cpu.SSITSize = args.ssit_size
+        if args.pg_mdp:
+            cpu._pg_mdp_config = (args.pg_mdp_distance,
+                                  args.pg_mdp_min_executions,
+                                  args.pg_mdp_max_near_percent)
 
         # dispatch
         cpu.enableDispatchStage = False
