@@ -1514,15 +1514,6 @@ LSQ::setDcachePrefetchSource(
     takeDcachePrefetch = std::move(take);
 }
 
-void
-LSQ::wakeDcachePrefetch()
-{
-    if (!readyDcachePrefetch())
-        return;
-    cpu->wakeCPU();
-    cpu->activityThisCycle();
-}
-
 unsigned
 LSQ::getFreeLQEntries(ThreadID tid)
 {

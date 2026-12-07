@@ -1385,7 +1385,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
     void init() override;
     void resetStats() override;
 
-    void drainResume() override;
 
     Port &getPort(const std::string &if_name,
                   PortID idx=InvalidPortID) override;
@@ -1645,15 +1644,11 @@ class BaseCache : public ClockedObject, public CacheAccessor
     const bool forceHit;
     const bool simulateDcacheRefill;
     o3::LSQ *dcacheMainPipeLSQ = nullptr;
-    EventFunctionWrapper dcachePrefetchReadyEvent;
     bool usesDcachePrefetchMainPipe() const
     {
         return cacheLevel == 1 && !isReadOnly;
     }
-    void schedulePrefetch(Tick ready);
-    void onMSHRCapacityReleased(bool was_full, bool waiting_for_capacity);
-    void notifyPrefetchReady(Tick ready) override;
-    void wakeDcacheMainPipePrefetch();
+    void onMSHRCapacityReleased(bool was_full);
     // Takes ownership of pkt. hit reports a local cache hit.
     MSHR *handlePrefetch(PacketPtr pkt, bool &hit);
 

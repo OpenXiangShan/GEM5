@@ -189,8 +189,6 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
       cacheLevel(p.cache_level),
       forceHit(p.force_hit),
       simulateDcacheRefill(p.simulate_dcache_refill),
-      dcachePrefetchReadyEvent([this] { wakeDcacheMainPipePrefetch(); },
-                               p.name + ".dcache_prefetch_ready"),
       doFastWriteline(p.do_fast_writeline),
       Prefetch_CanOffload(p.prefetch_can_offload)
 {
@@ -215,7 +213,8 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
     if (prefetcher) {
         prefetcher->setParentInfo(system, getProbeManager(), this, getBlockSize());
         prefetcher->setPacketReadyCallback([this](Tick ready) {
-            schedulePrefetch(std::max(ready, clockEdge()));
+            if (!usesDcachePrefetchMainPipe())
+                schedMemSideSendEvent(std::max(ready, clockEdge()));
         });
     }
 
@@ -264,8 +263,6 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
 
 BaseCache::~BaseCache()
 {
-    if (dcachePrefetchReadyEvent.scheduled())
-        deschedule(dcachePrefetchReadyEvent);
     delete tempBlock;
 }
 
@@ -742,8 +739,8 @@ BaseCache::recvTimingReq(PacketPtr pkt)
             prefetcher->recvPrefetchFromCache(pkt);
             const Tick ready = std::max(prefetcher->nextPrefetchReadyTime(),
                 curTick() + cyclesToTicks(Cycles(lookupLatency)));
-            if (ready != MaxTick)
-                schedulePrefetch(ready);
+            if (!usesDcachePrefetchMainPipe() && ready != MaxTick)
+                schedMemSideSendEvent(ready);
         }
         return;
     }
@@ -1003,7 +1000,6 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
                 PacketPtr pkt = prefetcher->getPacket();
                 panic_if(!pkt, "%s: ready L1D prefetch source returned no packet",
                          name());
-                notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
                 o3::LSQ::DcacheMainPipeRequest req;
                 req.source = o3::LSQ::DcacheMainPipeSource::Prefetch;
                 req.addr = pkt->req->hasVaddr() ?
@@ -1018,51 +1014,7 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
                 };
                 return req;
             });
-        notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
     }
-}
-
-void
-BaseCache::drainResume()
-{
-    if (prefetcher)
-        notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
-}
-
-void
-BaseCache::schedulePrefetch(Tick ready)
-{
-    if (usesDcachePrefetchMainPipe())
-        notifyPrefetchReady(ready);
-    else
-        schedMemSideSendEvent(ready);
-}
-
-void
-BaseCache::notifyPrefetchReady(Tick ready)
-{
-    if (!usesDcachePrefetchMainPipe() || !dcacheMainPipeLSQ ||
-        ready == MaxTick)
-        return;
-
-    // O3 can stop ticking when idle. Notify it when a queued packet is ready.
-    const Tick when = std::max(ready, nextCycle());
-    if (!dcachePrefetchReadyEvent.scheduled())
-        schedule(dcachePrefetchReadyEvent, when);
-    else if (when < dcachePrefetchReadyEvent.when())
-        reschedule(dcachePrefetchReadyEvent, when);
-}
-
-void
-BaseCache::wakeDcacheMainPipePrefetch()
-{
-    const Tick ready = prefetcher->nextPrefetchReadyTime();
-    if (ready > curTick()) {
-        // A demand access may have squashed the former queue head.
-        notifyPrefetchReady(ready);
-        return;
-    }
-    dcacheMainPipeLSQ->wakeDcachePrefetch();
 }
 
 MSHR *
@@ -1134,25 +1086,20 @@ void
 BaseCache::releaseDcacheMainPipeMSHRCredit()
 {
     const bool was_full = dcacheMainPipeEffectiveMSHRFull();
-    const bool waiting_for_capacity = usesDcachePrefetchMainPipe() &&
-        !hasMSHRCapacityForPrefetch(1);
     assert(dcacheMainPipeHeldMSHRCredits > 0);
     --dcacheMainPipeHeldMSHRCredits;
 
-    onMSHRCapacityReleased(was_full, waiting_for_capacity);
+    onMSHRCapacityReleased(was_full);
 }
 
 void
-BaseCache::onMSHRCapacityReleased(bool was_full, bool waiting_for_capacity)
+BaseCache::onMSHRCapacityReleased(bool was_full)
 {
     if (was_full && !dcacheMainPipeEffectiveMSHRFull())
         clearBlocked(Blocked_NoMSHRs);
 
-    // A blocked PFQ head may outlive O3's last scheduled tick.
-    if (usesDcachePrefetchMainPipe()) {
-        if (prefetcher && waiting_for_capacity && hasMSHRCapacityForPrefetch(1))
-            notifyPrefetchReady(prefetcher->nextPrefetchReadyTime());
-    } else if (prefetcher && hasMSHRCapacityForPrefetch() && !isBlocked()) {
+    if (!usesDcachePrefetchMainPipe() && prefetcher &&
+        hasMSHRCapacityForPrefetch() && !isBlocked()) {
         const Tick ready = prefetcher->nextPrefetchReadyTime();
         if (ready != MaxTick)
             schedMemSideSendEvent(std::max(ready, clockEdge()));
@@ -1361,11 +1308,9 @@ BaseCache::recvTimingResp(PacketPtr pkt)
             // check the isFull condition before and after as we might
             // have been using the reserved entries already
             const bool was_full = dcacheMainPipeEffectiveMSHRFull();
-            const bool waiting_for_capacity = usesDcachePrefetchMainPipe() &&
-                !hasMSHRCapacityForPrefetch(1);
             notify_dcache_refill(true);
             mshrQueue.deallocate(mshr);
-            onMSHRCapacityReleased(was_full, waiting_for_capacity);
+            onMSHRCapacityReleased(was_full);
         }
 
         // if we used temp block, check to see if its valid and then clear it
@@ -3904,10 +3849,6 @@ BaseCache::CacheReqPacketQueue::sendDeferredPacket()
     if (!waitingOnRetry) {
         to_schedule = to_schedule ? to_schedule : cache.nextQueueReadyTime();
         schedSendEvent(to_schedule);
-        if (cache.prefetcher && cache.usesDcachePrefetchMainPipe() &&
-            !cache.mshrQueue.getNext() && !cache.writeBuffer.getNext()) {
-            cache.notifyPrefetchReady(cache.prefetcher->nextPrefetchReadyTime());
-        }
     }
 }
 

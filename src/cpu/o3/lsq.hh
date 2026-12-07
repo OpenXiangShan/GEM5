@@ -1509,7 +1509,6 @@ class LSQ
     void setDcachePrefetchSource(
         std::function<bool()> ready,
         std::function<DcacheMainPipeRequest()> take);
-    void wakeDcachePrefetch();
     bool readyDcachePrefetch() const;
     bool hasDcachePrefetchInFlight() const;
 
