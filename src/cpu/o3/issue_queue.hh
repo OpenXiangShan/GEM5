@@ -184,7 +184,7 @@ class IssueQue : public SimObject
     struct FpDividerReservation
     {
         InstSeqNum owner = 0;
-        uint64_t writeback = 0;
+        Tick writebackTick = 0;
     };
     std::vector<FpDividerReservation> fpDividers;
     bool usesSeparateFpDivider(const DynInstPtr& inst) const;
@@ -288,6 +288,7 @@ class IssueQue : public SimObject
 
   public:
     void clearBusy(const DynInstPtr& inst);
+    void recordFpDividerWriteback(const DynInstPtr& inst, uint32_t latency);
 
     IssueQue(const IssueQueParams& params);
     void setIQID(int id) { IQID = id; }

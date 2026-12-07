@@ -88,7 +88,7 @@ class IssueQue(SimObject):
         False, "Delay selection of newly enqueued instructions until the next cycle"
     )
     trackFpDividerSeparately = Param.Bool(
-        False, "Track scalar FP divide/sqrt occupancy separately from writeback"
+        False, "Track scalar FP divider occupancy separately from writeback"
     )
     vectorSplitUnits = Param.Unsigned(
         2, "Number of independent vector load/store split units per direction")
