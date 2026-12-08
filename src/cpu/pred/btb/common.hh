@@ -8,6 +8,7 @@
 #include <boost/dynamic_bitset.hpp>
 
 // #include "arch/generic/pcstate.hh"
+#include "arch/riscv/page_size.hh"
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/pred/btb/branch_outcome.hh"
@@ -19,6 +20,15 @@ namespace gem5 {
 namespace branch_prediction {
 
 namespace btb_pred {
+
+// Prediction blocks are half-width aligned and stay within one page.
+inline Addr
+predictionBlockEnd(Addr start, Addr width)
+{
+    const Addr end = (start + width) & ~mask(floorLog2(width) - 1);
+    const Addr in_page = RiscvISA::PageBytes - start % RiscvISA::PageBytes;
+    return start + std::min(end - start, in_page);
+}
 
 inline uint8_t
 foldAsidHash16To4(uint16_t asid)
@@ -372,6 +382,14 @@ struct FetchBlockPrediction
     bool taken = false;
     Addr controlPC = 0;
     Addr target = 0;
+    unsigned controlBytes = 0;
+
+    Addr demandEndPC() const
+    {
+        if (taken && startPC <= controlPC && controlPC < endPC)
+            return controlPC + (controlBytes == 2 ? 2 : 4);
+        return endPC;
+    }
 };
 
 /**
@@ -542,9 +560,8 @@ struct FullBTBPrediction
         return getTakenEntry().valid;   // if find a taken entry, return true
     }
 
-    Addr getFallThrough(Addr predictWidth) {
-        // max 64 byte block, 32 byte aligned
-        return (bbStart + predictWidth) & ~mask(floorLog2(predictWidth) - 1);
+    Addr getFallThrough(Addr predictWidth) const {
+        return predictionBlockEnd(bbStart, predictWidth);
     }
 
     Addr getTarget(Addr predictWidth) {

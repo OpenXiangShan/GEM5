@@ -209,7 +209,7 @@ MBTB::processEntries(const std::vector<TickedBTBEntry>& entries, Addr startAddr)
     processed_entries.erase(it, processed_entries.end());
 
     // remove entries after the range of mBTB
-    Addr mbtb_end = (startAddr + predictWidth) & ~mask(floorLog2(predictWidth) - 1);
+    Addr mbtb_end = predictionBlockEnd(startAddr, predictWidth);
     it = std::remove_if(processed_entries.begin(), processed_entries.end(),
                         [mbtb_end](const BTBEntry &e) {
                             return e.branch.pc >= mbtb_end;
@@ -251,7 +251,7 @@ MBTB::processEntriesNoSideEffect(const std::vector<TickedBTBEntry>& entries,
                            });
     processed_entries.erase(it, processed_entries.end());
 
-    Addr mbtb_end = (startAddr + predictWidth) & ~mask(floorLog2(predictWidth) - 1);
+    Addr mbtb_end = predictionBlockEnd(startAddr, predictWidth);
     it = std::remove_if(processed_entries.begin(), processed_entries.end(),
                         [mbtb_end](const BTBEntry &e) {
                             return e.branch.pc >= mbtb_end;
@@ -447,10 +447,12 @@ MBTB::lookup(Addr block_pc, ThreadID tid, uint8_t asidHash,
     Addr alignedPC = block_pc & ~(blockSize - 1);
     // Lookup first 32B block
     res = lookupSingleBlock(alignedPC, tid, asidHash);
-    // Lookup next 32B block
-    auto nextBlockRes = lookupSingleBlock(alignedPC + blockSize, tid, asidHash);
-    // Merge results
-    res.insert(res.end(), nextBlockRes.begin(), nextBlockRes.end());
+    const Addr next = alignedPC + blockSize;
+    if (next - block_pc < predictionBlockEnd(block_pc, predictWidth) -
+                          block_pc) {
+        auto next_entries = lookupSingleBlock(next, tid, asidHash);
+        res.insert(res.end(), next_entries.begin(), next_entries.end());
+    }
 
     // lookup victim cache if victim cache is enabled
     if (victimCacheSize > 0) {
@@ -484,10 +486,12 @@ MBTB::lookupNoSideEffect(Addr block_pc, ThreadID tid,
 
     Addr alignedPC = block_pc & ~(blockSize - 1);
     res = lookupSingleBlockNoSideEffect(alignedPC, tid, asidHash);
-    auto nextBlockRes =
-        lookupSingleBlockNoSideEffect(
-            alignedPC + blockSize, tid, asidHash);
-    res.insert(res.end(), nextBlockRes.begin(), nextBlockRes.end());
+    const Addr next = alignedPC + blockSize;
+    if (next - block_pc < predictionBlockEnd(block_pc, predictWidth) -
+                          block_pc) {
+        auto next_entries = lookupSingleBlockNoSideEffect(next, tid, asidHash);
+        res.insert(res.end(), next_entries.begin(), next_entries.end());
+    }
 
     if (victimCacheSize > 0) {
         auto victimResults =
@@ -768,15 +772,13 @@ std::vector<MBTB::TickedBTBEntry>
 MBTB::lookupVictimCache(Addr block_pc, ThreadID tid, uint8_t asidHash)
 {
     std::vector<TickedBTBEntry> results;
-    Addr alignedPC = block_pc & ~(blockSize - 1);
+    const Addr end = predictionBlockEnd(block_pc, predictWidth);
 
     // Check both 32B blocks for half-aligned lookup
     for (auto &entry : victimCaches[tid]) {
         if (!entry.valid) continue;
 
-        Addr entryAlignedPC = entry.branch.pc & ~(blockSize - 1);
-        // Check if this entry is in either of the two 32B blocks we're looking for
-        if (entryAlignedPC == alignedPC || entryAlignedPC == (alignedPC + blockSize)) {
+        if (entry.branch.pc >= block_pc && entry.branch.pc < end) {
             Addr current_tag = getTag(entry.branch.pc, asidHash);
             if (entry.tag == current_tag) {
                 results.push_back(entry);
@@ -795,15 +797,14 @@ MBTB::lookupVictimCacheNoSideEffect(Addr block_pc, ThreadID tid,
                                    uint8_t asidHash) const
 {
     std::vector<TickedBTBEntry> results;
-    Addr alignedPC = block_pc & ~(blockSize - 1);
+    const Addr end = predictionBlockEnd(block_pc, predictWidth);
 
     for (const auto &entry : victimCaches[tid]) {
         if (!entry.valid) {
             continue;
         }
 
-        Addr entryAlignedPC = entry.branch.pc & ~(blockSize - 1);
-        if (entryAlignedPC == alignedPC || entryAlignedPC == (alignedPC + blockSize)) {
+        if (entry.branch.pc >= block_pc && entry.branch.pc < end) {
             Addr current_tag = getTag(entry.branch.pc, asidHash);
             if (entry.tag == current_tag) {
                 results.push_back(entry);

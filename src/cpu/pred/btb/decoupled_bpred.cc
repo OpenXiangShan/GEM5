@@ -845,8 +845,10 @@ DecoupledBPUWithBTB::controlSquash(unsigned target_id,
 
 void
 DecoupledBPUWithBTB::nonControlSquash(unsigned target_id,
-                               const PCStateBase &inst_pc,
-                               const InstSeqNum seq, ThreadID tid, const unsigned &currentLoopIter)
+                                    const PCStateBase &inst_pc,
+                                    Addr redirect_pc, const InstSeqNum seq,
+                                    ThreadID tid,
+                                    const unsigned &currentLoopIter)
 {
     dbpBtbStats.nonControlSquash++;
     DPRINTF(DecoupleBP,
@@ -855,7 +857,7 @@ DecoupledBPUWithBTB::nonControlSquash(unsigned target_id,
             target_id, inst_pc.instAddr(), seq);
 
     // Call shared squash handling logic
-    handleSquash(tid, target_id, SQUASH_OTHER, inst_pc, inst_pc.instAddr());
+    handleSquash(tid, target_id, SQUASH_OTHER, inst_pc, redirect_pc);
 }
 
 void
