@@ -918,7 +918,7 @@ DecoupledBPUWithBTB::commitBranch(const DynInstPtr &inst, bool mispred)
     addBranchClassStat(branchClass, mispred);
 
     // ---------- Find corresponding fetch target entry ----------
-    auto entry = ftq.get(inst->ftqId, inst->threadNumber);
+    const auto &entry = ftq.get(inst->ftqId, inst->threadNumber);
 
     // Record branch trace if enabled
     if (enableBranchTrace) {
