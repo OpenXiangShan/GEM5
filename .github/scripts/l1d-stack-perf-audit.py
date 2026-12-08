@@ -24,11 +24,11 @@ STATS = {
     'demand_mshr_misses': 'system.cpu.dcache.demandMshrMisses::total',
     'tag_rejections': 'system.cpu.dcache.loadTagReadFails',
     'mshr_arb_fail': 'system.cpu.dcache.MSHRArbFails',
-    'mainpipe_refill_enter': 'system.cpu.dcacheMainPipeRefillEnter',
-    'mainpipe_store_enter': 'system.cpu.dcacheMainPipeStoreEnter',
-    'mainpipe_store_blocked_tag': 'system.cpu.dcacheMainPipeStoreBlockedByTagWrite',
-    'mainpipe_store_blocked_set': 'system.cpu.dcacheMainPipeStoreBlockedBySet',
-    'mainpipe_s1_backpressure': 'system.cpu.dcacheMainPipeBlockedByS1Backpressure',
+    'mainpipe_refill_enter': 'system.cpu.lsq.dcacheMainPipeRefillEnter',
+    'mainpipe_store_enter': 'system.cpu.lsq.dcacheMainPipeStoreEnter',
+    'mainpipe_store_blocked_tag': 'system.cpu.lsq.dcacheMainPipeStoreBlockedByTagWrite',
+    'mainpipe_store_blocked_set': 'system.cpu.lsq.dcacheMainPipeStoreBlockedBySet',
+    'mainpipe_s1_backpressure': 'system.cpu.lsq.dcacheMainPipeBlockedByS1Backpressure',
 }
 KEYS = {v: k for k, v in STATS.items()}
 
