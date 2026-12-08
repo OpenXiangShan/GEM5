@@ -8,6 +8,7 @@
 #include "mem/cache/prefetch/cmc.hh"
 #include "mem/cache/prefetch/composite_with_worker.hh"
 #include "mem/cache/prefetch/despacito_stream.hh"
+#include "mem/cache/prefetch/prism_logic.hh"
 #include "params/L2CompositeWithWorkerPrefetcher.hh"
 
 namespace gem5
@@ -48,9 +49,37 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     void recvCustomInfoFrmUpStream(CustomPfInfo& info) override;
 
     void notifyFill(const PacketPtr &pkt) override;
+    void notifyBlockInvalidated(Addr addr, bool secure) override;
+    void startup() override;
+    void regProbeListeners() override;
+    void resetStats() override;
+    void preDumpStats() override;
     void notifyIns(int ins_num) override { cdp->notifyIns(ins_num); }
 
   private:
+    using LlcListener = ProbeListenerArg<L2CompositeWithWorkerPrefetcher,
+                                         PacketPtr>;
+    void prismLlcHit(const PacketPtr &pkt);
+    void prismLlcMiss(const PacketPtr &pkt);
+    void notifyUnfilteredDemand(const PacketPtr &pkt, bool miss) override;
+    bool submitPrism(const PrefetchInfo &pfi, Addr target,
+                     PrismLogic::Source source);
+    void accountPrismPartition();
+
+    BaseCache *const prismLlc;
+    const unsigned prismInterval;
+    const unsigned prismWindow;
+    bool prismAwaitWarmup;
+    std::unique_ptr<PrismLogic> prism;
+    std::vector<ProbeListenerPtr<LlcListener>> prismListeners;
+    statistics::Vector prismEvents;
+    statistics::Vector prismLoadTypes;
+    statistics::Vector prismFeedback;
+    statistics::Vector prismPartitionTicks;
+    Tick prismPartitionSince = 0;
+    unsigned prismMarkovWays = 0;
+    unsigned prismPatWays = 0;
+
     CDP* cdp;
     BOP* largeBOP;
     BOP* smallBOP;

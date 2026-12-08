@@ -44,4 +44,6 @@ class PrefetchSourceType(Enum):
         "CDP",
         "SOpt",
         "DespacitoStream",
+        "PrismMarkov",
+        "PrismPat",
     ]

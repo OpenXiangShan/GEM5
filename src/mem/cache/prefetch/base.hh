@@ -1024,6 +1024,8 @@ class Base : public ClockedObject
      * misses, depending on cache parameters.)
      */
     virtual void notify(const PacketPtr &pkt, const PrefetchInfo &pfi) = 0;
+    virtual void notifyBlockInvalidated(Addr addr, bool secure) {}
+    virtual void notifyUnfilteredDemand(const PacketPtr &pkt, bool miss) {}
 
     /** Notify prefetcher of cache fill */
     virtual void notifyFill(const PacketPtr &pkt)

@@ -198,6 +198,8 @@ class BaseTags : public ClockedObject
      */
     virtual CacheBlk *findBlock(Addr addr, bool is_secure) const;
 
+    unsigned blockCount() const { return numBlocks; }
+
     /**
      * Find a block given set and way.
      *

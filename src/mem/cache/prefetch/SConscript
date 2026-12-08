@@ -58,6 +58,7 @@ DebugFlag('CDPHotVpns')
 DebugFlag('CDPdebug')
 DebugFlag('CDPdepth')
 DebugFlag('CMCPrefetcher')
+Source('prism_logic.cc')
 DebugFlag('DespacitoStreamPrefetcher')
 
 GTest('context_key.test', 'context_key.test.cc')

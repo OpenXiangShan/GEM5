@@ -513,6 +513,8 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
             prefetchStats.pfUsefulButMiss++;
     }
 
+    notifyUnfilteredDemand(pkt, miss);
+
     // Verify this access type is observed by prefetcher
     if (observeAccess(pkt, miss)) {
         PrefetchSourceType pf_source;

@@ -39,6 +39,13 @@ PrefetcherForwarder::probeNotify(const PacketPtr &pkt, bool miss)
 }
 
 void
+PrefetcherForwarder::notifyBlockInvalidated(Addr addr, bool secure)
+{
+    if (real_pf)
+        real_pf->notifyBlockInvalidated(addr, secure);
+}
+
+void
 PrefetcherForwarder::notifyFill(const PacketPtr &pkt)
 {
     if (real_pf) {

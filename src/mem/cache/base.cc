@@ -2464,6 +2464,70 @@ BaseCache::allocateBlock(
     return victim;
 }
 
+unsigned
+BaseCache::prismSetCount() const
+{
+    return tags->blockCount() / prismWayCount();
+}
+
+unsigned
+BaseCache::prismWayCount() const
+{
+    return prismOriginalWays ? prismOriginalWays : tags->getWayAllocationMax();
+}
+
+void
+BaseCache::reservePrismWays(unsigned ways)
+{
+    if (!prismOriginalWays)
+        prismOriginalWays = tags->getWayAllocationMax();
+    fatal_if(cacheLevel != 3 || ways >= prismOriginalWays,
+             "%s: invalid PRISM partition of %u ways", name(), ways);
+    const auto available = prismOriginalWays - ways;
+    if (available == tags->getWayAllocationMax())
+        return;
+
+    tags->setWayAllocationMax(available);
+    prismReclaimCursor = 0;
+    if (!prismReclaimEvent.scheduled())
+        schedule(prismReclaimEvent, nextCycle());
+}
+
+void
+BaseCache::reclaimPrismWays()
+{
+    // Excluded ways cannot receive fills. Keep existing lines accessible to
+    // demand and snoops until the normal eviction path has preserved any data.
+    const auto data_ways = tags->getWayAllocationMax();
+    unsigned scan_budget = 64;
+    while (prismReclaimCursor < tags->blockCount() && scan_budget--) {
+        const auto way = prismReclaimCursor % prismOriginalWays;
+        const auto set = prismReclaimCursor / prismOriginalWays;
+        if (way >= data_ways) {
+            auto *block = static_cast<CacheBlk *>(
+                tags->findBlockBySetAndWay(set, way));
+            if (block->isValid()) {
+                // The normal arbiter prioritizes write-buffer entries. Stop
+                // replenishing them while a miss is ready to use the port.
+                if (writeBuffer.isFull() || mshrQueue.getNext())
+                    break;
+                PacketList writebacks;
+                std::vector<CacheBlk *> evictions{block};
+                const bool dirty = block->isSet(CacheBlk::DirtyBit);
+                if (!handleEvictions(evictions, writebacks))
+                    break;
+                ++stats.prismReclaimedBlocks;
+                if (dirty)
+                    ++stats.prismReclaimedDirtyBlocks;
+                doWritebacks(writebacks, clockEdge(forwardLatency));
+            }
+        }
+        ++prismReclaimCursor;
+    }
+    if (prismReclaimCursor != tags->blockCount())
+        schedule(prismReclaimEvent, nextCycle());
+}
+
 void
 BaseCache::invalidateBlock(CacheBlk *blk)
 {
@@ -2478,6 +2542,10 @@ BaseCache::invalidateBlock(CacheBlk *blk)
     if (blk->wasPrefetched()) {
         prefetcher->prefetchUnused(regenerateBlkAddr(blk), blk->getXsMetadata().prefetchSource);
     }
+
+    if (prefetcher && blk->isValid() && blk != tempBlock)
+        prefetcher->notifyBlockInvalidated(regenerateBlkAddr(blk),
+                                          blk->isSecure());
 
     // Notify that the data contents for this address are no longer present
     updateBlockData(blk, nullptr, blk->isValid());
@@ -3123,6 +3191,10 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "average bandwidth receiving data from lower cache."),
     ADD_STAT(replacements, statistics::units::Count::get(),
              "number of replacements"),
+    ADD_STAT(prismReclaimedBlocks, statistics::units::Count::get(),
+             "valid LLC blocks evicted when reserving PRISM metadata ways"),
+    ADD_STAT(prismReclaimedDirtyBlocks, statistics::units::Count::get(),
+             "dirty LLC blocks evicted when reserving PRISM metadata ways"),
     ADD_STAT(bytesRecv, statistics::units::Count::get(),
              "number of bytes received from lower cache."),
     ADD_STAT(multimshr, statistics::units::Count::get(),

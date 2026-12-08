@@ -296,6 +296,19 @@ def config_cache(options, system):
                 else:
                     system.l2_wrappers[i].xbar.mem_side_ports = system.membus.cpu_side_ports
 
+    if getattr(options, 'l2_enable_prism', False):
+        if not options.l2cache or not options.l3cache or options.no_pf:
+            raise ValueError("PRISM needs L2 prefetching and an LLC")
+        if options.num_cpus != 1 or options.cacheline_size != 64:
+            raise ValueError("PRISM currently models one core and 64 B lines")
+        l2 = (system.l2_caches[0] if options.classic_l2
+              else system.l2_wrappers[0])
+        if not hasattr(l2.prefetcher, 'prism_llc'):
+            raise ValueError("PRISM needs L2CompositeWithWorkerPrefetcher")
+        l2.prefetcher.prism_llc = system.l3
+        l2.prefetcher.prism_sample_after_warmup = bool(
+            options.warmup_insts_no_switch)
+
     if options.memchecker:
         system.memchecker = MemChecker()
 

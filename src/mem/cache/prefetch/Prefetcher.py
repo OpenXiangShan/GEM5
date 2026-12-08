@@ -1353,6 +1353,10 @@ class L2CompositeWithWorkerPrefetcher(CompositeWithWorkerPrefetcher):
     enable_cdp = Param.Bool(False, "Enable CDP")
     enable_cmc = Param.Bool(False, "Enable CMC")
     enable_despacito_stream = Param.Bool(False, "Enable despacito stream")
+    prism_llc = Param.BaseCache(NULL, "LLC whose ways PRISM shares")
+    prism_sample_interval = Param.Unsigned(10000000, "L2 demand epoch")
+    prism_sample_window = Param.Unsigned(100000, "L2 demand sample length")
+    prism_sample_after_warmup = Param.Bool(False, "Sample after warmup reset")
 
 class L3CompositeWithWorkerPrefetcher(CompositeWithWorkerPrefetcher):
     type = 'L3CompositeWithWorkerPrefetcher'

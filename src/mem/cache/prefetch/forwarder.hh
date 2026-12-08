@@ -41,6 +41,7 @@ class PrefetcherForwarder : public Base
     bool observeAccess(const PacketPtr &pkt, bool miss) const override;
 
     void notify(const PacketPtr &pkt, const PrefetchInfo &pfi) override;
+    void notifyBlockInvalidated(Addr addr, bool secure) override;
     void probeNotify(const PacketPtr &pkt, bool miss) override;
 
     PacketPtr getPacket() override;

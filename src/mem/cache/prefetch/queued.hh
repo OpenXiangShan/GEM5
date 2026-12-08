@@ -154,7 +154,8 @@ class Queued : public Base
          * @param pf_desc prefetch info associated to this packet
          */
         void createPkt(Addr paddr, unsigned blk_size, RequestorID requestor_id,
-                       bool tag_prefetch, Tick t, PrefetchSourceType pf_src, int prf_depth);
+                       bool tag_prefetch, Tick t, PrefetchSourceType pf_src,
+                       int prf_depth, bool physical_only = false);
 
         /**
          * Sets the translation request needed to obtain the physical address

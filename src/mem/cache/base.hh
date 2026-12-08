@@ -1297,6 +1297,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
         /** Number of replacements of valid blocks. */
         statistics::Scalar replacements;
+        statistics::Scalar prismReclaimedBlocks;
+        statistics::Scalar prismReclaimedDirtyBlocks;
 
         /** Number of bytes received */
         statistics::Scalar bytesRecv;
@@ -1652,6 +1654,12 @@ class BaseCache : public ClockedObject, public CacheAccessor
     /** Packets forwarded as uncacheable writes and awaiting a response. */
     std::unordered_set<PacketPtr> outstandingUncacheableWrites;
 
+    void reclaimPrismWays();
+    EventFunctionWrapper prismReclaimEvent{
+        [this] { reclaimPrismWays(); }, name() + ".prismReclaim"};
+    unsigned prismReclaimCursor = 0;
+    unsigned prismOriginalWays = 0;
+
     const unsigned cacheLevel{0};
 
     //const unsigned maxCacheLevel;
@@ -1672,6 +1680,10 @@ public:
      * This cache should allocate a block on a line-sized write miss.
      */
     const bool doFastWriteline = false;
+
+    unsigned prismSetCount() const;
+    unsigned prismWayCount() const;
+    void reservePrismWays(unsigned ways);
 
     // CacheAccessor overrided function
 

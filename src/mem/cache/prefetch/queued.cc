@@ -113,13 +113,14 @@ quantizePercentAboveMin(unsigned pct, unsigned min_pct, unsigned quantum)
 
 void
 Queued::DeferredPacket::createPkt(Addr paddr, unsigned blk_size, RequestorID requestor_id, bool tag_prefetch, Tick t,
-                                  PrefetchSourceType pf_src, int prf_depth)
+                                  PrefetchSourceType pf_src, int prf_depth,
+                                  bool physical_only)
 {
     // TODO: mark from BOP here
 
     /* Create a prefetch memory request */
     RequestPtr req;
-    if (owner->useVirtualAddresses && pfInfo.hasPC()) {
+    if (!physical_only && owner->useVirtualAddresses && pfInfo.hasPC()) {
         if (pfInfo.hasContextId()) {
             req = std::make_shared<Request>(pfInfo.getAddr(), blk_size, 0,
                                             requestor_id, pfInfo.getPC(),

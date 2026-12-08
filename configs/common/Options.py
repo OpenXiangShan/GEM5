@@ -170,6 +170,8 @@ def addNoISAOptions(parser, configure_xiangshan=False):
     parser.add_argument("--cacheline_size", type=int, default=64)
     parser.add_argument("--ideal-cache", action="store_true")
 
+    parser.add_argument("--l2-enable-prism", action="store_true",
+                        help="Run PRISM at L2 with an LLC metadata partition")
     parser.add_argument("--no-pf", default=False,
                         action="store_true", help="L1 icache hardware prefetcher")
     parser.add_argument("--l1i-hwp-type", default=None,
