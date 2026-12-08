@@ -1726,7 +1726,7 @@ decode QUADRANT {
                         if (isNaNF64UI(f64(freg(Fs1_bits)).v) &&
                             isNaNF64UI(f64(freg(Fs2_bits)).v))
                             Fd_bits = f64(defaultNaNF64UI).v;
-                    }}, FloatCmpOp);
+                    }}, FloatMiscOp);
                     0x1: fmax_d({{
                         bool greater =
                             f64_lt_quiet(f64(freg(Fs2_bits)),
@@ -1741,7 +1741,7 @@ decode QUADRANT {
                         if (isNaNF64UI(f64(freg(Fs1_bits)).v) &&
                             isNaNF64UI(f64(Fs2_bits).v))
                             Fd_bits = f64(defaultNaNF64UI).v;
-                    }}, FloatCmpOp);
+                    }}, FloatMiscOp);
                 }
                 0x16: decode ROUND_MODE {
                     0x0: fmin_h({{
