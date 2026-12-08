@@ -212,5 +212,37 @@ TEST(SMB, RecoveryPolicyCoversValueAddressFaultAndOff)
     EXPECT_FALSE(smbNeedsRecovery(true, false, false, 42, 43));
 }
 
+
+TEST(SMB, StrictCounterRequiresThirtyOneConsistentBypassOpportunities)
+{
+    SmbTables tables(true, 5);
+    for (unsigned n = 0; n < 30; ++n)
+        tables.train(tables.predict(0x1000, History{}), 1, true);
+    auto p = tables.predict(0x1000, History{});
+    EXPECT_EQ(p.bypass, 30);
+    EXPECT_FALSE(p.canBypass());
+    tables.train(p, 1, true);
+    p = tables.predict(0x1000, History{});
+    EXPECT_EQ(p.bypass, 31);
+    EXPECT_TRUE(p.canBypass());
+    tables.train(p, 1, false);
+    EXPECT_EQ(tables.predict(0x1000, History{}).bypass, 0);
+    EXPECT_FALSE(tables.predict(0x1000, History{}).canBypass());
+    EXPECT_EQ(tables.tableBits(), 4096u * 32);
+}
+
+TEST(SMB, RegisterSourceNeverReadsACommittedOrUnreadyProducer)
+{
+    EXPECT_EQ(smbDataPath(false, true, false, true, true), SmbDataPath::Register);
+    EXPECT_EQ(smbDataPath(false, true, true, true, true), SmbDataPath::None);
+    EXPECT_EQ(smbDataPath(false, true, false, true, false), SmbDataPath::None);
+    EXPECT_EQ(smbDataPath(false, true, false, false, true), SmbDataPath::None);
+    EXPECT_EQ(smbDataPath(false, false, false, true, true), SmbDataPath::None);
+    // Saved store bytes remain valid after its source physical register is freed.
+    EXPECT_EQ(smbDataPath(true, true, true, false, false), SmbDataPath::Queue);
+    EXPECT_EQ(smbDataPath(true, true, false, true, true), SmbDataPath::Queue);
+    EXPECT_EQ(smbDataPath(true, false, true, false, false), SmbDataPath::Queue);
+}
+
 } // anonymous namespace
 } // namespace gem5::valuepred

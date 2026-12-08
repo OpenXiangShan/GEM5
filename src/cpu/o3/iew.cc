@@ -825,8 +825,12 @@ IEW::notifyValueAvailable(const DynInstPtr &inst, RegVal actualValue)
                 ++smb->smbStats.addressMismatches;
             if (actualValue != record->predictedValue)
                 ++smb->smbStats.valueMismatches;
-            else if (valid)
+            else if (valid) {
                 ++smb->smbStats.correct;
+                if (record->appliedTimeValid)
+                    smb->smbStats.correctLeadCycles +=
+                        static_cast<uint64_t>(cpu->curCycle()) - record->appliedCycle;
+            }
         }
     }
     valuePred->valueAvailable(value_info, inst->vpRecord.get());

@@ -33,9 +33,10 @@ class SmbTables
         unsigned distance = 0;
         unsigned confidence = 0;
         unsigned bypass = 0;
+        bool highConfidence = false;
 
         bool canBypass() const
-        { return active && distance && confidence == 7 && bypass == 3; }
+        { return active && distance && highConfidence; }
         bool active = false;
     };
 
@@ -46,8 +47,8 @@ class SmbTables
         bool aged = false;
     };
 
-    explicit SmbTables(bool enabled = false)
-        : enabled(enabled)
+    explicit SmbTables(bool enabled = false, unsigned bypassBits = 2)
+        : enabled(enabled), bypassBits(bypassBits), maxBypass((1u << bypassBits) - 1)
     {
         entries.fill(512);
         tagBits.fill(16);
@@ -83,6 +84,7 @@ class SmbTables
                 }
             }
         }
+        p.highConfidence = p.confidence == 7 && p.bypass == maxBypass;
         return p;
     }
 
@@ -103,7 +105,7 @@ class SmbTables
                 else if (e.useful)
                     --e.useful;
                 e.bypass = correct && bypassable ?
-                    std::min(3u, e.bypass + 1) : 0;
+                    std::min(maxBypass, e.bypass + 1) : 0;
             }
         }
         if (correct)
@@ -158,7 +160,7 @@ class SmbTables
         unsigned bits = 0;
         if (enabled) {
             for (unsigned b = 0; b < Banks; ++b)
-                bits += entries[b] * (tagBits[b] + 7 + 3 + 2 + 1);
+                bits += entries[b] * (tagBits[b] + 7 + 3 + bypassBits + 1);
         }
         return bits;
     }
@@ -173,6 +175,8 @@ class SmbTables
         bool valid = false;
     };
     bool enabled;
+    const unsigned bypassBits;
+    const unsigned maxBypass;
     std::array<unsigned, Banks> entries;
     std::array<unsigned, Banks> tagBits;
     std::array<std::vector<std::array<Entry, Ways>>, Banks> tables;

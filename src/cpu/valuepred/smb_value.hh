@@ -41,5 +41,18 @@ smbNeedsRecovery(bool applied, bool noFault, bool addressValid,
     return applied && noFault && (!addressValid || predicted != actual);
 }
 
+enum class SmbDataPath { None, Queue, Register };
+
+inline SmbDataPath
+smbDataPath(bool queueReady, bool allowRegister, bool storeCommitted,
+            bool sourceValid, bool sourceReady)
+{
+    if (queueReady)
+        return SmbDataPath::Queue;
+    if (allowRegister && !storeCommitted && sourceValid && sourceReady)
+        return SmbDataPath::Register;
+    return SmbDataPath::None;
+}
+
 } // namespace gem5::valuepred
 #endif

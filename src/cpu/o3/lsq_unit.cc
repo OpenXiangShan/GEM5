@@ -553,39 +553,71 @@ LSQUnit::predictMemoryBypass(const DynInstPtr &inst)
         ++smb->smbStats.nondependenceHits;
     }
     inst->vpRecord = std::move(record);
+    if (smb->registerSource)
+        applyMemoryBypass(inst, true);
+}
+
+bool
+LSQUnit::applyMemoryBypass(const DynInstPtr &inst, bool admission)
+{
+    if (smbBypassesThisCycle >= smb->bypassWidth || inst->isSquashed() ||
+        inst->isExecuted() || inst->vpApplied)
+        return false;
+    auto *record = dynamic_cast<valuepred::SmbRecord *>(inst->vpRecord.get());
+    if (!record || !record->producer || record->producer->isSquashed())
+        return false;
+    const auto &producer = record->producer;
+    if (static_cast<size_t>(producer->sqIdx) < storeQueue.head() ||
+        static_cast<size_t>(producer->sqIdx) >= storeQueue.end().idx())
+        return false;
+    auto store = storeQueue.getIterator(producer->sqIdx);
+    const auto &source = store->smbDataSource;
+    const bool valid = source.PhyReg() != nullptr;
+    const bool ready = smb->registerSource && !producer->isCommitted() &&
+        valid && iewStage->getScheduler()->regValueReady(source.PhyReg());
+    const auto path = valuepred::smbDataPath(store->dataReady(),
+        smb->registerSource, producer->isCommitted(), valid, ready);
+    if (path == valuepred::SmbDataPath::None) {
+        ++smb->smbStats.storeNotReady;
+        return false;
+    }
+    uint64_t data = 0;
+    if (path == valuepred::SmbDataPath::Queue)
+        std::memcpy(&data, store->data(), record->bytes);
+    else
+        data = cpu->getReg(source);
+    record->predictedValue = valuepred::smbValue(data, record->bytes,
+        record->unsignedLoad, record->floating);
+    record->offeredPrediction = record->valueReady = true;
+    if (!iewStage->tryLateValuePrediction(inst))
+        return false;
+    ++smbBypassesThisCycle;
+    ++smb->smbStats.bypasses;
+    if (path == valuepred::SmbDataPath::Register)
+        ++smb->smbStats.registerBypasses;
+    else
+        ++smb->smbStats.sqBypasses;
+    if (admission)
+        ++smb->smbStats.admissionBypasses;
+    if (inst->isIssued())
+        ++smb->smbStats.postIssueBypasses;
+    if (!inst->effAddrValid() || !store->addrReady())
+        ++smb->smbStats.addressUnknownBypasses;
+    return true;
 }
 
 void
 LSQUnit::processMemoryBypass()
 {
-    unsigned bypasses = 0;
     for (auto &entry : loadQueue) {
         const auto &inst = entry.instruction();
-        if (!inst || inst->isSquashed() || inst->isIssued() || inst->isScheduled() ||
-            inst->isExecuted() || inst->vpApplied || !inst->issueQue)
+        if (!inst || !inst->issueQue)
             continue;
-        auto *record = dynamic_cast<valuepred::SmbRecord *>(inst->vpRecord.get());
-        if (!record || !record->producer || record->producer->isSquashed())
+        if (!smb->registerSource && (inst->isIssued() || inst->isScheduled()))
             continue;
-        const auto &producer = record->producer;
-        if (static_cast<size_t>(producer->sqIdx) < storeQueue.head() ||
-            static_cast<size_t>(producer->sqIdx) >= storeQueue.end().idx())
-            continue;
-        const auto store = storeQueue.getIterator(producer->sqIdx);
-        if (!store->dataReady()) {
-            ++smb->smbStats.storeNotReady;
-            continue;
-        }
-        uint64_t data = 0;
-        std::memcpy(&data, store->data(), record->bytes);
-        record->predictedValue = valuepred::smbValue(data, record->bytes,
-            record->unsignedLoad, record->floating);
-        record->offeredPrediction = record->valueReady = true;
-        if (iewStage->tryLateValuePrediction(inst)) {
-            ++smb->smbStats.bypasses;
-            if (++bypasses == smb->bypassWidth)
-                break;
-        }
+        applyMemoryBypass(inst, false);
+        if (smbBypassesThisCycle == smb->bypassWidth)
+            break;
     }
 }
 
@@ -595,8 +627,10 @@ LSQUnit::tick()
     countedStLdViolationThisCycle = false;
     loadPipe.advance();
     storePipe.advance();
-    if (smb)
+    if (smb) {
+        smbBypassesThisCycle = 0;
         processMemoryBypass();
+    }
 }
 
 void
@@ -970,6 +1004,14 @@ LSQUnit::insertStore(const DynInstPtr& store_inst)
     store_inst->lqIt = loadQueue.end();
 
     storeQueue.back().set(store_inst);
+    if (smb && smb->registerSource && store_inst->numSrcRegs() == 2 &&
+        !store_inst->isVector() && !store_inst->isAtomic() &&
+        !store_inst->isStoreConditional()) {
+        const auto source = store_inst->extRenamedSrcIdx(1);
+        if (source.PhyReg()->isIntReg() || source.PhyReg()->isFloatReg())
+            storeQueue.back().smbDataSource = source;
+    }
+
 }
 
 LSQUnit::LSQRequest *

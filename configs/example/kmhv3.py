@@ -126,7 +126,8 @@ def setKmhV3Params(args, system):
         if args.smb == "native":
             cpu.valuePred = MemoryRenaming()
         elif args.smb == "mascot":
-            cpu.valuePred = MascotSMB()
+            cpu.valuePred = MascotSMB(registerSource=args.smb_register_source,
+                                      bypassCounterBits=args.smb_bypass_counter_bits)
 
         # lsu
         cpu.StoreWbStage = 4

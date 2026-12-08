@@ -21,6 +21,8 @@ struct SmbRecord : VPPredictionRecord
     bool bypassable = false;
     bool addressMismatch = false;
     bool valueReady = false;
+    bool appliedTimeValid = false;
+    uint64_t appliedCycle = 0;
 };
 
 class MascotSMB : public VPUnit
@@ -29,6 +31,7 @@ class MascotSMB : public VPUnit
     PARAMS(MascotSMB);
     explicit MascotSMB(const Params &p);
     const unsigned bypassWidth;
+    const bool registerSource;
     SmbTables tables;
     VPPredictionCandidate predict(const VPPredictRequest &) override
     { return {}; } // Prediction is made at LSQ admission, with store identity.
@@ -36,6 +39,8 @@ class MascotSMB : public VPUnit
                                      VPPredictionRecord *) override;
     void update(const VPUpdateInfo &, const VPPredictionRecord *,
                 const VPFeedback &) override;
+    void predictionApplied(const VPPredictionAppliedInfo &,
+                           VPPredictionRecord *) override;
     void specUpdate(const VPSpecUpdateInfo &) override {}
     void squash(ThreadID, uint64_t) override {}
     ValuePredType getValuePredictorType() override
@@ -50,6 +55,8 @@ class MascotSMB : public VPUnit
         statistics::Scalar addressMismatches, valueMismatches;
         statistics::Scalar dependentAllocations, nondependentAllocations;
         statistics::Scalar updates, opportunities, unsupported, storeNotReady;
+        statistics::Scalar registerBypasses, sqBypasses, admissionBypasses;
+        statistics::Scalar postIssueBypasses, addressUnknownBypasses, correctLeadCycles;
     } smbStats;
 };
 

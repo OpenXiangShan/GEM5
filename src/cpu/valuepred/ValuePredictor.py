@@ -185,3 +185,5 @@ class MascotSMB(ValuePredictor):
     cxx_class = "gem5::valuepred::MascotSMB"
     cxx_header = "cpu/valuepred/mascot_smb.hh"
     bypassWidth = Param.Unsigned(4, "Maximum speculative store-data bypasses per cycle")
+    registerSource = Param.Bool(False, "Bypass a ready store data source before STD/SQ data")
+    bypassCounterBits = Param.Unsigned(2, "SMB confidence counter width")

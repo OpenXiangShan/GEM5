@@ -111,6 +111,8 @@ class LSQUnit
     valuepred::MascotSMB *smb = nullptr;
     void predictMemoryBypass(const DynInstPtr &inst);
     void processMemoryBypass();
+    bool applyMemoryBypass(const DynInstPtr &inst, bool admission);
+    unsigned smbBypassesThisCycle = 0;
   public:
     static constexpr auto MaxDataBytes = MaxVecRegLenInBytes;
 
@@ -199,6 +201,7 @@ class LSQUnit
         bool _stdFinish = false;
 
       public:
+        VirtRegId smbDataSource;
         static constexpr size_t DataSize = sizeof(_data);
         /** Constructs an empty store queue entry. */
         SQEntry()
@@ -215,6 +218,7 @@ class LSQUnit
             _canWB = _completed = _committed = _isAllZeros = false;
             _addrReady = _dataReady = _staFinish = _stdFinish = false;
             _addrOrDataReadyCounted = false;
+            smbDataSource = VirtRegId();
         }
 
         void setStatus(SplitStoreStatus status);

@@ -258,6 +258,10 @@ def addCommonOptions(parser, configure_xiangshan=False):
     # start by adding the base options that do not assume an ISA
     addNoISAOptions(parser,configure_xiangshan=configure_xiangshan)
 
+    parser.add_argument("--smb-register-source", action="store_true",
+                        help="Bypass ready uncommitted store source registers")
+    parser.add_argument("--smb-bypass-counter-bits", type=int, choices=[2, 5], default=2,
+                        help="SMB bypass confidence counter width")
     parser.add_argument("--smb", choices=["off", "native", "mascot"], default="off",
                         help="Memory renaming audit or decoupled MASCOT SMB")
     parser.add_argument("--matrix", action="store_true",
