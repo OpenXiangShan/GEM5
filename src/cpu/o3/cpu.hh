@@ -448,6 +448,8 @@ class CPU : public BaseCPU
     Fetch *getFetch() { return &fetch; }
     Decode *getDecode() { return &decode; }
     Rename *getRename() { return &rename; }
+    SSBenchMDP *ssbenchMDP = nullptr;
+
     IEW *getIEW() { return &iew; }
     Commit *getCommit() { return &commit; }
     Tea *getTea() const { return tea.get(); }

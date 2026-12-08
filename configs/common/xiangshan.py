@@ -727,6 +727,10 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
             cpu.nemuSDCptBin = mmc.cpt_bin_path
             cpu.nemuSDimg = mmc.img_path
 
+    if args.ssbench_mdp != "off":
+        for cpu in test_sys.cpu:
+            cpu.ssbench_mdp = SSBenchMDP(cpu=cpu, variant=args.ssbench_mdp)
+
     config_difftest(test_sys.cpu, args, test_sys)
 
     # configure vector
@@ -953,6 +957,10 @@ def xiangshan_system_init(*, smt=False):
     _warn_if_deprecated_xiangshan_entrypoint()
     # Add args
     parser = argparse.ArgumentParser()
+    parser.add_argument("--ssbench-mdp", default="off",
+                        choices=["off", "intel_ls", "amd_zen5_ls",
+                                 "apple_sls", "xs_sl_conf", "hybrid_sl",
+                                 "hybrid_history", "hybrid_distance"])
     Options.addCommonOptions(parser, configure_xiangshan=True)
     parser.set_defaults(smt=smt)
     Options.addXiangshanFSOptions(parser)

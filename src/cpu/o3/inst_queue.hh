@@ -302,6 +302,9 @@ class InstructionQueue
                    const DynInstPtr &faulting_load,
                    const BranchHistory &branchHistory);
 
+    void setSSBenchMDP(SSBenchMDP *mdp)
+    { memDepUnit[0].ssbenchMDP = mdp; }
+
     bool usesPHAST(ThreadID tid) const { return memDepUnit[tid].usesPHAST(); }
 
     /** Updates the memory dependence predictor when a load commits. */

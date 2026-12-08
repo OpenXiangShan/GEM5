@@ -58,6 +58,7 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/lsq.hh"
 #include "cpu/o3/replay_events.hh"
+#include "cpu/o3/ssbench_mdp.hh"
 #include "cpu/o3/trace/TraceInstruction.hh"
 #include "cpu/utils.hh"
 #include "debug/Activity.hh"
@@ -2209,7 +2210,7 @@ LSQUnit::commitLoad()
     DPRINTF(LSQUnit, "Committing head load instruction, PC %s, [sn:%lu]\n",
             inst->pcState(), inst->seqNum);
 
-    if (inst->memDepInfo.predicted) {
+    if (cpu->ssbenchMDP || inst->memDepInfo.predicted) {
         iewStage->instQueue.commit(inst);
     }
 
@@ -3551,6 +3552,11 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
             request->mainReq()->getPaddr(), request->isSplit() ? " split" :
             "");
 
+    if (cpu->ssbenchMDP && request->isNormalLd() &&
+        load_inst->effAddrValid()) {
+        cpu->ssbenchMDP->loadAddress(load_inst);
+    }
+
     // Replay-based MDP gates a load before any forwarding/cache access when
     // the predictor says it must wait for older store addresses.  A replay
     // here means "try this load again after the named store address condition
@@ -3566,6 +3572,7 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
                 DPRINTF(LoadPipeline,
                         "Load[sn:%llu] MDP strict wait, storeCompletedIdx=%lu, required>=%lu\n",
                         load_inst->seqNum, storeCompletedIdx, required);
+                if (cpu->ssbenchMDP) cpu->ssbenchMDP->wait(load_inst);
                 load_inst->setMdpAddrReplay();
                 loadSetReplay(load_inst, request, true);
                 iewStage->mdpAddrReplayRegisterStrict(load_inst, required);
@@ -3626,6 +3633,7 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
                 DPRINTF(LoadPipeline,
                         "Load[sn:%llu] MDP wait %lu store addrs (replay)\n",
                         load_inst->seqNum, wait_stores.size());
+                if (cpu->ssbenchMDP) cpu->ssbenchMDP->wait(load_inst);
                 load_inst->setMdpAddrReplay();
                 loadSetReplay(load_inst, request, true);
                 iewStage->mdpAddrReplayRegister(load_inst, wait_stores);

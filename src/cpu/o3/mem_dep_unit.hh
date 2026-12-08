@@ -77,6 +77,7 @@ namespace o3
 
 class CPU;
 class InstructionQueue;
+class SSBenchMDP;
 
 /**
  * Memory dependency unit class.  This holds the memory dependence predictor.
@@ -121,6 +122,8 @@ class MemDepUnit
 
     /** Sets the pointer to the IQ. */
     void setIQ(InstructionQueue *iq_ptr);
+
+    SSBenchMDP *ssbenchMDP = nullptr;
 
     bool usesPHAST() const { return enablePHASTMDP; }
 
