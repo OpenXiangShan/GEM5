@@ -54,7 +54,6 @@ namespace gem5
 {
 
 class ThreadContext;
-struct RiscvTLBL2Params;
 
 namespace replacement_policy
 {
@@ -73,8 +72,6 @@ class TLB : public BaseTLB
     typedef std::list<TlbEntry *> EntryList;
 
   protected:
-    void initL2Replacement(int level, replacement_policy::Base *policy);
-
     bool is_dtlb;
     bool is_L1tlb;
     bool isStage2;
@@ -412,7 +409,8 @@ class TLB : public BaseTLB
     // of the translation currently stored there.
     struct ReplacementTable
     {
-        ReplacementTable(replacement_policy::Base *policy, size_t units);
+        ReplacementTable(replacement_policy::Base *policy, size_t units,
+                         size_t ways, const char *table_name);
 
         void reset(size_t unit, uint64_t sequence);
         void touch(size_t unit, uint64_t sequence);
@@ -427,6 +425,9 @@ class TLB : public BaseTLB
     ReplacementTable l1Replacement;
     std::array<std::optional<ReplacementTable>, L_L2sp3> l2Replacement;
 
+    size_t l2Ways(int level) const;
+    void initL2Replacement(int level, replacement_policy::Base *policy,
+                           const char *bank_name);
     ReplacementTable &l2ReplacementFor(int level);
     size_t l2ReplacementUnit(const TlbEntry *entry, int level) const;
     void touchL1(TlbEntry &entry);
@@ -467,12 +468,6 @@ class TLB : public BaseTLB
                       BaseMMU::Translation *translation, BaseMMU::Mode mode,
                       bool &delayed, bool from_miss_queue = false);
 
-};
-
-class TLBL2 : public TLB
-{
-  public:
-    TLBL2(const RiscvTLBL2Params &p);
 };
 
 } // namespace RiscvISA

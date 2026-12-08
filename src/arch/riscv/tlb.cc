@@ -45,6 +45,7 @@
 #include "arch/riscv/pmp.hh"
 #include "arch/riscv/pra_constants.hh"
 #include "arch/riscv/tlb_replacement_policies/base.hh"
+#include "arch/riscv/tlb_replacement_policies/tree_plru_rp.hh"
 #include "arch/riscv/utility.hh"
 #include "base/cprintf.hh"
 #include "base/inifile.hh"
@@ -63,7 +64,6 @@
 #include "mem/page_table.hh"
 #include "mem/request.hh"
 #include "params/RiscvTLB.hh"
-#include "params/RiscvTLBL2.hh"
 #include "regs/misc.hh"
 #include "sim/full_system.hh"
 #include "sim/process.hh"
@@ -134,11 +134,21 @@ firstValidIdx(uint8_t valid_idx)
 }
 
 TLB::ReplacementTable::ReplacementTable(replacement_policy::Base *policy,
-                                        size_t units)
+                                        size_t units, size_t ways,
+                                        const char *table_name)
     : policy(policy),
       tlbPolicy(dynamic_cast<TlbReplacementPolicy *>(policy)),
       entries(units)
 {
+    if (units == 0)
+        return;
+
+    fatal_if(!policy, "%s requires a replacement policy", table_name);
+    const auto *tree = dynamic_cast<const TlbTreePLRU *>(tlbPolicy);
+    fatal_if(tree && tree->getNumLeaves() != ways,
+             "%s (%s): Tree-PLRU num_leaves=%u, expected %u ways",
+             policy->name(), table_name, tree->getNumLeaves(), ways);
+
     for (auto &entry : entries)
         entry.replacementData = policy->instantiateEntry();
 }
@@ -180,19 +190,30 @@ TLB::ReplacementTable::getVictim(size_t first, size_t ways)
     return policy->getVictim(candidates) - entries.data();
 }
 
+size_t
+TLB::l2Ways(int level) const
+{
+    if (level == L_L2L1)
+        return L2L1Ways;
+    if (level == L_L2L0)
+        return L2L0Ways;
+    return l2TlbSize[level - 1];
+}
+
 void
-TLB::initL2Replacement(int level, replacement_policy::Base *policy)
+TLB::initL2Replacement(int level, replacement_policy::Base *policy,
+                       const char *bank_name)
 {
     const int bank = level - 1;
     const size_t lines = l2TlbSize[bank];
+    const size_t ways = l2Ways(level);
     if (level == L_L2L1 || level == L_L2L0) {
-        const size_t ways = level == L_L2L1 ? L2L1Ways : L2L0Ways;
         fatal_if(lines < ways || lines % ways || !isPowerOf2(lines / ways),
                  "L2 TLB bank %d needs %d ways and a power-of-two set count",
                  level, ways);
     }
     // Instantiation follows set and way order, just like victim candidates.
-    l2Replacement[bank].emplace(policy, lines);
+    l2Replacement[bank].emplace(policy, lines, ways, bank_name);
 }
 
 TLB::ReplacementTable &
@@ -244,7 +265,7 @@ TLB::TLB(const Params &p) :
     tlbL2L1(l2TlbL1Size *l2tlbLineSize),tlbL2L0(l2TlbL0Size *l2tlbLineSize),
     tlbL2Sp(l2TlbSpSize),
     forwardPre(forwardPreSize),backPre(32),
-    l1Replacement(p.replacement_policy, is_L1tlb ? size : 0)
+    l1Replacement(p.replacement_policy, is_L1tlb ? size : 0, size, "L1 TLB")
 {
     if (is_L1tlb) {
         DPRINTF(TLBVerbose, "tlb11\n");
@@ -266,11 +287,11 @@ TLB::TLB(const Params &p) :
     if (isStage2 || isTheSharedL2) {
         DPRINTF(TLBVerbose, "tlbL2\n");
 
-        // TLBL2 supplies its own policies after the banks are configured.
-        if (p.private_l2_replacement_policy) {
-            for (int level = L_L2L3; level <= L_L2sp3; ++level)
-                initL2Replacement(level, p.private_l2_replacement_policy);
-        }
+        initL2Replacement(L_L2L3, p.l2_l3_replacement_policy, "L2 TLB L3");
+        initL2Replacement(L_L2L2, p.l2_l2_replacement_policy, "L2 TLB L2");
+        initL2Replacement(L_L2L1, p.l2_l1_replacement_policy, "L2 TLB L1");
+        initL2Replacement(L_L2L0, p.l2_l0_replacement_policy, "L2 TLB L0");
+        initL2Replacement(L_L2sp3, p.l2_sp_replacement_policy, "L2 TLB superpage");
 
         for (size_t x_g = 0; x_g < forwardPreSize; x_g++) {
             forwardPre[x_g].trieHandle = nullptr;
@@ -286,17 +307,6 @@ TLB::TLB(const Params &p) :
                 "tlbl2 size l2tlb_l3_size %d l2tlb_l2_size %d l2tlb_l1_size "
                 "%d l2tlb_l0_size %d l2tlb_sp_size %d\n",
                 l2TlbL3Size, l2TlbL2Size, l2TlbL1Size, l2TlbL0Size, l2TlbSpSize);
-    }
-}
-
-TLBL2::TLBL2(const RiscvTLBL2Params &p) : TLB(p)
-{
-    if (isStage2 || isTheSharedL2) {
-        initL2Replacement(L_L2L3, p.l2_l3_replacement_policy);
-        initL2Replacement(L_L2L2, p.l2_l2_replacement_policy);
-        initL2Replacement(L_L2L1, p.l2_l1_replacement_policy);
-        initL2Replacement(L_L2L0, p.l2_l0_replacement_policy);
-        initL2Replacement(L_L2sp3, p.l2_sp_replacement_policy);
     }
 }
 
@@ -335,9 +345,8 @@ TLB::l2RefillLine(int level, Addr vpn)
 {
     const size_t lines = l2TlbSize[level - 1];
     size_t first = 0;
-    size_t ways = lines;
+    const size_t ways = l2Ways(level);
     if (level == L_L2L1 || level == L_L2L0) {
-        ways = level == L_L2L1 ? L2L1Ways : L2L0Ways;
         const unsigned shift = PageShift + L2TLB_BLK_OFFSET +
                                (level == L_L2L1 ? LEVEL_BITS : 0);
         const size_t set = (vpn >> shift) & (lines / ways - 1);

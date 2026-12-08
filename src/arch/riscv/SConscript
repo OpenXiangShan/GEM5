@@ -77,7 +77,7 @@ SimObject('RiscvMMU.py', sim_objects=['RiscvMMU'], tags='riscv isa')
 SimObject('RiscvSeWorkload.py', sim_objects=[
     'RiscvSEWorkload', 'RiscvEmuLinux'], tags='riscv isa')
 SimObject('RiscvTLB.py',
-    sim_objects=['RiscvPagetableWalker', 'RiscvTLB', 'RiscvTLBL2'],
+    sim_objects=['RiscvPagetableWalker', 'RiscvTLB'],
     tags='riscv isa')
 SimObject('tlb_replacement_policies/TlbReplacementPolicies.py',
     sim_objects=['BaseTlbReplacementPolicy', 'TlbLRURP', 'TlbRandomRP',

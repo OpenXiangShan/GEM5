@@ -69,7 +69,6 @@ class RiscvTLB(BaseTLB):
 
     is_dtlb = Param.Bool(False, "the tlb is dtlb")
     is_L1tlb = Param.Bool(True,"the tlb is l1tlb")
-    #the tlb has private l2tlb
     is_stage2 = Param.Bool(False,"the tlb is private l2tlb")
     is_the_sharedL2 = Param.Bool(False,"the tlb is shared l2tlb")
     size = Param.Int(48, "TLB size")
@@ -82,8 +81,16 @@ class RiscvTLB(BaseTLB):
     replacement_policy = Param.BaseReplacementPolicy(
         TlbLRURP(), "L1 TLB replacement policy")
 
-    private_l2_replacement_policy = Param.BaseReplacementPolicy(
-        TlbLRURP(), "Policy shared by the banks of an embedded L2 TLB")
+    l2_l3_replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "L2 TLB L3 replacement policy")
+    l2_l2_replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "L2 TLB L2 replacement policy")
+    l2_l1_replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "L2 TLB L1 replacement policy")
+    l2_l0_replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "L2 TLB L0 replacement policy")
+    l2_sp_replacement_policy = Param.BaseReplacementPolicy(
+        TlbLRURP(), "L2 TLB shared superpage replacement policy")
 
     enable_l1_direct_compression = Param.Bool(
         False, "enable L1 direct one-stage TLB compression")
@@ -103,22 +110,5 @@ class RiscvTLB(BaseTLB):
     initial_forward_pre_precision_value = Param.Bool(False,"initial value of forward_pre_precision")
 
 class RiscvTLBL2(RiscvTLB):
-    type = 'RiscvTLBL2'
-    cxx_class = 'gem5::RiscvISA::TLBL2'
-    cxx_header = 'arch/riscv/tlb.hh'
-
     is_L1tlb = False
     is_the_sharedL2 = True
-
-    private_l2_replacement_policy = NULL
-
-    l2_l3_replacement_policy = Param.BaseReplacementPolicy(
-        TlbLRURP(), "L2 TLB L3 replacement policy")
-    l2_l2_replacement_policy = Param.BaseReplacementPolicy(
-        TlbLRURP(), "L2 TLB L2 replacement policy")
-    l2_l1_replacement_policy = Param.BaseReplacementPolicy(
-        TlbLRURP(), "L2 TLB L1 replacement policy")
-    l2_l0_replacement_policy = Param.BaseReplacementPolicy(
-        TlbLRURP(), "L2 TLB L0 replacement policy")
-    l2_sp_replacement_policy = Param.BaseReplacementPolicy(
-        TlbLRURP(), "L2 TLB shared superpage replacement policy")

@@ -53,6 +53,8 @@ class TlbTreePLRU : public TlbReplacementPolicy
   public:
     TlbTreePLRU(const TlbTreePLRURPParams &p);
 
+    size_t getNumLeaves() const { return numLeaves; }
+
     Data instantiateEntry() override;
     // TLB validity controls empty-way selection independently of the tree.
     void invalidate(const Data &) override {}

@@ -36,7 +36,6 @@ class TlbRandom : public TlbReplacementPolicy
   public:
     TlbRandom(const TlbRandomRPParams &p);
 
-    // TLBs use their free lists before asking a policy for a victim.
     void invalidate(const Data &) override {}
     void touchOnHit(const Data &, const Access &) const override {}
     void resetOnFill(const Data &, const Access &) const override {}
