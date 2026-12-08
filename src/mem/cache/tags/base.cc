@@ -83,8 +83,10 @@ BaseTags::findBlock(Addr addr, bool is_secure) const
     Addr tag = extractTag(addr);
 
     // Find possible entries that may contain the given address
-    const std::vector<ReplaceableEntry*> entries =
-        indexingPolicy->getPossibleEntries(addr);
+    const auto *view = indexingPolicy->getPossibleEntriesView(addr);
+    std::vector<ReplaceableEntry*> owned;
+    const auto &entries = view ? *view :
+        (owned = indexingPolicy->getPossibleEntries(addr));
 
     // Search for block
     for (const auto& location : entries) {
