@@ -210,21 +210,21 @@ MSHR::TargetList::add(PacketPtr pkt, Tick readyTime,
 }
 
 
-static void
-replaceUpgrade(PacketPtr pkt)
+void
+MSHR::replaceUpgrade(PacketPtr pkt, const Named *owner)
 {
     // remember if the current packet has data allocated
     bool has_data = pkt->hasData() || pkt->hasRespData();
 
     if (pkt->cmd == MemCmd::UpgradeReq) {
         pkt->cmd = MemCmd::ReadExReq;
-        DPRINTF(MSHR, "Replacing UpgradeReq with ReadExReq\n");
+        DPRINTFS(MSHR, owner, "Replacing UpgradeReq with ReadExReq\n");
     } else if (pkt->cmd == MemCmd::SCUpgradeReq) {
         pkt->cmd = MemCmd::SCUpgradeFailReq;
-        DPRINTF(MSHR, "Replacing SCUpgradeReq with SCUpgradeFailReq\n");
+        DPRINTFS(MSHR, owner, "Replacing SCUpgradeReq with SCUpgradeFailReq\n");
     } else if (pkt->cmd == MemCmd::StoreCondReq) {
         pkt->cmd = MemCmd::StoreCondFailReq;
-        DPRINTF(MSHR, "Replacing StoreCondReq with StoreCondFailReq\n");
+        DPRINTFS(MSHR, owner, "Replacing StoreCondReq with StoreCondFailReq\n");
     }
 
     if (!has_data) {
@@ -249,7 +249,7 @@ MSHR::TargetList::replaceUpgrades()
         return;
 
     for (auto& t : *this) {
-        replaceUpgrade(t.pkt);
+        MSHR::replaceUpgrade(t.pkt, this);
     }
 
     hasUpgrade = false;
@@ -447,7 +447,7 @@ MSHR::allocateTarget(PacketPtr pkt, Tick whenReady, Counter _order,
            (!isPendingModified() || hasPostDowngrade() || isForward))))) {
         // need to put on deferred list
         if (inService && hasPostInvalidate())
-            replaceUpgrade(pkt);
+            replaceUpgrade(pkt, this);
         deferredTargets.add(pkt, whenReady, _order, Target::FromCPU, true,
                             alloc_on_fill);
     } else {
@@ -463,7 +463,17 @@ MSHR::allocateTarget(PacketPtr pkt, Tick whenReady, Counter _order,
 }
 
 bool
-MSHR::handleSnoop(PacketPtr pkt, Counter _order)
+MSHR::hasStrictL1DTarget() const
+{
+    const auto from_l1d = [](const Target &target) {
+        return target.pkt->isFromStrictL1D();
+    };
+    return std::any_of(targets.begin(), targets.end(), from_l1d) ||
+        std::any_of(deferredTargets.begin(), deferredTargets.end(), from_l1d);
+}
+
+bool
+MSHR::handleSnoop(PacketPtr pkt, Counter _order, bool buffered_downstream)
 {
     DPRINTF(MSHR, "%s for %s\n", __func__, pkt->print());
 
@@ -475,7 +485,8 @@ MSHR::handleSnoop(PacketPtr pkt, Counter _order)
              "%s got snoop %s where needsWritable, "
              "does not match isInvalidate", name(), pkt->print());
 
-    if (!inService || (pkt->isExpressSnoop() && downstreamPending)) {
+    if (!inService || buffered_downstream ||
+        (pkt->isExpressSnoop() && downstreamPending)) {
         // Request has not been issued yet, or it's been issued
         // locally but is buffered unissued at some downstream cache
         // which is forwarding us this snoop.  Either way, the packet

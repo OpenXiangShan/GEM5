@@ -57,6 +57,8 @@
 namespace gem5
 {
 
+class Cache;
+
 /**
  * A coherent crossbar connects a number of (potentially) snooping
  * requestors and responders, and routes the request and response packets
@@ -106,6 +108,16 @@ class CoherentXBar : public BaseXBar
         { }
 
       protected:
+
+        bool
+        tryTiming(PacketPtr pkt) override
+        {
+            // Admission is decided in recvTimingReq(), where the
+            // destination and the request/response layers are known.
+            // Answer optimistically and let the NAK path handle a busy
+            // crossbar.
+            return true;
+        }
 
         bool
         recvTimingReq(PacketPtr pkt) override
@@ -298,6 +310,8 @@ class CoherentXBar : public BaseXBar
     /** A snoop filter that tracks cache line residency and can restrict the
       * broadcast needed for probes.  NULL denotes an absent filter. */
     SnoopFilter *snoopFilter;
+    Cache *const victimProbeDcache;
+    ResponsePort *victimProbePort = nullptr;
 
     /** Cycles of snoop response latency.*/
     const Cycles snoopResponseLatency;
@@ -323,7 +337,8 @@ class CoherentXBar : public BaseXBar
      */
     std::unique_ptr<Packet> pendingDelete;
 
-    bool recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id);
+    bool recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id,
+                       Cache *victim_clean_receiver = nullptr);
     bool recvTimingResp(PacketPtr pkt, PortID mem_side_port_id);
     void recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id);
     bool recvTimingSnoopResp(PacketPtr pkt, PortID cpu_side_port_id);
@@ -454,13 +469,14 @@ class CoherentXBar : public BaseXBar
 
   public:
 
-    virtual void init();
+    void init() override;
+    void startup() override;
 
     CoherentXBar(const CoherentXBarParams &p);
 
     virtual ~CoherentXBar();
 
-    virtual void regStats();
+    void regStats() override;
 
     QueuedResponsePort * getCpuSidePort(PortID id) { return cpuSidePorts[id]; }
 };

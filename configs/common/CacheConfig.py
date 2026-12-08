@@ -332,31 +332,17 @@ def config_cache(options, system):
                 iwalkcache = None
                 dwalkcache = None
 
-            if options.memchecker:
-                dcache_mon = MemCheckerMonitor(warn_only=True)
-                dcache_real = dcache
-
-                # Do not pass the memchecker into the constructor of
-                # MemCheckerMonitor, as it would create a copy; we require
-                # exactly one MemChecker instance.
-                dcache_mon.memchecker = system.memchecker
-
-                # Connect monitor
-                dcache_mon.mem_side = dcache.cpu_side
-
-                # Let CPU connect to monitors
-                dcache = dcache_mon
-
             # When connecting the caches, the clock is also inherited
             # from the CPU in question
             system.cpu[i].addPrivateSplitL1Caches(icache, dcache,
                                                   iwalkcache, dwalkcache)
 
             if options.memchecker:
-                # The mem_side ports of the caches haven't been connected yet.
-                # Make sure connectAllPorts connects the right objects.
-                system.cpu[i].dcache = dcache_real
+                dcache_mon = MemCheckerMonitor(warn_only=True)
+                dcache_mon.memchecker = system.memchecker
                 system.cpu[i].dcache_mon = dcache_mon
+                dcache.cpu_side.splice(dcache_mon.mem_side_port,
+                                       dcache_mon.cpu_side_port)
 
         elif options.external_memory_system:
             # These port names are presented to whatever 'external' system

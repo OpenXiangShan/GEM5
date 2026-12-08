@@ -47,18 +47,22 @@
 #define __MEM_CACHE_CACHE_HH__
 
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <unordered_set>
 
 #include "base/compiler.hh"
 #include "base/types.hh"
 #include "mem/cache/base.hh"
 #include "mem/packet.hh"
+#include "sim/eventq.hh"
 
 namespace gem5
 {
 
 class CacheBlk;
 struct CacheParams;
+class CoherentXBar;
 class MSHR;
 
 /**
@@ -66,6 +70,8 @@ class MSHR;
  */
 class Cache : public BaseCache
 {
+    friend class CoherentXBar;
+
   protected:
 
     /**
@@ -92,6 +98,8 @@ class Cache : public BaseCache
 
     void recvTimingReq(PacketPtr pkt) override;
 
+    void recvTimingResp(PacketPtr pkt) override;
+
     void doWritebacks(PacketList& writebacks, Tick forward_time) override;
 
     void doWritebacksAtomic(PacketList& writebacks) override;
@@ -104,6 +112,64 @@ class Cache : public BaseCache
     void recvTimingSnoopReq(PacketPtr pkt) override;
 
     void recvTimingSnoopResp(PacketPtr pkt) override;
+
+    struct DeferredFill
+    {
+        std::unique_ptr<Packet> pkt;
+        CacheBlk *victim = nullptr;
+        Tick victimInserted = 0;
+    };
+
+    /** Try to finish a response or start the probe needed for its fill. */
+    bool tryTimingResp(DeferredFill &fill);
+    bool handleBusyVictim(DeferredFill &fill, const MSHR &mshr);
+    void retryDeferredFills();
+    void recvVictimProbe(PacketPtr pkt);
+    PacketPtr takeVictimWriteClean(const PacketPtr probe);
+    void recvVictimWriteClean(PacketPtr pkt);
+    bool trySatisfyFunctionalFill(PacketPtr pkt) override;
+
+    /**
+     * The single way reserved by an in-flight replacement. The model
+     * answers the probe in place, so the reservation starts when the
+     * ack is processed and ends when the fill installs its line.
+     * Until then no other fill may select this way.
+     */
+    struct VictimReservation
+    {
+        std::unique_ptr<Packet> fill;
+        CacheBlk *blk = nullptr;
+        Addr addr = 0;
+        bool secure = false;
+        Tick readyTick = 0;
+
+        bool active() const { return blk != nullptr; }
+
+        void clear()
+        {
+            fill.reset();
+            blk = nullptr;
+            addr = 0;
+            secure = false;
+            readyTick = 0;
+        }
+    };
+
+    std::deque<DeferredFill> deferredFills;
+    VictimReservation victimReservation;
+    EventFunctionWrapper victimProbeEvent;
+
+    CacheBlk *victimProbeReservedBlk() const override
+    {
+        return victimReservation.active() ? victimReservation.blk : nullptr;
+    }
+
+    bool isReservedVictimLine(Addr addr, bool secure) const override
+    {
+        return victimReservation.active() &&
+            victimReservation.secure == secure &&
+            (addr & ~(Addr(blkSize - 1))) == victimReservation.addr;
+    }
 
     Cycles handleAtomicReqMiss(PacketPtr pkt, CacheBlk *&blk,
                                PacketList &writebacks) override;
@@ -155,6 +221,14 @@ class Cache : public BaseCache
     bool isCachedAbove(PacketPtr pkt, bool is_timing = true);
 
   public:
+    bool supportsVictimProbes() const { return level() == 1 && !isReadOnly; }
+
+    struct VictimProbeState : Packet::SenderState
+    {
+        PacketPtr bufferedRequest = nullptr;
+        Cache *cleanReceiver = nullptr;
+    };
+
     /** Instantiates a basic cache object. */
     Cache(const CacheParams &p);
 

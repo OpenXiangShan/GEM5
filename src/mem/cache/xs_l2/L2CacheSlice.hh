@@ -108,8 +108,10 @@ class L2CacheSlice : public CacheWrapper
     uint64_t pipeDirWriteStage = 3;
     bool dirReadBypass = false;
 
+    bool cpuSidePortTryTiming(PacketPtr pkt) override;
     bool cpuSidePortRecvTimingReq(PacketPtr pkt) override;
     void innerCpuPortRecvReqRetry() override;
+    void innerCpuPortRecvTimingSnoopReq(PacketPtr pkt) override;
     bool innerCpuPortSendTimingReq(PacketPtr pkt, TaskSource source);
     bool innerMemPortRecvTimingReq(PacketPtr pkt) override;
     void memSidePortRecvTimingSnoopReq(PacketPtr pkt) override;

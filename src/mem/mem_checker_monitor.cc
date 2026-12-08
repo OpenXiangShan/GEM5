@@ -67,6 +67,17 @@ MemCheckerMonitor::init()
 }
 
 Port &
+MemCheckerMonitor::getUnmonitoredResponsePort(Port &response_port)
+{
+    auto *monitor_port = dynamic_cast<MonitorRequestPort *>(
+        &response_port.getPeer());
+    if (monitor_port) {
+        return monitor_port->getMonitor().cpuSidePort;
+    }
+    return response_port;
+}
+
+Port &
 MemCheckerMonitor::getPort(const std::string &if_name, PortID idx)
 {
     if (if_name == "request" || if_name == "mem_side_port") {
