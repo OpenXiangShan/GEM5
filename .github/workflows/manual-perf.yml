@@ -58,18 +58,20 @@ jobs:
           rtl_target = evidence/'rtl'
           rtl_target.mkdir()
           for w in (evidence/'baseline'/'passed.lst').read_text().splitlines():
-              assert re.fullmatch(r'zeusmp_\d+_0\.\d+', w), w
-              path = rtl/w/'simulator_out.txt'
+              assert re.fullmatch(r'zeusmp_\d+', w), w
+              folder, = rtl.glob(f'{w}_0.*')
+              path = folder/'simulator_out.txt'
               text = path.read_text(errors='replace')
               lines = text.splitlines()
               assert sum('Warmup finished.' in l for l in lines) == 1, w
               # Retain the surrounding counters, omitting unrelated debug traces.
-              chosen = [l for l in lines if re.search(r'(?i)warm.?up|guest instr|cyclecnt|cycle count|max.instr|inst(ret|cnt|ruction count)|/checkpoint/|hit good trap', l)]
-              (rtl_target/f'{w}.txt').write_text('\n'.join(chosen + ['--- Last 12 lines ---'] + lines[-12:])+'\n')
+              chosen = [l for l in lines if re.search(r'(?i)warm.?up|guest instr|cyclecnt|cycle count|max.instr|inst(ret|cnt|ruction count)|/checkpoint/|hit good trap|instr(?:uction)?s?\s*[=:]|cycles\s*[=:]|\b20[,_]?000[,_]?000|\b40[,_]?000[,_]?000', l)]
+              (rtl_target/f'{folder.name}.txt').write_text('\n'.join(chosen + ['--- Last 12 lines ---'] + lines[-12:])+'\n')
           PY
       - uses: actions/upload-artifact@v7
         with:
           name: zeusmp-1.0c-archive-audit
           path: audit/
           if-no-files-found: error
+
 
