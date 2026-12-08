@@ -413,6 +413,8 @@ class CPU : public BaseCPU
     /** Function to tell the CPU that an instruction has completed. */
     void instDone(ThreadID tid, const DynInstPtr &inst);
 
+    void configureStoreSets(bool observe, bool two_chunk_hash);
+
     /** Remove an instruction from the front end of the list.  There's
      *  no restriction on location of the instruction.
      */

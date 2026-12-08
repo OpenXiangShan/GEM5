@@ -1460,6 +1460,13 @@ CPU::addInst(const DynInstPtr &inst)
 }
 
 void
+CPU::configureStoreSets(bool observe, bool two_chunk_hash)
+{
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        iew.instQueue.configureStoreSets(tid, observe, two_chunk_hash);
+}
+
+void
 CPU::instDone(ThreadID tid, const DynInstPtr &inst)
 {
     if (!inst->isMicroop() || inst->isLastMicroop()) {

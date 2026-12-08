@@ -112,6 +112,7 @@ class BaseO3CPU(BaseCPU):
         matrix_mem_port = RequestPort("Matrix memory timing port")
     cxx_exports = [
         PyBindMethod("addHintDownStream"),
+        PyBindMethod("configureStoreSets"),
     ]
 
     def __init__(self, **kwargs):
@@ -125,6 +126,8 @@ class BaseO3CPU(BaseCPU):
         assert len(self._downstream_pf) <= 1
         if len(self._downstream_pf):
             self.getCCObject().addHintDownStream(self._downstream_pf[0].getCCObject())
+        if hasattr(self, "_store_set_config"):
+            self.getCCObject().configureStoreSets(*self._store_set_config)
         self.getCCObject().regProbeListeners()
 
     def add_pf_downstream(self, other_prefetcher):

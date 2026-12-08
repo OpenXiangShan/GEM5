@@ -155,6 +155,74 @@ MemDepUnit::MemDepUnitStats::MemDepUnitStats(statistics::Group *parent)
 {
 }
 
+MemDepUnit::StoreSetStats::StoreSetStats(
+    statistics::Group *parent, StoreSet::Observation &o)
+    : statistics::Group(parent, "storeSets"),
+      counts(o),
+      ADD_STAT(queries, statistics::units::Count::get(),
+               "Actual Store Sets load lookups excluding barrier paths"),
+      ADD_STAT(ssitHits, statistics::units::Count::get(),
+               "Lookups with a valid SSIT entry"),
+      ADD_STAT(queryAliases, statistics::units::Count::get(),
+               "Valid lookups whose PC differs from last training PC; alias proxy"),
+      ADD_STAT(trainingCalls, statistics::units::Count::get(),
+               "Store Sets violation training calls"),
+      ADD_STAT(trainingAliases, statistics::units::Count::get(),
+               "Training PCs differing from last training PC at a valid index; alias proxy"),
+      ADD_STAT(allocatedEntries, statistics::units::Count::get(),
+               "Invalid SSIT entries made valid by training"),
+      ADD_STAT(peakValidEntries, statistics::units::Count::get(),
+               "Peak valid SSIT entries since statistics reset"),
+      ADD_STAT(lfstInsertions, statistics::units::Count::get(),
+               "Stores inserted into LFST slots"),
+      ADD_STAT(lfstOverwrites, statistics::units::Count::get(),
+               "Insertions replacing a still valid LFST slot"),
+      ADD_STAT(clears, statistics::units::Count::get(),
+               "Actual cycle threshold predictor clears"),
+      ADD_STAT(occupancy0, statistics::units::Count::get(),
+               "Load lookups returning exactly 0 valid LFST producer slots"),
+      ADD_STAT(occupancy1, statistics::units::Count::get(),
+               "Load lookups returning exactly 1 valid LFST producer slots"),
+      ADD_STAT(occupancy2, statistics::units::Count::get(),
+               "Load lookups returning exactly 2 valid LFST producer slots"),
+      ADD_STAT(occupancy3, statistics::units::Count::get(),
+               "Load lookups returning exactly 3 valid LFST producer slots"),
+      ADD_STAT(occupancy4, statistics::units::Count::get(),
+               "Load lookups returning exactly 4 valid LFST producer slots")
+{
+    queries.functor([&o] { return o.queries; });
+    ssitHits.functor([&o] { return o.ssitHits; });
+    queryAliases.functor([&o] { return o.queryAliases; });
+    trainingCalls.functor([&o] { return o.trainingCalls; });
+    trainingAliases.functor([&o] { return o.trainingAliases; });
+    allocatedEntries.functor([&o] { return o.allocatedEntries; });
+    peakValidEntries.functor([&o] { return o.peakValidEntries; });
+    lfstInsertions.functor([&o] { return o.lfstInsertions; });
+    lfstOverwrites.functor([&o] { return o.lfstOverwrites; });
+    clears.functor([&o] { return o.clears; });
+    occupancy0.functor([&o] { return o.occupancy[0]; });
+    occupancy1.functor([&o] { return o.occupancy[1]; });
+    occupancy2.functor([&o] { return o.occupancy[2]; });
+    occupancy3.functor([&o] { return o.occupancy[3]; });
+    occupancy4.functor([&o] { return o.occupancy[4]; });
+}
+
+void
+MemDepUnit::StoreSetStats::resetStats()
+{
+    statistics::Group::resetStats();
+    counts.reset();
+}
+
+void
+MemDepUnit::configureStoreSets(bool observe, bool two_chunk_hash)
+{
+    depPred.configure(observe, two_chunk_hash);
+    if (observe)
+        storeSetStats = std::make_unique<StoreSetStats>(
+            &stats, *depPred.observations());
+}
+
 bool
 MemDepUnit::isDrained() const
 {

@@ -304,6 +304,9 @@ class InstructionQueue
 
     bool usesPHAST(ThreadID tid) const { return memDepUnit[tid].usesPHAST(); }
 
+    void configureStoreSets(ThreadID tid, bool observe, bool two_chunk_hash)
+    { memDepUnit[tid].configureStoreSets(observe, two_chunk_hash); }
+
     /** Updates the memory dependence predictor when a load commits. */
     void commit(const DynInstPtr &inst);
 

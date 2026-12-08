@@ -46,6 +46,19 @@ from m5.objects import *
 from common.Benchmarks import *
 from common import ObjectList
 
+
+def addStoreSetOptions(parser):
+    parser.add_argument('--ssit-size', type=int)
+    parser.add_argument('--lfst-size', type=int)
+    parser.add_argument('--lfst-entry-size', type=int, choices=(1, 2, 4))
+    parser.add_argument('--store-set-clear-period', type=int,
+                        help='Native legacy parameter; active clearing uses the cycle threshold')
+    parser.add_argument('--store-set-clear-thres', type=int,
+                        help='Active Store Sets clear threshold in CPU cycles')
+    parser.add_argument('--store-set-observe', action='store_true')
+    parser.add_argument('--store-set-two-chunk-hash', action='store_true',
+                        help='XOR the two lowest PC chunks after dropping alignment bit 0')
+
 vio_9p_help = """\
 Enable the Virtio 9P device and set the path to share. The default 9p path is
 m5ou5/9p/share, and it can be changed by setting VirtIO9p.root with --param. A
@@ -255,6 +268,7 @@ def addNoISAOptions(parser, configure_xiangshan=False):
                         help="use external port for SystemC TLM cosimulation")
 
 def addCommonOptions(parser, configure_xiangshan=False):
+    addStoreSetOptions(parser)
     # start by adding the base options that do not assume an ISA
     addNoISAOptions(parser,configure_xiangshan=configure_xiangshan)
 

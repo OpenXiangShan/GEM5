@@ -124,6 +124,8 @@ class MemDepUnit
 
     bool usesPHAST() const { return enablePHASTMDP; }
 
+    void configureStoreSets(bool observe, bool two_chunk_hash);
+
     /** Inserts a memory instruction. */
     void insert(const DynInstPtr &inst, const BranchHistory &branchHistory);
 
@@ -245,6 +247,18 @@ class MemDepUnit
      *  upon.
      */
     StoreSet depPred;
+
+    struct StoreSetStats : public statistics::Group
+    {
+        StoreSetStats(statistics::Group *parent, StoreSet::Observation &counts);
+        void resetStats() override;
+        StoreSet::Observation &counts;
+        statistics::Value queries, ssitHits, queryAliases, trainingCalls;
+        statistics::Value trainingAliases, allocatedEntries, peakValidEntries;
+        statistics::Value lfstInsertions, lfstOverwrites, clears;
+        statistics::Value occupancy0, occupancy1, occupancy2, occupancy3, occupancy4;
+    };
+    std::unique_ptr<StoreSetStats> storeSetStats;
     PHAST phastPred;
 
     /** Sequence numbers of outstanding load barriers. */

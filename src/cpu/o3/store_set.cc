@@ -28,6 +28,8 @@
 
 #include "cpu/o3/store_set.hh"
 
+#include <algorithm>
+
 #include "base/intmath.hh"
 #include "base/logging.hh"
 #include "base/trace.hh"
@@ -92,6 +94,16 @@ StoreSet::StoreSet(uint64_t clear_period, int _SSIT_size, int _LFST_size,int _st
 
 StoreSet::~StoreSet()
 {
+}
+
+void
+StoreSet::configure(bool observe, bool two_chunk_hash)
+{
+    twoChunkHash = two_chunk_hash;
+    if (observe) {
+        observation = std::make_unique<Observation>();
+        observation->lastTrainingPC.resize(SSITSize);
+    }
 }
 
 void
@@ -161,6 +173,22 @@ StoreSet::violation(Addr store_PC, Addr load_PC)
 
     bool valid_load_SSID = validSSIT[load_index];
     bool valid_store_SSID = validSSIT[store_index];
+
+    if (observation) {
+        auto &o = *observation;
+        ++o.trainingCalls;
+        for (auto pc : {load_PC, store_PC}) {
+            const int index = calcIndexSSIT(pc);
+            if (validSSIT[index] && o.lastTrainingPC[index] != pc)
+                ++o.trainingAliases;
+            o.lastTrainingPC[index] = pc;
+        }
+        const unsigned allocated = !valid_load_SSID +
+            (!valid_store_SSID && store_index != load_index);
+        o.allocatedEntries += allocated;
+        o.validEntries += allocated;
+        o.peakValidEntries = std::max(o.peakValidEntries, o.validEntries);
+    }
 
     if (!valid_load_SSID && !valid_store_SSID) {
         // Calculate a new SSID here.
@@ -277,6 +305,10 @@ StoreSet::insertStore(Addr store_PC, InstSeqNum store_seq_num, ThreadID tid, Cyc
         // Update the last store that was fetched with the current one.
         // LFST[store_SSID] = store_seq_num;
         victim_inst = findVictimInLFSTEntry(store_SSID);
+        if (observation) {
+            ++observation->lfstInsertions;
+            observation->lfstOverwrites += validLFSTLarge[store_SSID][victim_inst];
+        }
         LFSTLarge[store_SSID][victim_inst] = store_seq_num;
 
         // validLFST[store_SSID] = 1;
@@ -316,11 +348,20 @@ StoreSet::checkInst(Addr PC)
 
     std::vector<InstSeqNum> vec = {};
 
+    if (observation) {
+        ++observation->queries;
+        observation->ssitHits += validSSIT[index];
+        observation->queryAliases += validSSIT[index] &&
+            observation->lastTrainingPC[index] != PC;
+    }
+
     if (!validSSIT[index]) {
         DPRINTF(StoreSet, "Inst %#x with index %i had no SSID\n",
                 PC, index);
 
         // Return 0 if there's no valid entry.
+        if (observation)
+            ++observation->occupancy[0];
         return vec;
     } else {
         inst_SSID = SSIT[index];
@@ -346,6 +387,8 @@ StoreSet::checkInst(Addr PC)
         }
         DPRINTF(StoreSet, "Inst %#x with index=%i, ssid=%i, had %lu valid producer\n",
                 PC, index, inst_SSID, vec.size());
+        if (observation)
+            ++observation->occupancy[vec.size()];
         return vec;
     }
 }
@@ -416,6 +459,10 @@ StoreSet::squash(InstSeqNum squashed_num, ThreadID tid)
 void
 StoreSet::clear()
 {
+    if (observation) {
+        ++observation->clears;
+        observation->validEntries = 0;
+    }
     for (int i = 0; i < SSITSize; ++i) {
         validSSIT[i] = false;
     }

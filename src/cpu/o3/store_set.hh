@@ -29,9 +29,11 @@
 #ifndef __CPU_O3_STORE_SET_HH__
 #define __CPU_O3_STORE_SET_HH__
 
+#include <array>
 #include <cmath>
 #include <list>
 #include <map>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -115,7 +117,33 @@ class StoreSet
     /** Debug function to dump the contents of the store list. */
     void dump();
     bool checkInstStrict(Addr pc);
+
+    // Host-only diagnostic state; never allocated in the native OFF path.
+    struct Observation
+    {
+        uint64_t queries = 0, ssitHits = 0, queryAliases = 0;
+        uint64_t trainingCalls = 0, trainingAliases = 0;
+        uint64_t allocatedEntries = 0, validEntries = 0, peakValidEntries = 0;
+        uint64_t lfstInsertions = 0, lfstOverwrites = 0, clears = 0;
+        std::array<uint64_t, 5> occupancy{};
+        std::vector<Addr> lastTrainingPC;
+
+        void reset()
+        {
+            auto tags = std::move(lastTrainingPC);
+            auto valid = validEntries;
+            *this = Observation{};
+            lastTrainingPC = std::move(tags);
+            validEntries = peakValidEntries = valid;
+        }
+    };
+    void configure(bool observe, bool two_chunk_hash);
+    const Observation *observations() const { return observation.get(); }
+    Observation *observations() { return observation.get(); }
   private:
+
+    std::unique_ptr<Observation> observation;
+    bool twoChunkHash = false;
 
     uint64_t lastClearPeriodCycle=0;
     Addr XORFold(Addr pc, uint64_t resetWidth);
@@ -125,13 +153,19 @@ class StoreSet
     // inline int calcIndex(Addr PC)
     // { return (PC >> offsetBits) & indexMask; }
     inline int calcIndexSSIT(Addr pc)
-    { return XORFold(pc,log2(SSITSize)); }
+    {
+        if (twoChunkHash) {
+            const Addr shifted = pc >> 1;
+            return (shifted ^ (shifted >> (int)log2(SSITSize))) & indexMask;
+        }
+        return XORFold(pc,log2(SSITSize));
+    }
 
     /** Calculates a Store Set ID based on the PC. */
     // inline SSID calcSSID(Addr PC)
     // { return ((PC ^ (PC >> 10)) % LFSTSize); }
     inline SSID calcSSID(Addr pc)
-    { return XORFold(XORFold(pc,log2(SSITSize)),log2(LFSTSize)); }
+    { return XORFold(calcIndexSSIT(pc),log2(LFSTSize)); }
 
     /** The Store Set ID Table. */
     std::vector<SSID> SSIT;

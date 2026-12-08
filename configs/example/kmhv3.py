@@ -64,6 +64,18 @@ def setKmhV3Params(args, system):
         cpu.enable_storeSet_train = True
         cpu.EnablePHASTMDP = False
 
+        for option, parameter in (
+                ('ssit_size', 'SSITSize'), ('lfst_size', 'LFSTSize'),
+                ('lfst_entry_size', 'LFSTEntrySize'),
+                ('store_set_clear_period', 'store_set_clear_period'),
+                ('store_set_clear_thres', 'store_set_clear_thres')):
+            value = getattr(args, option)
+            if value is not None:
+                setattr(cpu, parameter, value)
+        if args.store_set_observe or args.store_set_two_chunk_hash:
+            cpu._store_set_config = (args.store_set_observe,
+                                    args.store_set_two_chunk_hash)
+
         # dispatch
         cpu.enableDispatchStage = False
         cpu.numDQEntries = [8, 8, 8]
