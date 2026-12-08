@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
 #include <boost/dynamic_bitset.hpp>
 
 #include "base/types.hh"
@@ -212,11 +213,16 @@ class TageFoldedHist
     PathFoldedHist pathHist;
 };
 
+using FoldedHistList = boost::container::small_vector<FoldedHistSnapshot, 8>;
+using LocalFoldedHistSnapshot = boost::container::small_vector<FoldedHistSnapshot, 2>;
+using LocalFoldedHistSnapshots =
+    boost::container::small_vector<LocalFoldedHistSnapshot, 32>;
+
 template<class History>
-std::vector<FoldedHistSnapshot>
+FoldedHistList
 snapshotFoldedHist(const std::vector<History> &histories)
 {
-    std::vector<FoldedHistSnapshot> snapshot;
+    FoldedHistList snapshot;
     snapshot.reserve(histories.size());
     for (const auto &history : histories) {
         snapshot.emplace_back(history.get());
@@ -225,13 +231,16 @@ snapshotFoldedHist(const std::vector<History> &histories)
 }
 
 template<class History>
-std::vector<std::vector<FoldedHistSnapshot>>
+LocalFoldedHistSnapshots
 snapshotFoldedHist(const std::vector<std::vector<History>> &histories)
 {
-    std::vector<std::vector<FoldedHistSnapshot>> snapshot;
+    LocalFoldedHistSnapshots snapshot;
     snapshot.reserve(histories.size());
     for (const auto &history : histories) {
-        snapshot.push_back(snapshotFoldedHist(history));
+        auto &row = snapshot.emplace_back();
+        row.reserve(history.size());
+        for (const auto &folded : history)
+            row.emplace_back(folded.get());
     }
     return snapshot;
 }

@@ -56,8 +56,7 @@ hashBitset(const boost::dynamic_bitset<> &bits)
 }
 
 uint64_t
-hashFoldedHistVec(const std::vector<FoldedHistSnapshot> &folded,
-                  HistoryType historyType)
+hashFoldedHistVec(const FoldedHistList &folded, HistoryType historyType)
 {
     uint64_t seed = mixTraceHash(folded.size());
     for (size_t i = 0; i < folded.size(); ++i) {

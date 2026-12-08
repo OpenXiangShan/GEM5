@@ -366,12 +366,12 @@ public:
         explicit TageMeta(const ThreadHistoryState &state);
 
         std::unordered_map<Addr, TagePrediction> preds;
-        std::vector<FoldedHistSnapshot> tagFoldedHist;
-        std::vector<FoldedHistSnapshot> indexFoldedHist;
-        std::vector<FoldedHistSnapshot> altTagFoldedHist;
+        FoldedHistList tagFoldedHist;
+        FoldedHistList indexFoldedHist;
+        FoldedHistList altTagFoldedHist;
         std::vector<BranchPrediction> abtbEntries;
         bool aheadIndexFoldedHistValid;
-        std::vector<FoldedHistSnapshot> aheadIndexFoldedHist;
+        FoldedHistList aheadIndexFoldedHist;
     } TageMeta;
 
     enum class TrainingMode

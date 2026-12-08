@@ -1,6 +1,7 @@
 #ifndef __CPU_PRED_BTB_MGSC_HH__
 #define __CPU_PRED_BTB_MGSC_HH__
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -532,6 +533,13 @@ class BTBMGSC : public TimedBaseBTBPredictor
     // Recover folded history after misprediction
     void recoverFoldedHist(const boost::dynamic_bitset<> &history);
     unsigned getNumEntriesFirstLocalHistories() { return numEntriesFirstLocalHistories; };
+    unsigned getLocalHistoryBits() const
+    {
+        unsigned bits = 1;
+        for (const auto length : lHistLen)
+            bits = std::max(bits, static_cast<unsigned>(length));
+        return bits;
+    }
 
 #ifdef UNIT_TEST
     struct TestAccess
@@ -598,11 +606,11 @@ class BTBMGSC : public TimedBaseBTBPredictor
     struct MgscMeta
     {
         std::unordered_map<Addr, MgscPrediction> preds;
-        std::vector<FoldedHistSnapshot> indexBwFoldedHist;
-        std::vector<std::vector<FoldedHistSnapshot>> indexLFoldedHist;
-        std::vector<FoldedHistSnapshot> indexIFoldedHist;
-        std::vector<FoldedHistSnapshot> indexGFoldedHist;
-        std::vector<FoldedHistSnapshot> indexPFoldedHist;
+        FoldedHistList indexBwFoldedHist;
+        LocalFoldedHistSnapshots indexLFoldedHist;
+        FoldedHistList indexIFoldedHist;
+        FoldedHistList indexGFoldedHist;
+        FoldedHistList indexPFoldedHist;
     };
 
     std::vector<std::shared_ptr<MgscMeta>> threadMeta;

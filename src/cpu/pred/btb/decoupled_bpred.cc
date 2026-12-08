@@ -166,7 +166,7 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
         thread.s0BwHistory.resize(historyBits, 0);
         thread.s0LHistory.resize(mgsc->getNumEntriesFirstLocalHistories());
         for (unsigned int i = 0; i < mgsc->getNumEntriesFirstLocalHistories(); ++i) {
-            thread.s0LHistory[i].resize(historyBits, 0);
+            thread.s0LHistory[i].resize(mgsc->getLocalHistoryBits(), 0);
         }
         thread.commitHistory.resize(historyBits, 0);
         thread.squashing = true;
@@ -1436,7 +1436,7 @@ DecoupledBPUWithBTB::recoverHistoryForSquash(
     s0History = context.history;
     s0PHistory = context.phistory;
     s0BwHistory = context.bwhistory;
-    s0LHistory = context.lhistory;
+    context.lhistory.restore(s0LHistory);
 
     // RAS recovers its speculative stack, not folded history.
     if (ras->isEnabled()) {
