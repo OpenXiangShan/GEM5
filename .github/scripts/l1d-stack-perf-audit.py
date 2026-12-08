@@ -86,6 +86,7 @@ def main():
             for name in passed:
                 assert re.fullmatch(r'[\w.-]+', name), name
                 row = counters(source/'spec_all'/name/'m5out/stats.txt')
+                assert abs(row['insts'] - 20_000_000) <= 256, (label, name, row['insts'])
                 for key in row:
                     counts[key] += 1
                 writer.writerow(dict(slice=name, **row))
