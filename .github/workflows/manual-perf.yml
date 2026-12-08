@@ -1,5 +1,5 @@
 name: Manual Performance Test
-run-name: Audit rebased ZeusMP and SPEC06 validation
+run-name: Audit paired bwaves 1.0C validation
 on:
   workflow_dispatch:
 permissions:
@@ -13,12 +13,12 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          cases = [{'id': '47971648926', 'number': 2662, 'sha': '3a4f35df5df0b0f06f70a79b70e8f7bc325e7bc2', 'label': 'baseline-zeus', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47971648926', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}, {'id': '47977207641', 'number': 2663, 'sha': '03949b5c73fcbd18ad1b1079eb65a0dcc3d789c0', 'label': '1445-zeus', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47977207641', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}, {'id': '47980577875', 'number': 2665, 'sha': 'dffe9f97e02b9322404999afeb5324a9cfdc74bb', 'label': '1446-zeus', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47980577875', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}, {'id': '47983333916', 'number': 2667, 'sha': '4527008cd2126d56c8185444c2af466e99840ec0', 'label': '1447-zeus', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47983333916', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}, {'id': '47985971480', 'number': 2668, 'sha': '3a4f35df5df0b0f06f70a79b70e8f7bc325e7bc2', 'label': 'baseline-spec03', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47985971480', 'profile': 'spec06-rva23-novec-gcc16-0.3c'}, {'id': '47992707150', 'number': 2670, 'sha': '03949b5c73fcbd18ad1b1079eb65a0dcc3d789c0', 'label': '1445-spec03', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47992707150', 'profile': 'spec06-rva23-novec-gcc16-0.3c'}, {'id': '47997659951', 'number': 2672, 'sha': 'dffe9f97e02b9322404999afeb5324a9cfdc74bb', 'label': '1446-spec03', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47997659951', 'profile': 'spec06-rva23-novec-gcc16-0.3c'}, {'id': '48005399265', 'number': 2674, 'sha': '4527008cd2126d56c8185444c2af466e99840ec0', 'label': '1447-spec03', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/48005399265', 'profile': 'spec06-rva23-novec-gcc16-0.3c'}, {'id': '48012156747', 'number': 2675, 'sha': '3a4f35df5df0b0f06f70a79b70e8f7bc325e7bc2', 'label': 'baseline-sphinx', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/48012156747', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}, {'id': '48016615775', 'number': 2676, 'sha': '4527008cd2126d56c8185444c2af466e99840ec0', 'label': '1447-sphinx', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/48016615775', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}]
+          cases = [{'id': '48041698327', 'number': 2678, 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/48041698327', 'profile': 'spec06-rva23-novec-gcc16-1.0c', 'sha': '3a4f35df5df0b0f06f70a79b70e8f7bc325e7bc2', 'label': 'baseline-bwaves'}, {'id': '48064934712', 'number': 2681, 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/48064934712', 'profile': 'spec06-rva23-novec-gcc16-1.0c', 'sha': '03949b5c73fcbd18ad1b1079eb65a0dcc3d789c0', 'label': '1445-bwaves'}, {'id': '48071066307', 'number': 2682, 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/48071066307', 'profile': 'spec06-rva23-novec-gcc16-1.0c', 'sha': 'dffe9f97e02b9322404999afeb5324a9cfdc74bb', 'label': '1446-bwaves'}]
           import json, re, shutil
           from pathlib import Path
           r=Path('/nfs/home/share/gem5_ci/performance_data')
           root='/nfs/home/share/checkpoints_profiles/spec06_gcc16_rva23_novec_260820/'
-          counts={'zeus':26,'spec03':145,'sphinx':18}
+          counts={'bwaves':23}
           matched={}
           for case in cases:
               label,num,sha,run,profile=(case[k] for k in ('label','number','sha','id','profile'))
@@ -56,6 +56,6 @@ jobs:
           PY
       - uses: actions/upload-artifact@v7
         with:
-          name: rebased-zeusmp-comparison
+          name: bwaves-10c-comparison
           path: audit/
           if-no-files-found: error
