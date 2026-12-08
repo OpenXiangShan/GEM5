@@ -67,11 +67,15 @@ jobs:
               # Retain the surrounding counters, omitting unrelated debug traces.
               chosen = [l for l in lines if re.search(r'(?i)warm.?up|guest instr|cyclecnt|cycle count|max.instr|inst(ret|cnt|ruction count)|/checkpoint/|hit good trap|instr(?:uction)?s?\s*[=:]|cycles\s*[=:]|\b20[,_]?000[,_]?000|\b40[,_]?000[,_]?000', l)]
               (rtl_target/f'{folder.name}.txt').write_text('\n'.join(chosen + ['--- Last 12 lines ---'] + lines[-12:])+'\n')
+              err = (folder/'simulator_err.txt').read_text(errors='replace').splitlines()
+              perf = [l for l in err if re.search(r'(?i)\b(mcycle|minstret)\b|\b(commitinstr|committedinstr|cyclecnt|instrcnt|clockcycle|cyclecount|instrcount|numcycles|commit_count|instr_count)\b|perf:.*(cycles|instr|retir)', l)]
+              (rtl_target/f'{folder.name}.perf').write_text('\n'.join([f'out/err mtime: {path.stat().st_mtime} {(folder/"simulator_err.txt").stat().st_mtime}; stderr lines: {len(err)}'] + perf + ['--- stderr samples ---'] + err[:4] + err[-4:])+'\n')
           PY
       - uses: actions/upload-artifact@v7
         with:
           name: zeusmp-1.0c-archive-audit
           path: audit/
           if-no-files-found: error
+
 
 
