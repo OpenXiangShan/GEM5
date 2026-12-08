@@ -58,6 +58,7 @@
 #include "base/types.hh"
 #include "cpu/golden_global_mem.hh"
 #include "cpu/inst_seq.hh"
+#include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/lsq.hh"
 #include "debug/ArchDB.hh"
 #include "debug/Cache.hh"
@@ -666,15 +667,24 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
 bool
 BaseCache::tryAccessTag(PacketPtr pkt)
 {
-    if ((cacheLevel == 1) && pkt->needsResponse() && pkt->isRead()) {
-        if (!tagAccessCheck()) {
-            // send tag read fail signal to lsu
-            stats.loadTagReadFails++;
-            pkt->tagReadFail = true;
-            return false;
-        }
-    }
-    return true;
+    if (cacheLevel != 1 || !pkt->needsResponse() || !pkt->isRead())
+        return true;
+
+    auto *lsq = pkt->getLSQPtr();
+    // A monitor may wrap the LSQ sender state.
+    auto *req = lsq && !isReadOnly && pkt->cmd == MemCmd::ReadReq ?
+        pkt->findNextSenderState<o3::LSQ::LSQRequest>() : nullptr;
+    const bool scalar_load =
+        req && req->isNormalLd() && !req->instruction()->isVector();
+    // IssueQue already limits scalar LoadPipe issue width.
+    if (scalar_load ? !lsq->blocksDcacheLoadTagRead() : tagAccessCheck())
+        return true;
+
+    if (scalar_load)
+        DPRINTF(TagReadFail, "LoadPipe blocked by MainPipe tag write\n");
+    ++stats.loadTagReadFails;
+    pkt->tagReadFail = true;
+    return false;
 }
 
 bool
@@ -3309,7 +3319,7 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
     ADD_STAT(squashedDemandHits, statistics::units::Count::get(),
              "number of squashed inst block demand hits"),
     ADD_STAT(loadTagReadFails, statistics::units::Count::get(),
-             "L1 reads refused by the tag budget"),
+             "L1 tag reads refused by a MainPipe tag write or the legacy budget"),
     ADD_STAT(MSHRArbFails,statistics::units::Count::get(),
              "number of MSHR arbitration fails (one miss per cycle)"),
     ADD_STAT(DcacheRefillTimes, statistics::units::Count::get(),
@@ -3617,6 +3627,8 @@ BaseCache::CpuSidePort::recvTimingSnoopResp(PacketPtr pkt)
 bool
 BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
 {
+    // A retry may reuse a packet, but its tag rejection is per attempt.
+    pkt->tagReadFail = false;
     if (cache.system->bypassCaches() || pkt->isExpressSnoop()
         || pkt->isStorePFTrain()) {
         // always let express snoop packets through even if blocked
