@@ -1,5 +1,5 @@
 name: Manual Performance Test
-run-name: PR1445 current head ZeusMP 1.0C archive audit
+run-name: Audit rebased ZeusMP and SPEC06 validation
 on:
   workflow_dispatch:
 permissions:
@@ -7,58 +7,55 @@ permissions:
 jobs:
   audit:
     runs-on: [self-hosted, node]
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
-      - name: Export profiles and validate measured windows
+      - name: Check paired slices and export focused counters
         shell: bash
         run: |
           python3 - <<'PY'
+          cases = [{'id': '47971648926', 'number': 2662, 'sha': '3a4f35df5df0b0f06f70a79b70e8f7bc325e7bc2', 'label': 'baseline-zeus', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47971648926', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}, {'id': '47977207641', 'number': 2663, 'sha': '03949b5c73fcbd18ad1b1079eb65a0dcc3d789c0', 'label': '1445-zeus', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47977207641', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}, {'id': '47980577875', 'number': 2665, 'sha': 'dffe9f97e02b9322404999afeb5324a9cfdc74bb', 'label': '1446-zeus', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47980577875', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}, {'id': '47983333916', 'number': 2667, 'sha': '4527008cd2126d56c8185444c2af466e99840ec0', 'label': '1447-zeus', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47983333916', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}, {'id': '47985971480', 'number': 2668, 'sha': '3a4f35df5df0b0f06f70a79b70e8f7bc325e7bc2', 'label': 'baseline-spec03', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47985971480', 'profile': 'spec06-rva23-novec-gcc16-0.3c'}, {'id': '47992707150', 'number': 2670, 'sha': '03949b5c73fcbd18ad1b1079eb65a0dcc3d789c0', 'label': '1445-spec03', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47992707150', 'profile': 'spec06-rva23-novec-gcc16-0.3c'}, {'id': '47997659951', 'number': 2672, 'sha': 'dffe9f97e02b9322404999afeb5324a9cfdc74bb', 'label': '1446-spec03', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/47997659951', 'profile': 'spec06-rva23-novec-gcc16-0.3c'}, {'id': '48005399265', 'number': 2674, 'sha': '4527008cd2126d56c8185444c2af466e99840ec0', 'label': '1447-spec03', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/48005399265', 'profile': 'spec06-rva23-novec-gcc16-0.3c'}, {'id': '48012156747', 'number': 2675, 'sha': '3a4f35df5df0b0f06f70a79b70e8f7bc325e7bc2', 'label': 'baseline-sphinx', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/48012156747', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}, {'id': '48016615775', 'number': 2676, 'sha': '4527008cd2126d56c8185444c2af466e99840ec0', 'label': '1447-sphinx', 'url': 'https://github.com/OpenXiangShan/GEM5/actions/runs/48016615775', 'profile': 'spec06-rva23-novec-gcc16-1.0c'}]
           import json, re, shutil
           from pathlib import Path
-          root = Path('/nfs/home/share/gem5_ci/performance_data/spec06-rva23-novec-gcc16-1.0c')
-          rows = (
-              ('baseline', 2580, '23ae0fd24d70cf51890d76b8dc7302f9b98f4868', 47186680797),
-              ('1445', 2660, '993a6c4657a3baa45a7461d09f0dff4f164e6ae6', 47953582467),
-          )
-          evidence = Path('audit')
-          expected = None
-          original_json = Path('/nfs/home/share/checkpoints_profiles/spec06_gcc16_rva23_novec_260820/json/checkpoints_all.json')
-          for label, num, sha, run in rows:
-              source, = root.glob(f'*_{sha[:8]}*_kmhv3_run{num}')
-              md = dict(line.split(': ', 1) for line in (source/'metadata.txt').read_text().splitlines() if ': ' in line)
-              assert md['commit'] == sha and int(md['workflow_run_id']) == run, md
-              assert md['benchmark_type'] == 'spec06-rva23-novec-gcc16-1.0c', md
-              assert md['config_path'] == 'configs/example/kmhv3.py', md
-              assert md['ref_so'].endswith('/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc/normal-dedup/riscv64-nemu-interpreter-so'), md
-              assert md['extra_args'] == '--warmup-insts-no-switch=20000000 --maxinsts=40000000 --enable-mem-dedup', md
-              lists = tuple((source/n).read_bytes() for n in ('cluster.json', 'checkpoints.lst', 'passed.lst'))
-              assert json.loads(lists[0]) == json.loads(original_json.read_bytes()), label
-              if expected is None:
-                  expected = lists
-              assert lists == expected, label
-              passed = lists[-1].decode().splitlines()
-              assert len(set(passed)) == len(passed) == len(lists[1].splitlines()), label
-              assert md['coverage'] == 'Scorable 26/26 selected workloads.', md
-              target = evidence/label
+          r=Path('/nfs/home/share/gem5_ci/performance_data')
+          root='/nfs/home/share/checkpoints_profiles/spec06_gcc16_rva23_novec_260820/'
+          counts={'zeus':26,'spec03':145,'sphinx':18}
+          matched={}
+          for case in cases:
+              label,num,sha,run,profile=(case[k] for k in ('label','number','sha','id','profile'))
+              group=label.split('-',1)[1]
+              expected_json=root+'json/'+('checkpoints_cov0.3.json' if group=='spec03' else 'checkpoints_all.json')
+              source,=(r/profile).glob(f'*_{sha[:8]}*_kmhv3_run{num}')
+              md=dict(line.split(': ',1) for line in (source/'metadata.txt').read_text().splitlines() if ': ' in line)
+              assert md['commit']==sha and md['workflow_run_id']==str(run) and md['benchmark_type']==profile,md
+              assert md['config_path']=='configs/example/kmhv3.py' and md['checkpoint_root']==root+'checkpoint',md
+              assert md['ref_so'].endswith('/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc/normal-dedup/riscv64-nemu-interpreter-so'),md
+              assert md['extra_args']=='--warmup-insts-no-switch=20000000 --maxinsts=40000000 --enable-mem-dedup',md
+              assert json.loads((source/'cluster.json').read_text())==json.loads(Path(expected_json).read_text()),label
+              files=('cluster.json','checkpoints.lst','passed.lst')
+              frozen=tuple((source/f).read_bytes() for f in files)
+              assert matched.setdefault(group,frozen)==frozen,label
+              passed=frozen[2].decode().splitlines()
+              assert len(set(passed))==len(passed)==len(frozen[1].splitlines())==counts[group],(label,len(passed))
+              assert md['coverage']==f'Scorable {len(passed)}/{len(passed)} selected workloads.',md
+              target=Path('audit')/label
               target.mkdir(parents=True)
-              for n in ('cluster.json', 'checkpoints.lst', 'passed.lst', 'metadata.txt', 'score.txt'):
-                  shutil.copyfile(source/n, target/n)
-              with (target/'measured.csv').open('w') as out:
-                  print('slice,cycles,instructions', file=out)
-                  for w in passed:
-                      stats = (source/'spec_all'/w/'m5out/stats.txt').read_text().rsplit('Begin Simulation Statistics', 1)[-1]
-                      c, = re.findall(r'^system\.cpu\.numCycles\s+(\d+)', stats, re.M)
-                      i, = re.findall(r'^simInsts\s+(\d+)', stats, re.M)
-                      assert abs(int(i) - 20_000_000) <= 256 and int(c) > 0, (label,w,c,i)
-                      print(f'{w},{c},{i}', file=out)
-              print(f'{label}: {len(passed)} paired windows, {source}')
+              for f in (*files,'metadata.txt','score.txt'):
+                  shutil.copyfile(source/f,target/f)
+              rows={}
+              for w in passed:
+                  tail=(source/'spec_all'/w/'m5out/stats.txt').read_text().rsplit('Begin Simulation Statistics',1)[-1]
+                  stats={}
+                  for m in re.finditer(r'^([\w.:\-]+)\s+(\d+)(?:\s|$)',tail,re.M):
+                      name,value=m.groups()
+                      if name in {'simInsts','system.cpu.numCycles'} or re.search(r'\.(?:fpOutputConflicts|ptwMemCount|ptwMemCycle|(?:portBusy|portissued)(?:::.*)?|queuedCycles|totalWaitCycles)$|\.(?:statIssuedInstType|opClassDist)::(?:.*::)?Float(?:Cmp|Misc|Div)$',name):
+                          stats[name]=int(value)
+                  assert abs(stats['simInsts']-20_000_000)<=256 and stats['system.cpu.numCycles']>0,(label,w)
+                  rows[w]=stats
+              (target/'stats.json').write_text(json.dumps(rows,sort_keys=True))
+              print(f'{label}: {len(passed)} scorable windows, {len(set().union(*[set(s) for s in rows.values()]))} matched counter names')
           PY
       - uses: actions/upload-artifact@v7
         with:
-          name: pr1445-zeusmp-1.0c-audit
+          name: rebased-zeusmp-comparison
           path: audit/
           if-no-files-found: error
-
-
-
-
