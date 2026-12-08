@@ -194,6 +194,10 @@ class IssueQue : public SimObject
     // srcIdx : inst
     std::vector<std::vector<std::pair<uint8_t, DynInstPtr>>> subDepGraph;
 
+    // Every non-empty slot is registered. Squash prunes stale empty slots.
+    std::vector<uint32_t> activeDepIdx;
+    std::vector<bool> depIdxActive;
+
     struct VectorSplitUnitState
     {
         std::queue<DynInstPtr> splitQ;
