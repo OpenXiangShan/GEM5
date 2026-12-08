@@ -57,6 +57,7 @@ Source('reg_abi.cc', tags='riscv isa')
 Source('remote_gdb.cc', tags='riscv isa')
 Source('tlb.cc', tags='riscv isa')
 Source('tlb_replacement_policies/lru_rp.cc', tags='riscv isa')
+Source('tlb_replacement_policies/tree_plru_rp.cc', tags='riscv isa')
 Source('tlb_replacement_policies/random_rp.cc', tags='riscv isa')
 
 Source('linux/se_workload.cc', tags='riscv isa')
@@ -79,7 +80,8 @@ SimObject('RiscvTLB.py',
     sim_objects=['RiscvPagetableWalker', 'RiscvTLB', 'RiscvTLBL2'],
     tags='riscv isa')
 SimObject('tlb_replacement_policies/TlbReplacementPolicies.py',
-    sim_objects=['BaseTlbReplacementPolicy', 'TlbLRURP', 'TlbRandomRP'],
+    sim_objects=['BaseTlbReplacementPolicy', 'TlbLRURP', 'TlbRandomRP',
+                 'TlbTreePLRURP'],
     tags='riscv isa')
 
 SimObject('RiscvCPU.py', sim_objects=[], tags='riscv isa')

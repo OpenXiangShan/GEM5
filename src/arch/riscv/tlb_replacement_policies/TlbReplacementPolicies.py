@@ -34,3 +34,11 @@ class TlbRandomRP(BaseTlbReplacementPolicy):
     cxx_header = "arch/riscv/tlb_replacement_policies/random_rp.hh"
 
     seed = Param.UInt32(5489, "Seed for this TLB table's random replacement")
+
+
+class TlbTreePLRURP(BaseTlbReplacementPolicy):
+    type = "TlbTreePLRURP"
+    cxx_class = "gem5::RiscvISA::TlbTreePLRU"
+    cxx_header = "arch/riscv/tlb_replacement_policies/tree_plru_rp.hh"
+
+    num_leaves = Param.Unsigned("Number of ways in each TLB set")
