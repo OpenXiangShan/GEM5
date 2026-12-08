@@ -292,10 +292,10 @@ CBP2025TraceReader::parseInstruction(TraceInstruction &instr)
 
     if (isLoad(cls)) {
         instr.addLoadAddress(
-            mapTraceMemToVirtual(raw.effAddr, cfg, raw.memSize), raw.memSize);
+            mapTraceMemToVirtual(raw.effAddr, cfg), raw.memSize);
     } else if (isStore(cls)) {
         instr.addStoreAddress(
-            mapTraceMemToVirtual(raw.effAddr, cfg, raw.memSize), raw.memSize);
+            mapTraceMemToVirtual(raw.effAddr, cfg), raw.memSize);
     }
 
     extractRegisterDeps(raw, cls, instr);

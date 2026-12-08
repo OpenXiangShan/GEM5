@@ -140,39 +140,21 @@ writeCBPTraceFile(const std::string &path, const std::vector<uint64_t> &pcs,
     return gz.good();
 }
 
-// Replicate the reader's hash mapping to validate expectations.
-static inline uint64_t
-mapHash(uint64_t trace_addr,
-        uint64_t base = 0x10000000ULL,
-        uint64_t size = 0x40000000ULL,
-        bool page_align = true)
+// Reader tests verify record conversion. The mapping itself is checked in
+// trace_addr_map.test.cc.
+static uint64_t
+mapHash(uint64_t trace_addr, uint64_t base = 0x10000000ULL,
+        uint64_t size = 0x40000000ULL, bool page_align = true)
 {
-    constexpr uint64_t PAGE_SIZE = 4096ULL;
-    uint64_t hash = (trace_addr ^ (trace_addr >> 16)) & 0x3FFFFFFFULL;
-    uint64_t mapped = base + (hash % size);
-    if (page_align) {
-        mapped = (mapped / PAGE_SIZE) * PAGE_SIZE + (trace_addr % PAGE_SIZE);
-        if ((mapped - base) >= size) {
-            mapped = base + (trace_addr % size);
-        }
-    }
-    return mapped;
+    return gem5::o3::TraceReader::mapTracePcToVirtual(
+        trace_addr, {base, size, "hash", page_align});
 }
 
-static inline uint64_t
+static uint64_t
 mapLinear(uint64_t trace_addr, uint64_t base, uint64_t size, bool page_align)
 {
-    constexpr uint64_t PAGE_SIZE = 4096ULL;
-    uint64_t mapped;
-    if (page_align) {
-        uint64_t page_offset = trace_addr % PAGE_SIZE;
-        uint64_t trace_page = trace_addr / PAGE_SIZE;
-        uint64_t mapped_page = trace_page % (size / PAGE_SIZE);
-        mapped = base + mapped_page * PAGE_SIZE + page_offset;
-    } else {
-        mapped = base + (trace_addr % size);
-    }
-    return mapped;
+    return gem5::o3::TraceReader::mapTracePcToVirtual(
+        trace_addr, {base, size, "linear", page_align});
 }
 
 static inline void
@@ -409,7 +391,7 @@ TEST(ChampSimTraceReaderTest, HashMappingWrapsWithinConfiguredWindow)
     EXPECT_EQ(instr.getPC(), expected);
 }
 
-TEST(ChampSimTraceReaderTest, HashMappingWithoutPageAlignStillAlignsToWord)
+TEST(ChampSimTraceReaderTest, HashMappingWithoutPageAlignUsesByteOffset)
 {
     const std::string path = "champsim_reader_test_hash_no_align.bin";
     TraceFileGuard guard(path);
@@ -1084,7 +1066,7 @@ TEST(ChampSimTraceReaderTest, InfersThreeByteFallthroughAcrossMappedWindow)
     const std::string path = "champsim_reader_test_mapped_fallthrough.bin";
     TraceFileGuard guard(path);
     ASSERT_TRUE(writeTraceFile(
-        path, {makeInstr(0xfffe), makeInstr(0x10001), makeInstr(0x10002)}));
+        path, {makeInstr(0xeffe), makeInstr(0xf001), makeInstr(0xf002)}));
 
     ChampSimTraceReader reader(path, "unit.reader.mapped_fallthrough");
     reader.setAddressMapping(0x20000000, 0x10000, "linear", true);
@@ -1092,8 +1074,9 @@ TEST(ChampSimTraceReaderTest, InfersThreeByteFallthroughAcrossMappedWindow)
 
     const auto first = reader.getNextInstruction();
     ASSERT_TRUE(first.isValid());
-    EXPECT_EQ(first.getPC(), 0x2000fffeu);
+    EXPECT_EQ(first.getPC(), 0x2000effeu);
     EXPECT_EQ(first.getInstSizeBytes(), 3u);
+    EXPECT_TRUE(first.hasMappedFallthrough());
     EXPECT_TRUE(first.isCtrlFlowChange());
     EXPECT_EQ(first.getCtrlFlowTarget(), 0x20000001u);
 

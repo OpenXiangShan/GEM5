@@ -213,3 +213,32 @@ TEST(TracePCState, NativeDecodeReplacesMetadataLength)
         EXPECT_FALSE(pc.branching());
     }
 }
+
+TEST(TraceStaticInst, MemoryFlagsMatchIntegerAndFloatingOpClasses)
+{
+    for (const bool load : {true, false}) {
+        for (const bool fp : {true, false}) {
+            const auto type = load ? TraceInstruction::InstType::LOAD
+                                   : TraceInstruction::InstType::STORE;
+            TraceInstruction inst(0x100, type);
+            inst.setRegAbi(TraceInstruction::RegAbi::ChampSim);
+            inst.addRawSrcReg(3);
+            if (load)
+                inst.addRawDstReg(fp ? 32 : 4);
+            else
+                inst.addRawSrcReg(fp ? 32 : 4);
+
+            TraceStaticInstCache cache;
+            const auto si = cache.getOrCreate(inst);
+            ASSERT_TRUE(si);
+            EXPECT_EQ(si->isLoad(), load);
+            EXPECT_EQ(si->isStore(), !load);
+            EXPECT_EQ(si->isFloating(), fp);
+            EXPECT_EQ(si->isInteger(), !fp);
+            EXPECT_FALSE(si->isVector());
+            EXPECT_EQ(si->opClass(), load
+                ? (fp ? gem5::FloatMemReadOp : gem5::MemReadOp)
+                : (fp ? gem5::FloatMemWriteOp : gem5::MemWriteOp));
+        }
+    }
+}

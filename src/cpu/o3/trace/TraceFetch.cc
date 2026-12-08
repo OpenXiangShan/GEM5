@@ -541,7 +541,9 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
     fetch.pendingTraceInstructionPc[tid] = head_pc;
     fetch.pendingTraceSupplyValid[tid] = true;
     const unsigned demand_bytes = head.hasRawInstBits()
-        ? instruction_size : traceMetadataFetchBytes(head_pc, instruction_size);
+        ? instruction_size
+        : traceMetadataFetchBytes(
+              head_pc, instruction_size, fetch.fetchBufferSize);
     const auto stall = fetch.ensureInstructionBytes(
         tid, head_pc, demand_bytes, instruction_size);
     if (stall != StallReason::NoStall)

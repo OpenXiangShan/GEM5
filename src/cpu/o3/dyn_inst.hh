@@ -1988,7 +1988,15 @@ class DynInst : public ExecContext, public RefCounted
     bool vpSupported = false;
 
     bool canLVP() const {
-        if (!isLoad() || isVector() || isLoadReserved() || numDestRegs() != 1) {
+        if (!isLoad() || isVector() || isLoadReserved()) {
+            return false;
+        }
+        // Native fusion retains the first load's predictor update. Trace
+        // metadata loads can have arbitrary register dependencies.
+        if (!cpu->isTraceMode()) {
+            return true;
+        }
+        if (numDestRegs() != 1) {
             return false;
         }
         const RegId &dst = staticInst->destRegIdx(0);

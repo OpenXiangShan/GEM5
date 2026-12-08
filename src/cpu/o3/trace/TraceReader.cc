@@ -43,6 +43,7 @@
 
 #include "arch/null/page_size.hh"
 #include "arch/riscv/page_size.hh"
+#include "base/intmath.hh"
 #include "base/logging.hh"
 #include "base/trace.hh"
 #include "config/the_isa.hh"
@@ -358,68 +359,70 @@ TraceReader::TraceStream::tell() const
     return const_cast<std::ifstream&>(rawStream).tellg();
 }
 
+namespace
+{
+
+uint64_t
+wrapMappingOffset(uint64_t offset, uint64_t size)
+{
+    return isPowerOf2(size) ? offset & (size - 1) : offset % size;
+}
+
+uint64_t
+mapAddress(uint64_t trace_addr, uint64_t selector,
+           const TraceReader::AddrMapConfig &cfg)
+{
+    constexpr uint64_t page_bytes = TheISA::PageBytes;
+    // Leave space for linear LSQ and fetch fragments after the last mapped
+    // start. Tiny windows keep room for a 64B access and preserve its low
+    // two address bits.
+    constexpr uint64_t tail_bytes = 63;
+    constexpr uint64_t byte_mask = 3;
+    const uint64_t pages_in_region = cfg.size / page_bytes;
+    panic_if(cfg.pageAlign && !pages_in_region,
+             "Page-aligned trace mapping requires at least one page");
+    panic_if(cfg.size <= tail_bytes + byte_mask,
+             "Trace mapping window is too small for a 64-byte access");
+
+    if (pages_in_region > 1) {
+        const uint64_t usable_pages = pages_in_region - 1;
+        if (cfg.pageAlign) {
+            const uint64_t page = wrapMappingOffset(
+                selector / page_bytes, usable_pages);
+            return cfg.base + page * page_bytes + trace_addr % page_bytes;
+        }
+        return cfg.base +
+            wrapMappingOffset(selector, usable_pages * page_bytes);
+    }
+
+    const uint64_t usable_bytes =
+        (cfg.size - tail_bytes) & ~byte_mask;
+    return cfg.base +
+        wrapMappingOffset(cfg.pageAlign ? trace_addr : selector, usable_bytes);
+}
+
+} // anonymous namespace
+
 uint64_t
 TraceReader::mapAddressHash(uint64_t trace_addr, const AddrMapConfig &cfg)
 {
-    uint64_t hash = (trace_addr ^ (trace_addr >> 16)) & 0x3FFFFFFFUL;
-    const bool pow2_size = (cfg.size & (cfg.size - 1)) == 0;
-    uint64_t mapped_addr = cfg.base + (pow2_size ? (hash & (cfg.size - 1))
-                                                 : (hash % cfg.size));
-
-    if (cfg.pageAlign) {
-        const uint64_t PageSz = TheISA::PageBytes;
-        mapped_addr = (mapped_addr / PageSz) * PageSz + (trace_addr % PageSz);
-        if ((mapped_addr - cfg.base) >= cfg.size) {
-            mapped_addr = cfg.base + (pow2_size ? (trace_addr & (cfg.size - 1))
-                                                : (trace_addr % cfg.size));
-        }
-    }
-
-    return mapped_addr;
+    const uint64_t hash = (trace_addr ^ (trace_addr >> 16)) & 0x3fffffff;
+    return mapAddress(trace_addr, hash, cfg);
 }
 
 uint64_t
 TraceReader::mapAddressLinear(uint64_t trace_addr, const AddrMapConfig &cfg)
 {
-    uint64_t mapped_addr;
-
-    if (cfg.pageAlign) {
-        const uint64_t PageSz = TheISA::PageBytes;
-        panic_if(cfg.size < PageSz,
-                 "TraceReader address map size (%llu) must be >= page size (%llu) "
-                 "when pageAlign is enabled",
-                 static_cast<unsigned long long>(cfg.size),
-                 static_cast<unsigned long long>(PageSz));
-        const uint64_t page_offset = trace_addr % PageSz;
-        const uint64_t trace_page = trace_addr / PageSz;
-        const uint64_t pages_in_region = (cfg.size / PageSz);
-        uint64_t mapped_page = 0;
-        if (pages_in_region) {
-            mapped_page = ((pages_in_region & (pages_in_region - 1)) == 0)
-                ? (trace_page & (pages_in_region - 1))
-                : (trace_page % pages_in_region);
-        }
-        mapped_addr = cfg.base + (mapped_page * PageSz) + page_offset;
-    } else {
-        const bool pow2_size = (cfg.size & (cfg.size - 1)) == 0;
-        mapped_addr = cfg.base + (pow2_size ? (trace_addr & (cfg.size - 1))
-                                            : (trace_addr % cfg.size));
-    }
-
-    return mapped_addr;
+    return mapAddress(trace_addr, trace_addr, cfg);
 }
 
 uint64_t
-TraceReader::mapTraceAddressToVirtual(uint64_t trace_addr, const AddrMapConfig &cfg)
+TraceReader::mapTraceAddressToVirtual(uint64_t trace_addr,
+                                      const AddrMapConfig &cfg)
 {
-    panic_if(cfg.size == 0,
-             "TraceReader address map size must be non-zero for address mapping");
-
-    if (cfg.mode == "linear") {
+    if (cfg.mode == "linear")
         return mapAddressLinear(trace_addr, cfg);
-    } else {
-        return mapAddressHash(trace_addr, cfg);
-    }
+    return mapAddressHash(trace_addr, cfg);
 }
 
 uint64_t
@@ -430,34 +433,14 @@ TraceReader::mapTracePcToVirtual(uint64_t trace_pc, const AddrMapConfig &cfg)
 
 uint64_t
 TraceReader::mapTraceMemToVirtual(uint64_t trace_addr,
-                                 const AddrMapConfig &cfg, uint32_t size)
+                                 const AddrMapConfig &cfg)
 {
-    constexpr uint64_t byte_alignment = 4;
-    const uint64_t width = size ? size : 8;
     const uint64_t mapped = mapTraceAddressToVirtual(trace_addr, cfg);
-    const uint64_t first_offset =
-        (trace_addr - cfg.base) % byte_alignment;
-    panic_if(width > cfg.size || first_offset > cfg.size - width,
-             "Trace memory window cannot fit the access and its byte offset");
-
-    const uint64_t last_start = cfg.base + (cfg.size - width);
-    const uint64_t start = (mapped & ~(byte_alignment - 1)) |
-                           (trace_addr % byte_alignment);
-    if (start >= cfg.base && start <= last_start)
-        return start;
-
-    // SplitDataRequest advances the virtual address linearly. Move a
-    // window-tail access back by whole pages when possible to preserve its
-    // cache-line and page offsets, including the split point.
-    if (start > last_start) {
-        const uint64_t delta = start - last_start;
-        const uint64_t pages = 1 + (delta - 1) / TheISA::PageBytes;
-        if (pages <= (start - cfg.base) / TheISA::PageBytes)
-            return start - pages * TheISA::PageBytes;
-    }
-
-    // A small or partial-page window may only fit the low two offset bits.
-    return last_start - (last_start - trace_addr) % byte_alignment;
+    // The byte-granular hash can change the low bits. Preserve them within
+    // the mapped word, including when the configured base is unaligned.
+    constexpr uint64_t byte_mask = 3;
+    return cfg.base + ((mapped - cfg.base) & ~byte_mask) +
+        ((trace_addr - cfg.base) & byte_mask);
 }
 
 uint8_t
@@ -493,14 +476,18 @@ TraceReader::reconcilePendingWithNext(TraceInstruction &pending,
 
     bool inferred_fallthrough = false;
     if (!pending_taken_branch) {
-        const uint8_t size = metadata_only
-            ? metadataFallthroughBytes(pending.getOriginalPC(),
-                                       next.getOriginalPC())
-            : isApproxFallthrough(curr_pc, next_pc) ? next_pc - curr_pc : 0;
+        const auto original_size = metadataFallthroughBytes(
+            pending.getOriginalPC(), next.getOriginalPC());
+        uint8_t size = original_size;
+        if (!metadata_only && original_size != pending.getInstSizeBytes()) {
+            size = isApproxFallthrough(curr_pc, next_pc)
+                ? next_pc - curr_pc : 0;
+        }
         if (size) {
             pending.setInstSizeBytes(size);
             inferred_fallthrough = true;
-            if (next_pc != pending.getFallThroughPC())
+            if (!pending.isCtrlFlowChange() &&
+                next_pc != pending.getFallThroughPC())
                 pending.setMappedFallthrough(next_pc);
         }
     }

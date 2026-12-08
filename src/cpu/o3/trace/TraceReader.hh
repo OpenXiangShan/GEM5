@@ -203,8 +203,7 @@ public:
     static uint64_t mapTracePcToVirtual(uint64_t trace_pc,
                                         const AddrMapConfig &cfg);
     static uint64_t mapTraceMemToVirtual(uint64_t trace_addr,
-                                         const AddrMapConfig &cfg,
-                                         uint32_t size = 0);
+                                         const AddrMapConfig &cfg);
 
 protected:
     static uint8_t metadataFallthroughBytes(Addr pc, Addr next_pc);

@@ -1753,17 +1753,7 @@ Commit::commitInsts()
                             head_inst->threadNumber,
                             head_inst->genDisassembly());
 
-                    if (ismispred[tid]) {
-                        ismispred[tid] = false;
-                        stats.recovery_bubble[tid] +=
-                            (cpu->curCycle() - lastCommitCycle[tid]) *
-                            renameWidth;
-                    }
-                    if (head_inst->mispredicted()) {
-                        ismispred[tid] = true;
-                    }
-
-                    lastCommitCycle[tid] = cpu->curCycle();
+                    recordRetirementCycle(tid, head_inst->mispredicted());
                     const auto &head_rv_pc =
                         head_inst->pcState().as<RiscvISA::PCState>();
                     if (bp->isBTB()) {
@@ -2053,7 +2043,7 @@ Commit::commitInsts()
                         tea->stall(tid, head_inst);
                     }
                     if (logical_trace_record_retired) {
-                        lastCommitCycle[tid] = cpu->curCycle();
+                        recordRetirementCycle(tid, false);
                         ++num_committed;
                         ++num_committed_per_thread[tid];
                     }
@@ -2855,6 +2845,18 @@ Commit::markCompletedInsts()
                      inst->seqNum);
         }
     }
+}
+
+void
+Commit::recordRetirementCycle(ThreadID tid, bool mispredicted)
+{
+    const auto cycle = cpu->curCycle();
+    if (ismispred[tid]) {
+        stats.recovery_bubble[tid] +=
+            (cycle - lastCommitCycle[tid]) * renameWidth;
+    }
+    ismispred[tid] = mispredicted;
+    lastCommitCycle[tid] = cycle;
 }
 
 void

@@ -232,6 +232,8 @@ TraceStaticInst::TraceStaticInst(const TraceStaticInstKey &key)
     switch (traceInstType) {
       case TraceInstruction::InstType::LOAD:
         flags[IsLoad] = true;
+        flags[IsFloating] = opClass() == FloatMemReadOp;
+        flags[IsInteger] = !flags[IsFloating];
         if (memAccessBytes == 1) flags[IsOper8] = true;
         else if (memAccessBytes == 2) flags[IsOper16] = true;
         else if (memAccessBytes == 4) flags[IsOper32] = true;
@@ -239,6 +241,8 @@ TraceStaticInst::TraceStaticInst(const TraceStaticInstKey &key)
         break;
       case TraceInstruction::InstType::STORE:
         flags[IsStore] = true;
+        flags[IsFloating] = opClass() == FloatMemWriteOp;
+        flags[IsInteger] = !flags[IsFloating];
         // Keep IsSplitStoreAddr = false: trace stores carry up to 6 generic
         // sources rather than RISC-V's fixed (src0=base, src1=data) layout,
         // and LSQUnit handles non-split stores directly.

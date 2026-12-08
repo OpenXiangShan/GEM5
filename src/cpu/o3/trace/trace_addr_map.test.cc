@@ -76,19 +76,19 @@ TEST(TraceAddrMap, LinearPageAlignedStaysContinuousAcrossPageBoundary)
 TEST(TraceAddrMap, LinearPageAlignedWrapStaysInsideWindow)
 {
     // b811be1b87: the window is [base, base + size); once the trace page
-    // count exceeds pages_in_region the mapping wraps in-window instead of
+    // index reaches the reserved page the mapping wraps in-window instead of
     // running past the physical memory region.
     const auto cfg = makeConfig(0x20000000, 0x100000, "linear", true);
-    const uint64_t pages_in_region = 0x100000 / kPageBytes;  // 64
+    const uint64_t usable_pages = 0x100000 / kPageBytes - 1;
     // First page of the second pass through the region maps back to base.
-    EXPECT_EQ(TraceReader::mapAddressLinear(pages_in_region * kPageBytes, cfg),
+    EXPECT_EQ(TraceReader::mapAddressLinear(usable_pages * kPageBytes, cfg),
               0x20000000u);
     EXPECT_EQ(
-        TraceReader::mapAddressLinear((pages_in_region + 1) * kPageBytes, cfg),
+        TraceReader::mapAddressLinear((usable_pages + 1) * kPageBytes, cfg),
         0x20000000u + kPageBytes);
     // Offsets survive the wrap.
     EXPECT_EQ(
-        TraceReader::mapAddressLinear(pages_in_region * kPageBytes + 0x123, cfg),
+        TraceReader::mapAddressLinear(usable_pages * kPageBytes + 0x123, cfg),
         0x20000123u);
 }
 
@@ -102,7 +102,7 @@ TEST(TraceAddrMap, LinearMappingNeverExceedsWindow)
             const uint64_t mapped = TraceReader::mapAddressLinear(
                 trace_page * kPageBytes + off, cfg);
             EXPECT_GE(mapped, 0x20000000u);
-            EXPECT_LT(mapped, 0x20000000u + 0x100000);
+            EXPECT_LT(mapped, cfg.base + cfg.size - kPageBytes);
         }
     }
 }
@@ -138,7 +138,7 @@ TEST(TraceAddrMap, HashMappingStaysInsideWindow)
     for (uint64_t addr = 0; addr < (1u << 26); addr += 4099) {
         const uint64_t mapped = TraceReader::mapAddressHash(addr, cfg);
         EXPECT_GE(mapped, 0x40000000u);
-        EXPECT_LT(mapped, 0x40000000u + 0x100000);
+        EXPECT_LT(mapped, cfg.base + cfg.size - kPageBytes);
     }
 }
 
@@ -186,29 +186,53 @@ TEST(TraceAddrMap, PageAlignedWindowSmallerThanPagePanics)
     EXPECT_ANY_THROW(TraceReader::mapAddressLinear(0x1000, cfg));
 }
 
-TEST(TraceAddrMap, FinalPageAccessFitsWithOriginalSplitOffset)
+TEST(TraceAddrMap, GuardPageKeepsMixedWidthAccessesAtTheSameAddress)
 {
-    const uint64_t size = 0x10000;
-    const auto cfg = makeConfig(0x20000000, size, "linear", true);
-    const uint64_t last = cfg.base + size - 1;
-    EXPECT_EQ(TraceReader::mapTraceMemToVirtual(size - 1, cfg, 1), last);
-    EXPECT_EQ(TraceReader::mapTraceMemToVirtual(size - 8, cfg, 8), last - 7);
-    EXPECT_EQ(TraceReader::mapTraceMemToVirtual(size - 1, cfg), last - kPageBytes);
-    for (const unsigned width : {2u, 4u, 8u, 16u, 255u}) {
-        const uint64_t start =
-            TraceReader::mapTraceMemToVirtual(size - 1, cfg, width);
-        EXPECT_EQ(start, last - kPageBytes);
-        EXPECT_EQ(start % kPageBytes, kPageBytes - 1);
-        EXPECT_LT(start + width - 1, last + 1);
+    for (const std::string mode : {"linear", "hash"}) {
+        for (const bool page_align : {false, true}) {
+            const auto cfg = makeConfig(0x20000000, 0x10000, mode, page_align);
+            for (const uint64_t raw : {0xefffu, 0xffffu}) {
+                gem5::o3::TraceInstruction store;
+                gem5::o3::TraceInstruction load;
+                store.addStoreAddress(
+                    TraceReader::mapTraceMemToVirtual(raw, cfg), 8);
+                load.addLoadAddress(
+                    TraceReader::mapTraceMemToVirtual(raw, cfg), 1);
+                const auto address = store.getStoreAddresses()[0];
+                EXPECT_EQ(address, load.getLoadAddresses()[0]);
+                EXPECT_EQ(address, raw == 0xefff ? 0x2000efffu : 0x20000fffu);
+                EXPECT_EQ(address % kPageBytes, kPageBytes - 1);
+                EXPECT_LE(address + store.getMemSizes()[0],
+                          cfg.base + cfg.size);
+                EXPECT_LE(address + load.getMemSizes()[0],
+                          cfg.base + cfg.size);
+            }
+
+            const auto pc = TraceReader::mapTracePcToVirtual(0xeffe, cfg);
+            EXPECT_EQ(pc, 0x2000effeu);
+            EXPECT_LE(pc + 4, cfg.base + cfg.size);
+        }
     }
 }
 
-TEST(TraceAddrMap, SinglePageWindowKeepsByteOffset)
+TEST(TraceAddrMap, TinyWindowsFitEveryAccessWithStableByteOffset)
 {
-    const auto cfg = makeConfig(0x20000000, kPageBytes, "linear", true);
-    const uint64_t start =
-        TraceReader::mapTraceMemToVirtual(kPageBytes - 1, cfg, 8);
-    EXPECT_GE(start, cfg.base);
-    EXPECT_LE(start + 8, cfg.base + cfg.size);
-    EXPECT_EQ(start % 4, 3u);
+    for (const uint64_t window : {uint64_t(67), kPageBytes, kPageBytes + 100,
+                                  kPageBytes * 2 - 1}) {
+        for (const std::string mode : {"linear", "hash"}) {
+            for (const bool page_align : {false, true}) {
+                if (page_align && window < kPageBytes)
+                    continue;
+                const auto cfg = makeConfig(0x20000000, window, mode,
+                                            page_align);
+                for (uint64_t raw = 0xff00; raw <= 0x10000; ++raw) {
+                    const auto start =
+                        TraceReader::mapTraceMemToVirtual(raw, cfg);
+                    EXPECT_GE(start, cfg.base);
+                    EXPECT_EQ(start % 4, raw % 4);
+                    EXPECT_LE(start + 64, cfg.base + cfg.size);
+                }
+            }
+        }
+    }
 }
