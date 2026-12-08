@@ -11,11 +11,11 @@ SSBenchMDP::SSBenchMDP(const SSBenchMDPParams &p)
     : SimObject(p), cpu(p.cpu), model(p.variant.find("hybrid_") == 0 ? SSBenchMDPModel::Kind::Off :
             SSBenchMDPModel::parse(p.variant),
             p.variant.find("hybrid_") == 0 ? 0 : p.entries,
-            p.threshold, p.decay, p.index_shift),
+            p.threshold, p.decay, p.index_shift, p.ways),
       isHybrid(p.variant.find("hybrid_") == 0),
       useHistory(p.variant == "hybrid_history"),
       useDistance(p.variant == "hybrid_distance"),
-      delayedOnly(p.delayed_only), nearestOnly(p.nearest_only),
+      delayedOnly(p.delayed_only), nearestOnly(p.nearest_only), stateless(p.stateless),
       baseTable(useHistory ? 128 : 256), historyTable(128), stats(this)
 {}
 
@@ -67,7 +67,9 @@ SSBenchMDP::Stats::Stats(statistics::Group *parent)
       ADD_STAT(extraInstances, statistics::units::Count::get(), "Additional predicted same-PC instances"),
       ADD_STAT(hybridOverrides, statistics::units::Count::get(), "Exact override selections"),
       ADD_STAT(hybridFallbacks, statistics::units::Count::get(), "Store Sets fallback selections"),
-      ADD_STAT(hybridComplexLoads, statistics::units::Count::get(), "Fallback due to multiple store PCs")
+      ADD_STAT(hybridComplexLoads, statistics::units::Count::get(), "Fallback due to multiple store PCs"),
+      ADD_STAT(hybridDistanceMisses, statistics::units::Count::get(), "Fallback for unmatched SQ distance"),
+      ADD_STAT(hybridDistanceCovered, statistics::units::Count::get(), "Matched exact store distance")
 {}
 
 std::vector<InstSeqNum>
@@ -110,14 +112,16 @@ SSBenchMDP::predict(const DynInstPtr &inst, bool &strict,
             const auto &st = it->instruction();
             if (st->seqNum >= inst->seqNum) break;
             const bool ready = it->addrReady();
-            const unsigned distance = inst->sqIt.idx() - it.idx() - 1;
+            // Iterators carry the monotonic logical SQ index across ring wrap.
+            const auto distance = static_cast<unsigned>(inst->sqIt - it - 1);
             const bool pairPrediction = model.pairs() &&
                 std::find(predictedPCs.begin(), predictedPCs.end(),
                           st->pcState().instAddr()) != predictedPCs.end();
             bool selected = predicted || pairPrediction;
             if (isHybrid) {
                 selected = exact ? st->pcState().instAddr() == exact->store &&
-                    (!useDistance || distance == exact->distance) :
+                    (!useDistance || distance == exact->distance ||
+                     (exact->distanceCount > 1 && distance == exact->distance2)) :
                     std::find(fallback.begin(), fallback.end(), st->seqNum) !=
                         fallback.end();
             }
@@ -130,7 +134,10 @@ SSBenchMDP::predict(const DynInstPtr &inst, bool &strict,
     }
     if (exact && useDistance && std::none_of(c.stores.begin(), c.stores.end(),
             [](const Store &st) { return st.predicted; })) {
+        ++stats.hybridDistanceMisses;
         exact = nullptr;
+    } else if (exact && useDistance) {
+        ++stats.hybridDistanceCovered;
     }
     if (isHybrid) {
         if (exact) {
@@ -189,6 +196,8 @@ SSBenchMDP::feedback(Context &c, Addr store_pc, bool dependent)
     }
     if (dependent) ++stats.dependentUpdates;
     else ++stats.independentUpdates;
+    if (dependent && !c.delayed) ++stats.readyDependentUpdates;
+    if (dependent && c.delayed) ++stats.delayedDependentUpdates;
 }
 
 void
@@ -209,7 +218,7 @@ SSBenchMDP::resolve(Context &c)
                 seen = true;
                 dependent |= overlap(c.address, c.size, store.address, store.size);
             }
-            if (seen) table.feedback(c.key, dependent, history);
+            if (seen) table.feedback(c.key, dependent, history, !stateless);
         };
         update(baseTable, 0);
         if (useHistory) update(historyTable, c.history);
@@ -314,10 +323,10 @@ SSBenchMDP::violation(const DynInstPtr &inst, InstSeqNum store_seq, Addr store_p
             unsigned distance = 0;
             for (const auto &store : it->second.stores)
                 if (store.seq == store_seq) distance = store.distance;
-            baseTable.violation(it->second.key, store_pc, distance);
+            baseTable.violation(it->second.key, store_pc, distance, 0, true);
             if (useHistory)
                 historyTable.violation(it->second.key, store_pc, distance,
-                                       it->second.history);
+                                       it->second.history, true);
             it->second.trained = true;
         }
     }

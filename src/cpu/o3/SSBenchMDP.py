@@ -14,5 +14,7 @@ class SSBenchMDP(SimObject):
     threshold = Param.Int(-1, "XS confidence threshold override")
     decay = Param.Bool(True, "Apply XS independent feedback decay")
     index_shift = Param.Unsigned(0, "Intel byte-IP shift for RISC-V ablation")
+    ways = Param.Unsigned(0, "Associativity override for controlled pair-table study")
     delayed_only = Param.Bool(False, "Train pair feedback only on delayed stores")
     nearest_only = Param.Bool(False, "Wait for nearest same-PC store only")
+    stateless = Param.Bool(False, "Keep learned pair overrides after independent feedback")

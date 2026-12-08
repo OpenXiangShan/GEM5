@@ -56,7 +56,7 @@ class SSBenchMDP : public SimObject
     };
     CPU *cpu;
     SSBenchMDPModel model;
-    bool isHybrid, useHistory, useDistance, delayedOnly, nearestOnly;
+    bool isHybrid, useHistory, useDistance, delayedOnly, nearestOnly, stateless;
     SSBenchHybridTable baseTable, historyTable;
     std::map<InstSeqNum, Context> contexts;
     void feedback(Context &context, Addr store_pc, bool dependent);
@@ -75,6 +75,7 @@ class SSBenchMDP : public SimObject
         statistics::Scalar violationMisses, violationLowConfidence, violationCovered;
         statistics::Scalar violationAfterFeedback, multiInstanceLoads, extraInstances;
         statistics::Scalar hybridOverrides, hybridFallbacks, hybridComplexLoads;
+        statistics::Scalar hybridDistanceMisses, hybridDistanceCovered;
     } stats;
 };
 } } // namespace gem5::o3

@@ -160,6 +160,7 @@ TEST(SSBenchMDP, PairWaysLimitOneLoadEvenWith1024Entries)
     for (unsigned capacity : {256U, 1024U}) {
         Model m(Kind::XS, capacity);
         for (unsigned pc = 0; pc < 4; ++pc) m.train(0x100, pc, true);
+        if (capacity == 1024) EXPECT_EQ(m.setIndex(0x100), 130);
         auto update = m.train(0x100, 4, true);
         EXPECT_TRUE(update.evicted);
         EXPECT_TRUE(update.activeVictim);
@@ -206,6 +207,8 @@ TEST(SSBenchMDP, HistorySeparatesStoreTargets)
     t.violation(0x100, 0x300, 2, 0x5678);
     EXPECT_TRUE(t.find(0x100, 0x1234)->usable());
     EXPECT_TRUE(t.find(0x100, 0x5678)->usable());
+    ASSERT_NE(t.find(0x100, 0x1234), nullptr);
+    ASSERT_NE(t.find(0x100, 0x5678), nullptr);
     EXPECT_EQ(t.find(0x100, 0x1234)->store, 0x200);
     EXPECT_EQ(t.find(0x100, 0x5678)->store, 0x300);
     EXPECT_EQ(t.find(0x100, 0x9abc), nullptr);
@@ -221,9 +224,46 @@ TEST(SSBenchMDP, HybridConfidenceFallsBackAndCanRecover)
     EXPECT_TRUE(t.find(0x100)->usable());
     EXPECT_EQ(t.find(0x100)->distance, 8);
     t.violation(0x100, 0x200, 3);
-    EXPECT_EQ(t.find(0x100)->distance, 3);
+    EXPECT_EQ(t.find(0x100)->distance, 8);
+    EXPECT_EQ(t.find(0x100)->distance2, 3);
     t.clear();
     EXPECT_EQ(t.find(0x100), nullptr);
+}
+
+TEST(SSBenchMDP, HybridTracksTwoStoreDistancesAndFallsBackOnThird)
+{
+    SSBenchHybridTable t;
+    t.violation(0x100, 0x200, 8);
+    t.violation(0x100, 0x200, 16);
+    ASSERT_EQ(t.find(0x100)->distanceCount, 2);
+    EXPECT_EQ(t.find(0x100)->distance2, 16);
+    t.violation(0x100, 0x200, 24);
+    EXPECT_TRUE(t.find(0x100)->complex);
+}
+
+TEST(SSBenchMDP, StatelessPairSurvivesIndependentFeedback)
+{
+    SSBenchHybridTable t;
+    t.violation(0x100, 0x200, 8);
+    t.feedback(0x100, false, 0, false);
+    EXPECT_TRUE(t.find(0x100)->usable());
+}
+
+TEST(SSBenchMDP, XSAssociativityDeterminesSameLoadPairCapacity)
+{
+    Model four(Kind::XS, 256);
+    Model sixteen(Kind::XS, 256, -1, true, 0, 16);
+    Model wide(Kind::XS, 1024, -1, true, 0, 64);
+    for (uint64_t pc = 0; pc < 1U << 16; pc += 2) {
+        EXPECT_LT(sixteen.setIndex(pc), 16U);
+        EXPECT_LT(wide.setIndex(pc), 16U);
+    }
+    for (unsigned pc = 0; pc < 8; ++pc) {
+        four.train(0x100, pc, true);
+        sixteen.train(0x100, pc, true);
+    }
+    EXPECT_EQ(four.producerPCs(0x100).size(), 4);
+    EXPECT_EQ(sixteen.producerPCs(0x100).size(), 8);
 }
 
 } } // namespace gem5::o3

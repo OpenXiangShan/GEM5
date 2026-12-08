@@ -960,7 +960,7 @@ def xiangshan_system_init(*, smt=False):
     parser.add_argument("--ssbench-mdp", default="off",
                         choices=["off", "intel_ls", "amd_zen5_ls",
                                  "apple_sls", "xs_sl_conf", "hybrid_sl",
-                                 "hybrid_history", "hybrid_distance"])
+                                 "hybrid_history", "hybrid_distance", "hybrid_sl_nos"])
     Options.addCommonOptions(parser, configure_xiangshan=True)
     parser.set_defaults(smt=smt)
     Options.addXiangshanFSOptions(parser)

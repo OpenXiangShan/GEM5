@@ -51,14 +51,14 @@ class SSBenchMDPModel
     }
     explicit SSBenchMDPModel(Kind k, unsigned capacity = 0,
                              int threshold = -1, bool decay = true,
-                             unsigned shift = 0)
+                             unsigned shift = 0, unsigned way_count = 0)
         : kind(k), thresholdOverride(threshold), decayEnabled(decay),
           indexShift(shift)
     {
         const unsigned count = capacity ? capacity : k == Kind::Off ? 0 : k == Kind::Intel ? 512 :
                                k == Kind::Zen5 ? 64 : k == Kind::Apple ? 65 : 256;
         ways = k == Kind::Zen5 ? 4 : k == Kind::Apple ? count :
-               k == Kind::XS ? 4 : 1;
+               k == Kind::XS ? (way_count ? way_count : 4) : 1;
         entries.resize(count);
         order.resize(count / ways);
         for (auto &set : order)

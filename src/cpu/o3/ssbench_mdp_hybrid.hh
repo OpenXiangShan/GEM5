@@ -16,7 +16,8 @@ class SSBenchHybridTable
     {
         uint64_t load = 0, store = 0;
         uint16_t history = 0;
-        unsigned distance = 0, confidence = 0, rank = 0;
+        unsigned distance = 0, distance2 = 0, distanceCount = 0;
+        unsigned confidence = 0, rank = 0;
         bool valid = false, complex = false;
         bool usable() const { return valid && !complex && confidence >= 2; }
     };
@@ -34,11 +35,12 @@ class SSBenchHybridTable
         return nullptr;
     }
     void violation(uint64_t load, uint64_t store, unsigned distance,
-                   uint16_t history = 0)
+                   uint16_t history = 0, bool allocate_on_miss = true)
     {
         auto *e = find(load, history);
         if (!e) {
             const unsigned base = index(load, history);
+            if (!allocate_on_miss) return;
             unsigned victim = 0;
             for (unsigned w = 0; w < 4; ++w) {
                 if (!entries[base + w].valid) { victim = w; break; }
@@ -46,21 +48,30 @@ class SSBenchHybridTable
                     victim = w;
             }
             e = &entries[base + victim];
-            *e = {load, store, history, distance, 2, 0, true, false};
+            *e = {load, store, history, distance, 0, 1, 2, 0, true, false};
             touch(base, victim);
         } else if (e->store != store) {
             // A one-PC override cannot safely represent a many-store load.
             e->complex = true;
         } else {
             e->confidence = std::min(3U, e->confidence + 1);
-            e->distance = distance;
+            if (distance != e->distance &&
+                (!e->distanceCount || distance != e->distance2)) {
+                if (e->distanceCount == 1) {
+                    e->distance2 = distance;
+                    e->distanceCount = 2;
+                } else {
+                    e->complex = true;
+                }
+            }
         }
     }
-    void feedback(uint64_t load, bool dependent, uint16_t history = 0)
+    void feedback(uint64_t load, bool dependent, uint16_t history = 0,
+                  bool stateful = true)
     {
         if (auto *e = find(load, history)) {
             if (dependent) e->confidence = std::min(3U, e->confidence + 1);
-            else if (e->confidence) --e->confidence;
+            else if (stateful && e->confidence) --e->confidence;
         }
     }
     void clear() { for (auto &e : entries) e = {}; }
