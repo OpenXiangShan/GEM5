@@ -160,6 +160,21 @@ Walker::retryPtwLevelBlockedStates()
 }
 
 bool
+Walker::shouldDeferNextline() const
+{
+    if (!params().defer_nextline_on_ptw_miss)
+        return false;
+
+    // Live demand walks can also wait for a level slot outside the miss queues.
+    return hasPendingPtwMiss() ||
+        std::any_of(currStates.begin(), currStates.end(),
+            [](const WalkerState *state) {
+                return state->waitingForPtwLevel && !state->resultStale &&
+                       !state->allRequestorSquashed();
+            });
+}
+
+bool
 Walker::usePtwLevelLimitForStart(bool from_forward_pre_req,
                                  bool from_back_pre_req,
                                  bool is_prefetch) const
@@ -1896,8 +1911,9 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                     const Addr nextline_base =
                         nextlineVaddr & ~mask(PageShift + L2TLB_BLK_OFFSET);
 
-                    // A resident L0 PTE line needs no additional read.
-                    if (can_prefetch &&
+                    // Do not hold a PTW slot for an optional read if a demand
+                    // is waiting or the L0 PTE line is already resident.
+                    if (can_prefetch && !walker->shouldDeferNextline() &&
                         !walker->l2tlb->lookupL2TLB(
                             nextline_base, satp.asid, BaseMMU::Read,
                             /*hidden=*/true, L_L2L0, /*sign_used=*/false,
