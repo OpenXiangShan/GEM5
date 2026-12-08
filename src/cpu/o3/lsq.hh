@@ -1527,6 +1527,9 @@ class LSQ
     std::function<bool()> dcachePrefetchReady;
     std::function<DcacheMainPipeRequest()> takeDcachePrefetch;
 
+    // Cache accesses happen after the MainPipe stages advance.
+    bool blocksDcacheLoadTagRead() const { return dcacheMainPipeS0TagWrite; }
+
     bool isDcacheRefillTagWrite() const
     {
         const auto &stage =
