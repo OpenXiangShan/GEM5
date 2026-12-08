@@ -351,6 +351,11 @@ Cache::handleTimingReqMiss(PacketPtr pkt, CacheBlk *blk, Tick forward_time,
         // should have flushed and have no valid block
         assert(!blk || !blk->isValid());
 
+        if (!pkt->isWrite() && !canAllocateL1IMSHR(pkt)) {
+            deferMshrAllocation(pkt);
+            return;
+        }
+
         stats.cmdStats(pkt).mshrUncacheable[pkt->req->requestorId()]++;
 
         if (pkt->isWrite()) {
@@ -1478,9 +1483,10 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
         return;
     }
 
-    //We also need to check the writeback buffers and handle those
+    // A discarded prefetch fill is only a coherence holder retirement; it
+    // never held a valid or writable copy to serve snoopers.
     WriteQueueEntry *wb_entry = writeBuffer.findMatch(blk_addr, is_secure);
-    if (wb_entry) {
+    if (wb_entry && !wb_entry->getTarget()->pkt->isPrefetchDiscardEvict()) {
         DPRINTF(Cache, "Snoop hit in writeback to addr %#llx (%s)\n",
                 pkt->getAddr(), is_secure ? "s" : "ns");
         // Expect to see only Writebacks and/or CleanEvicts here, both of
@@ -1656,7 +1662,8 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
                     mshr->blkAddr);
 
             // Deallocate the mshr target
-            if (mshrQueue.forceDeallocateTarget(mshr)) {
+            if (mshrQueue.forceDeallocateTarget(mshr) &&
+                !hasPartitionedL1IMSHRs()) {
                 // Clear block if this deallocation resulted freed an
                 // mshr when all had previously been utilized
                 clearBlocked(Blocked_NoMSHRs);

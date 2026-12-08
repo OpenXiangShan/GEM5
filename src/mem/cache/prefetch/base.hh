@@ -1067,6 +1067,22 @@ class Base : public ClockedObject
         return pkt && pkt->req && pkt->req->requestorId() == requestorId;
     }
 
+    /**
+     * Decide whether a returned pure-prefetch fill has become stale (e.g.
+     * from a squashed frontend epoch) and should be dropped without
+     * installing into the cache.
+     */
+    virtual bool shouldDropStaleFill(const PacketPtr &pkt) const
+    {
+        return false;
+    }
+
+    /** Record that the parent cache dropped a stale prefetch fill. */
+    virtual void notifyStaleFillDropped() {}
+
+    /** Record that the parent cache canceled an unissued stale prefetch MSHR. */
+    virtual void notifyStaleMshrCanceled() {}
+
     void
     setIssueStatsAtForwarder()
     {

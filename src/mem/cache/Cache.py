@@ -92,6 +92,10 @@ class BaseCache(ClockedObject):
 
     mshrs = Param.Unsigned("Number of MSHRs (max outstanding requests)")
     demand_mshr_reserve = Param.Unsigned(1, "MSHRs reserved for demand access")
+    demand_fetch_mshrs = Param.Unsigned(0,
+        "Max L1I MSHRs owned by demand fetches (0 disables partitioning)")
+    inst_prefetch_mshrs = Param.Unsigned(0,
+        "Max L1I MSHRs owned by instruction prefetches (0 disables partitioning)")
     tgts_per_mshr = Param.Unsigned("Max number of accesses per MSHR")
     # Per-cycle limit for MSHR arbitration (allocations or target merges).
     # -1 means unlimited (no arbitration limit). Set per cache instance in

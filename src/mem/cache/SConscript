@@ -64,3 +64,6 @@ CompoundFlag('CacheAll', ['Cache', 'CacheComp', 'CachePort', 'CacheRepl',
 
 
 GTest('icache_banks.test', 'icache_banks.test.cc')
+GTest('mshr_partition.test', 'mshr_partition.test.cc', 'mshr.cc',
+      'mshr_queue.cc', '../packet.cc', '../../sim/bufval.cc',
+      with_tag('gem5 trace'))

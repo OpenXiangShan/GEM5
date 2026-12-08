@@ -83,6 +83,9 @@ class PrefetcherForwarder : public Base
     void pfHitInWB(PrefetchSourceType pf_type) override;
 
     void recvPrefetchFromCache(const PacketPtr &pkt) override;
+    bool shouldDropStaleFill(const PacketPtr &pkt) const override;
+    void notifyStaleFillDropped() override;
+    void notifyStaleMshrCanceled() override;
 };
 
 } // namespace prefetch

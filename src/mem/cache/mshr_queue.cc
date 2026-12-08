@@ -153,9 +153,45 @@ MSHRQueue::delay(MSHR *mshr, Tick delay_ticks)
     readyList.splice(it, readyList, mshr->readyIter);
 }
 
+MSHR *
+MSHRQueue::getNext(bool demand_first) const
+{
+    MSHR *oldest = Queue<MSHR>::getNext();
+    if (!demand_first || !oldest || oldest->hasFromDemand() ||
+        demandPasses == MaxDemandPasses) {
+        return oldest;
+    }
+    for (auto it = readyList.begin(); it != readyList.end(); ++it) {
+        MSHR *entry = *it;
+        if (entry->readyTime > curTick()) {
+            break;
+        }
+        if (!entry->hasFromDemand()) {
+            continue;
+        }
+        bool conflicts_earlier = false;
+        for (auto prev = readyList.begin(); prev != it; ++prev) {
+            if (entry->conflictAddr(*prev)) {
+                conflicts_earlier = true;
+                break;
+            }
+        }
+        if (!conflicts_earlier) {
+            return entry;
+        }
+    }
+    return oldest;
+}
+
 void
 MSHRQueue::markInService(MSHR *mshr, bool pending_modified_resp)
 {
+    // Capture bypass status before removing mshr from readyList.
+    if (mshr == Queue<MSHR>::getNext() || !mshr->hasFromDemand()) {
+        demandPasses = 0;
+    } else if (demandPasses < MaxDemandPasses) {
+        ++demandPasses;
+    }
     mshr->markInService(pending_modified_resp);
     readyList.erase(mshr->readyIter);
     _numInService += 1;

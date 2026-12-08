@@ -46,6 +46,7 @@
 #ifndef __MEM_CACHE_MSHR_HH__
 #define __MEM_CACHE_MSHR_HH__
 
+#include <algorithm>
 #include <cassert>
 #include <iosfwd>
 #include <list>
@@ -81,10 +82,26 @@ class MSHR : public QueueEntry, public Printable
     friend class Queue;
     friend class MSHRQueue;
 
-  private:
+  public:
+    enum class AllocationOwner
+    {
+        Unallocated,
+        Demand,
+        InstPrefetch
+    };
 
+    static constexpr AllocationOwner
+    allocationOwnerAfterMerge(AllocationOwner existing)
+    {
+        return existing;
+    }
+
+  private:
     /** Flag set by downstream caches */
     bool downstreamPending;
+
+    /** Request class that originally allocated this MSHR. */
+    AllocationOwner allocationOwner;
 
     /**
      * Here we use one flag to track both if:
@@ -190,6 +207,8 @@ class MSHR : public QueueEntry, public Printable
 
         bool hasFromCPU;
 
+        bool hasFromDemand;
+
         PrefetchSourceType pfSource;
 
         int pfDepth = 0;
@@ -231,6 +250,7 @@ class MSHR : public QueueEntry, public Printable
             hasFromCache = false;
             hasFromPref = false;
             hasFromCPU = false;
+            hasFromDemand = false;
 
             pfSource = PF_NONE;
             pfDepth = 0;
@@ -377,6 +397,37 @@ class MSHR : public QueueEntry, public Printable
 
     bool hasFromCPU() const {
         return targets.hasFromCPU;
+    }
+
+    bool hasFromDemand() const {
+        return targets.hasFromDemand;
+    }
+
+    bool hasDemandTargets() const {
+        return targets.hasFromDemand || deferredTargets.hasFromDemand;
+    }
+
+    bool hasSnoopTargets() const {
+        return std::any_of(targets.begin(), targets.end(),
+            [](const Target &target) {
+                return target.source == Target::FromSnoop;
+            });
+    }
+
+    bool hasDeferredTargets() const {
+        return !deferredTargets.empty();
+    }
+
+    AllocationOwner getAllocationOwner() const {
+        return allocationOwner;
+    }
+
+    bool allocatedByDemand() const {
+        return allocationOwner == AllocationOwner::Demand;
+    }
+
+    bool allocatedByInstPrefetch() const {
+        return allocationOwner == AllocationOwner::InstPrefetch;
     }
 
     PrefetchSourceType getPFSource() const {

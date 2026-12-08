@@ -222,7 +222,29 @@ class SnoopFilter : public SimObject
     {
         std::bitset<Bits> requested;
         std::bitset<Bits> holder;
+
+        bool retireHolder(std::bitset<Bits> port, bool block_cached,
+                          bool discarded)
+        {
+            if (!discarded && (holder & port).none()) {
+                return false;
+            }
+            if (!block_cached) {
+                holder &= ~port;
+            }
+            return true;
+        }
     };
+
+    SnoopFilter(const SnoopFilterParams &p, unsigned line_size,
+                unsigned max_entries)
+        : SimObject(p),
+          linesize(line_size),
+          lookupLatency(p.lookup_latency),
+          maxEntryCount(max_entries),
+          stats(this)
+    {
+    }
 
     template<size_t Bits>
     struct SnoopState
@@ -270,6 +292,33 @@ class SnoopFilter : public SimObject
      */
     template<size_t Bits>
     SnoopList maskToPortList(std::bitset<Bits> ports) const;
+
+    bool isSmallPorts() const { return smallPorts; }
+
+    bool lookupMasks(Addr line_addr, SnoopMask &requested,
+                     SnoopMask &holder) const
+    {
+        if (smallPorts) {
+            const auto it = smallState.cachedLocations.find(line_addr);
+            if (it == smallState.cachedLocations.end()) {
+                requested.reset();
+                holder.reset();
+                return false;
+            }
+            requested = traceMask(it->second.requested);
+            holder = traceMask(it->second.holder);
+            return true;
+        }
+        const auto it = largeState.cachedLocations.find(line_addr);
+        if (it == largeState.cachedLocations.end()) {
+            requested.reset();
+            holder.reset();
+            return false;
+        }
+        requested = traceMask(it->second.requested);
+        holder = traceMask(it->second.holder);
+        return true;
+    }
 
   private:
     template<size_t Bits>
