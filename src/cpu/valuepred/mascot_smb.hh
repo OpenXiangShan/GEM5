@@ -46,8 +46,8 @@ class MascotSMB : public VPUnit
         explicit Stats(statistics::Group *parent);
         statistics::Scalar predictions, dependentPredictions, lowConfidence;
         statistics::Scalar nondependenceHits, mapped, bypasses, correct;
-        statistics::Scalar verified, addressMismatches, valueMismatches;
-        statistics::Scalar squashes, addressSquashes, valueSquashes;
+        statistics::Scalar verified, squashes, addressSquashes, valueSquashes;
+        statistics::Scalar addressMismatches, valueMismatches;
         statistics::Scalar dependentAllocations, nondependentAllocations;
         statistics::Scalar updates, opportunities, unsupported, storeNotReady;
     } smbStats;
