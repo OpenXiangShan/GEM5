@@ -271,7 +271,8 @@ class IssueQue : public SimObject
     void scheduleVectorReadyQEvent();
     void releaseVectorDelayedReadyQ();
     void issueToFu();
-    void wakeUpDependents(const DynInstPtr& inst, bool speculative);
+    void wakeUpDependents(const DynInstPtr& inst, bool speculative,
+                          bool update_reg_cache = true);
     void selectInst();
     void scheduleInst();
     void addIfReady(const DynInstPtr& inst);

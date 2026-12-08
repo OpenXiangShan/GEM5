@@ -1071,7 +1071,8 @@ IssueQue::markMemDepDone(const DynInstPtr& inst)
 }
 
 void
-IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative)
+IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative,
+                           bool update_reg_cache)
 {
     if (speculative && inst->canceled()) [[unlikely]] {
         return;
@@ -1081,7 +1082,9 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative)
         if (dst->isFixedMapping() || dst->getNumPinnedWritesToComplete() != 1) [[unlikely]] {
             continue;
         }
-        scheduler->insertRegCache(inst, dst);
+        if (update_reg_cache) {
+            scheduler->insertRegCache(inst, dst);
+        }
         DPRINTF(Schedule, "was %s woken by p%lu [sn:%llu]\n", speculative ? "spec" : "wb", dst->flatIndex(),
                 inst->seqNum);
         auto& depgraph = subDepGraph[dst->flatIndex()];
@@ -2631,8 +2634,17 @@ Scheduler::writebackWakeup(const DynInstPtr& inst)
         }
         scoreboard[dst->flatIndex()] = true;
     }
-    for (auto it : issueQues) {
-        it->wakeUpDependents(inst, false);
+    // One destination cannot be evicted by a later destination in this
+    // broadcast. Preserve repeated insertion order for multi-dest producers.
+    const bool cache_once = inst->numDestRegs() == 1 && !issueQues.empty();
+    if (cache_once) {
+        auto dst = inst->renamedDestIdx(0);
+        if (!dst->isFixedMapping() && dst->getNumPinnedWritesToComplete() == 1) {
+            insertRegCache(inst, dst);
+        }
+    }
+    for (auto iq : issueQues) {
+        iq->wakeUpDependents(inst, false, !cache_once);
     }
 }
 
