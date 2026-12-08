@@ -1331,6 +1331,8 @@ def xiangshan_system_init(*, smt=False):
                      "Ruby memory system does not populate cacheAccessDepth "
                      "required for DIP cache event attribution.")
 
+    PrefetcherConfig.validate_fdip_options(args, error_fn=parser.error)
+
     # Validate MLP-aware policy combinations before CPU construction:
     # MlpAwarePolicy needs its predictor and a non-BaseLine fetch block
     # policy; otherwise Fetch::checkLongLatencyLoads() aborts on

@@ -43,6 +43,7 @@
 import math
 import m5
 from m5.objects import *
+from m5.util import fatal
 from common.Caches import *
 from common.LSQBankConflict import set_lsq_bank_conflict_cache_params
 from common import ObjectList
@@ -299,9 +300,29 @@ def config_cache(options, system):
     if options.memchecker:
         system.memchecker = MemChecker()
 
+    if validate_fdip_options(options, require_caches=True):
+        options.l1i_hwp_type = 'FDIPPrefetcher'
+
     for i in range(options.num_cpus):
         if options.caches:
             icache = icache_class(**_get_cache_opts(system.cpu[i], 'l1i', options))
+            if (icache.prefetcher != NULL and
+                    isinstance(icache.prefetcher, FDIPPrefetcher)):
+                if not hasattr(system.cpu[i], 'add_fdip_prefetcher'):
+                    fatal(
+                        "FDIPPrefetcher requires an O3 CPU with "
+                        "add_fdip_prefetcher"
+                    )
+                if not isinstance(system.cpu[i].branchPred,
+                                  DecoupledBPUWithBTB):
+                    fatal("FDIPPrefetcher requires DecoupledBPUWithBTB")
+                system.cpu[i].add_fdip_prefetcher(icache.prefetcher)
+                # KMHv3 RTL ICacheMissUnit: 4 demand + 10 prefetch MSHRs and
+                # 4 tag read ports for concurrent demand + dual-line FDIP.
+                icache.mshrs = 14
+                icache.demand_fetch_mshrs = 4
+                icache.inst_prefetch_mshrs = 10
+                icache.tag_load_read_ports = 4
             dcache = dcache_class(**_get_cache_opts(system.cpu[i], 'l1d', options))
             if dcache.prefetcher != NULL and options.cpu_type == 'DerivO3CPU':
                 system.cpu[i].add_pf_downstream(dcache.prefetcher)
