@@ -1,5 +1,5 @@
 name: Manual Performance Test
-run-name: ZeusMP frozen RTL archive format check
+run-name: ZeusMP 1.0C baseline and candidate archive audit
 on:
   workflow_dispatch:
 permissions:
@@ -7,29 +7,69 @@ permissions:
 jobs:
   audit:
     runs-on: [self-hosted, node]
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
-      - name: Inspect frozen RTL benchmark evidence format
+      - name: Export profiles and validate measured windows
         shell: bash
         run: |
           python3 - <<'PY'
-          import os, re
+          import json, re, shutil
           from pathlib import Path
+          root = Path('/nfs/home/share/gem5_ci/performance_data/spec06-rva23-novec-gcc16-1.0c')
+          rows = (
+              ('baseline', 2580, '23ae0fd24d70cf51890d76b8dc7302f9b98f4868', 47186680797),
+              ('1445-previous', 2625, 'c0e662e4ade8e4879d13bdf3e07cb84c63fd3ca0', 47839485763),
+              ('1446', 2634, 'f62e78c933b7615d8bce3692b6bffa3b925d7410', 47852297524),
+              ('1447', 2639, '7eda3713102a66f5eba0fea6ad5f27329c1f1e57', 47861730215),
+          )
+          evidence = Path('audit')
+          expected = None
+          original_json = Path('/nfs/home/share/checkpoints_profiles/spec06_gcc16_rva23_novec_260820/json/checkpoints_all.json')
+          for label, num, sha, run in rows:
+              source, = root.glob(f'*_{sha[:8]}*_kmhv3_run{num}')
+              md = dict(line.split(': ', 1) for line in (source/'metadata.txt').read_text().splitlines() if ': ' in line)
+              assert md['commit'] == sha and int(md['workflow_run_id']) == run, md
+              assert md['benchmark_type'] == 'spec06-rva23-novec-gcc16-1.0c', md
+              assert md['config_path'] == 'configs/example/kmhv3.py', md
+              assert md['ref_so'].endswith('/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc/normal-dedup/riscv64-nemu-interpreter-so'), md
+              assert md['extra_args'] == '--warmup-insts-no-switch=20000000 --maxinsts=40000000 --enable-mem-dedup', md
+              lists = tuple((source/n).read_bytes() for n in ('cluster.json', 'checkpoints.lst', 'passed.lst'))
+              assert json.loads(lists[0]) == json.loads(original_json.read_bytes()), label
+              if expected is None:
+                  expected = lists
+              assert lists == expected, label
+              passed = lists[-1].decode().splitlines()
+              assert len(set(passed)) == len(passed) == len(lists[1].splitlines()), label
+              assert md['coverage'] == 'Scorable 26/26 selected workloads.', md
+              target = evidence/label
+              target.mkdir(parents=True)
+              for n in ('cluster.json', 'checkpoints.lst', 'passed.lst', 'metadata.txt', 'score.txt'):
+                  shutil.copyfile(source/n, target/n)
+              with (target/'measured.csv').open('w') as out:
+                  print('slice,cycles,instructions', file=out)
+                  for w in passed:
+                      stats = (source/'spec_all'/w/'m5out/stats.txt').read_text().rsplit('Begin Simulation Statistics', 1)[-1]
+                      c, = re.findall(r'^system\.cpu\.numCycles\s+(\d+)', stats, re.M)
+                      i, = re.findall(r'^simInsts\s+(\d+)', stats, re.M)
+                      assert abs(int(i) - 20_000_000) <= 256 and int(c) > 0, (label,w,c,i)
+                      print(f'{w},{c},{i}', file=out)
+              print(f'{label}: {len(passed)} paired windows, {source}')
           rtl = Path('/nfs/home/cirunner/perf-report/cr261201-b8b4cd8c0-DefaultConfig')
-          print('RTL archive readable:', rtl.is_dir())
-          if rtl.is_dir():
-              print('top-level:', [p.name for p in sorted(rtl.iterdir())[:30]])
-              for parent, dirs, files in os.walk(rtl):
-                  rel = Path(parent).relative_to(rtl)
-                  if len(rel.parts) >= 4:
-                      dirs.clear()
-                  if 'zeusmp_263_0.040405' not in str(rel):
-                      continue
-                  print('slice:', rel, files[:25])
-                  for name in files:
-                      p = Path(parent)/name
-                      if p.suffix not in {'.log', '.txt', '.out', '.err', '.sh', '.csv', '.json'} or p.stat().st_size > 10_000_000:
-                          continue
-                      for line in [l for l in p.read_text(errors='replace').splitlines() if re.search(r'(?i)warm.?up|guest instr|cyclecnt|cycle count|max.instr|inst(ret|cnt|ruction count)|/checkpoint/', l)][-35:]:
-                          print(name, line[:350])
+          rtl_target = evidence/'rtl'
+          rtl_target.mkdir()
+          for w in (evidence/'baseline'/'passed.lst').read_text().splitlines():
+              assert re.fullmatch(r'zeusmp_\d+_0\.\d+', w), w
+              path = rtl/w/'simulator_out.txt'
+              text = path.read_text(errors='replace')
+              lines = text.splitlines()
+              assert sum('Warmup finished.' in l for l in lines) == 1, w
+              # Retain the surrounding counters, omitting unrelated debug traces.
+              chosen = [l for l in lines if re.search(r'(?i)warm.?up|guest instr|cyclecnt|cycle count|max.instr|inst(ret|cnt|ruction count)|/checkpoint/|hit good trap', l)]
+              (rtl_target/f'{w}.txt').write_text('\n'.join(chosen + ['--- Last 12 lines ---'] + lines[-12:])+'\n')
           PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zeusmp-1.0c-archive-audit
+          path: audit/
+          if-no-files-found: error
+
