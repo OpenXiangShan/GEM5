@@ -108,6 +108,7 @@ jobs:
         run: python3 -m util.xs_scripts.ci.run_perf_ci --repo "$GITHUB_WORKSPACE"
 
       - name: Score performance test
+        id: score
         working-directory: .perf-workflow
         shell: bash
         env:
@@ -119,7 +120,20 @@ jobs:
         run: |
           score="$ARCHIVE/score.txt"
           if [[ -n "$TRACE_FORMAT" ]]; then
-            python3 -m util.xs_scripts.ci.trace_report "$BENCHMARK_TYPE" "$ARCHIVE" > "$score"
+            if ! python3 -m util.xs_scripts.ci.trace_report \
+              "$BENCHMARK_TYPE" "$ARCHIVE" \
+              --summary-json "$ARCHIVE/metrics_summary.json" > "$score"; then
+              cat "$score" >&2
+              exit 1
+            fi
+            val_args=(
+              --validate-summary "$ARCHIVE/metrics_summary.json"
+              --require-scorable
+            )
+            if [[ -z "$PARTIAL" ]]; then
+              val_args+=(--require-complete)
+            fi
+            python3 -m util.xs_scripts.ci.trace_metrics "${val_args[@]}"
           else
             tmp=$(mktemp -d)
             trap 'rm -rf -- "$tmp"' EXIT
@@ -144,11 +158,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload score artifact
-        if: ${{ always() && steps.perf.outputs.archive != '' }}
-        continue-on-error: true
+        if: ${{ always() && steps.perf.outputs.archive != '' && (steps.perf.outputs.trace_format == '' || steps.score.outcome == 'success') }}
+        continue-on-error: ${{ steps.perf.outputs.trace_format == '' }}
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.perf.outputs.artifact_name }}
-          path: ${{ steps.perf.outputs.archive }}/score.txt
+          path: |
+            ${{ steps.perf.outputs.archive }}/score.txt
+            ${{ steps.perf.outputs.archive }}/metrics_summary.json
           if-no-files-found: warn
           retention-days: 30
