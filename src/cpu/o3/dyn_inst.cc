@@ -684,7 +684,7 @@ DynInst::printDisassemblyAndResult(const std::string &site) const
             site.c_str(), seqNum, pcState().instAddr(),
             enterDQTick, exitDQTick, readyTick, completionTick,
             staticInst->disassemble(pcState().instAddr()));
-    if (instResult.size() > 0) {
+    if (!instResult.empty()) {
         DPRINTFR(CommitTrace, ", res: %#lx", instResult.front().as<uint64_t>());
     } else if (numDestRegs() > 0 && isVector()) {
         uint64_t val[RiscvISA::NumVecElemPerVecReg];

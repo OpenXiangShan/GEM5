@@ -30,6 +30,8 @@ import sys
 
 Import('*')
 
+GTest('inst_result_queue.test', 'inst_result_queue.test.cc')
+
 if env['CONF']['TARGET_ISA'] != 'null':
     SimObject('FuncScheduler.py', sim_objects=['FUPool', 'SpecWakeupChannel',
               'IssuePort', 'IssueQue', 'BaseSelector', 'PAgeSelector', 'Scheduler'])

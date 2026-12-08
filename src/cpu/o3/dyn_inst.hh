@@ -65,6 +65,7 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/dyn_inst_xsmeta.hh"
+#include "cpu/o3/inst_result_queue.hh"
 #include "cpu/o3/lsq_unit.hh"
 #include "cpu/o3/replay_events.hh"
 #include "cpu/op_class.hh"
@@ -302,7 +303,7 @@ class DynInst : public ExecContext, public RefCounted
     /** The result of the instruction; assumes an instruction can have many
      *  destination registers.
      */
-    std::queue<InstResult> instResult;
+    InstResultQueue instResult;
 
     /** PC state for this instruction. */
     std::unique_ptr<PCStateBase> pc;
@@ -1892,7 +1893,7 @@ class DynInst : public ExecContext, public RefCounted
         str += csprintf("[sn:%lu pc:%#lx] %s",
                 seqNum, pcState().instAddr(),
                 staticInst->disassemble(pcState().instAddr()));
-        if (instResult.size() > 0) {
+        if (!instResult.empty()) {
             str += csprintf(", res: %#lx", instResult.front().as<uint64_t>());
         }
         else if (numDestRegs() > 0 && isVector()) {

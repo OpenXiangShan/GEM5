@@ -39,6 +39,7 @@
 #define __CPU_INST_RES_HH__
 
 #include <any>
+#include <functional>
 #include <type_traits>
 
 #include "base/logging.hh"
