@@ -126,7 +126,7 @@ class SHiP : public BRRIP
      *
      * @param replacement_data Replacement data to be invalidated.
      */
-    void invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+    void invalidate(ReplacementData *replacement_data)
                                                                     override;
 
     /**
@@ -136,9 +136,9 @@ class SHiP : public BRRIP
      * @param replacement_data Replacement data to be touched.
      * @param pkt Packet that generated this hit.
      */
-    void touch(const std::shared_ptr<ReplacementData>& replacement_data,
+    void touch(ReplacementData *replacement_data,
         const PacketPtr pkt) override;
-    void touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+    void touch(ReplacementData *replacement_data) const
         override;
 
     /**
@@ -148,17 +148,17 @@ class SHiP : public BRRIP
      * @param replacement_data Replacement data to be reset.
      * @param pkt Packet that generated this miss.
      */
-    void reset(const std::shared_ptr<ReplacementData>& replacement_data,
+    void reset(ReplacementData *replacement_data,
         const PacketPtr pkt) override;
-    void reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+    void reset(ReplacementData *replacement_data) const
         override;
 
     /**
      * Instantiate a replacement data entry.
      *
-     * @return A shared pointer to the new replacement data.
+     * @return A pointer to data owned by this replacement policy.
      */
-    std::shared_ptr<ReplacementData> instantiateEntry() override;
+    ReplacementData *instantiateEntry() override;
 };
 
 /** SHiP that Uses memory addresses as signatures. */

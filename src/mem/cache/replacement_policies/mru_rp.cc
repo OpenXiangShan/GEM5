@@ -29,7 +29,6 @@
 #include "mem/cache/replacement_policies/mru_rp.hh"
 
 #include <cassert>
-#include <memory>
 
 #include "params/MRURP.hh"
 #include "sim/cur_tick.hh"
@@ -47,26 +46,26 @@ MRU::MRU(const Params &p)
 }
 
 void
-MRU::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+MRU::invalidate(ReplacementData *replacement_data)
 {
     // Reset last touch timestamp
-    std::static_pointer_cast<MRUReplData>(
+    static_cast<MRUReplData*>(
         replacement_data)->lastTouchTick = Tick(0);
 }
 
 void
-MRU::touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+MRU::touch(ReplacementData *replacement_data) const
 {
     // Update last touch timestamp
-    std::static_pointer_cast<MRUReplData>(
+    static_cast<MRUReplData*>(
         replacement_data)->lastTouchTick = curTick();
 }
 
 void
-MRU::reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+MRU::reset(ReplacementData *replacement_data) const
 {
     // Set last touch timestamp
-    std::static_pointer_cast<MRUReplData>(
+    static_cast<MRUReplData*>(
         replacement_data)->lastTouchTick = curTick();
 }
 
@@ -79,15 +78,15 @@ MRU::getVictim(const ReplacementCandidates& candidates) const
     // Visit all candidates to find victim
     ReplaceableEntry* victim = candidates[0];
     for (const auto& candidate : candidates) {
-        std::shared_ptr<MRUReplData> candidate_replacement_data =
-            std::static_pointer_cast<MRUReplData>(candidate->replacementData);
+        MRUReplData *candidate_replacement_data =
+            static_cast<MRUReplData*>(candidate->replacementData);
 
         // Stop searching entry if a cache line that doesn't warm up is found.
         if (candidate_replacement_data->lastTouchTick == 0) {
             victim = candidate;
             break;
         } else if (candidate_replacement_data->lastTouchTick >
-                std::static_pointer_cast<MRUReplData>(
+                static_cast<MRUReplData*>(
                     victim->replacementData)->lastTouchTick) {
             victim = candidate;
         }
@@ -96,10 +95,10 @@ MRU::getVictim(const ReplacementCandidates& candidates) const
     return victim;
 }
 
-std::shared_ptr<ReplacementData>
+ReplacementData *
 MRU::instantiateEntry()
 {
-    return std::shared_ptr<ReplacementData>(new MRUReplData());
+    return allocateEntry<MRUReplData>();
 }
 
 } // namespace replacement_policy

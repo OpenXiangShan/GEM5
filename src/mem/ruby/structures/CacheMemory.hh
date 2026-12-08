@@ -71,7 +71,7 @@ class CacheMemory : public SimObject
 {
   public:
     typedef RubyCacheParams Params;
-    typedef std::shared_ptr<replacement_policy::ReplacementData> ReplData;
+    typedef replacement_policy::ReplacementData * ReplData;
     CacheMemory(const Params &p);
     ~CacheMemory();
 

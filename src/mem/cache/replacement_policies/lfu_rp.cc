@@ -29,7 +29,6 @@
 #include "mem/cache/replacement_policies/lfu_rp.hh"
 
 #include <cassert>
-#include <memory>
 
 #include "params/LFURP.hh"
 
@@ -46,24 +45,24 @@ LFU::LFU(const Params &p)
 }
 
 void
-LFU::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+LFU::invalidate(ReplacementData *replacement_data)
 {
     // Reset reference count
-    std::static_pointer_cast<LFUReplData>(replacement_data)->refCount = 0;
+    static_cast<LFUReplData*>(replacement_data)->refCount = 0;
 }
 
 void
-LFU::touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+LFU::touch(ReplacementData *replacement_data) const
 {
     // Update reference count
-    std::static_pointer_cast<LFUReplData>(replacement_data)->refCount++;
+    static_cast<LFUReplData*>(replacement_data)->refCount++;
 }
 
 void
-LFU::reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+LFU::reset(ReplacementData *replacement_data) const
 {
     // Reset reference count
-    std::static_pointer_cast<LFUReplData>(replacement_data)->refCount = 1;
+    static_cast<LFUReplData*>(replacement_data)->refCount = 1;
 }
 
 ReplaceableEntry*
@@ -76,9 +75,9 @@ LFU::getVictim(const ReplacementCandidates& candidates) const
     ReplaceableEntry* victim = candidates[0];
     for (const auto& candidate : candidates) {
         // Update victim entry if necessary
-        if (std::static_pointer_cast<LFUReplData>(
+        if (static_cast<LFUReplData*>(
                     candidate->replacementData)->refCount <
-                std::static_pointer_cast<LFUReplData>(
+                static_cast<LFUReplData*>(
                     victim->replacementData)->refCount) {
             victim = candidate;
         }
@@ -87,10 +86,10 @@ LFU::getVictim(const ReplacementCandidates& candidates) const
     return victim;
 }
 
-std::shared_ptr<ReplacementData>
+ReplacementData *
 LFU::instantiateEntry()
 {
-    return std::shared_ptr<ReplacementData>(new LFUReplData());
+    return allocateEntry<LFUReplData>();
 }
 
 } // namespace replacement_policy

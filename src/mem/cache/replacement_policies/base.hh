@@ -29,7 +29,9 @@
 #ifndef __MEM_CACHE_REPLACEMENT_POLICIES_BASE_HH__
 #define __MEM_CACHE_REPLACEMENT_POLICIES_BASE_HH__
 
+#include <deque>
 #include <memory>
+#include <utility>
 
 #include "base/compiler.hh"
 #include "mem/cache/replacement_policies/replaceable_entry.hh"
@@ -54,6 +56,30 @@ namespace replacement_policy
  */
 class Base : public SimObject
 {
+  private:
+    struct PoolBase
+    {
+        virtual ~PoolBase() = default;
+    };
+    template <class Entry> struct Pool : PoolBase
+    {
+        std::deque<Entry> entries;
+    };
+    std::unique_ptr<PoolBase> entryPool;
+
+  protected:
+    // Each concrete policy constructs one entry type. A deque keeps all
+    // previously returned addresses stable while allocating entries in blocks.
+    template <class Entry, class... Args>
+    Entry *
+    allocateEntry(Args &&...args)
+    {
+        if (!entryPool)
+            entryPool = std::make_unique<Pool<Entry>>();
+        auto &entries = static_cast<Pool<Entry> *>(entryPool.get())->entries;
+        entries.emplace_back(std::forward<Args>(args)...);
+        return &entries.back();
+    }
   public:
     typedef BaseReplacementPolicyParams Params;
     Base(const Params &p) : SimObject(p) {}
@@ -64,7 +90,7 @@ class Base : public SimObject
      *
      * @param replacement_data Replacement data to be invalidated.
      */
-    virtual void invalidate(const std::shared_ptr<ReplacementData>&
+    virtual void invalidate(ReplacementData *
         replacement_data) = 0;
 
     /**
@@ -73,12 +99,12 @@ class Base : public SimObject
      * @param replacement_data Replacement data to be touched.
      * @param pkt Packet that generated this access.
      */
-    virtual void touch(const std::shared_ptr<ReplacementData>&
+    virtual void touch(ReplacementData *
         replacement_data, const PacketPtr pkt)
     {
         touch(replacement_data);
     }
-    virtual void touch(const std::shared_ptr<ReplacementData>&
+    virtual void touch(ReplacementData *
         replacement_data) const = 0;
 
     /**
@@ -87,12 +113,12 @@ class Base : public SimObject
      * @param replacement_data Replacement data to be reset.
      * @param pkt Packet that generated this access.
      */
-    virtual void reset(const std::shared_ptr<ReplacementData>&
+    virtual void reset(ReplacementData *
         replacement_data, const PacketPtr pkt)
     {
         reset(replacement_data);
     }
-    virtual void reset(const std::shared_ptr<ReplacementData>&
+    virtual void reset(ReplacementData *
         replacement_data) const = 0;
 
     /**
@@ -107,9 +133,9 @@ class Base : public SimObject
     /**
      * Instantiate a replacement data entry.
      *
-     * @return A shared pointer to the new replacement data.
+     * @return A pointer to data owned by this replacement policy.
      */
-    virtual std::shared_ptr<ReplacementData> instantiateEntry() = 0;
+    virtual ReplacementData *instantiateEntry() = 0;
 };
 
 } // namespace replacement_policy
