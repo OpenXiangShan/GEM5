@@ -38,11 +38,11 @@ class TlbTreePLRU : public TlbReplacementPolicy
 
     struct TreeData : replacement_policy::ReplacementData
     {
-        TreeData(size_t leaf, const std::shared_ptr<Tree> &tree)
-            : leaf(leaf), tree(tree)
+        TreeData(size_t way, const std::shared_ptr<Tree> &tree)
+            : way(way), tree(tree)
         {}
 
-        const size_t leaf;
+        const size_t way;
         const std::shared_ptr<Tree> tree;
     };
 

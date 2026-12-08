@@ -26,11 +26,16 @@ namespace gem5
 namespace RiscvISA
 {
 
+static size_t
+splitWay(size_t first, size_t end)
+{
+    return first + (size_t{1} << floorLog2(end - first - 1));
+}
+
 TlbTreePLRU::TlbTreePLRU(const TlbTreePLRURPParams &p)
     : TlbReplacementPolicy(p), numLeaves(p.num_leaves)
 {
-    fatal_if(!isPowerOf2(numLeaves),
-             "%s requires a power-of-two number of leaves", name());
+    fatal_if(numLeaves == 0, "%s requires at least one leaf", name());
 }
 
 TlbReplacementPolicy::Data
@@ -38,7 +43,7 @@ TlbTreePLRU::instantiateEntry()
 {
     if (nextWay == 0)
         currentTree = std::make_shared<Tree>(numLeaves - 1, false);
-    auto data = std::make_shared<TreeData>(numLeaves - 1 + nextWay, currentTree);
+    auto data = std::make_shared<TreeData>(nextWay, currentTree);
     nextWay = (nextWay + 1) % numLeaves;
     return data;
 }
@@ -54,11 +59,16 @@ TlbTreePLRU::touchOnHit(const Data &data, const Access &) const
 {
     const auto &entry = static_cast<const TreeData &>(*data);
     auto &tree = *entry.tree;
-    for (size_t node = entry.leaf; node != 0;) {
-        // Odd indices are left children. Point the parent away from this way.
-        const bool went_left = node % 2 != 0;
-        node = (node - 1) / 2;
-        tree[node] = went_left;
+    size_t first = 0;
+    size_t end = numLeaves;
+    while (end - first > 1) {
+        const size_t split = splitWay(first, end);
+        const bool touched_upper = entry.way >= split;
+        tree[split - 1] = !touched_upper;
+        if (touched_upper)
+            first = split;
+        else
+            end = split;
     }
 }
 
@@ -69,10 +79,16 @@ TlbTreePLRU::getVictim(const ReplacementCandidates &candidates) const
     const auto &head = static_cast<const TreeData &>(
         *candidates.front()->replacementData);
     const auto &tree = *head.tree;
-    size_t node = 0;
-    while (node < tree.size())
-        node = 2 * node + 1 + tree[node];
-    return candidates[node - tree.size()];
+    size_t first = 0;
+    size_t end = numLeaves;
+    while (end - first > 1) {
+        const size_t split = splitWay(first, end);
+        if (tree[split - 1])
+            first = split;
+        else
+            end = split;
+    }
+    return candidates[first];
 }
 
 } // namespace RiscvISA
