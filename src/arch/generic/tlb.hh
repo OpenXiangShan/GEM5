@@ -41,7 +41,9 @@
 #ifndef __ARCH_GENERIC_TLB_HH__
 #define __ARCH_GENERIC_TLB_HH__
 
+#include <functional>
 #include <type_traits>
+#include <vector>
 
 #include "arch/generic/mmu.hh"
 #include "base/logging.hh"
@@ -65,6 +67,15 @@ class BaseTLB : public SimObject
     TypeTLB _type;
 
     BaseTLB *_nextLevel;
+
+    std::vector<std::function<void()>> invalidationCallbacks;
+
+    void notifyInvalidation()
+    {
+        for (const auto &cb : invalidationCallbacks) {
+            cb();
+        }
+    }
 
   public:
     virtual void demapPage(Addr vaddr, uint64_t asn) = 0;
@@ -106,6 +117,25 @@ class BaseTLB : public SimObject
     virtual Fault finalizePhysical(
             const RequestPtr &req, ThreadContext *tc,
             BaseMMU::Mode mode) const = 0;
+
+    /**
+     * Check architecture-specific physical access attributes (e.g. PMA/PMP)
+     * for a request whose physical address was derived from an already
+     * translated sibling line on the same page.
+     */
+    virtual Fault
+    checkPhysicalAccess(const RequestPtr &req, ThreadContext *tc,
+                        BaseMMU::Mode mode)
+    {
+        return NoFault;
+    }
+
+    /** Register a callback invoked whenever TLB entries are invalidated. */
+    void
+    addInvalidationCallback(std::function<void()> cb)
+    {
+        invalidationCallbacks.push_back(std::move(cb));
+    }
 
     /**
      * Remove all entries from the TLB

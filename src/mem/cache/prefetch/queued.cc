@@ -73,10 +73,13 @@ buildPfControlSourceAdmitPct(const std::vector<int> &values)
         return table;
     }
 
-    panic_if(values.size() != NUM_PF_SOURCES,
+    // Accept legacy 16-entry tables (pre-FDIP) by leaving trailing FDIP at -1.
+    panic_if(values.size() != NUM_PF_SOURCES &&
+             values.size() != NUM_PF_SOURCES - 1,
              "pf_control_source_admit_pcts must be empty or have "
-             "%u entries, got %zu",
-             unsigned(NUM_PF_SOURCES), values.size());
+             "%u (or legacy %u) entries, got %zu",
+             unsigned(NUM_PF_SOURCES), unsigned(NUM_PF_SOURCES - 1),
+             values.size());
 
     for (size_t idx = 0; idx < values.size(); ++idx) {
         const int pct = values[idx];

@@ -355,6 +355,8 @@ class TLB : public BaseTLB
                               BaseMMU::Translation *translation, BaseMMU::Mode mode) override;
     Fault finalizePhysical(const RequestPtr &req, ThreadContext *tc,
                            BaseMMU::Mode mode) const override;
+    Fault checkPhysicalAccess(const RequestPtr &req, ThreadContext *tc,
+                              BaseMMU::Mode mode) override;
     TlbEntry *lookup(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden,
                      bool sign_used, uint8_t translateMode,
                      bool is_prefetch = false);

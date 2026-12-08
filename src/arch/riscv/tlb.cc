@@ -1019,6 +1019,7 @@ TLB::demapLocal(Addr vpn, uint64_t asid)
             remove(i);
         }
     }
+    notifyInvalidation();
 }
 
 void
@@ -1136,6 +1137,7 @@ TLB::flushLocal()
         if (tlb[i].trieHandle)
             remove(i);
     }
+    notifyInvalidation();
 }
 
 void
@@ -2992,6 +2994,19 @@ TLB::finalizePhysical(const RequestPtr &req,
                       ThreadContext *tc, BaseMMU::Mode mode) const
 {
     return NoFault;
+}
+
+Fault
+TLB::checkPhysicalAccess(const RequestPtr &req,
+                         ThreadContext *tc, BaseMMU::Mode mode)
+{
+    if (!FullSystem) {
+        return NoFault;
+    }
+    pma->check(req);
+    return pmp->pmpCheck(
+        req, mode,
+        static_cast<MMU *>(tc->getMMUPtr())->getMemPriv(tc, mode), tc);
 }
 
 void
