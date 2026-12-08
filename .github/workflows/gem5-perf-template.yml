@@ -16,6 +16,10 @@ on:
         required: true
         type: string
         description: "Benchmark type registered in util/xs_scripts/ci/benchmarks.py"
+      report_simulator_speed:
+        type: boolean
+        default: false
+        description: "Report simulator throughput in simulated instructions per host second across warmup and measurement."
       checkpoint_path:
         required: false
         type: string
@@ -106,6 +110,29 @@ jobs:
         env:
           PERF_INPUTS: ${{ toJSON(inputs) }}
         run: python3 -m util.xs_scripts.ci.run_perf_ci --repo "$GITHUB_WORKSPACE"
+
+      - name: Report simulator speed
+        if: inputs.report_simulator_speed
+        continue-on-error: true
+        working-directory: ${{ steps.perf.outputs.archive }}
+        shell: bash
+        run: |
+          python3 - <<'PY' | tee -a metadata.txt >> "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          import re
+
+          slices = Path("passed.lst").read_text().splitlines()
+          insts, seconds = 0, 0.0
+          for name in slices:
+              path = Path("spec_all", name, "m5out", "stats.txt")
+              _, warmup, measurement = path.read_bytes().split(b"Begin Simulation Statistics")
+              for phase in (warmup, measurement):
+                  insts += int(re.search(rb"^simInsts\s+(\d+)", phase, re.M)[1])
+                  seconds += float(re.search(rb"^hostSeconds\s+(\S+)", phase, re.M)[1])
+          with Path("spec_all", slices[0], "log.txt").open() as log:
+              host = log.readline().removeprefix("host: ").strip()
+          print(f"Simulator speed: {insts / seconds:,.0f} inst/s on {host} (warmup + measurement)")
+          PY
 
       - name: Score performance test
         working-directory: .perf-workflow
