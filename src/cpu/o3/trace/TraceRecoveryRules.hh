@@ -126,6 +126,29 @@ rollbackContextComplete(const TraceRecoveryAction &action)
     return action.useTraceIndex || action.rollbackSeqNum != 0;
 }
 
+/** Classify a non-instruction squash while trace fetch is on the wrong path. */
+inline TraceRecoveryAction
+classifyWrongPathNonInstSquash(uint64_t seq_num, uint64_t branch_seq_num,
+                               bool reaches_correct_pc)
+{
+    TraceRecoveryAction action;
+    if (seq_num < branch_seq_num ||
+        (seq_num == branch_seq_num && !reaches_correct_pc)) {
+        action.mode = TraceRecoveryMode::Rollback;
+        action.rollbackSeqNum = seq_num + 1;
+        action.exitWrongPathReason = "non-inst squash before mispredicted branch";
+        action.debugReason = "rewind to first replayed inst for earlier non-inst squash";
+    } else if (seq_num == branch_seq_num) {
+        action.mode = TraceRecoveryMode::Hold;
+        action.exitWrongPathReason = "non-inst squash reached correct PC";
+        action.debugReason = "rejoin correct path after non-inst squash";
+    } else {
+        action.mode = TraceRecoveryMode::Hold;
+        action.debugReason = "ignore younger non-inst squash in wrong-path";
+    }
+    return action;
+}
+
 /**
  * Resolve the soft-seek cursor for a seqNum-rollback of the trace reader.
  *

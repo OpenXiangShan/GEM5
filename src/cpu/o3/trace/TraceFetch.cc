@@ -1048,7 +1048,17 @@ TraceFetch::classifyWrongPathNonInstSquash(ThreadID tid,
             (unsigned long long)seqNum,
             findTraceIndexForSeqNum(seqNum));
 
-    if (new_pc.instAddr() == traceWrongPathCorrectPC) {
+    action = TraceRecoveryRules::classifyWrongPathNonInstSquash(
+        seqNum, traceWrongPathBranchSeqNum,
+        new_pc.instAddr() == traceWrongPathCorrectPC);
+
+    if (seqNum < traceWrongPathBranchSeqNum) {
+        DPRINTF(Fetch,
+                "[tid:%i] Earlier non-inst squash (sn:%llu) precedes wrong-path branch (sn:%llu), classify rollback\n",
+                tid, (unsigned long long)seqNum,
+                (unsigned long long)traceWrongPathBranchSeqNum);
+    } else if (seqNum == traceWrongPathBranchSeqNum &&
+               new_pc.instAddr() == traceWrongPathCorrectPC) {
         DPRINTF(Fetch,
                 "[tid:%i] In wrong-path, non-inst squash reached "
                 "correct PC (0x%#llx); classify as direct rejoin "
@@ -1056,9 +1066,6 @@ TraceFetch::classifyWrongPathNonInstSquash(ThreadID tid,
                 tid,
                 (unsigned long long)new_pc.instAddr(),
                 (unsigned long long)seqNum);
-        action.mode = TraceRecoveryMode::Hold;
-        action.exitWrongPathReason = "non-inst squash reached correct PC";
-        action.debugReason = "rejoin correct path after non-inst squash";
     } else if (seqNum <= traceWrongPathBranchSeqNum) {
         DPRINTF(Fetch,
                 "[tid:%i] In wrong-path, detected squash from "
@@ -1068,11 +1075,6 @@ TraceFetch::classifyWrongPathNonInstSquash(ThreadID tid,
                 (unsigned long long)seqNum,
                 findTraceIndexForSeqNum(seqNum),
                 (unsigned long long)traceWrongPathBranchSeqNum);
-        action.mode = TraceRecoveryMode::Rollback;
-        action.rollbackSeqNum = seqNum + 1;
-        action.exitWrongPathReason = "non-inst squash before mispredicted branch";
-        action.debugReason =
-            "rewind to first replayed inst for earlier non-inst squash";
     } else {
         DPRINTF(Fetch,
                 "[tid:%i] In wrong-path, skip trace rollback for "

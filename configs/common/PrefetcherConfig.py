@@ -435,9 +435,24 @@ def _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled):
     if hasattr(prefetcher, 'queue_filter'):
         prefetcher.queue_filter = not pf_buffer_enabled
 
+def _set_prefetch_tlb(prefetcher, ptb):
+    if isinstance(prefetcher, QueuedPrefetcher):
+        prefetcher.prefetch_tlb = ptb
+    elif isinstance(prefetcher, MultiPrefetcher):
+        # Multi::addTLB forwards the DTB; each queue owns its PTB parameter.
+        for child in prefetcher.prefetchers:
+            _set_prefetch_tlb(child, ptb)
+
 def _register_prefetcher_tlb(prefetcher, cpu):
-    if cpu != NULL:
-        prefetcher.registerTLB(cpu.mmu.dtb, cpu.mmu.functional)
+    if cpu == NULL:
+        return
+
+    mmu = cpu.mmu
+    prefetcher.registerTLB(mmu.dtb, mmu.functional)
+
+    ptb = getattr(mmu, 'ptb', NULL)
+    if ptb != NULL:
+        _set_prefetch_tlb(prefetcher, ptb)
 
 def _configure_xs_composite_common(prefetcher, options):
     # Keep only option/profile-dependent overrides here. Stable model defaults
@@ -564,6 +579,8 @@ def _configure_l2_wrapper_prefetcher(prefetcher, prefetcher_name, options,
     if not options.classic_l2:
         _configure_l2_composite(prefetcher, prefetcher_name, options)
         _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
+        if getattr(options, 'l2_wrapper_prefetch_train', False):
+            prefetcher.prefetch_train = True
         if options.l1_to_l2_pf_hint:
             prefetcher.queue_size = 128
             prefetcher.max_prefetch_requests_with_pending_translation = 128
@@ -600,14 +617,6 @@ def create_prefetcher(cpu, cache_level, options):
     _apply_pf_control(prefetcher, pf_control_config)
     _apply_pf_adaptive(prefetcher, cache_level, pf_control_config)
 
-    _register_prefetcher_tlb(prefetcher, cpu)
-
-    if prefetcher_name == 'LLDPrefetcher':
-        prefetcher.use_pf_buffer = False
-        if cache_level == 'l1d':
-            prefetcher.training_cpu = cpu
-        return prefetcher
-
     if prefetcher_name == 'MultiPrefetcher':
         enable_lldp = (
             getattr(options, 'l1d_enable_lldp', False)
@@ -630,6 +639,13 @@ def create_prefetcher(cpu, cache_level, options):
             lldp.training_cpu = training_cpu
             prefetcher.prefetchers = list(prefetcher.prefetchers) + [lldp]
 
+    _register_prefetcher_tlb(prefetcher, cpu)
+
+    if prefetcher_name == 'LLDPrefetcher':
+        prefetcher.use_pf_buffer = False
+        if cache_level == 'l1d':
+            prefetcher.training_cpu = cpu
+        return prefetcher
 
     if prefetcher_name == 'XSCompositePrefetcher':
         _configure_xs_composite(prefetcher, options, pf_buffer_enabled)

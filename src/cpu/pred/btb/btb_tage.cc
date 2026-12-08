@@ -436,9 +436,10 @@ BTBTAGE::lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEnt
             threadMeta[tid]->preds[btb_entry.branch.pc] = pred;
             tageStats.updateStatsWithTagePrediction(pred, true);
             btb_entry.taken = pred.taken;
+            tageInfoForMgscs[btb_entry.branch.pc].tage_final_provider_table = pred.finalProviderTable;
             tageInfoForMgscs[btb_entry.branch.pc].tage_pred_taken = pred.taken;
             tageInfoForMgscs[btb_entry.branch.pc].tage_main_taken =
-                pred.mainInfo.found ? pred.mainInfo.taken() : false;
+                pred.mainInfo.found ? pred.mainInfo.taken() : pred.taken;
             tageInfoForMgscs[btb_entry.branch.pc].tage_pred_conf_high = pred.mainInfo.found &&
                                          abs(pred.mainInfo.entry.counter*2 + 1) == 7; // counter saturated, -4 or 3
             tageInfoForMgscs[btb_entry.branch.pc].tage_pred_conf_mid = pred.mainInfo.found &&
@@ -557,9 +558,10 @@ BTBTAGE::refreshPredictionMeta(Addr startPC,
         meta->preds[btb_entry.branch.pc] = tage_pred;
 
         auto &tage_info = pred.tageInfoForMgscs[btb_entry.branch.pc];
+        tage_info.tage_final_provider_table = tage_pred.finalProviderTable;
         tage_info.tage_pred_taken = tage_pred.taken;
         tage_info.tage_main_taken =
-            tage_pred.mainInfo.found ? tage_pred.mainInfo.taken() : false;
+            tage_pred.mainInfo.found ? tage_pred.mainInfo.taken() : tage_pred.taken;
         tage_info.tage_pred_conf_high = tage_pred.mainInfo.found &&
             abs(tage_pred.mainInfo.entry.counter * 2 + 1) == 7;
         tage_info.tage_pred_conf_mid = tage_pred.mainInfo.found &&

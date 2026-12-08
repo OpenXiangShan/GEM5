@@ -178,7 +178,12 @@ class Commit
     /** Per-thread status. */
     ThreadStatus commitStatus[MaxThreads];
 
-    boost::circular_buffer<DynInstPtr> fixedbuffer[MaxThreads];
+    struct RenameInput
+    {
+        DynInstPtr inst;
+        InstSeqNum group; // First sequence number in this Rename output batch.
+    };
+    boost::circular_buffer<RenameInput> fixedbuffer[MaxThreads];
 
     StallSignals* stallSig;
 

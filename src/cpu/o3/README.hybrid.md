@@ -86,11 +86,75 @@ already-retired squash-after anchors retain the architectural sequence
 boundary, including faults inside a partly retired simple slot. The exact
 sequence prefix is propagated consistently to Rename, IQ, and LSQ.
 
+## Single-thread RAB capacity
+
+`BaseO3CPU` defaults to `numRABEntries=0`. The KMHv2 configuration
+(`kmhv2.py`) and the default SE profile (`se.py`) inherit this value.
+The full-system configurations `kmhv3.py` and `idealkmhv3.py` explicitly
+set the capacity to 352 entries for all single-thread ROB policies, including
+Hybrid. The SE profile selected by `se.py --ideal-kmhv3` also sets it to 352.
+
+A value of zero disables both the RAB capacity limit and the per-cycle limit
+on mapping writes. Single-thread runs still track occupancy. With
+`renameWidth=8`, use `--param='system.cpu[0].numRABEntries=16'` for
+capacity pressure. To isolate capacity effects, compare
+against a large positive capacity so both runs enforce the same write width.
+SMT runs do not track RAB mappings.
+
+Each integer, floating-point, or vector destination mapping consumes one
+entry, including move elimination, repeated physical mappings, and internal
+temporaries. Zero/invalid, Misc, RMisc (including VL/VTYPE), and CC destinations
+keep their existing history records without consuming RAB capacity.
+
+For a positive capacity, Rename caches each instruction's mapping count when
+it enters the input buffer and checks it against the actual destinations
+during renaming. On each admission attempt it takes the oldest consecutive
+instructions that fit both the lane count and the mapping write width (each
+`renameWidth`). A single instruction that needs more writes is a
+configuration error. The minimum supported positive capacity is two rename
+widths.
+
+Rename reserves all mappings in the group when it sends the group to ROB
+and IEW. It checks available capacity after processing squash and register
+release that cycle, subtracting both ROB occupancy and outstanding
+reservations. A group waits at Rename until it fits in full. A zero-write
+group can pass a full RAB. At ROB insertion, the whole surviving group
+converts its reservations to occupancy in one cycle. ROB backpressure keeps
+the reservations live, and squash discards younger reservations and entries.
+Rename releases committed mappings through the youngest retired sequence
+number, even if a younger load triggers an MDP squash in the same cycle.
+The squash boundary discards younger mappings. ROB recovery inhibits
+admission; no independent RTL RAB walk state machine or
+`RabCommitWidth` release bandwidth is modeled.
+
+`rename.rabPeakOccupancy` records the maximum charged mapping occupancy
+since the last statistics reset, including the occupancy at the start of the
+measurement window. `rename.stallEvents::RABFull` counts cycles with waiting
+Rename input whose selected stall reason is `RABFull`, at most once per cycle.
+`rename.smtStallEvents_RABFull::0` records the same events for thread 0.
+These stalls include RAB admission and mapping write-width backpressure.
+Rename debug traces report the admitted group, its mapping demand and the
+reserved and occupied counts. They also report each actual RAB write count
+at ROB insertion.
+
 ## Build
 
 ```sh
 scons build/RISCV/gem5.opt --gold-linker -j64
 ```
+
+Build and run the RAB accounting boundary tests with:
+
+```sh
+scons build/RISCV/cpu/o3/rename_rab.test.opt --unit-test -j16
+build/RISCV/cpu/o3/rename_rab.test.opt
+```
+
+The bare-metal regression `tests/test-progs/riscv-rab/retire-squash.S` checks
+forward progress with 16 RAB entries and `mdp_violation_timing="atCommit"`.
+Link at `0x80000000` and run the raw image with `kmhv3.py --raw-cpt` and
+`--mem-type=SimpleMemory`. The load should replay once
+(`commit.mdpViolationSquashes=1`) and reach `m5_exit`.
 
 Planner and slot boundary tests are retained locally as development aids
 and are not registered in the project build or included in the PR.
@@ -144,8 +208,9 @@ uncovered instruction classes remain N according to visible flags/faults and
 the conservative default. Only enqueue-time faults affect classification;
 later faults use the existing precise per-DynInst recovery path.
 
-There is no explicit RAB or new pipeline stage. Physical entry and slot
-metadata model allocation, retirement bandwidth, and redirect selection;
+RAB occupancy counts mappings accepted by the ROB, independently of its
+physical entry compression. Physical ROB entry and slot metadata model allocation,
+retirement bandwidth, and redirect selection;
 architectural side effects and precise faults remain per DynInst. A fused DynInst can represent two architectural
 instructions, so allocation and quota statistics differ from `committedInsts`.
 No claim of cycle or performance equivalence to XiangShan RTL or the paper is
