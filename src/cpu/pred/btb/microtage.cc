@@ -321,6 +321,18 @@ MicroTAGE::dryRunCycle(Addr startPC) {
     return;
 }
 
+MicroTAGE::TageMeta::TageMeta(const ThreadHistoryState &state)
+    : tagFoldedHist(snapshotFoldedHist(state.tagFoldedHist)),
+      indexFoldedHist(snapshotFoldedHist(state.indexFoldedHist)),
+      altTagFoldedHist(snapshotFoldedHist(state.altTagFoldedHist)),
+      aheadIndexFoldedHistValid(!state.aheadIndexFoldedHist.empty())
+{
+    if (aheadIndexFoldedHistValid) {
+        aheadIndexFoldedHist =
+            snapshotFoldedHist(state.aheadIndexFoldedHist.front());
+    }
+}
+
 /**
  * @brief Makes predictions for a stream of instructions using TAGE predictor
  *
@@ -330,14 +342,14 @@ MicroTAGE::dryRunCycle(Addr startPC) {
  * 3. Handles multiple prediction stages with different delays
  *
  * @param startPC Starting PC of the instruction stream
- * @param history Current branch history
  * @param stagePreds Vector of predictions for different pipeline stages
  */
 void
-MicroTAGE::putPCHistory(Addr startPC, const bitset &history, std::vector<FullBTBPrediction> &stagePreds) {
+MicroTAGE::putPCHistory(Addr startPC, const bitset &,
+                       std::vector<FullBTBPrediction> &stagePreds)
+{
     const ThreadID tid = predictorTid(stagePreds);
     const uint8_t asidHash = stagePreds.empty() ? 0 : stagePreds.front().asidHash;
-    const auto &state = historyState(tid);
     // Record prediction bank for next tick's conflict detection
     lastPredBankId = getBankId(startPC);
     predBankValid = true;
@@ -355,19 +367,7 @@ MicroTAGE::putPCHistory(Addr startPC, const bitset &history, std::vector<FullBTB
     // get prediction and save it
 
     // Clear old prediction metadata and save current history state
-    threadMeta[tid] = std::make_shared<TageMeta>();
-    threadMeta[tid]->tagFoldedHist = state.tagFoldedHist;
-    threadMeta[tid]->altTagFoldedHist = state.altTagFoldedHist;
-    threadMeta[tid]->indexFoldedHist = state.indexFoldedHist;
-    threadMeta[tid]->aheadIndexFoldedHistValid =
-        !state.aheadIndexFoldedHist.empty();
-    if (threadMeta[tid]->aheadIndexFoldedHistValid) {
-        threadMeta[tid]->aheadIndexFoldedHist =
-            state.aheadIndexFoldedHist.front();
-    } else {
-        threadMeta[tid]->aheadIndexFoldedHist.clear();
-    }
-    threadMeta[tid]->history = history;
+    threadMeta[tid] = std::make_shared<TageMeta>(historyState(tid));
 
     if (getDelay() < stagePreds.size()) {
         threadMeta[tid]->abtbEntries =
@@ -392,20 +392,11 @@ MicroTAGE::getPredictionMeta(ThreadID tid) {
 
 void
 MicroTAGE::refreshPredictionMeta(Addr startPC,
-                                 const bitset &history,
+                                 const bitset &,
                                  FullBTBPrediction &pred)
 {
     const ThreadID tid = pred.tid;
-    const auto &state = historyState(tid);
-    auto meta = std::make_shared<TageMeta>();
-    meta->tagFoldedHist = state.tagFoldedHist;
-    meta->altTagFoldedHist = state.altTagFoldedHist;
-    meta->indexFoldedHist = state.indexFoldedHist;
-    meta->aheadIndexFoldedHistValid = !state.aheadIndexFoldedHist.empty();
-    if (meta->aheadIndexFoldedHistValid) {
-        meta->aheadIndexFoldedHist = state.aheadIndexFoldedHist.front();
-    }
-    meta->history = history;
+    auto meta = std::make_shared<TageMeta>(historyState(tid));
     meta->abtbEntries = getAbtbConditionalEntries(pred.btbEntries);
 
     for (const auto &btb_entry : meta->abtbEntries) {
@@ -973,29 +964,6 @@ MicroTAGE::trainEntries(const std::vector<TrainingEntry> &entries_to_update,
                                  start_table, predMeta, asidHash, mode,
                                  allocated_table, allocated_index,
                                  allocated_way, tid);
-
-#ifndef UNIT_TEST
-        // Optional per-entry miss tracing is only kept for the resolved update path.
-        // The S3 teacher-update path shares the same provider/allocation mechanics,
-        // but does not currently feed the miss-trace database.
-        // if (!isS3Update && enableDB) {
-        //     TageMissTrace t;
-        //     std::string history_str;
-        //     boost::dynamic_bitset<> history_low50 = predMeta->history;
-        //     if (history_low50.size() > 50) {
-        //         history_low50.resize(50);  // get the lower 50 bits of history
-        //     }
-        //     boost::to_string(history_low50, history_str);
-        //     auto main_info = recomputed.mainInfo;
-        //     t.set(startPC, btb_entry.pc, main_info.way,
-        //         main_info.found, main_info.entry.counter, main_info.entry.useful,
-        //         main_info.table, main_info.index,
-        //         recomputed.useAlt, recomputed.taken, actual_taken, alloc_success,
-        //         allocated_table, allocated_index, allocated_way,
-        //         history_str, predMeta->indexFoldedHist[main_info.table].get());
-        //     tageMissTrace->write_record(t);
-        // }
-#endif
     }
 
     if (utage_hit) {
@@ -1285,6 +1253,9 @@ MicroTAGE::recoverPHist(const boost::dynamic_bitset<> &history,
         DPRINTF(UTAGE, "recoverPHist: no prediction metadata, cannot recover\n");
         return;
     }
+    assert(predMeta->tagFoldedHist.size() == numPredictors);
+    assert(predMeta->altTagFoldedHist.size() == numPredictors);
+    assert(predMeta->indexFoldedHist.size() == numPredictors);
     // Restore current folded index history exactly to prediction-time state.
     for (int i = 0; i < numPredictors; i++) {
         state.indexFoldedHist[i].recover(predMeta->indexFoldedHist[i]);
@@ -1296,7 +1267,11 @@ MicroTAGE::recoverPHist(const boost::dynamic_bitset<> &history,
     }
     if (predMeta->aheadIndexFoldedHistValid) {
         assert(predMeta->aheadIndexFoldedHist.size() == numPredictors);
-        state.aheadIndexFoldedHist.push(predMeta->aheadIndexFoldedHist);
+        auto ahead = state.indexFoldedHist;
+        for (unsigned i = 0; i < numPredictors; ++i) {
+            ahead[i].recover(predMeta->aheadIndexFoldedHist[i]);
+        }
+        state.aheadIndexFoldedHist.push(std::move(ahead));
     }
 
     if (debug::TAGEHistory) {

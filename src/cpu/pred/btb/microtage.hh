@@ -363,15 +363,15 @@ public:
     // Metadata for TAGE prediction
     typedef struct TageMeta
     {
+        explicit TageMeta(const ThreadHistoryState &state);
+
         std::unordered_map<Addr, TagePrediction> preds;
-        std::vector<PathFoldedHist> tagFoldedHist;
-        std::vector<PathFoldedHist> indexFoldedHist;
-        std::vector<PathFoldedHist> altTagFoldedHist;
+        std::vector<FoldedHistSnapshot> tagFoldedHist;
+        std::vector<FoldedHistSnapshot> indexFoldedHist;
+        std::vector<FoldedHistSnapshot> altTagFoldedHist;
         std::vector<BranchPrediction> abtbEntries;
         bool aheadIndexFoldedHistValid;
-        std::vector<PathFoldedHist> aheadIndexFoldedHist;
-        bitset history;     // for viewing
-        TageMeta() : aheadIndexFoldedHistValid(false) {}
+        std::vector<FoldedHistSnapshot> aheadIndexFoldedHist;
     } TageMeta;
 
     enum class TrainingMode

@@ -56,12 +56,13 @@ hashBitset(const boost::dynamic_bitset<> &bits)
 }
 
 uint64_t
-hashFoldedHistVec(const std::vector<TageFoldedHist> &folded)
+hashFoldedHistVec(const std::vector<FoldedHistSnapshot> &folded,
+                  HistoryType historyType)
 {
     uint64_t seed = mixTraceHash(folded.size());
     for (size_t i = 0; i < folded.size(); ++i) {
-        uint64_t value = folded[i].get();
-        value ^= static_cast<uint64_t>(folded[i].getHistoryType()) << 56;
+        uint64_t value = folded[i].get() ^
+            (static_cast<uint64_t>(historyType) << 56);
         seed ^= mixTraceHash(value + static_cast<uint64_t>(i) * 0x9e3779b97f4a7c15ULL +
                              (seed << 6) + (seed >> 2));
     }
@@ -512,9 +513,9 @@ BTBTAGE::putPCHistory(Addr startPC, const bitset &history, std::vector<FullBTBPr
 
     // Clear old prediction metadata and save current history state
     threadMeta[tid] = std::make_shared<TageMeta>();
-    threadMeta[tid]->tagFoldedHist = state.tagFoldedHist;
-    threadMeta[tid]->altTagFoldedHist = state.altTagFoldedHist;
-    threadMeta[tid]->indexFoldedHist = state.indexFoldedHist;
+    threadMeta[tid]->tagFoldedHist = snapshotFoldedHist(state.tagFoldedHist);
+    threadMeta[tid]->altTagFoldedHist = snapshotFoldedHist(state.altTagFoldedHist);
+    threadMeta[tid]->indexFoldedHist = snapshotFoldedHist(state.indexFoldedHist);
     threadMeta[tid]->history = history;
 
     for (int s = getDelay(); s < stagePreds.size(); s++) {
@@ -542,9 +543,9 @@ BTBTAGE::refreshPredictionMeta(Addr startPC,
     auto &state = historyState(pred.tid);
     threadMeta[pred.tid] = std::make_shared<TageMeta>();
     auto &meta = threadMeta[pred.tid];
-    meta->tagFoldedHist = state.tagFoldedHist;
-    meta->altTagFoldedHist = state.altTagFoldedHist;
-    meta->indexFoldedHist = state.indexFoldedHist;
+    meta->tagFoldedHist = snapshotFoldedHist(state.tagFoldedHist);
+    meta->altTagFoldedHist = snapshotFoldedHist(state.altTagFoldedHist);
+    meta->indexFoldedHist = snapshotFoldedHist(state.indexFoldedHist);
     meta->history = history;
 
     pred.tageInfoForMgscs.clear();
@@ -996,12 +997,14 @@ BTBTAGE::update(
             auto alt_info = trace_pred.altInfo;
             const uint64_t history_hash = hashBitset(predMeta->history);
             const uint64_t phistory_hash = hashBitset(stream.phistory);
+            const auto history_type =
+                usePathHistory ? HistoryType::PATH : HistoryType::GLOBAL;
             const uint64_t index_folded_hist_hash =
-                hashFoldedHistVec(predMeta->indexFoldedHist);
+                hashFoldedHistVec(predMeta->indexFoldedHist, history_type);
             const uint64_t tag_folded_hist_hash =
-                hashFoldedHistVec(predMeta->tagFoldedHist);
+                hashFoldedHistVec(predMeta->tagFoldedHist, history_type);
             const uint64_t alt_tag_folded_hist_hash =
-                hashFoldedHistVec(predMeta->altTagFoldedHist);
+                hashFoldedHistVec(predMeta->altTagFoldedHist, history_type);
             t.set(startAddr, btb_entry.pc, main_info.way,
                 main_info.found, main_info.entry.counter, main_info.entry.useful,
                 main_info.table, main_info.index, main_info.entry.tag,
@@ -1264,6 +1267,9 @@ BTBTAGE::recoverFoldedHist(const HistoryRecoveryContext &context)
     auto predMeta =
         std::static_pointer_cast<TageMeta>(
             context.predMetas[getComponentIdx()]);
+    assert(predMeta->tagFoldedHist.size() == numPredictors);
+    assert(predMeta->altTagFoldedHist.size() == numPredictors);
+    assert(predMeta->indexFoldedHist.size() == numPredictors);
     for (int i = 0; i < numPredictors; i++) {
         threadHistory[context.tid].tagFoldedHist[i].recover(
             predMeta->tagFoldedHist[i]);
