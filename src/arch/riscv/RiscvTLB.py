@@ -52,6 +52,9 @@ class RiscvPagetableWalker(ClockedObject):
     pma_checker = Param.PMAChecker(Parent.any, "PMA Checker")
     pmp = Param.PMP(Parent.any, "PMP")
     open_nextline = Param.Bool(True, "open nextline pre")
+    defer_nextline_on_ptw_miss = Param.Bool(
+        True, "Skip next-line prefetches while demand walks wait for PTW capacity"
+    )
     enable_ptw_level_limit = Param.Bool(True,
             "Enable one-stage direct PTW parallelism limits by walk level")
     ptw_level0_limit = Param.Unsigned(6, "PTW level-0 parallelism limit")
