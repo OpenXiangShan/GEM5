@@ -1739,15 +1739,17 @@ Commit::commitInsts()
                         stats.hybridCommittedEntries++;
                     }
                     recordCommittedInst(head_inst);
-                    cpu->perfCCT->updateInstPos(head_inst->seqNum,
-                                                PerfRecord::AtCommit);
-                    auto res = head_inst->getResult();
-                    if (res.is<RegVal>()) {
-                        cpu->perfCCT->updateInstMeta(
-                            head_inst->seqNum, InstDetail::Result,
-                            res.as<RegVal>());
+                    if (cpu->perfCCT->enabled()) {
+                        cpu->perfCCT->updateInstPos(head_inst->seqNum,
+                                                    PerfRecord::AtCommit);
+                        auto res = head_inst->getResult();
+                        if (res.is<RegVal>()) {
+                            cpu->perfCCT->updateInstMeta(
+                                head_inst->seqNum, InstDetail::Result,
+                                res.as<RegVal>());
+                        }
+                        cpu->perfCCT->commitMeta(head_inst->seqNum);
                     }
-                    cpu->perfCCT->commitMeta(head_inst->seqNum);
 
                     DPRINTF(CommitTrace, "CT [tid:%d]: %s\n",
                             head_inst->threadNumber,
