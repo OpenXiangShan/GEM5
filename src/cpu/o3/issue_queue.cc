@@ -963,6 +963,8 @@ IssueQue::issueToFu()
                 scheduler->fpCancel(inst);
                 addIfReady(inst);
             } else {
+                if (usesSeparateFpDivider(inst))
+                    clearBusy(inst);
                 inst->clearScheduled();
                 // Only load/store queues normally encounter occupied issues.
                 READYQ_PUSH(inst);
