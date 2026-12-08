@@ -953,6 +953,20 @@ def xiangshan_system_init(*, smt=False):
     _warn_if_deprecated_xiangshan_entrypoint()
     # Add args
     parser = argparse.ArgumentParser()
+    parser.add_argument("--pg-mdp", action="store_true",
+                        help="Freeze warmup load-PC labels and bypass Store Sets")
+    parser.add_argument("--pg-mdp-policy", type=int, choices=[0, 1, 2], default=0)
+    parser.add_argument("--pg-mdp-revoke-entries", type=int,
+                        choices=[64, 256, 1024], default=1024)
+    parser.add_argument("--pg-mdp-revoke-threshold", type=int,
+                        choices=[1, 2, 4], default=1)
+    parser.add_argument("--pg-mdp-exclude-warmup-violators", action="store_true")
+    parser.add_argument("--pg-mdp-audit", action="store_true")
+    parser.add_argument("--pg-mdp-distance", type=int, default=22)
+    parser.add_argument("--pg-mdp-min-executions", type=int, default=100)
+    parser.add_argument("--pg-mdp-max-near-percent", type=int, default=5)
+    parser.add_argument("--ssit-size", type=int,
+                        choices=[32, 64, 128, 256, 512, 1024])
     Options.addCommonOptions(parser, configure_xiangshan=True)
     parser.set_defaults(smt=smt)
     Options.addXiangshanFSOptions(parser)

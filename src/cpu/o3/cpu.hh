@@ -67,6 +67,7 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/mlp_predictor.hh"
 #include "cpu/o3/perfCCT.hh"
+#include "cpu/o3/pg_mdp.hh"
 #include "cpu/o3/rename.hh"
 #include "cpu/o3/rob.hh"
 #include "cpu/o3/scoreboard.hh"
@@ -412,6 +413,29 @@ class CPU : public BaseCPU
 
     /** Function to tell the CPU that an instruction has completed. */
     void instDone(ThreadID tid, const DynInstPtr &inst);
+
+    // Runtime-only simulator annotation controls preserve the OFF INI schema.
+    void configurePGMDP(unsigned distance, uint64_t min_executions,
+                        unsigned max_near_percent, unsigned policy,
+                        unsigned revoke_entries, unsigned revoke_threshold,
+                        bool exclude_warmup_violators, bool audit);
+    std::unique_ptr<PGMDP> pgMDP;
+    struct PGMDPStats : public statistics::Group
+    {
+        PGMDPStats(CPU *cpu);
+        statistics::Scalar loadQueries;
+        statistics::Scalar bypassedLoads;
+        statistics::Scalar suppressedUpdates;
+        statistics::Scalar taggedViolations;
+        statistics::Value revocations;
+        statistics::Value warmupViolations;
+        statistics::Value annotatedPCs;
+        statistics::Value profiledPCs;
+        statistics::Value profileLoadSamples;
+        statistics::Value profileNearLoads;
+        statistics::Value frozen;
+    };
+    std::unique_ptr<PGMDPStats> pgMDPStats;
 
     /** Remove an instruction from the front end of the list.  There's
      *  no restriction on location of the instruction.

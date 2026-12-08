@@ -47,6 +47,7 @@
 #include <limits>
 
 #include "arch/riscv/regs/misc.hh"
+#include "base/output.hh"
 #include "config/the_isa.hh"
 #include "cpu/activity.hh"
 #include "cpu/checker/cpu.hh"
@@ -1459,9 +1460,74 @@ CPU::addInst(const DynInstPtr &inst)
     return --(instList.end());
 }
 
+CPU::PGMDPStats::PGMDPStats(CPU *cpu)
+    : statistics::Group(cpu, "pgmdp"),
+      ADD_STAT(loadQueries, statistics::units::Count::get(),
+               "Actual load MDP lookups, excluding barriers and PG bypasses"),
+      ADD_STAT(bypassedLoads, statistics::units::Count::get(),
+               "Frozen annotated loads bypassing MDP lookup"),
+      ADD_STAT(suppressedUpdates, statistics::units::Count::get(),
+               "Violation training calls suppressed for annotated loads"),
+      ADD_STAT(taggedViolations, statistics::units::Count::get(),
+               "Distinct annotated dynamic loads reporting a RAW violation"),
+      ADD_STAT(revocations, statistics::units::Count::get(),
+               "Sticky revocation buckets reaching the violation threshold"),
+      ADD_STAT(warmupViolations, statistics::units::Count::get(),
+               "Native warmup RAW violations observed without policy changes"),
+      ADD_STAT(annotatedPCs, statistics::units::Count::get(),
+               "Static load PCs frozen at warmup end"),
+      ADD_STAT(profiledPCs, statistics::units::Count::get(),
+               "Static load PCs observed in warmup"),
+      ADD_STAT(profileLoadSamples, statistics::units::Count::get(),
+               "Architectural warmup load samples"),
+      ADD_STAT(profileNearLoads, statistics::units::Count::get(),
+               "Warmup loads overlapping the last threshold stores"),
+      ADD_STAT(frozen, statistics::units::Count::get(),
+               "Whether annotations have been frozen")
+{
+    revocations.functor([cpu] { return cpu->pgMDP->revocationCount(); });
+    warmupViolations.functor([cpu] { return cpu->pgMDP->warmupViolationCount(); });
+    annotatedPCs.functor([cpu] { return cpu->pgMDP->annotatedPCs(); });
+    profiledPCs.functor([cpu] { return cpu->pgMDP->profiledPCs(); });
+    profileLoadSamples.functor([cpu] { return cpu->pgMDP->loadSamples(); });
+    profileNearLoads.functor([cpu] { return cpu->pgMDP->nearLoadSamples(); });
+    frozen.functor([cpu] { return cpu->pgMDP->isFrozen(); });
+}
+
+void
+CPU::configurePGMDP(unsigned distance, uint64_t min_executions,
+                    unsigned max_near_percent, unsigned policy,
+                    unsigned revoke_entries, unsigned revoke_threshold,
+                    bool exclude_warmup_violators, bool audit)
+{
+    fatal_if(!warmupInstCount || numThreads != 1,
+             "PG-MDP warmup profiling requires native warmup and one thread");
+    fatal_if(iew.instQueue.usesPHAST(0) || !distance || !min_executions ||
+             max_near_percent > 100 || pgMDP,
+             "Invalid PG-MDP Store Sets configuration");
+    pgMDP = std::make_unique<PGMDP>(distance, min_executions, max_near_percent,
+        policy, revoke_entries, revoke_threshold, exclude_warmup_violators, audit);
+    pgMDPStats = std::make_unique<PGMDPStats>(this);
+    if (audit) {
+        statistics::registerDumpCallback([this]() {
+            auto file = simout.create("pgmdp_pc.csv", false, true);
+            pgMDP->writeAudit(*file->stream());
+            simout.close(file);
+        });
+    }
+}
+
 void
 CPU::instDone(ThreadID tid, const DynInstPtr &inst)
 {
+    if (pgMDP && inst->effAddrValid() &&
+        inst->getFault() == NoFault) {
+        if (inst->isStore() || inst->isAtomic())
+            pgMDP->recordStore(inst->physEffAddr, inst->effSize);
+        else if (inst->isLoad() && !inst->isDataPrefetch())
+            pgMDP->recordLoad(inst->pcState().instAddr(), inst->physEffAddr,
+                              inst->effSize);
+    }
     if (!inst->isMicroop() || inst->isLastMicroop()) {
         thread[tid]->numInst++;
         thread[tid]->threadStats.numInsts++;
@@ -1498,6 +1564,18 @@ CPU::instDone(ThreadID tid, const DynInstPtr &inst)
             fprintf(stderr, "Will trigger stat dump and reset\n");
             statistics::schedStatEvent(true, true, curTick(), 0);
             scheduleInstStop(tid,0,"Will trigger stat dump and reset");
+            if (pgMDP) {
+                pgMDP->freeze();
+                const auto &labels = pgMDP->annotatedLoads();
+                std::vector<uint64_t> pcs(labels.begin(), labels.end());
+                std::sort(pcs.begin(), pcs.end());
+                auto file = simout.create("pgmdp_labels.txt", false, true);
+                auto &out = *file->stream();
+                out << "# Frozen load PCs at native warmup end\n" << std::hex;
+                for (auto pc : pcs)
+                    out << "0x" << pc << '\n';
+                simout.close(file);
+            }
             warmup_done = true;
         }
     }

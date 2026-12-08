@@ -115,6 +115,7 @@ class StoreSet
     /** Debug function to dump the contents of the store list. */
     void dump();
     bool checkInstStrict(Addr pc);
+    bool hasEntry(Addr pc) { return validSSIT[calcIndexSSIT(pc)]; }
   private:
 
     uint64_t lastClearPeriodCycle=0;
