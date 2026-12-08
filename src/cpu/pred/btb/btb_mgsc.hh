@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
 #include <boost/dynamic_bitset/dynamic_bitset.hpp>
 
 #include "base/sat_counter.hh"
@@ -48,6 +49,9 @@ class BTBMGSC : public TimedBaseBTBPredictor
     typedef BTBMGSCParams Params;
     BTBMGSC(const Params &p);
 #endif
+    // Keep the usual one or two indices per table family in the prediction.
+    using PredictionIndices = boost::container::small_vector<unsigned, 4>;
+
     // Contains the complete prediction result
     struct MgscPrediction
     {
@@ -60,12 +64,12 @@ class BTBMGSC : public TimedBaseBTBPredictor
         bool tage_conf_mid;
         bool tage_conf_low;
         int16_t total_thres;              // Combined threshold
-        std::vector<unsigned> bwIndex;    // BW table indices
-        std::vector<unsigned> lIndex;     // L table indices
-        std::vector<unsigned> iIndex;     // I table indices
-        std::vector<unsigned> gIndex;     // G table indices
-        std::vector<unsigned> pIndex;     // P table indices
-        std::vector<unsigned> biasIndex;  // Bias table indices
+        PredictionIndices bwIndex;    // BW table indices
+        PredictionIndices lIndex;     // L table indices
+        PredictionIndices iIndex;     // I table indices
+        PredictionIndices gIndex;     // G table indices
+        PredictionIndices pIndex;     // P table indices
+        PredictionIndices biasIndex;  // Bias table indices
                                           // Weight scale difference flags and percsum values
         bool bw_weight_scale_diff;
         bool l_weight_scale_diff;
@@ -113,8 +117,12 @@ class BTBMGSC : public TimedBaseBTBPredictor
 
         MgscPrediction(Addr btb_pc, int total_sum, bool use_mgsc, bool taken, bool taken_before_sc,
                        bool tage_conf_high, bool tage_conf_mid, bool tage_conf_low, int16_t total_thres,
-                       std::vector<unsigned> bwIndex, std::vector<unsigned> lIndex, std::vector<unsigned> iIndex,
-                       std::vector<unsigned> gIndex, std::vector<unsigned> pIndex, std::vector<unsigned> biasIndex,
+                       const std::vector<unsigned> &bwIndex,
+                       const std::vector<unsigned> &lIndex,
+                       const std::vector<unsigned> &iIndex,
+                       const std::vector<unsigned> &gIndex,
+                       const std::vector<unsigned> &pIndex,
+                       const std::vector<unsigned> &biasIndex,
                        bool bw_weight_scale_diff, bool l_weight_scale_diff, bool i_weight_scale_diff,
                        bool g_weight_scale_diff, bool p_weight_scale_diff, bool bias_weight_scale_diff, int bw_percsum,
                        int l_percsum, int i_percsum, int g_percsum, int p_percsum, int bias_percsum)
@@ -127,12 +135,12 @@ class BTBMGSC : public TimedBaseBTBPredictor
               tage_conf_mid(tage_conf_mid),
               tage_conf_low(tage_conf_low),
               total_thres(total_thres),
-              bwIndex(bwIndex),
-              lIndex(lIndex),
-              iIndex(iIndex),
-              gIndex(gIndex),
-              pIndex(pIndex),
-              biasIndex(biasIndex),
+              bwIndex(bwIndex.begin(), bwIndex.end()),
+              lIndex(lIndex.begin(), lIndex.end()),
+              iIndex(iIndex.begin(), iIndex.end()),
+              gIndex(gIndex.begin(), gIndex.end()),
+              pIndex(pIndex.begin(), pIndex.end()),
+              biasIndex(biasIndex.begin(), biasIndex.end()),
               bw_weight_scale_diff(bw_weight_scale_diff),
               l_weight_scale_diff(l_weight_scale_diff),
               i_weight_scale_diff(i_weight_scale_diff),
@@ -250,7 +258,7 @@ class BTBMGSC : public TimedBaseBTBPredictor
      * Update a prediction table and allocate new entry if needed
      */
     void updatePredTable(std::vector<std::vector<std::vector<int16_t>>> &table,
-                         const std::vector<unsigned> &tableIndices, unsigned numTables, Addr pc, bool actual_taken);
+                         const PredictionIndices &tableIndices, unsigned numTables, Addr pc, bool actual_taken);
 
     /**
      * Update a weight table and allocate new entry if needed
