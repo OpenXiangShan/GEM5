@@ -29,6 +29,7 @@
 Import('*')
 
 SimObject('Prefetcher.py', sim_objects=[
+    'InstructionCorrelationPrefetcher',
     'CMCPrefetcher', 'BasePrefetcher', 'MultiPrefetcher', 'QueuedPrefetcher',
     'XSCompositePrefetcher', 'XSStridePrefetcher','OptPrefetcher','XsStreamPrefetcher',
     'BertiPrefetcher', 'CDP',
@@ -41,6 +42,8 @@ SimObject('Prefetcher.py', sim_objects=[
     'BOPPrefetcher', 'SBOOEPrefetcher', 'STeMSPrefetcher', 'PIFPrefetcher', 'IPCPrefetcher',
     'CompositeWithWorkerPrefetcher', 'L2CompositeWithWorkerPrefetcher', 'PrefetcherForwarder'])
 
+
+DebugFlag('InstructionCorrelation')
 
 DebugFlag('BOPPrefetcher')
 DebugFlag('BOPOffsets')
@@ -64,6 +67,8 @@ GTest('context_key.test', 'context_key.test.cc')
 
 Source('access_map_pattern_matching.cc')
 Source('base.cc')
+Source('icp.cc')
+Source('icp_model.cc')
 Source('multi.cc')
 Source('bop.cc')
 Source('delta_correlating_prediction_tables.cc')

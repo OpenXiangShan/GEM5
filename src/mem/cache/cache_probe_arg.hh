@@ -56,6 +56,8 @@ struct CacheAccessor
     /** Determine if address is in cache */
     virtual bool inCache(Addr addr, bool is_secure) const = 0;
 
+    virtual void wakePrefetchQueue(Tick) {}
+
     // cache level, l1 is 1, l2 is 2, etc.
     virtual unsigned level() const = 0;
 

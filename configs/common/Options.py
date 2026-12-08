@@ -143,6 +143,8 @@ def addNoISAOptions(parser, configure_xiangshan=False):
     # Cache Options
     parser.add_argument("--caches", action="store_true")
     parser.add_argument("--l2cache", action="store_true")
+    parser.add_argument("--enable-icp", action="store_true",
+                        help="Enable instruction-correlation prefetching")
     parser.add_argument("--l3cache", action="store_true")
     parser.add_argument("--no-l3cache", action="store_true")
     parser.add_argument("--l1-to-l2-pf-hint", action="store_true")

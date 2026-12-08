@@ -56,10 +56,12 @@
 #include "debug/Cache.hh"
 #include "debug/CacheTags.hh"
 #include "debug/CacheVerbose.hh"
+#include "debug/InstructionCorrelation.hh"
 #include "enums/Clusivity.hh"
 #include "mem/cache/base.hh"
 #include "mem/cache/cache_blk.hh"
 #include "mem/cache/mshr.hh"
+#include "mem/cache/prefetch/icp.hh"
 #include "mem/cache/tags/base.hh"
 #include "mem/cache/write_queue_entry.hh"
 #include "mem/request.hh"
@@ -771,6 +773,18 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
     MSHR::TargetList targets = mshr->extractServiceableTargets(pkt);
     for (auto &target: targets) {
         Packet *tgt_pkt = target.pkt;
+        if (icp && blk && target.source != MSHR::Target::FromSnoop) {
+            if (debug::InstructionCorrelation && targets.size() > 1 &&
+                tgt_pkt->isRead() && tgt_pkt->req->hasPC() &&
+                tgt_pkt->req->hasPaddr()) {
+                DPRINTF(InstructionCorrelation, "Merged target line=%#x "
+                        "pc=%#x offset=%d width=%d source=%d\n",
+                        pkt->getAddr(), tgt_pkt->req->getPC(),
+                        tgt_pkt->req->getPaddr() % blkSize,
+                        tgt_pkt->req->getSize(), target.source);
+            }
+            icp->fill(level(), tgt_pkt, pkt);
+        }
         switch (target.source) {
           case MSHR::Target::FromCPU:
             from_core = true;

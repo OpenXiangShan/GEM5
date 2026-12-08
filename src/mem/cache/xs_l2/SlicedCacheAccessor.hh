@@ -25,6 +25,7 @@ public:
 
     bool inCache(Addr addr, bool is_secure) const override;
     unsigned level() const override;
+    void wakePrefetchQueue(Tick ready) override;
     bool hasBeenPrefetched(Addr addr, bool is_secure) const override;
     bool hasBeenPrefetched(Addr addr, bool is_secure, RequestorID requestor) const override;
     bool hasEverBeenPrefetched(Addr addr, bool is_secure) const override;

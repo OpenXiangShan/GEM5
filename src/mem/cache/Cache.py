@@ -77,6 +77,9 @@ class BaseCache(ClockedObject):
     cxx_header = "mem/cache/base.hh"
     cxx_class = 'gem5::BaseCache'
 
+    instruction_correlation = Param.InstructionCorrelationPrefetcher(
+        NULL, "ICP observer for this cache's demand and fill events")
+
     size = Param.MemorySize("Capacity")
     assoc = Param.Unsigned("Associativity")
 

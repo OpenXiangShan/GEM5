@@ -5,6 +5,13 @@
 namespace gem5
 {
 
+void
+SlicedCacheAccessor::wakePrefetchQueue(Tick)
+{
+    l2_wrapper->scheduleSendPrefetch();
+}
+
+
 CacheAccessor*
 SlicedCacheAccessor::getSlice(Addr addr) const
 {

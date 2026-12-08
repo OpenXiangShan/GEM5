@@ -50,6 +50,7 @@
 
 #include "base/intmath.hh"
 #include "debug/HWPrefetch.hh"
+#include "debug/InstructionCorrelation.hh"
 #include "mem/cache/base.hh"
 #include "params/BasePrefetcher.hh"
 #include "sim/system.hh"
@@ -506,6 +507,11 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
         prefetchStats.pfUseful++;
         PrefetchSourceType pf_source = cache->getHitBlkXsMetadata(pkt).prefetchSource;
         prefetchStats.pfUseful_srcs[pf_source]++;
+        if (pf_source == PrefetchSourceType::IcpDemand ||
+            pf_source == PrefetchSourceType::IcpPrefetch) {
+            DPRINTF(InstructionCorrelation, "ICP demand use pa=%#x miss=%d\n",
+                    pkt->getBlockAddr(blkSize), miss);
+        }
         notifyPrefetchUseful(pf_source);
         if (miss)
             // This case happens when a demand hits on a prefetched line

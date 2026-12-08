@@ -50,6 +50,7 @@
 #include "debug/HWPrefetch.hh"
 #include "debug/HWPrefetchOther.hh"
 #include "debug/HWPrefetchQueue.hh"
+#include "debug/InstructionCorrelation.hh"
 #include "mem/cache/base.hh"
 #include "mem/request.hh"
 #include "params/QueuedPrefetcher.hh"
@@ -1133,12 +1134,28 @@ Queued::getPacket()
     DPRINTF(HWPrefetch, "Requesting a prefetch to issue.\n");
 
 
+    bool dropped_icp = false;
+    while (!pfq.empty() && pfq.front().icpValid && !pfq.front().icpValid()) {
+        ++statsQueued.icpTranslationFailed;
+        delete pfq.front().pkt;
+        pfq.pop_front();
+        dropped_icp = true;
+    }
     if (pfq.empty()) {
         DPRINTF(HWPrefetch, "No hardware prefetches available.\n");
         return nullptr;
     }
+    if ((dropped_icp || pfq.front().icpValid) &&
+        pfq.front().tick > curTick()) {
+        cache->wakePrefetchQueue(pfq.front().tick);
+        return nullptr;
+    }
 
     PacketPtr pkt = pfq.front().pkt;
+    if (pfq.front().icpValid) {
+        DPRINTF(InstructionCorrelation, "Dequeued pc=%#x pa=%#x\n",
+                pkt->req->getPC(), pkt->getAddr());
+    }
     if (pfq.front().pfahead) {
         prefetchStats.pfaheadProcess++;
     }
@@ -1168,6 +1185,12 @@ Queued::QueuedStats::QueuedStats(statistics::Group *parent)
              "address"),
     ADD_STAT(pfRemovedFull, statistics::units::Count::get(),
              "number of prefetches dropped due to prefetch queue size"),
+    ADD_STAT(icpTranslationFailed, statistics::units::Count::get(),
+             "ICP translations that faulted or lost their context"),
+    ADD_STAT(icpFiltered, statistics::units::Count::get(),
+             "ICP duplicates or non-memory targets"),
+    ADD_STAT(icpQueueFull, statistics::units::Count::get(),
+             "ICP requests dropped because translation or issue queue was full"),
     ADD_STAT(pfSpanPage, statistics::units::Count::get(),
              "number of prefetches that crossed the page"),
     ADD_STAT(pfUsefulSpanPage, statistics::units::Count::get(),
@@ -1333,6 +1356,52 @@ Queued::processMissingTranslations(unsigned max)
     }
 }
 
+bool
+Queued::enqueueIcp(Addr vaddr, Addr pc, ContextID context, bool secure,
+                   PrefetchSourceType source, std::function<bool()> valid)
+{
+    if (!cache || !tlb || context < 0 || context >= system->threads.size())
+        return false;
+    const Addr line = blockAddress(vaddr);
+    if (pfqMissingTranslation.size() >= missingTranslationQueueSize) {
+        ++statsQueued.icpQueueFull;
+        DPRINTF(InstructionCorrelation, "Translation queue full va=%#x\n",
+                line);
+        return false;
+    }
+    auto req = std::make_shared<Request>(line, blkSize,
+        Request::Flags(secure ? Request::SECURE : 0), requestorId,
+        pc, context);
+    req->setFlags(Request::PREFETCH);
+    req->setPFSource(source);
+    req->setXsMetadata(Request::XsMetadata(source, 0));
+    // PrefetchInfo carries the virtual line and origin for queue deduplication.
+    // No consumer can use this placeholder PA.
+    auto metadata = std::make_shared<Request>(*req);
+    metadata->setPaddr(0);
+    Packet metadata_packet(metadata, MemCmd::ReadReq);
+    PrefetchInfo pfi(&metadata_packet, line, true, req->getXsMetadata());
+    const auto duplicate = [&](const auto &queue) {
+        return std::any_of(queue.begin(), queue.end(),
+            [&](const DeferredPacket &entry) {
+                return entry.pfInfo.sameAddr(pfi);
+            });
+    };
+    if (duplicate(pfq) || duplicate(pfqMissingTranslation)) {
+        ++statsQueued.icpFiltered;
+        DPRINTF(InstructionCorrelation, "Duplicate queued va=%#x\n", line);
+        return false;
+    }
+    pfqMissingTranslation.emplace_back(this, pfi, 0, 0);
+    auto &entry = pfqMissingTranslation.back();
+    entry.setTranslationRequest(req);
+    entry.tc = system->threads[context];
+    entry.icpValid = std::move(valid);
+    if (!tlbReqEvent.scheduled())
+        schedule(tlbReqEvent, nextCycle());
+    return true;
+}
+
 void
 Queued::translationComplete(DeferredPacket *dp, bool failed)
 {
@@ -1356,6 +1425,45 @@ Queued::translationComplete(DeferredPacket *dp, bool failed)
             it++;
         }
         assert(it != pfqSquashed.end());
+    }
+    if (!in_squash && it->icpValid) {
+        if (failed || !it->icpValid()) {
+            ++statsQueued.icpTranslationFailed;
+            DPRINTF(InstructionCorrelation,
+                    "Translation rejected pc=%#x va=%#x fault=%d\n",
+                    it->translationRequest->getPC(),
+                    it->translationRequest->getVaddr(), failed);
+        } else {
+            const Addr paddr = it->translationRequest->getPaddr();
+            if (!system->isMemAddr(paddr) ||
+                inCache(paddr, it->pfInfo.isSecure()) ||
+                inMissQueue(paddr, it->pfInfo.isSecure()) ||
+                std::any_of(pfq.begin(), pfq.end(),
+                    [&](const DeferredPacket &pending) {
+                        return pending.pkt->getAddr() == paddr &&
+                               pending.pkt->isSecure() ==
+                                   it->pfInfo.isSecure();
+                    })) {
+                ++statsQueued.icpFiltered;
+                DPRINTF(InstructionCorrelation, "Filtered pa=%#x\n", paddr);
+            } else if (pfq.size() >= queueSize) {
+                ++statsQueued.icpQueueFull;
+                DPRINTF(InstructionCorrelation, "Issue queue full pa=%#x\n",
+                        paddr);
+            } else {
+                const Tick ready = clockEdge(latency);
+                it->createPkt(paddr, blkSize, requestorId, true, ready,
+                              it->translationRequest->getPFSource(), 0);
+                DPRINTF(InstructionCorrelation,
+                        "Queued pc=%#x va=%#x pa=%#x ready=%llu\n",
+                        it->translationRequest->getPC(),
+                        it->translationRequest->getVaddr(), paddr, ready);
+                addToQueue(pfq, *it);
+                cache->wakePrefetchQueue(ready);
+            }
+        }
+        pfqMissingTranslation.erase(it);
+        return;
     }
     if (!in_squash){
         if (!failed) {
@@ -1691,8 +1799,10 @@ Queued::offloadToDownStream()
     unsigned offloaded = 0;
     auto dpp_it = pfq.begin();
     while (offloaded < offloadBandwidth && dpp_it != pfq.end()) {
-        // we should not offload cdp prefetch request to lower caches
-        if (dpp_it->pfInfo.getXsMetadata().prefetchSource != PrefetchSourceType::CDP) {
+        // ICP and CDP requests already have a destination cache.
+        if (!dpp_it->icpValid &&
+            dpp_it->pfInfo.getXsMetadata().prefetchSource !=
+                PrefetchSourceType::CDP) {
             prefetchStats.pfOffloaded++;
             assert(dpp_it->pkt != nullptr);
             DPRINTF(HWPrefetch, "Offload prefetch for %#x.\n", dpp_it->pkt->getAddr());

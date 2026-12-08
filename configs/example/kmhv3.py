@@ -17,7 +17,7 @@ from common.LSQBankConflict import set_lsq_bank_conflict_cache_params
 from common.FSConfig import *
 from common.SysPaths import *
 from common.Benchmarks import *
-from common import Simulation
+from common import CacheConfig, Simulation
 from common.Caches import *
 from common.xiangshan import *
 from util.solver.runtime.integration import maybe_handle_solver_runtime
@@ -218,6 +218,8 @@ if __name__ == '__m5_main__':
         configure_xiangshan_linux_workload(test_sys, args)
     # Set ideal parameters here with the highest priority, over command-line arguments
     setKmhV3Params(args, test_sys)
+
+    CacheConfig.config_instruction_correlation(args, test_sys)
 
     root = Root(full_system=True, system=test_sys)
     if maybe_handle_solver_runtime(root, args):

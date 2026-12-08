@@ -65,11 +65,13 @@
 #include "debug/CacheRepl.hh"
 #include "debug/CacheVerbose.hh"
 #include "debug/HWPrefetch.hh"
+#include "debug/InstructionCorrelation.hh"
 #include "debug/MSHR.hh"
 #include "debug/TagReadFail.hh"
 #include "mem/cache/compressors/base.hh"
 #include "mem/cache/mshr.hh"
 #include "mem/cache/prefetch/associative_set_impl.hh"
+#include "mem/cache/prefetch/icp.hh"
 #include "mem/cache/queue_entry.hh"
 #include "mem/cache/tags/compressed_tags.hh"
 #include "mem/cache/tags/super_blk.hh"
@@ -148,7 +150,7 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
       lastMSHRAllocCycle(0),
       mshrAllocPerCycle(p.mshr_alloc_per_cycle),
       compressor(p.compressor),
-      prefetcher(p.prefetcher),
+      prefetcher(p.prefetcher), icp(p.instruction_correlation),
       writeAllocator(p.write_allocator),
       writebackClean(p.writeback_clean),
       tempBlockWriteback(nullptr),
@@ -794,6 +796,12 @@ BaseCache::recvTimingReq(PacketPtr pkt)
             pkt->req->setPFDepth(blk->getXsMetadata().prefetchDepth);
         }
         DPRINTF(Cache, "Before hit notify, pkt has data: %i\n", pkt->hasData());
+        if (icp) {
+            const auto source = blk && blk->wasPrefetched() ?
+                blk->getXsMetadata().prefetchSource :
+                PrefetchSourceType::PF_NONE;
+            icp->access(cacheLevel, pkt, false, source);
+        }
         ppHit->notify(pkt);
 
         bool first_acc_after_pf = false;
@@ -878,6 +886,8 @@ BaseCache::recvTimingReq(PacketPtr pkt)
             }
         }
 
+        if (icp)
+            icp->access(cacheLevel, pkt, true, PrefetchSourceType::PF_NONE);
         handleTimingReqMiss(pkt, blk, forward_time, request_time);
 
         ppMiss->notify(pkt);
@@ -2377,6 +2387,12 @@ BaseCache::handleFill(
         blk_meta.prefetchDepth = 0;
     }
     blk->setXsMetadata(blk_meta);
+    if (prefetch_fill_source == PrefetchSourceType::IcpDemand ||
+        prefetch_fill_source == PrefetchSourceType::IcpPrefetch) {
+        DPRINTF(InstructionCorrelation,
+                "ICP request filled level=%d pa=%#x resident=%d\n",
+                cacheLevel, addr, blk != tempBlock);
+    }
     DPRINTF(Cache, "%s: Mark blk prefetch source %i depth %i from req %p\n",
             __func__, blk_meta.prefetchSource, blk_meta.prefetchDepth,
             pkt->req);

@@ -43,6 +43,7 @@
 import math
 import m5
 from m5.objects import *
+from m5.util import fatal
 from common.Caches import *
 from common.LSQBankConflict import set_lsq_bank_conflict_cache_params
 from common import ObjectList
@@ -197,6 +198,31 @@ def config_aligned_l2(options, system, l2_cache_class):
 
         # Connect the wrapper to the L1-L2 bus
         l2_wrapper.cpu_side = system.tol2bus_list[i].mem_side_ports
+
+def config_instruction_correlation(options, system):
+    if not options.enable_icp:
+        return
+
+    if options.num_cpus != 1 or not (options.caches and options.l2cache
+                                     and options.l3cache) or options.no_pf:
+        fatal("ICP requires one O3 core and all three cache/prefetch levels")
+    cpu = system.cpu[0]
+    if options.classic_l2:
+        l2 = system.l2_caches[0]
+        observers = [cpu.dcache, l2]
+    else:
+        l2 = system.l2_wrappers[0]
+        observers = [cpu.dcache] + [item.inner_cache for item in l2.slices]
+
+    system.instruction_correlation = InstructionCorrelationPrefetcher(
+        cpu=cpu, clk_domain=cpu.clk_domain, l1_queue=cpu.dcache.prefetcher,
+        l2_queue=l2.prefetcher, llc_queue=system.l3.prefetcher)
+    for cache in observers:
+        cache.instruction_correlation = system.instruction_correlation
+    # The LLC Worker has no DTLB by default: its ordinary inputs are PA hints.
+    if not system.l3.prefetcher._tlbs:
+        system.l3.prefetcher.registerTLB(cpu.mmu.dtb, cpu.mmu.functional)
+
 
 def config_cache(options, system):
     if options.external_memory_system and (options.caches or options.l2cache):

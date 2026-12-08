@@ -138,6 +138,21 @@ class BasePrefetcher(ClockedObject):
         self._downstream_pf.append(other_prefetcher)
 
 
+class InstructionCorrelationPrefetcher(ClockedObject):
+    type = 'InstructionCorrelationPrefetcher'
+    cxx_header = "mem/cache/prefetch/icp.hh"
+    cxx_class = "gem5::prefetch::InstructionCorrelationPrefetcher"
+
+    cpu = Param.BaseO3CPU("Source of retired instructions")
+    l1_queue = Param.BasePrefetcher("L1D issue queue")
+    l2_queue = Param.BasePrefetcher("L2 issue queue")
+    llc_queue = Param.BasePrefetcher("LLC issue queue")
+    epoch = Param.Unsigned(4096, "Qualified demand events per cache level")
+    top_pcs = Param.Unsigned(4, "Maximum PCs per candidate class")
+    min_misses = Param.Unsigned(8, "Miss threshold for successor PCs")
+    attempt_limit = Param.Unsigned(4, "Tree attempts per PC and epoch")
+
+
 class PrefetcherForwarder(BasePrefetcher):
     type = 'PrefetcherForwarder'
     cxx_header = "mem/cache/prefetch/forwarder.hh"

@@ -108,8 +108,9 @@ class Queued : public Base
         PacketPtr pkt;
         /** The priority of this prefetch */
         int32_t priority;
-        bool pfahead;
-        int pfahead_host;
+        std::function<bool()> icpValid;
+        bool pfahead = false;
+        int pfahead_host = 0;
         /** Request used when a translation is needed */
         RequestPtr translationRequest;
         ThreadContext *tc;
@@ -333,6 +334,7 @@ class Queued : public Base
         statistics::Scalar pfInCache;
         statistics::Scalar pfRemovedDemand;
         statistics::Scalar pfRemovedFull;
+        statistics::Scalar icpTranslationFailed, icpFiltered, icpQueueFull;
         statistics::Scalar pfSpanPage;
         statistics::Scalar pfUsefulSpanPage;
         statistics::Vector pfRemovedFull_srcs;
@@ -373,6 +375,9 @@ class Queued : public Base
 
     Queued(const QueuedPrefetcherParams &p);
     virtual ~Queued();
+
+    bool enqueueIcp(Addr vaddr, Addr pc, ContextID context, bool secure,
+                    PrefetchSourceType source, std::function<bool()> valid);
 
     void notify(const PacketPtr &pkt, const PrefetchInfo &pfi) override;
 

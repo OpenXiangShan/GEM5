@@ -94,6 +94,7 @@ GEM5_DEPRECATED_NAMESPACE(Prefetcher, prefetch);
 namespace prefetch
 {
     class Base;
+    class InstructionCorrelationPrefetcher;
 }
 class MSHR;
 class RequestPort;
@@ -426,6 +427,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     /** Prefetcher */
     prefetch::Base *prefetcher;
+    prefetch::InstructionCorrelationPrefetcher *const icp;
 
     /** To probe when a cache hit occurs */
     ProbePointArg<PacketPtr> *ppHit;
@@ -1676,6 +1678,11 @@ public:
     // CacheAccessor overrided function
 
     bool inCache(Addr addr, bool is_secure) const override { return tags->findBlock(addr, is_secure); }
+
+    void wakePrefetchQueue(Tick ready) override
+    {
+        schedMemSideSendEvent(ready);
+    }
 
     unsigned level() const override { return cacheLevel; }
 
