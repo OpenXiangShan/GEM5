@@ -13,7 +13,8 @@ SimObject('ValuePredictor.py',
             'CompositeValuePredictor',
             'MemoryRenaming',
             'IdealConstantLVP',
-            'EgDiff'
+            'EgDiff',
+            'MascotSMB'
           ],
           enums=['ValuePredType'])
 
@@ -33,3 +34,6 @@ DebugFlag('EgDiff')
 
 
 CompoundFlag('VP', ['VPCOMMON', 'EStride', 'MemoryRenaming', 'EgDiff'])
+
+Source('mascot_smb.cc')
+GTest('smb.test', 'smb.test.cc')

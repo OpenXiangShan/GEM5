@@ -53,6 +53,9 @@
 #include "cpu/checker/cpu.hh"
 #include "cpu/golden_global_mem.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/decode.hh"
+#include "cpu/valuepred/mascot_smb.hh"
+#include "cpu/valuepred/smb_value.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/issue_queue.hh"
 #include "cpu/o3/limits.hh"
@@ -489,11 +492,111 @@ LSQUnit::LSQUnit(uint32_t lqEntries, uint32_t sqEntries,
 }
 
 void
+LSQUnit::predictMemoryBypass(const DynInstPtr &inst)
+{
+    const std::string op = inst->staticInst->getName();
+    const bool ordinary = op == "lb" || op == "lbu" || op == "lh" ||
+        op == "lhu" || op == "lw" || op == "lwu" || op == "ld" ||
+        op == "flw" || op == "fld" || op == "c_lw" || op == "c_ld" ||
+        op == "c_lwsp" || op == "c_ldsp" || op == "c_fld" || op == "c_fldsp";
+    if (!ordinary || !inst->canLVP() || inst->numDestRegs() != 1 ||
+        inst->renamedDestIdx(0)->isFixedMapping()) {
+        ++smb->smbStats.unsupported;
+        return;
+    }
+    auto record = std::make_unique<valuepred::SmbRecord>();
+    record->bytes = inst->staticInst->operWid() / 8;
+    record->unsignedLoad = op == "lbu" || op == "lhu" || op == "lwu";
+    record->floating = inst->destRegIdx(0).isFloatReg();
+    record->storeTail = storeQueue.end().idx();
+    std::array<uint64_t, valuepred::SmbTables::Banks> history{};
+    uint64_t hash = 0;
+    unsigned count = 0, bank = 1;
+    for (const auto &branch : cpu->getDecode()->getBranchHistory(inst->threadNumber)) {
+        if (branch.seqNum >= inst->seqNum)
+            continue;
+        hash = (hash << 1) | (hash >> 63);
+        hash ^= branch.taken;
+        if (branch.indirect) {
+            uint64_t target = branch.target;
+            while (target) {
+                hash ^= target & 31;
+                target >>= 5;
+            }
+        }
+        if (++count == valuepred::SmbTables::Histories[bank])
+            history[bank++] = hash;
+        if (count == 128)
+            break;
+    }
+    while (bank < valuepred::SmbTables::Banks)
+        history[bank++] = hash;
+    record->prediction = smb->tables.predict(inst->getPC(), history);
+    ++smb->smbStats.predictions;
+    const auto &prediction = record->prediction;
+    if (prediction.distance) {
+        ++smb->smbStats.dependentPredictions;
+        if (!prediction.canBypass()) {
+            ++smb->smbStats.lowConfidence;
+        } else if (prediction.distance <= storeQueue.size()) {
+            auto store = storeQueue.getIterator(record->storeTail - prediction.distance);
+            const auto &producer = store->instruction();
+            if (producer->seqNum < inst->seqNum && producer->isStore() &&
+                !producer->isAtomic() && !producer->isStoreConditional() &&
+                !producer->isVector() &&
+                producer->staticInst->operWid() >= inst->staticInst->operWid()) {
+                record->producer = producer;
+                ++smb->smbStats.mapped;
+            }
+        }
+    } else if (prediction.bank >= 0) {
+        ++smb->smbStats.nondependenceHits;
+    }
+    inst->vpRecord = std::move(record);
+}
+
+void
+LSQUnit::processMemoryBypass()
+{
+    unsigned bypasses = 0;
+    for (auto &entry : loadQueue) {
+        const auto &inst = entry.instruction();
+        if (!inst || inst->isSquashed() || inst->isIssued() || inst->isScheduled() ||
+            inst->isExecuted() || inst->vpApplied || !inst->issueQue)
+            continue;
+        auto *record = dynamic_cast<valuepred::SmbRecord *>(inst->vpRecord.get());
+        if (!record || !record->producer || record->producer->isSquashed())
+            continue;
+        const auto &producer = record->producer;
+        if (static_cast<size_t>(producer->sqIdx) < storeQueue.head() ||
+            static_cast<size_t>(producer->sqIdx) >= storeQueue.end().idx())
+            continue;
+        const auto store = storeQueue.getIterator(producer->sqIdx);
+        if (!store->dataReady()) {
+            ++smb->smbStats.storeNotReady;
+            continue;
+        }
+        uint64_t data = 0;
+        std::memcpy(&data, store->data(), record->bytes);
+        record->predictedValue = valuepred::smbValue(data, record->bytes,
+            record->unsignedLoad, record->floating);
+        record->offeredPrediction = record->valueReady = true;
+        if (iewStage->tryLateValuePrediction(inst)) {
+            ++smb->smbStats.bypasses;
+            if (++bypasses == smb->bypassWidth)
+                break;
+        }
+    }
+}
+
+void
 LSQUnit::tick()
 {
     countedStLdViolationThisCycle = false;
     loadPipe.advance();
     storePipe.advance();
+    if (smb)
+        processMemoryBypass();
 }
 
 void
@@ -503,6 +606,7 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
     lsqID = id;
 
     cpu = cpu_ptr;
+    smb = dynamic_cast<valuepred::MascotSMB *>(params.valuePred);
     iewStage = iew_ptr;
 
     lsq = lsq_ptr;
@@ -798,6 +902,8 @@ LSQUnit::insertLoad(const DynInstPtr &load_inst)
     loadQueue.advance_tail();
 
     load_inst->sqIt = storeQueue.end();
+    if (smb)
+        predictMemoryBypass(load_inst);
 
     assert(!loadQueue.back().valid());
     loadQueue.back().set(load_inst);
@@ -1448,6 +1554,12 @@ LSQUnit::loadDoSendRequest(const DynInstPtr &inst)
 {
     DPRINTF(LoadPipeline, "loadDoSendRequest: load [sn:%lli]\n", inst->seqNum);
     assert(!inst->isSquashed());
+    if (smb) {
+        if (auto *record = dynamic_cast<valuepred::SmbRecord *>(inst->vpRecord.get())) {
+            record->actualDistance = 0;
+            record->bypassable = false;
+        }
+    }
     Fault load_fault = inst->getFault();
     LSQRequest* request = currentLoadRequest(inst);
 
@@ -3862,6 +3974,20 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
                 load_inst->setProducerStorePC(store_it->instruction()->pcState().instAddr());
                 load_inst->memDepInfo.forwardedFrom =
                     store_it->instruction()->seqNum;
+
+                if (smb) {
+                    auto *record = dynamic_cast<valuepred::SmbRecord *>(
+                        load_inst->vpRecord.get());
+                    if (record) {
+                        record->actualDistance = record->storeTail - store_it.idx();
+                        record->bypassable = valuepred::smbAddressValid(
+                            load_inst->physEffAddr, load_inst->effSize,
+                            store_it->instruction()->physEffAddr,
+                            store_it->instruction()->effSize,
+                            request->isNormalLd() && !request->isSplit() &&
+                                !request->mainReq()->isUncacheable(), true);
+                    }
+                }
 
                 return NoFault;
             } else if (

@@ -179,3 +179,9 @@ class EgDiff(ValuePredictor):
         2, "Cycles from base availability to a deferred prediction")
     lastMispWindow = Param.Unsigned(
         1024, "Committed instructions suppressed after a value misprediction")
+
+class MascotSMB(ValuePredictor):
+    type = "MascotSMB"
+    cxx_class = "gem5::valuepred::MascotSMB"
+    cxx_header = "cpu/valuepred/mascot_smb.hh"
+    bypassWidth = Param.Unsigned(4, "Maximum speculative store-data bypasses per cycle")
