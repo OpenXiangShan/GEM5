@@ -478,64 +478,62 @@ ISA::readMiscRegNoEffect(int misc_reg) const
 RegVal
 ISA::readMiscReg(int misc_reg)
 {
-    int v = readMiscRegNoEffect(MISCREG_VIRMODE);
-    auto pm = readMiscRegNoEffect(MISCREG_PRV);
-    if ((v == 1) && (misc_reg == MISCREG_SSCRATCH)) {
-        return readMiscRegNoEffect(MISCREG_VSSCRATCH);
+    const int v = miscRegFile[MISCREG_VIRMODE];
+    if (v == 1) {
+        switch (misc_reg) {
+          case MISCREG_SSCRATCH:
+            return readMiscRegNoEffect(MISCREG_VSSCRATCH);
+          case MISCREG_SATP:
+            return readMiscRegNoEffect(MISCREG_VSATP);
+          case MISCREG_SEPC:
+            return readMiscRegNoEffect(MISCREG_VSEPC);
+          case MISCREG_STVAL:
+            return readMiscRegNoEffect(MISCREG_VSTVAL);
+          case MISCREG_SCAUSE:
+            return readMiscRegNoEffect(MISCREG_VSCAUSE);
+          case MISCREG_STVEC:
+            return readMiscRegNoEffect(MISCREG_VSTVEC);
+          case MISCREG_STIMECMP:
+            return readMiscRegNoEffect(MISCREG_VSTIMECMP);
+          default:
+            break;
+        }
     }
-    if ((v == 1) && (misc_reg == MISCREG_SATP)) {
-        return readMiscRegNoEffect(MISCREG_VSATP);
-    }
-    if ((v == 1) && (misc_reg == MISCREG_SEPC)) {
-        return readMiscRegNoEffect(MISCREG_VSEPC);
-    }
-    if ((v == 1) && (misc_reg == MISCREG_STVAL)) {
-        return readMiscRegNoEffect(MISCREG_VSTVAL);
-    }
-    if ((v == 1) && (misc_reg == MISCREG_SCAUSE)) {
-        return readMiscRegNoEffect(MISCREG_VSCAUSE);
-    }
-    if ((v == 1) && (misc_reg == MISCREG_STVEC)) {
-        return readMiscRegNoEffect(MISCREG_VSTVEC);
-    }
-    if ((v == 1) && (misc_reg == MISCREG_STIMECMP)) {
-        return readMiscRegNoEffect(MISCREG_VSTIMECMP);
-    }
-    if (misc_reg == MISCREG_HIE) {
+    switch (misc_reg) {
+      case MISCREG_HIE: {
         auto ic = dynamic_cast<RiscvISA::Interrupts *>(tc->getCpuPtr()->getInterruptController(tc->threadId()));
         DPRINTF(RiscvMisc, "Read IE value: %#lx.\n", ic->readIE());
         return ic->readIE() & NEMU_HIE_RMASK & (readMiscRegNoEffect(MISCREG_MIDELEG) | NEMU_MIDELEG_FORCED_MASK);
-    }
-    if (misc_reg == MISCREG_HIP) {
+      }
+      case MISCREG_HIP: {
         auto ic = dynamic_cast<RiscvISA::Interrupts *>(tc->getCpuPtr()->getInterruptController(tc->threadId()));
         DPRINTF(RiscvMisc, "Read IE value: %#lx.\n", ic->readIE());
         return (ic->readIP() & NEMU_HIP_RMASK & (readMiscRegNoEffect(MISCREG_MIDELEG) | NEMU_MIDELEG_FORCED_MASK));
-    }
-    if (misc_reg == MISCREG_HVIP) {
+      }
+      case MISCREG_HVIP: {
         auto ic = dynamic_cast<RiscvISA::Interrupts *>(tc->getCpuPtr()->getInterruptController(tc->threadId()));
         return (ic->readIP() & NEMU_HVIP_MASK);
-    }
-    if (misc_reg == MISCREG_HIDELEG) {
+      }
+      case MISCREG_HIDELEG: {
         return readMiscRegNoEffect(MISCREG_HIDELEG) & NEMU_HIDELEG_MASK &
                readMiscRegNoEffect(MISCREG_MIDELEG);
-    }
-    if (misc_reg == MISCREG_VSIE) {
+      }
+      case MISCREG_VSIE: {
         auto ic = dynamic_cast<RiscvISA::Interrupts *>(
                 tc->getCpuPtr()->getInterruptController(tc->threadId()));
         RegVal mask = readMiscReg(MISCREG_HIDELEG) &
                       (readMiscRegNoEffect(MISCREG_MIDELEG) |
                        NEMU_MIDELEG_FORCED_MASK);
         return (ic->readIE() & mask & NEMU_VS_MASK) >> 1;
-    }
-    if (misc_reg == MISCREG_VSIP) {
+      }
+      case MISCREG_VSIP: {
         auto ic = dynamic_cast<RiscvISA::Interrupts *>(
                 tc->getCpuPtr()->getInterruptController(tc->threadId()));
         RegVal mask = readMiscReg(MISCREG_HIDELEG) &
                       (readMiscRegNoEffect(MISCREG_MIDELEG) |
                        NEMU_MIDELEG_FORCED_MASK);
         return (ic->readIP() & mask & NEMU_VS_MASK) >> 1;
-    }
-    switch (misc_reg) {
+      }
       case MISCREG_HARTID:
         return tc->contextId();
       case MISCREG_CYCLE:
