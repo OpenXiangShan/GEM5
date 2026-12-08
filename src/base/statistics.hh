@@ -405,10 +405,10 @@ class DataWrapVec : public DataWrap<Derived, InfoProxyType>
         Derived &self = this->self();
         Info *info = self.info();
 
-        std::vector<std::string> &subn = info->subnames;
+        auto &subn = info->subnames;
         if (subn.size() <= index)
             subn.resize(index + 1);
-        subn[index] = name;
+        subn.set(index, name);
         return self;
     }
 
@@ -428,10 +428,10 @@ class DataWrapVec : public DataWrap<Derived, InfoProxyType>
     {
         Info *info = this->info();
 
-        std::vector<std::string> &subd = info->subdescs;
+        auto &subd = info->subdescs;
         if (subd.size() <= index)
             subd.resize(index + 1);
-        subd[index] = desc;
+        subd.set(index, desc);
 
         return this->self();
     }
@@ -483,7 +483,7 @@ class DataWrapVec2d : public DataWrapVec<Derived, InfoProxyType>
 
         info->y_subnames.resize(self.y);
         for (off_type i = 0; i < self.y; ++i)
-            info->y_subnames[i] = names[i];
+            info->y_subnames.set(i, names[i]);
         return self;
     }
 
@@ -495,7 +495,7 @@ class DataWrapVec2d : public DataWrapVec<Derived, InfoProxyType>
 
         assert(index < self.y);
         info->y_subnames.resize(self.y);
-        info->y_subnames[index] = subname.c_str();
+        info->y_subnames.set(index, subname);
         return self;
     }
 

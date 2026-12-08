@@ -314,8 +314,8 @@ ScalarPrint::operator()(std::ostream &stream, bool oneLine) const
 struct VectorPrint : public BasePrint
 {
     std::string separatorString;
-    std::vector<std::string> subnames;
-    std::vector<std::string> subdescs;
+    LabelVector subnames;
+    LabelVector subdescs;
     VResult vec;
     Result total;
     bool forceSubnames;
@@ -691,8 +691,9 @@ Text::visit(const Vector2dInfo &info)
     }
 
     // Create a subname for printing the total
-    std::vector<std::string> total_subname;
-    total_subname.push_back("total");
+    LabelVector total_subname;
+    total_subname.resize(1);
+    total_subname.set(0, "total");
 
     if (info.flags.isSet(statistics::total) && (info.x > 1)) {
         print.name = statName(info.name);
