@@ -123,6 +123,11 @@ def setKmhV3Params(args, system):
                 arb=CVPConfidenceArb(counterBits=6),
             )
 
+        if args.smb == "native":
+            cpu.valuePred = MemoryRenaming()
+        elif args.smb == "mascot":
+            cpu.valuePred = MascotSMB()
+
         # lsu
         cpu.StoreWbStage = 4
         cpu.EnableLdMissReplay = True

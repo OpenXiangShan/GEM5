@@ -79,6 +79,8 @@ namespace gem5
 
 struct BaseO3CPUParams;
 
+namespace valuepred { class MascotSMB; }
+
 namespace o3
 {
 
@@ -106,6 +108,9 @@ class IEW;
  */
 class LSQUnit
 {
+    valuepred::MascotSMB *smb = nullptr;
+    void predictMemoryBypass(const DynInstPtr &inst);
+    void processMemoryBypass();
   public:
     static constexpr auto MaxDataBytes = MaxVecRegLenInBytes;
 

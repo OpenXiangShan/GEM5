@@ -58,6 +58,8 @@
 #include "cpu/o3/bpu_update.hh"
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/valuepred/mascot_smb.hh"
+#include "cpu/valuepred/smb_value.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/fu_pool.hh"
 #include "cpu/o3/issue_queue.hh"
@@ -806,6 +808,27 @@ IEW::notifyValueAvailable(const DynInstPtr &inst, RegVal actualValue)
     value_info.tid = inst->threadNumber;
     value_info.actualValue = actualValue;
     value_info.cycle = static_cast<uint64_t>(cpu->curCycle());
+    if (auto *smb = dynamic_cast<valuepred::MascotSMB *>(valuePred)) {
+        auto *record = dynamic_cast<valuepred::SmbRecord *>(inst->vpRecord.get());
+        if (record && inst->vpApplied && inst->getFault() == NoFault) {
+            ++smb->smbStats.verified;
+            const auto &producer = record->producer;
+            const bool valid = producer && !producer->isSquashed() &&
+                producer->effAddrValid() && producer->getFault() == NoFault &&
+                valuepred::smbAddressValid(inst->physEffAddr, inst->effSize,
+                    producer->physEffAddr, producer->effSize,
+                    inst->isNormalLd(), true) &&
+                (!inst->memDepInfo.forwardedFrom ||
+                    inst->memDepInfo.forwardedFrom == producer->seqNum);
+            record->addressMismatch = !valid;
+            if (!valid)
+                ++smb->smbStats.addressMismatches;
+            if (actualValue != record->predictedValue)
+                ++smb->smbStats.valueMismatches;
+            else if (valid)
+                ++smb->smbStats.correct;
+        }
+    }
     valuePred->valueAvailable(value_info, inst->vpRecord.get());
     unregisterLatePrediction(inst);
 
@@ -1059,6 +1082,15 @@ IEW::squashDueToValuePrediction(const DynInstPtr &inst, ThreadID tid)
             "insts, PC: %s [sn:%llu].\n",
             tid, inst->pcState(), inst->seqNum);
     if (!toCommit->squash[tid] || inst->seqNum < toCommit->squashedSeqNum[tid]) {
+        if (auto *smb = dynamic_cast<valuepred::MascotSMB *>(valuePred)) {
+            ++smb->smbStats.squashes;
+            const auto *record = dynamic_cast<const valuepred::SmbRecord *>(
+                inst->vpRecord.get());
+            if (record && record->addressMismatch)
+                ++smb->smbStats.addressSquashes;
+            if (inst->actualValue != inst->vpResult.value)
+                ++smb->smbStats.valueSquashes;
+        }
         toFetch->iewInfo[tid].redirectPending = true;
         toFetch->iewInfo[tid].redirectLastValidSeqNum = inst->seqNum;
         toCommit->squash[tid] = true;

@@ -1,4 +1,6 @@
 #include "cpu/o3/issue_queue.hh"
+#include "cpu/valuepred/mascot_smb.hh"
+#include "cpu/valuepred/smb_value.hh"
 
 #include <algorithm>
 #include <cassert>
@@ -2657,8 +2659,11 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
         inst->actualValue = actualValue;
         iew->notifyValueAvailable(inst, actualValue);
         inst->vpMisprediction = false;
-        if (inst->vpResult.speculative && inst->fault == NoFault &&
-            actualValue != inst->vpResult.value) {
+        const auto *smbRecord = dynamic_cast<const valuepred::SmbRecord *>(
+            inst->vpRecord.get());
+        if (valuepred::smbNeedsRecovery(inst->vpResult.speculative,
+                inst->fault == NoFault, !smbRecord || !smbRecord->addressMismatch,
+                inst->vpResult.value, actualValue)) {
             DPRINTF(Schedule, "actual value: 0x%lx, predicted value: 0x%lx pc %lx\n", actualValue,
                     inst->vpResult.value, inst->pcState().instAddr());
             inst->vpMisprediction = true;
