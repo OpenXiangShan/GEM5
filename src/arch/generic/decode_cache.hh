@@ -39,7 +39,7 @@ namespace gem5
 namespace GenericISA
 {
 
-template <typename Decoder, typename EMI>
+template <typename Decoder, typename EMI, unsigned InstShift = 0>
 class BasicDecodeCache
 {
   private:
@@ -49,7 +49,7 @@ class BasicDecodeCache
         StaticInstPtr inst;
         EMI machInst;
     };
-    decode_cache::AddrMap<AddrMapEntry> decodePages;
+    decode_cache::AddrMap<AddrMapEntry, 12, InstShift> decodePages;
 
   public:
     /// Decode a machine instruction.

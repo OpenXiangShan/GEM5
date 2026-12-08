@@ -47,7 +47,7 @@ template <typename EMI>
 using InstMap = std::unordered_map<EMI, StaticInstPtr>;
 
 /// A sparse map from an Addr to a Value, stored in page chunks.
-template<class Value, Addr CacheChunkShift = 12>
+template<class Value, Addr CacheChunkShift = 12, unsigned InstShift = 0>
 class AddrMap
 {
   protected:
@@ -56,7 +56,7 @@ class AddrMap
     static constexpr Addr
     chunkOffset(Addr addr)
     {
-        return addr & (CacheChunkBytes - 1);
+        return (addr & (CacheChunkBytes - 1)) >> InstShift;
     }
 
     static constexpr Addr
@@ -68,7 +68,7 @@ class AddrMap
     // A chunk of cache entries.
     struct CacheChunk
     {
-        Value items[CacheChunkBytes];
+        Value items[CacheChunkBytes >> InstShift];
     };
     // A map of cache chunks which allows a sparse mapping.
     typedef typename std::unordered_map<Addr, CacheChunk *> ChunkMap;
