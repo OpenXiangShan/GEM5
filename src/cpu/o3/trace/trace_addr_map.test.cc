@@ -12,8 +12,7 @@
 //     physical memory region.
 //   - a7da33710e  "keep trace mapped addresses unaligned": the PC path
 //     preserves 2-byte (compressed) spacing; it must not be 4-byte aligned.
-//     (The memory path deliberately masks the low 2 bits — anchored below
-//     as current contract, so any change is a conscious one.)
+//     Memory mapping preserves byte offsets and fits the entire access.
 //   - 06a611df32  (review hardening): a page-aligned window smaller than a
 //     page fails closed (panic) instead of mapping out of window.
 //   - 7a01b49499  "Default trace address mapping to linear": mode dispatch
@@ -185,4 +184,31 @@ TEST(TraceAddrMap, PageAlignedWindowSmallerThanPagePanics)
     // hold a single page; fail closed instead of mapping out of window.
     const auto cfg = makeConfig(0x10000000, kPageBytes / 2, "linear", true);
     EXPECT_ANY_THROW(TraceReader::mapAddressLinear(0x1000, cfg));
+}
+
+TEST(TraceAddrMap, FinalPageAccessFitsWithOriginalSplitOffset)
+{
+    const uint64_t size = 0x10000;
+    const auto cfg = makeConfig(0x20000000, size, "linear", true);
+    const uint64_t last = cfg.base + size - 1;
+    EXPECT_EQ(TraceReader::mapTraceMemToVirtual(size - 1, cfg, 1), last);
+    EXPECT_EQ(TraceReader::mapTraceMemToVirtual(size - 8, cfg, 8), last - 7);
+    EXPECT_EQ(TraceReader::mapTraceMemToVirtual(size - 1, cfg), last - kPageBytes);
+    for (const unsigned width : {2u, 4u, 8u, 16u, 255u}) {
+        const uint64_t start =
+            TraceReader::mapTraceMemToVirtual(size - 1, cfg, width);
+        EXPECT_EQ(start, last - kPageBytes);
+        EXPECT_EQ(start % kPageBytes, kPageBytes - 1);
+        EXPECT_LT(start + width - 1, last + 1);
+    }
+}
+
+TEST(TraceAddrMap, SinglePageWindowKeepsByteOffset)
+{
+    const auto cfg = makeConfig(0x20000000, kPageBytes, "linear", true);
+    const uint64_t start =
+        TraceReader::mapTraceMemToVirtual(kPageBytes - 1, cfg, 8);
+    EXPECT_GE(start, cfg.base);
+    EXPECT_LE(start + 8, cfg.base + cfg.size);
+    EXPECT_EQ(start % 4, 3u);
 }

@@ -1078,3 +1078,28 @@ TEST(ChampSimTraceReaderTest,
     EXPECT_TRUE(disc.getHasCtrlFlowTarget());
     EXPECT_EQ(disc.getCtrlFlowTarget(), exp_pc(0x3005));
 }
+
+TEST(ChampSimTraceReaderTest, InfersThreeByteFallthroughAcrossMappedWindow)
+{
+    const std::string path = "champsim_reader_test_mapped_fallthrough.bin";
+    TraceFileGuard guard(path);
+    ASSERT_TRUE(writeTraceFile(
+        path, {makeInstr(0xfffe), makeInstr(0x10001), makeInstr(0x10002)}));
+
+    ChampSimTraceReader reader(path, "unit.reader.mapped_fallthrough");
+    reader.setAddressMapping(0x20000000, 0x10000, "linear", true);
+    ASSERT_TRUE(reader.init());
+
+    const auto first = reader.getNextInstruction();
+    ASSERT_TRUE(first.isValid());
+    EXPECT_EQ(first.getPC(), 0x2000fffeu);
+    EXPECT_EQ(first.getInstSizeBytes(), 3u);
+    EXPECT_TRUE(first.isCtrlFlowChange());
+    EXPECT_EQ(first.getCtrlFlowTarget(), 0x20000001u);
+
+    const auto next = reader.getNextInstruction();
+    ASSERT_TRUE(next.isValid());
+    EXPECT_EQ(next.getPC(), first.getCtrlFlowTarget());
+    EXPECT_EQ(next.getInstSizeBytes(), 1u);
+    EXPECT_FALSE(next.isCtrlFlowChange());
+}

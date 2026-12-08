@@ -271,7 +271,7 @@ CBP2025TraceReader::parseInstruction(TraceInstruction &instr)
 
     // Map PC/nextPc through VA mapping to keep FS happy.
     const Addr mapped_pc = mapTracePcToVirtual(raw.pc, cfg);
-    instr.setPC(mapped_pc);
+    instr.setMappedPC(raw.pc, mapped_pc);
     instr.setSeqNum(getNextSeqNum());
     instr.setValid(true);
     instr.setInstSizeBytes(4);
@@ -285,19 +285,17 @@ CBP2025TraceReader::parseInstruction(TraceInstruction &instr)
         }
     }
     if (!isBranch(cls) || (isCondBranch(cls) && !raw.taken)) {
-        const Addr mapped_next = mapTracePcToVirtual(raw.nextPc, cfg);
-        if (mapped_next >= mapped_pc) {
-            const uint64_t delta = mapped_next - mapped_pc;
-            if (delta > 0 && delta <= 15) {
-                instr.setInstSizeBytes(static_cast<uint8_t>(delta));
-            }
-        }
+        const auto size = metadataFallthroughBytes(raw.pc, raw.nextPc);
+        if (size)
+            instr.setInstSizeBytes(size);
     }
 
     if (isLoad(cls)) {
-        instr.addLoadAddress(mapTraceMemToVirtual(raw.effAddr, cfg), raw.memSize);
+        instr.addLoadAddress(
+            mapTraceMemToVirtual(raw.effAddr, cfg, raw.memSize), raw.memSize);
     } else if (isStore(cls)) {
-        instr.addStoreAddress(mapTraceMemToVirtual(raw.effAddr, cfg), raw.memSize);
+        instr.addStoreAddress(
+            mapTraceMemToVirtual(raw.effAddr, cfg, raw.memSize), raw.memSize);
     }
 
     extractRegisterDeps(raw, cls, instr);

@@ -211,7 +211,7 @@ ChampSimTraceReader::convertInstruction(const ChampSimInstr &cs_instr,
     // CRITICAL FIX: Apply address mapping to PC to avoid page table faults
     uint64_t mapped_pc = mapTracePcToVirtual(cs_instr.ip, cfg);
     DPRINTF(TraceReader, "convertInstruction: Mapping PC 0x%lx -> 0x%lx\n", cs_instr.ip, mapped_pc);
-    trace_instr.setPC(mapped_pc);
+    trace_instr.setMappedPC(cs_instr.ip, mapped_pc);
     trace_instr.setSeqNum(getNextSeqNum());
     trace_instr.setInstSizeBytes(4);
     DPRINTF(TraceReader, "convertInstruction: Assigned SeqNum %lu\n", trace_instr.getSeqNum());

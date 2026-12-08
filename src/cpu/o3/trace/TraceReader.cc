@@ -429,11 +429,43 @@ TraceReader::mapTracePcToVirtual(uint64_t trace_pc, const AddrMapConfig &cfg)
 }
 
 uint64_t
-TraceReader::mapTraceMemToVirtual(uint64_t trace_addr, const AddrMapConfig &cfg)
+TraceReader::mapTraceMemToVirtual(uint64_t trace_addr,
+                                 const AddrMapConfig &cfg, uint32_t size)
 {
-    // Preserve exact byte-level virtual addresses (including low two bits) so
-    // narrow (1B/2B) and unaligned memory ops keep faithful LSQ/cache offsets.
-    return mapTraceAddressToVirtual(trace_addr, cfg);
+    constexpr uint64_t byte_alignment = 4;
+    const uint64_t width = size ? size : 8;
+    const uint64_t mapped = mapTraceAddressToVirtual(trace_addr, cfg);
+    const uint64_t first_offset =
+        (trace_addr - cfg.base) % byte_alignment;
+    panic_if(width > cfg.size || first_offset > cfg.size - width,
+             "Trace memory window cannot fit the access and its byte offset");
+
+    const uint64_t last_start = cfg.base + (cfg.size - width);
+    const uint64_t start = (mapped & ~(byte_alignment - 1)) |
+                           (trace_addr % byte_alignment);
+    if (start >= cfg.base && start <= last_start)
+        return start;
+
+    // SplitDataRequest advances the virtual address linearly. Move a
+    // window-tail access back by whole pages when possible to preserve its
+    // cache-line and page offsets, including the split point.
+    if (start > last_start) {
+        const uint64_t delta = start - last_start;
+        const uint64_t pages = 1 + (delta - 1) / TheISA::PageBytes;
+        if (pages <= (start - cfg.base) / TheISA::PageBytes)
+            return start - pages * TheISA::PageBytes;
+    }
+
+    // A small or partial-page window may only fit the low two offset bits.
+    return last_start - (last_start - trace_addr) % byte_alignment;
+}
+
+uint8_t
+TraceReader::metadataFallthroughBytes(Addr pc, Addr next_pc)
+{
+    constexpr Addr max_inst_bytes = 15;
+    return next_pc > pc && next_pc - pc <= max_inst_bytes
+        ? static_cast<uint8_t>(next_pc - pc) : 0;
 }
 
 bool
@@ -459,18 +491,17 @@ TraceReader::reconcilePendingWithNext(TraceInstruction &pending,
         next_pc = corrected_pc;
     }
 
-    constexpr uint64_t kMaxVarInstBytes = 15;
     bool inferred_fallthrough = false;
-    if (!pending_taken_branch && next_pc > curr_pc) {
-        const uint64_t delta = next_pc - curr_pc;
-        if (metadata_only) {
-            if (delta <= kMaxVarInstBytes) {
-                pending.setInstSizeBytes(static_cast<uint8_t>(delta));
-                inferred_fallthrough = true;
-            }
-        } else if (isApproxFallthrough(curr_pc, next_pc)) {
-            pending.setInstSizeBytes(static_cast<uint8_t>(delta));
+    if (!pending_taken_branch) {
+        const uint8_t size = metadata_only
+            ? metadataFallthroughBytes(pending.getOriginalPC(),
+                                       next.getOriginalPC())
+            : isApproxFallthrough(curr_pc, next_pc) ? next_pc - curr_pc : 0;
+        if (size) {
+            pending.setInstSizeBytes(size);
             inferred_fallthrough = true;
+            if (next_pc != pending.getFallThroughPC())
+                pending.setMappedFallthrough(next_pc);
         }
     }
 

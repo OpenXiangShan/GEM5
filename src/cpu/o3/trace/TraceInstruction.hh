@@ -354,6 +354,8 @@ class TraceInstruction
   private:
     /** Program counter */
     Addr pc;
+    Addr originalPC = 0;
+    bool mappedFallthrough = false;
 
     /** Instruction type */
     InstType instType;
@@ -424,7 +426,7 @@ class TraceInstruction
 
     /** Constructor with basic fields */
     TraceInstruction(Addr _pc, InstType _type, uint64_t _seqNum = 0) :
-        pc(_pc), instType(_type), isBranch(false), branchTaken(false),
+        pc(_pc), originalPC(_pc), instType(_type), isBranch(false), branchTaken(false),
         hasBranchTarget(false), branchTarget(0),
         ctrlFlowChange(false), hasCtrlFlowTarget(false), ctrlFlowTarget(0),
         isLoad(_type == InstType::LOAD),
@@ -443,6 +445,8 @@ class TraceInstruction
 
     // Getters
     Addr getPC() const { return pc; }
+    Addr getOriginalPC() const { return originalPC; }
+    bool hasMappedFallthrough() const { return mappedFallthrough; }
     InstType getInstType() const { return instType; }
     bool getBranch() const { return isBranch; }
     bool getBranchTaken() const { return branchTaken; }
@@ -482,7 +486,20 @@ class TraceInstruction
     Addr getCtrlFlowTarget() const { return ctrlFlowTarget; }
 
     // Setters
-    void setPC(Addr _pc) { pc = _pc; }
+    void setPC(Addr _pc) { setMappedPC(_pc, _pc); }
+    void
+    setMappedPC(Addr original, Addr mapped)
+    {
+        originalPC = original;
+        pc = mapped;
+    }
+    void
+    setMappedFallthrough(Addr target)
+    {
+        mappedFallthrough = true;
+        setCtrlFlowChange(true);
+        setCtrlFlowTarget(target);
+    }
     void setInstType(InstType _type) {
         instType = _type;
         isLoad = (_type == InstType::LOAD);
@@ -558,6 +575,8 @@ class TraceInstruction
     /** Reset instruction to invalid state */
     void reset() {
         pc = 0;
+        originalPC = 0;
+        mappedFallthrough = false;
         instType = InstType::UNDEFINED;
         isBranch = false;
         branchTaken = false;

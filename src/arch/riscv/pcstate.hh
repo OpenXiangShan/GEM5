@@ -72,7 +72,12 @@ class PCState : public GenericISA::UPCState<4>
         _customInstBytes = pcstate._customInstBytes;
     }
 
-    void compressed(bool c) { _compressed = c; }
+    void
+    compressed(bool c)
+    {
+        _compressed = c;
+        _customInstBytes = 0;
+    }
     bool compressed() const { return _compressed; }
 
     void customInstBytes(uint8_t b) { _customInstBytes = b; }

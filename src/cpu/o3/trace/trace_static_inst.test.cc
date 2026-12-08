@@ -13,6 +13,7 @@
 #include <set>
 #include <utility>
 
+#include "arch/riscv/pcstate.hh"
 #include "cpu/o3/trace/TraceRegMap.hh"
 #include "cpu/o3/trace/TraceStaticInst.hh"
 #include "gtest/gtest.h"
@@ -189,4 +190,26 @@ TEST(TraceStaticInst, PreservesMemSizeAndClampsToVlenb)
     ld_cs.addLoadAddress(0x80010002);
     EXPECT_EQ(TraceStaticInst::buildKey(ld_cs).memAccessBytes,
               TraceStaticInst::DEFAULT_MEM_ACCESS_BYTES);
+}
+
+TEST(TracePCState, NativeDecodeReplacesMetadataLength)
+{
+    for (const bool compressed : {true, false}) {
+        gem5::RiscvISA::PCState pc(0x101);
+        pc.compressed(false);
+        pc.customInstBytes(7);
+        pc.npc(0x108);
+        EXPECT_EQ(pc.getFallThruPC(), 0x108u);
+
+        // The decoder updates the instruction width and NPC for both
+        // wrong-path NOPs and instructions supplied with raw bits.
+        pc.pc(pc.npc());
+        const unsigned size = compressed ? 2 : 4;
+        pc.npc(pc.pc() + size);
+        pc.compressed(compressed);
+        EXPECT_EQ(pc.customInstBytes(), 0u);
+        EXPECT_EQ(pc.sizeBytes(), size);
+        EXPECT_EQ(pc.getFallThruPC(), pc.npc());
+        EXPECT_FALSE(pc.branching());
+    }
 }

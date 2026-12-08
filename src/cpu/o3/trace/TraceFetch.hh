@@ -161,7 +161,7 @@ class TraceFetch
 
     unsigned chooseWrongPathNopSize(ThreadID tid, Addr pc);
     StallReason fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc);
-    void supplyTraceToDecoder(ThreadID tid, const PCStateBase &this_pc,
+    void supplyTraceToDecoder(ThreadID tid, PCStateBase &this_pc,
                               TheISA::MachInst machInst, Addr instrPC,
                               const char *tag);
 

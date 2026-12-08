@@ -266,7 +266,7 @@ TraceRTLTraceReader::convertInstruction(const TraceRTLInstr &rec,
     // so that cross-format runs share one data-flow noise model.
     if (mem_type == 1 || mem_type == 2) {
         const uint32_t bytes = (size_code <= 3) ? (1u << size_code) : 0;
-        const Addr mapped = mapTraceMemToVirtual(rec.mem_va, cfg);
+        const Addr mapped = mapTraceMemToVirtual(rec.mem_va, cfg, bytes);
         if (mem_type == 1) {
             trace_instr.addLoadAddress(mapped, bytes);
             trace_instr.addLoadValue(rec.mem_va ^ 0xDEADBEEFULL);

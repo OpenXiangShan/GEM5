@@ -519,7 +519,8 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
     const o3::TraceInstruction &head = traceExpectedStream[tid].front();
     const bool force_2b =
         traceEnableWrongPath && traceBPValidation &&
-        head.isCtrlFlowChange() && !head.isAnyBranch();
+        head.isCtrlFlowChange() && !head.isAnyBranch() &&
+        !head.hasMappedFallthrough();
     const uint8_t effective_size_bytes =
         force_2b ? 2 : head.getInstSizeBytes();
     const Addr head_pc = head.getPC();
@@ -534,7 +535,6 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
         rv_pc.npc(head_pc + sizeof(TheISA::MachInst));
         rv_pc.uReset();
         rv_pc.compressed(false);
-        rv_pc.customInstBytes(0);
     }
     const unsigned instruction_size =
         effective_size_bytes ? effective_size_bytes : 4;
@@ -575,10 +575,11 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
 }
 
 void
-TraceFetch::supplyTraceToDecoder(ThreadID tid, const PCStateBase &this_pc,
+TraceFetch::supplyTraceToDecoder(ThreadID tid, PCStateBase &this_pc,
                                  TheISA::MachInst machInst, Addr instrPC,
                                  const char *tag)
 {
+    this_pc.as<RiscvISA::PCState>().compressed(false);
     auto *dec_ptr = fetch.decoder[tid];
     memcpy(dec_ptr->moreBytesPtr(), &machInst, sizeof(machInst));
     fetch.decoder[tid]->moreBytes(this_pc, instrPC);
@@ -713,16 +714,9 @@ TraceFetch::consumePendingTraceStaticInst(PCStateBase &pc)
     auto &rv_pc = pc.as<RiscvISA::PCState>();
     const uint8_t sz =
         pendingTraceStaticInstSize ? pendingTraceStaticInstSize : 4;
-    if (sz == 2) {
-        rv_pc.compressed(true);
-        rv_pc.customInstBytes(0);
-    } else if (sz == 4) {
-        rv_pc.compressed(false);
-        rv_pc.customInstBytes(0);
-    } else {
-        rv_pc.compressed(false);
+    rv_pc.compressed(sz == 2);
+    if (sz != 2 && sz != 4)
         rv_pc.customInstBytes(sz);
-    }
     rv_pc.npc(rv_pc.pc() + sz);
     pendingTraceStaticInstSize = 4;
     return std::move(pendingTraceStaticInst);
