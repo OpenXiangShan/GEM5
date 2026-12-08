@@ -1,5 +1,5 @@
 name: Manual Performance Test
-run-name: ZeusMP 1.0C baseline and candidate archive audit
+run-name: PR1445 current head ZeusMP 1.0C archive audit
 on:
   workflow_dispatch:
 permissions:
@@ -18,9 +18,7 @@ jobs:
           root = Path('/nfs/home/share/gem5_ci/performance_data/spec06-rva23-novec-gcc16-1.0c')
           rows = (
               ('baseline', 2580, '23ae0fd24d70cf51890d76b8dc7302f9b98f4868', 47186680797),
-              ('1445-previous', 2625, 'c0e662e4ade8e4879d13bdf3e07cb84c63fd3ca0', 47839485763),
-              ('1446', 2634, 'f62e78c933b7615d8bce3692b6bffa3b925d7410', 47852297524),
-              ('1447', 2639, '7eda3713102a66f5eba0fea6ad5f27329c1f1e57', 47861730215),
+              ('1445', 2660, '993a6c4657a3baa45a7461d09f0dff4f164e6ae6', 47953582467),
           )
           evidence = Path('audit')
           expected = None
@@ -54,28 +52,13 @@ jobs:
                       assert abs(int(i) - 20_000_000) <= 256 and int(c) > 0, (label,w,c,i)
                       print(f'{w},{c},{i}', file=out)
               print(f'{label}: {len(passed)} paired windows, {source}')
-          rtl = Path('/nfs/home/cirunner/perf-report/cr261201-b8b4cd8c0-DefaultConfig')
-          rtl_target = evidence/'rtl'
-          rtl_target.mkdir()
-          for w in (evidence/'baseline'/'passed.lst').read_text().splitlines():
-              assert re.fullmatch(r'zeusmp_\d+', w), w
-              folder, = rtl.glob(f'{w}_0.*')
-              path = folder/'simulator_out.txt'
-              text = path.read_text(errors='replace')
-              lines = text.splitlines()
-              assert sum('Warmup finished.' in l for l in lines) == 1, w
-              # Retain the surrounding counters, omitting unrelated debug traces.
-              chosen = [l for l in lines if re.search(r'(?i)warm.?up|guest instr|cyclecnt|cycle count|max.instr|inst(ret|cnt|ruction count)|/checkpoint/|hit good trap|instr(?:uction)?s?\s*[=:]|cycles\s*[=:]|\b20[,_]?000[,_]?000|\b40[,_]?000[,_]?000', l)]
-              (rtl_target/f'{folder.name}.txt').write_text('\n'.join(chosen + ['--- Last 12 lines ---'] + lines[-12:])+'\n')
-              err = (folder/'simulator_err.txt').read_text(errors='replace').splitlines()
-              perf = [l for l in err if re.search(r'(?i)\b(mcycle|minstret)\b|\b(commitinstr|committedinstr|cyclecnt|instrcnt|clockcycle|cyclecount|instrcount|numcycles|commit_count|instr_count)\b|perf:.*(cycles|instr|retir)', l)]
-              (rtl_target/f'{folder.name}.perf').write_text('\n'.join([f'out/err mtime: {path.stat().st_mtime} {(folder/"simulator_err.txt").stat().st_mtime}; stderr lines: {len(err)}'] + perf + ['--- stderr samples ---'] + err[:4] + err[-4:])+'\n')
           PY
       - uses: actions/upload-artifact@v7
         with:
-          name: zeusmp-1.0c-archive-audit
+          name: pr1445-zeusmp-1.0c-audit
           path: audit/
           if-no-files-found: error
+
 
 
 
