@@ -123,15 +123,19 @@ jobs:
 
           slices = Path("passed.lst").read_text().splitlines()
           insts, seconds = 0, 0.0
+          hosts = set()
           for name in slices:
-              path = Path("spec_all", name, "m5out", "stats.txt")
+              directory = Path("spec_all", name)
+              # Retries append a host line for each attempt.
+              log = (directory / "log.txt").read_bytes()
+              hosts.add(re.findall(rb"^host: (\S+)", log, re.M)[-1].decode())
+              path = directory / "m5out/stats.txt"
               _, warmup, measurement = path.read_bytes().split(b"Begin Simulation Statistics")
               for phase in (warmup, measurement):
                   insts += int(re.search(rb"^simInsts\s+(\d+)", phase, re.M)[1])
                   seconds += float(re.search(rb"^hostSeconds\s+(\S+)", phase, re.M)[1])
-          with Path("spec_all", slices[0], "log.txt").open() as log:
-              host = log.readline().removeprefix("host: ").strip()
-          print(f"Simulator speed: {insts / seconds:,.0f} inst/s on {host} (warmup + measurement)")
+          location = f"on {hosts.pop()}" if len(hosts) == 1 else f"across {len(hosts)} nodes"
+          print(f"Simulator speed: {insts / seconds:,.0f} inst/s {location} (warmup + measurement)")
           PY
 
       - name: Score performance test
