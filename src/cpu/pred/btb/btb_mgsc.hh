@@ -595,36 +595,15 @@ class BTBMGSC : public TimedBaseBTBPredictor
     void initStorage();
 
     // Metadata for MGSC predictions
-    typedef struct MgscMeta
+    struct MgscMeta
     {
         std::unordered_map<Addr, MgscPrediction> preds;
-        std::vector<uint64_t> indexBwFoldedHist;
-        std::vector<std::vector<uint64_t>> indexLFoldedHist;
-        std::vector<uint64_t> indexIFoldedHist;
-        std::vector<uint64_t> indexGFoldedHist;
-        std::vector<uint64_t> indexPFoldedHist;
-        MgscMeta(std::unordered_map<Addr, MgscPrediction> preds, std::vector<uint64_t> indexBwFoldedHist,
-                 std::vector<std::vector<uint64_t>> indexLFoldedHist, std::vector<uint64_t> indexIFoldedHist,
-                 std::vector<uint64_t> indexGFoldedHist, std::vector<uint64_t> indexPFoldedHist)
-            : preds(preds),
-              indexBwFoldedHist(indexBwFoldedHist),
-              indexLFoldedHist(indexLFoldedHist),
-              indexIFoldedHist(indexIFoldedHist),
-              indexGFoldedHist(indexGFoldedHist),
-              indexPFoldedHist(indexPFoldedHist)
-        {
-        }
-        MgscMeta() {}
-        MgscMeta(const MgscMeta &other)
-        {
-            preds = other.preds;
-            indexBwFoldedHist = other.indexBwFoldedHist;
-            indexLFoldedHist = other.indexLFoldedHist;
-            indexIFoldedHist = other.indexIFoldedHist;
-            indexGFoldedHist = other.indexGFoldedHist;
-            indexPFoldedHist = other.indexPFoldedHist;
-        }
-    } MgscMeta;
+        std::vector<FoldedHistSnapshot> indexBwFoldedHist;
+        std::vector<std::vector<FoldedHistSnapshot>> indexLFoldedHist;
+        std::vector<FoldedHistSnapshot> indexIFoldedHist;
+        std::vector<FoldedHistSnapshot> indexGFoldedHist;
+        std::vector<FoldedHistSnapshot> indexPFoldedHist;
+    };
 
     std::vector<std::shared_ptr<MgscMeta>> threadMeta;
     ThreadID predictorTid(const std::vector<FullBTBPrediction> &stagePreds) const;

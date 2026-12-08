@@ -44,6 +44,19 @@ foldHash(uint64_t hash, const std::size_t foldedLen)
     return foldedHash;
 }
 
+// Save the folded value while keeping the configuration in the live history.
+class FoldedHistSnapshot
+{
+  public:
+    explicit constexpr FoldedHistSnapshot(uint64_t value) : value(value) {}
+    constexpr uint64_t get() const { return value; }
+
+  private:
+    uint64_t value;
+};
+
+static_assert(sizeof(FoldedHistSnapshot) == sizeof(uint64_t));
+
 /**
  * FoldedHistBase implements a folded history mechanism for branch prediction.
  * It maintains a compressed version of branch history by XORing multiple history bits
@@ -121,7 +134,7 @@ class FoldedHistBase
      * @param other The FoldedHistBase to recover from
      */
     void recover(const FoldedHistBase &other);
-    void recover(uint64_t folded);
+    void recover(FoldedHistSnapshot snapshot);
 
     /**
      * Verify that the folded history is consistent with the global history
@@ -189,10 +202,8 @@ class TageFoldedHist
     boost::dynamic_bitset<> getAsBitset() const;
     void update(const boost::dynamic_bitset<> &history, int shamt, bool taken,
                 Addr pc = 0, Addr target = 0);
-    void recover(const TageFoldedHist &other);
-    void recover(uint64_t folded);
+    void recover(FoldedHistSnapshot snapshot);
     void check(const boost::dynamic_bitset<> &history) const;
-    HistoryType getHistoryType() const { return historyType; }
     bool isPathBased() const { return historyType == HistoryType::PATH; }
 
   private:
@@ -201,24 +212,23 @@ class TageFoldedHist
     PathFoldedHist pathHist;
 };
 
-// Snapshots retain only mutable values; configuration belongs to live histories.
 template<class History>
-std::vector<uint64_t>
+std::vector<FoldedHistSnapshot>
 snapshotFoldedHist(const std::vector<History> &histories)
 {
-    std::vector<uint64_t> snapshot;
+    std::vector<FoldedHistSnapshot> snapshot;
     snapshot.reserve(histories.size());
     for (const auto &history : histories) {
-        snapshot.push_back(history.get());
+        snapshot.emplace_back(history.get());
     }
     return snapshot;
 }
 
 template<class History>
-std::vector<std::vector<uint64_t>>
+std::vector<std::vector<FoldedHistSnapshot>>
 snapshotFoldedHist(const std::vector<std::vector<History>> &histories)
 {
-    std::vector<std::vector<uint64_t>> snapshot;
+    std::vector<std::vector<FoldedHistSnapshot>> snapshot;
     snapshot.reserve(histories.size());
     for (const auto &history : histories) {
         snapshot.push_back(snapshotFoldedHist(history));

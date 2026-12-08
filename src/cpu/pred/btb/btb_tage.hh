@@ -460,9 +460,9 @@ public:
     typedef struct TageMeta
     {
         std::unordered_map<Addr, TagePrediction> preds;
-        std::vector<uint64_t> tagFoldedHist;
-        std::vector<uint64_t> altTagFoldedHist;
-        std::vector<uint64_t> indexFoldedHist;
+        std::vector<FoldedHistSnapshot> tagFoldedHist;
+        std::vector<FoldedHistSnapshot> altTagFoldedHist;
+        std::vector<FoldedHistSnapshot> indexFoldedHist;
         bitset history;     // for viewing
         TageMeta() {}
     } TageMeta;

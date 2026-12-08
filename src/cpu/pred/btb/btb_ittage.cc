@@ -462,10 +462,11 @@ BTBITTAGE::update(
                 unsigned startTable = main_found ? main_info.table + 1 : 0;
 
                 for (int ti = startTable; ti < numPredictors; ti++) {
-                    Addr newIndex =
-                        getTageIndex(startAddr, ti, updateIndexFoldedHist[ti], stream.asidHash, stream.tid);
-                    Addr newTag = getTageTag(startAddr, ti, updateTagFoldedHist[ti], updateAltTagFoldedHist[ti],
-                                             stream.asidHash);
+                    Addr newIndex = getTageIndex(
+                        startAddr, ti, updateIndexFoldedHist[ti].get(),
+                        stream.asidHash, stream.tid);
+                    Addr newTag = getTageTag(startAddr, ti, updateTagFoldedHist[ti].get(),
+                                             updateAltTagFoldedHist[ti].get(), stream.asidHash);
                     assert(newIndex < tageTable[ti].size());
                     auto &newEntry = tageTable[ti][newIndex];
 

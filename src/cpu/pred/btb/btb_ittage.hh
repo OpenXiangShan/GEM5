@@ -254,33 +254,14 @@ class BTBITTAGE : public TimedBaseBTBPredictor
 
     IttageStats ittageStats;
 
-    typedef struct TageMeta
+    struct TageMeta
     {
         std::unordered_map<Addr, TagePrediction> preds;
         bitset usefulMask;
-        std::vector<uint64_t> tagFoldedHist;
-        std::vector<uint64_t> altTagFoldedHist;
-        std::vector<uint64_t> indexFoldedHist;
-        TageMeta(std::unordered_map<Addr, TagePrediction> preds, bitset usefulMask,
-                 std::vector<uint64_t> tagFoldedHist, std::vector<uint64_t> altTagFoldedHist,
-                 std::vector<uint64_t> indexFoldedHist)
-            : preds(preds),
-              usefulMask(usefulMask),
-              tagFoldedHist(tagFoldedHist),
-              altTagFoldedHist(altTagFoldedHist),
-              indexFoldedHist(indexFoldedHist)
-        {
-        }
-        TageMeta() {}
-        TageMeta(const TageMeta &other)
-        {
-            preds = other.preds;
-            usefulMask = other.usefulMask;
-            tagFoldedHist = other.tagFoldedHist;
-            altTagFoldedHist = other.altTagFoldedHist;
-            indexFoldedHist = other.indexFoldedHist;
-        }
-    } TageMeta;
+        std::vector<FoldedHistSnapshot> tagFoldedHist;
+        std::vector<FoldedHistSnapshot> altTagFoldedHist;
+        std::vector<FoldedHistSnapshot> indexFoldedHist;
+    };
 
     std::vector<std::shared_ptr<TageMeta>> threadMeta;
     ThreadID predictorTid(const std::vector<FullBTBPrediction> &stagePreds) const;

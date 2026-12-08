@@ -230,12 +230,15 @@ MicroTAGE::generateSinglePrediction(const BranchPrediction &btb_entry,
     for (int i = numPredictors - 1; i >= 0; --i) {
         // Calculate index and tag: use snapshot if provided, otherwise use current folded history
         // Tag includes position XOR (like RTL: tag = tempTag ^ cfiPosition)
-        Addr index = predMeta ? getTageIndex(startPC, i, predMeta->indexFoldedHist[i], asidHash, tid)
-                              : getTageIndex(startPC, i, state.indexFoldedHist[i].get(), asidHash, tid);
-        Addr tag = predMeta ? getTageTag(startPC, i, predMeta->tagFoldedHist[i], predMeta->altTagFoldedHist[i],
-                                         position, asidHash)
-                            : getTageTag(startPC, i, state.tagFoldedHist[i].get(), state.altTagFoldedHist[i].get(),
-                                         position, asidHash);
+        Addr index = predMeta ? getTageIndex(
+            startPC, i, predMeta->indexFoldedHist[i].get(), asidHash, tid)
+                              : getTageIndex(
+            startPC, i, state.indexFoldedHist[i].get(), asidHash, tid);
+        Addr tag = predMeta ? getTageTag(startPC, i,
+                            predMeta->tagFoldedHist[i].get(),predMeta->altTagFoldedHist[i].get(),
+                            position, asidHash)
+                        : getTageTag(startPC, i, state.tagFoldedHist[i].get(),
+                                     state.altTagFoldedHist[i].get(), position, asidHash);
 
         bool match = false; // for each table, only one way can be matched
         TageEntry matching_entry;
@@ -318,6 +321,18 @@ MicroTAGE::dryRunCycle(Addr startPC) {
     return;
 }
 
+MicroTAGE::TageMeta::TageMeta(const ThreadHistoryState &state)
+    : tagFoldedHist(snapshotFoldedHist(state.tagFoldedHist)),
+      indexFoldedHist(snapshotFoldedHist(state.indexFoldedHist)),
+      altTagFoldedHist(snapshotFoldedHist(state.altTagFoldedHist)),
+      aheadIndexFoldedHistValid(!state.aheadIndexFoldedHist.empty())
+{
+    if (aheadIndexFoldedHistValid) {
+        aheadIndexFoldedHist =
+            snapshotFoldedHist(state.aheadIndexFoldedHist.front());
+    }
+}
+
 /**
  * @brief Makes predictions for a stream of instructions using TAGE predictor
  *
@@ -327,14 +342,14 @@ MicroTAGE::dryRunCycle(Addr startPC) {
  * 3. Handles multiple prediction stages with different delays
  *
  * @param startPC Starting PC of the instruction stream
- * @param history Current branch history
  * @param stagePreds Vector of predictions for different pipeline stages
  */
 void
-MicroTAGE::putPCHistory(Addr startPC, const bitset &history, std::vector<FullBTBPrediction> &stagePreds) {
+MicroTAGE::putPCHistory(Addr startPC, const bitset &,
+                       std::vector<FullBTBPrediction> &stagePreds)
+{
     const ThreadID tid = predictorTid(stagePreds);
     const uint8_t asidHash = stagePreds.empty() ? 0 : stagePreds.front().asidHash;
-    const auto &state = historyState(tid);
     // Record prediction bank for next tick's conflict detection
     lastPredBankId = getBankId(startPC);
     predBankValid = true;
@@ -352,18 +367,7 @@ MicroTAGE::putPCHistory(Addr startPC, const bitset &history, std::vector<FullBTB
     // get prediction and save it
 
     // Clear old prediction metadata and save current history state
-    threadMeta[tid] = std::make_shared<TageMeta>();
-    threadMeta[tid]->tagFoldedHist = snapshotFoldedHist(state.tagFoldedHist);
-    threadMeta[tid]->altTagFoldedHist = snapshotFoldedHist(state.altTagFoldedHist);
-    threadMeta[tid]->indexFoldedHist = snapshotFoldedHist(state.indexFoldedHist);
-    threadMeta[tid]->aheadIndexFoldedHistValid =
-        !state.aheadIndexFoldedHist.empty();
-    if (threadMeta[tid]->aheadIndexFoldedHistValid) {
-        threadMeta[tid]->aheadIndexFoldedHist = snapshotFoldedHist(state.aheadIndexFoldedHist.front());
-    } else {
-        threadMeta[tid]->aheadIndexFoldedHist.clear();
-    }
-    threadMeta[tid]->history = history;
+    threadMeta[tid] = std::make_shared<TageMeta>(historyState(tid));
 
     if (getDelay() < stagePreds.size()) {
         threadMeta[tid]->abtbEntries =
@@ -388,20 +392,11 @@ MicroTAGE::getPredictionMeta(ThreadID tid) {
 
 void
 MicroTAGE::refreshPredictionMeta(Addr startPC,
-                                 const bitset &history,
+                                 const bitset &,
                                  FullBTBPrediction &pred)
 {
     const ThreadID tid = pred.tid;
-    const auto &state = historyState(tid);
-    auto meta = std::make_shared<TageMeta>();
-    meta->tagFoldedHist = snapshotFoldedHist(state.tagFoldedHist);
-    meta->altTagFoldedHist = snapshotFoldedHist(state.altTagFoldedHist);
-    meta->indexFoldedHist = snapshotFoldedHist(state.indexFoldedHist);
-    meta->aheadIndexFoldedHistValid = !state.aheadIndexFoldedHist.empty();
-    if (meta->aheadIndexFoldedHistValid) {
-        meta->aheadIndexFoldedHist = snapshotFoldedHist(state.aheadIndexFoldedHist.front());
-    }
-    meta->history = history;
+    auto meta = std::make_shared<TageMeta>(historyState(tid));
     meta->abtbEntries = getAbtbConditionalEntries(pred.btbEntries);
 
     for (const auto &btb_entry : meta->abtbEntries) {
@@ -701,8 +696,11 @@ MicroTAGE::handleNewEntryAllocation(const Addr &startPC,
     unsigned position = getBranchIndexInBlock(entry.branch.pc, startPC);
 
     for (unsigned ti = start_table; ti < numPredictors; ++ti) {
-        Addr newIndex = getTageIndex(startPC, ti, meta->indexFoldedHist[ti], asidHash, tid);
-        Addr newTag = getTageTag(startPC, ti, meta->tagFoldedHist[ti], meta->altTagFoldedHist[ti], position, asidHash);
+        Addr newIndex = getTageIndex(
+            startPC, ti, meta->indexFoldedHist[ti].get(), asidHash, tid);
+        Addr newTag = getTageTag(startPC, ti,
+            meta->tagFoldedHist[ti].get(), meta->altTagFoldedHist[ti].get(),
+            position, asidHash);
 
         auto &set = tageTable[ti][newIndex];
 
@@ -950,29 +948,6 @@ MicroTAGE::trainEntries(const std::vector<TrainingEntry> &entries_to_update,
                                  start_table, predMeta, asidHash, mode,
                                  allocated_table, allocated_index,
                                  allocated_way, tid);
-
-#ifndef UNIT_TEST
-        // Optional per-entry miss tracing is only kept for the resolved update path.
-        // The S3 teacher-update path shares the same provider/allocation mechanics,
-        // but does not currently feed the miss-trace database.
-        // if (!isS3Update && enableDB) {
-        //     TageMissTrace t;
-        //     std::string history_str;
-        //     boost::dynamic_bitset<> history_low50 = predMeta->history;
-        //     if (history_low50.size() > 50) {
-        //         history_low50.resize(50);  // get the lower 50 bits of history
-        //     }
-        //     boost::to_string(history_low50, history_str);
-        //     auto main_info = recomputed.mainInfo;
-        //     t.set(startPC, btb_entry.pc, main_info.way,
-        //         main_info.found, main_info.entry.counter, main_info.entry.useful,
-        //         main_info.table, main_info.index,
-        //         recomputed.useAlt, recomputed.taken, actual_taken, alloc_success,
-        //         allocated_table, allocated_index, allocated_way,
-        //         history_str, predMeta->indexFoldedHist[main_info.table]);
-        //     tageMissTrace->write_record(t);
-        // }
-#endif
     }
 
     if (utage_hit) {
