@@ -160,6 +160,8 @@ class BaseO3CPU(BaseCPU):
     fetchBufferSize = Param.Unsigned(66, "Fetch buffer size in bytes")
     enableTwoFetch = Param.Bool(False,
         "Enable two consecutive FTQ targets from one fetch buffer")
+    idealTwoFetch = Param.Bool(False,
+        "Prefetch and consume a second independent FTQ block per cycle with real I-cache timing")
     twoFetchMaxBytes = Param.Unsigned(64,
         "Maximum fetch-buffer window covered by two-fetch")
     fetchQueueSize = Param.Unsigned(48, "Fetch queue size in micro-ops "

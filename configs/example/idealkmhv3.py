@@ -41,6 +41,7 @@ def setKmhV3IdealParams(args, system):
         cpu.commitToFetchDelay = 4  # maybe we need to change iewToFetchDelay to 4, but now we use commit update bpu
         cpu.fetchQueueSize = 64
         cpu.enableTwoFetch = not args.smt
+        cpu.idealTwoFetch = not args.smt
 
         # decode
         cpu.fetchToDecodeDelay = 3
@@ -140,6 +141,7 @@ def setKmhV3IdealParams(args, system):
         if args.caches:
             cpu.icache.size = '64kB'
             cpu.icache.icache_data_bank_bytes = 8
+            cpu.icache.tag_load_read_ports = 100
             cpu.dcache.size = '64kB'
             cpu.dcache.tag_load_read_ports = 100
             cpu.dcache.mshrs = 16
