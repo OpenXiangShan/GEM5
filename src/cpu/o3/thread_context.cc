@@ -209,6 +209,8 @@ void
 ThreadContext::setMiscRegNoEffect(RegIndex misc_reg, RegVal val)
 {
     cpu->setMiscRegNoEffect(misc_reg, val, thread->threadId());
+    if (misc_reg == RiscvISA::MISCREG_VL)
+        cpu->setRenamedVL(thread->threadId(), val);
 
     conditionalSquash();
 }
@@ -217,6 +219,8 @@ void
 ThreadContext::setMiscReg(RegIndex misc_reg, RegVal val)
 {
     cpu->setMiscReg(misc_reg, val, thread->threadId());
+    if (misc_reg == RiscvISA::MISCREG_VL)
+        cpu->setRenamedVL(thread->threadId(), val);
 
     conditionalSquash();
 }

@@ -114,6 +114,8 @@ def format MatrixLsuOp(tile0, tile1, limit0, limit1,
 // default decode path selects the Matrix variant for a renamed tile CSR.
 def format MatrixCSRDispatch(code, *flags) {{
     iop = InstObjParams(name, Name, 'CSROp', code, flags)
+    if iop.operands.numSrcRegs == 0:
+        iop.padSrcRegIdx(1)
     header_output = BasicDeclare.subst(iop)
     decoder_output = CSRConstructor.subst(iop)
     exec_output = CSRExecute.subst(iop)
