@@ -1115,20 +1115,18 @@ ISA::unserialize(CheckpointIn &cp)
 
 const int WARN_FAILURE = 10000;
 
-const Addr INVALID_RESERVATION_ADDR = (Addr) -1;
-std::unordered_map<int, Addr> load_reservation_addrs;
+static std::unordered_map<ContextID, Addr> load_reservation_addrs;
 
 void
 ISA::handleLockedSnoop(PacketPtr pkt, Addr cacheBlockMask)
 {
-    Addr& load_reservation_addr = load_reservation_addrs[tc->contextId()];
-
-    if (load_reservation_addr == INVALID_RESERVATION_ADDR)
+    auto it = load_reservation_addrs.find(tc->contextId());
+    if (it == load_reservation_addrs.end())
         return;
-    Addr snoop_addr = pkt->getAddr() & cacheBlockMask;
+    const Addr snoop_addr = pkt->getAddr() & cacheBlockMask;
     DPRINTF(LLSC, "Locked snoop on address %x.\n", snoop_addr);
-    if ((load_reservation_addr & cacheBlockMask) == snoop_addr)
-        load_reservation_addr = INVALID_RESERVATION_ADDR;
+    if ((it->second & cacheBlockMask) == snoop_addr)
+        load_reservation_addrs.erase(it);
 }
 
 
@@ -1145,25 +1143,17 @@ ISA::handleLockedRead(const RequestPtr &req)
 bool
 ISA::handleLockedWrite(const RequestPtr &req, Addr cacheBlockMask)
 {
-    Addr& load_reservation_addr = load_reservation_addrs[tc->contextId()];
-    bool lr_addr_empty = (load_reservation_addr == INVALID_RESERVATION_ADDR);
+    auto it = load_reservation_addrs.find(tc->contextId());
+    const bool matches = it != load_reservation_addrs.end() &&
+                         it->second == (req->getPaddr() & ~Addr(0xf));
+    // Every SC consumes this hart's LR, including an address mismatch
+    // rejected here before the request reaches the cache.
+    if (it != load_reservation_addrs.end())
+        load_reservation_addrs.erase(it);
+    DPRINTF(LLSC, "[cid:%d]: SC addr %#x, reservation matched %d\n",
+            req->contextId(), req->getPaddr(), matches);
 
-    // Normally RISC-V uses zero to indicate success and nonzero to indicate
-    // failure (right now only 1 is reserved), but in gem5 zero indicates
-    // failure and one indicates success, so here we conform to that (it should
-    // be switched in the instruction's implementation)
-
-    DPRINTF(LLSC, "[cid:%d]: load_reservation_addrs empty? %s.\n",
-            req->contextId(),
-            lr_addr_empty ? "yes" : "no");
-    if (!lr_addr_empty) {
-        DPRINTF(LLSC, "[cid:%d]: addr = %x.\n", req->contextId(),
-                req->getPaddr() & ~0xF);
-        DPRINTF(LLSC, "[cid:%d]: last locked addr = %x.\n", req->contextId(),
-                load_reservation_addr);
-    }
-    if (lr_addr_empty
-            || load_reservation_addr != ((req->getPaddr() & ~0xF))) {
+    if (!matches) {
         req->setExtraData(0);
         int stCondFailures = tc->readStCondFailures();
         tc->setStCondFailures(++stCondFailures);

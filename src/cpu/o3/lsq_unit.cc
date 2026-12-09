@@ -392,7 +392,7 @@ LSQUnit::completeDataAccess(PacketPtr pkt)
             assert(inst->effSize <= sizeof(cpu->diffInfo.amoOldGoldenValue));
             if (system->params().golden_mem_at_write) {
                 panic_if(!inst->xsMeta->difftestAmo,
-                         "Missing Classic AMO observation at %#x", pkt->getAddr());
+                         "Missing write-time AMO observation at %#x", pkt->getAddr());
             } else {
                 // Response-accounted protocols update golden memory in completeStore.
                 std::memcpy(inst->getAmoOldGoldenValuePtr(),
@@ -979,13 +979,13 @@ LSQUnit::checkSnoop(PacketPtr pkt)
 
     DPRINTF(LSQUnit, "Got snoop for address %#x\n", pkt->getAddr());
 
-    for (int x = 0; x < cpu->numContexts(); x++) {
-        gem5::ThreadContext *tc = cpu->getContext(x);
-        bool no_squash = cpu->thread[x]->noSquashFromTC;
-        cpu->thread[x]->noSquashFromTC = true;
-        tc->getIsaPtr()->handleLockedSnoop(pkt, cacheBlockMask);
-        cpu->thread[x]->noSquashFromTC = no_squash;
-    }
+    // LSQ dispatches a snoop to each affected hart's unit. A sibling's
+    // local-write snoop must not clear the originating hart's reservation.
+    auto *tc = cpu->getContext(lsqID);
+    bool no_squash = cpu->thread[lsqID]->noSquashFromTC;
+    cpu->thread[lsqID]->noSquashFromTC = true;
+    tc->getIsaPtr()->handleLockedSnoop(pkt, cacheBlockMask);
+    cpu->thread[lsqID]->noSquashFromTC = no_squash;
 
     if (loadQueue.empty())
         return;

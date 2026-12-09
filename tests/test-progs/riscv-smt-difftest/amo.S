@@ -1,5 +1,5 @@
 /* Build with the same RV64IMA toolchain and link.ld as forward.S.
- * Define CAS to include AMOCAS.Q success and failure on a Zacas REF.
+ * Define CAS to exercise AMOCAS.W/D/Q with a Zacas-capable REF.
  * Run with smt_idealkmhv3.py and a multi-hart NEMU REF.
  */
 .section .text.init
@@ -27,6 +27,14 @@ checked_add:
     li t2, 7
     bne t1, t2, fail
 #ifdef CAS
+    /* W succeeds but writes the original bytes. D fails against those bytes. */
+    li a0, 7
+    li a2, 7
+    .insn r 0x2f, 2, 0x14, a0, s0, a2
+    bne a0, a2, fail
+    li a0, 3
+    .insn r 0x2f, 3, 0x14, a0, s0, a2
+    bne a0, a2, fail
     addi s0, s0, 16
     li a0, 11
     li a1, 12

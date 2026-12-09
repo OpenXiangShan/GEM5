@@ -115,6 +115,7 @@ output exec {{
 #include "arch/riscv/regs/misc.hh"
 #include "arch/riscv/regs/vector.hh"
 #include "arch/riscv/utility.hh"
+#include "base/atomic_compare_exchange.hh"
 #include "base/condcodes.hh"
 #include "config/gem5_enable_matrix.hh"
 #include "cpu/base.hh"

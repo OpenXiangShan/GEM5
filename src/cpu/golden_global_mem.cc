@@ -99,18 +99,24 @@ GoldenGloablMem::recordScalarRead(Packet *pkt)
 AmoDifftestData *
 GoldenGloablMem::beginAtomic(Packet *pkt)
 {
-    if (pkt->fromCache() || !pkt->req->hasXsMetadata()) {
+    return pkt->fromCache() ? nullptr :
+        beginAtomic(*pkt->req, pkt->getAddr(), pkt->getSize());
+}
+
+AmoDifftestData *
+GoldenGloablMem::beginAtomic(const Request &req, Addr addr, unsigned size)
+{
+    if (!req.hasXsMetadata()) {
         return nullptr;
     }
-    const auto &inst = pkt->req->getXsMetadata().instXsMetadata;
+    const auto &inst = req.getXsMetadata().instXsMetadata;
     if (!inst) {
         return nullptr;
     }
-    panic_if(pkt->getSize() > sizeof(AmoDifftestData::Bytes),
-             "Oversized difftest AMO at %#x", pkt->getAddr());
+    panic_if(size > sizeof(AmoDifftestData::Bytes),
+             "Oversized difftest AMO at %#x", addr);
     inst->difftestAmo = std::make_unique<AmoDifftestData>();
-    readGoldenMem(pkt->getAddr(), inst->difftestAmo->before.data(),
-                  pkt->getSize());
+    readGoldenMem(addr, inst->difftestAmo->before.data(), size);
     return inst->difftestAmo.get();
 }
 

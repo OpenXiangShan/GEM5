@@ -47,6 +47,7 @@ Tick clockEdge();
 Tick curTick();
 Tick cyclesToTicks(Cycles c);
 Cycles ticksToCycles(Tick t);
+void recordCoherentWrite(RequestPtr, DataBlock, bool);
 void set_cache_entry(AbstractCacheEntry b);
 void unset_cache_entry();
 void set_tbe(TBE b);
@@ -733,6 +734,7 @@ void prepareRequestRetry(TBE tbe, CHIRequestMsg & out_msg) {
   out_msg.allowRetry := false;
 
   out_msg.addr := tbe.addr;
+  out_msg.txnId := tbe.txnId;
   out_msg.requestor := machineID;
   out_msg.fwdRequestor := tbe.requestor;
   out_msg.accAddr := tbe.pendReqAccAddr;
@@ -1249,11 +1251,10 @@ bool isWriteReqType(CHIRequestType type) {
 }
 
 bool isAtomicReqType(CHIRequestType type) {
-  if (type == CHIRequestType:AtomicLoad ||
-      type == CHIRequestType:AtomicStore) {
-    return true;
-  }
-  return false;
+  return type == CHIRequestType:AtomicLoad ||
+         type == CHIRequestType:AtomicStore ||
+         type == CHIRequestType:AtomicReturn ||
+         type == CHIRequestType:AtomicNoReturn;
 }
 
 bool isStashReqType(CHIRequestType type) {
