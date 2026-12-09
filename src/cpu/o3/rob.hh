@@ -50,15 +50,9 @@
 #include <utility>
 #include <vector>
 
-#include "config/gem5_enable_matrix.hh"
-
-#if GEM5_ENABLE_MATRIX
-#include <boost/circular_buffer.hpp>
-
-#endif
-
 #include "base/statistics.hh"
 #include "base/types.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "config/the_isa.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
@@ -341,10 +335,10 @@ class ROB
                             ThreadID tid);
 
 #if GEM5_ENABLE_MATRIX
+    bool shouldTrackMatrixAmu(const DynInstPtr &inst) const;
+    bool canAllocateMatrixAmu(ThreadID tid, unsigned demand);
     void noteMatrixAmuWriteback(const DynInstPtr &inst);
     void noteMatrixAmuCommit(const DynInstPtr &inst);
-    bool canAllocateMatrixAmu(ThreadID tid,
-        const boost::circular_buffer<DynInstPtr> &insts, unsigned rename_width);
     void issueMatrixAmu();
 #endif
 
@@ -404,7 +398,6 @@ class ROB
     /** Reset the ROB state */
     void resetState();
 #if GEM5_ENABLE_MATRIX
-    bool shouldTrackMatrixAmu(const DynInstPtr &inst) const;
     void insertMatrixAmuEntry(const DynInstPtr &inst);
     void squashMatrixAmuEntry(ThreadID tid, InstSeqNum seq_num);
 #endif

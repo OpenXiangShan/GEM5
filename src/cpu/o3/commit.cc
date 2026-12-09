@@ -2682,8 +2682,15 @@ Commit::moveInstsToBuffer()
         const unsigned allocation = rob->isHybrid() ? hybrid_plan.size() : lanes;
         bool block = !rob->canAllocate(i, allocation) || robblock;
 #if GEM5_ENABLE_MATRIX
-        block = block ||
-            !rob->canAllocateMatrixAmu(i, fixedbuffer[i], renameWidth);
+        if (!block && cpu->isMatrixBackendEnabled()) {
+            const auto first = fixedbuffer[i].cbegin();
+            const unsigned demand = std::count_if(
+                first, first + lanes, [this](const RenameInput &lane) {
+                    return rob->shouldTrackMatrixAmu(lane.inst) &&
+                           !lane.inst->isSquashed();
+                });
+            block = !rob->canAllocateMatrixAmu(i, demand);
+        }
 #endif
         bool active = !block && !fixedbuffer[i].empty();
         StallReason block_reason = StallReason::NoStall;

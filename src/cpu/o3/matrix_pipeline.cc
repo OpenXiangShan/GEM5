@@ -108,7 +108,6 @@
 
 #include "cpu/o3/matrix_pipeline.hh"
 
-#include <algorithm>
 #include <cassert>
 #include <utility>
 
@@ -189,21 +188,8 @@ DynInst::readStagedMatrixTokenReady(RegVal token_idx, RegVal threshold,
 }
 
 bool
-ROB::canAllocateMatrixAmu(ThreadID tid,
-    const boost::circular_buffer<DynInstPtr> &insts, unsigned rename_width)
+ROB::canAllocateMatrixAmu(ThreadID tid, unsigned demand)
 {
-    if (!matrixAmuBuffers) {
-        return true;
-    }
-    // The AMU tracks individual instructions, including members of a ROB group.
-    const unsigned count = std::min<unsigned>(insts.size(), rename_width);
-    unsigned demand = 0;
-    for (unsigned i = 0; i < count; ++i) {
-        const auto &inst = insts[i];
-        if (shouldTrackMatrixAmu(inst) && !inst->isSquashed()) {
-            ++demand;
-        }
-    }
     const unsigned available = matrixAmuBuffers[tid].numFreeEntries();
     DPRINTF(Commit, "Thread %i: AMU shadowFree %u shadowDemand %u\n",
             tid, available, demand);
