@@ -1461,9 +1461,8 @@ DecoupledBPUWithBTB::recoverHistoryForSquash(
         mgsc->recoverBwHist(s0BwHistory, context, bwhistUpdate);
         mgsc->recoverIHist(context, bwhistUpdate);
         mgsc->recoverLHist(s0LHistory, context, ghistUpdate);
-        mgsc->recoverCallHistory(context);
-        mgsc->advanceCallHistory(tid, ghistUpdate, recoveryBranch,
-                                 squashType == SQUASH_CTRL && actuallyTaken);
+        mgsc->recoverCallHistory(context, ghistUpdate, recoveryBranch,
+                                squashType == SQUASH_CTRL && actuallyTaken);
     }
 
     // Update global history with actual outcome

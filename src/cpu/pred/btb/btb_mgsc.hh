@@ -157,7 +157,9 @@ class BTBMGSC : public TimedBaseBTBPredictor
     void clearCallHistory(ThreadID tid) { historyState(tid).calls.clear(); }
     void advanceCallHistory(ThreadID tid, const DirectionHistoryUpdate &update,
                             const BranchInfo &terminal, bool takenTerminal);
-    void recoverCallHistory(const HistoryRecoveryContext &context);
+    void recoverCallHistory(const HistoryRecoveryContext &context,
+                            const DirectionHistoryUpdate &update,
+                            const BranchInfo &terminal, bool takenTerminal);
 
     void tickStart() override;
 
@@ -574,6 +576,7 @@ class BTBMGSC : public TimedBaseBTBPredictor
         static auto &gTable(BTBMGSC &mgsc) { return mgsc.gTable; }
         static auto &pTable(BTBMGSC &mgsc) { return mgsc.pTable; }
         static auto &biasTable(BTBMGSC &mgsc) { return mgsc.biasTable; }
+        static const auto &callTables(const BTBMGSC &mgsc) { return mgsc.callTables; }
 
         static auto &updateThreshold(BTBMGSC &mgsc) { return mgsc.updateThreshold; }
         static auto &pUpdateThreshold(BTBMGSC &mgsc) { return mgsc.pUpdateThreshold; }

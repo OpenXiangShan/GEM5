@@ -43,12 +43,12 @@ class CallStackHistory
         if (unconditional)
             next = (next << 1) | 1;
         write(top, next);
+        if (ret)
+            top = (top + frames.size() - 1) % frames.size();
         if (call) {
             top = (top + 1) % frames.size();
             write(top, 0);
         }
-        if (ret)
-            top = (top + frames.size() - 1) % frames.size();
     }
 
     void restore(Checkpoint saved)
