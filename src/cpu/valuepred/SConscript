@@ -3,6 +3,7 @@ Import('*')
 SimObject('ValuePredictor.py',
           sim_objects=[
             'ValuePredictor',
+            'OracleMDP',
             'CVPArb',
             'CVPFixedPriorityArb',
             'CVPRandomArb',
@@ -18,6 +19,8 @@ SimObject('ValuePredictor.py',
           enums=['ValuePredType'])
 
 Source('valuepred_unit.cc')
+Source('oracle_mdp.cc')
+GTest('oracle_mdp.test', 'oracle_mdp.test.cc')
 Source('composite_value_predictor_arb.cc')
 Source('composite_value_predictor.cc')
 Source('enhanced_stride.cc')

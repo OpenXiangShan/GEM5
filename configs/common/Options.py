@@ -255,6 +255,16 @@ def addNoISAOptions(parser, configure_xiangshan=False):
                         help="use external port for SystemC TLM cosimulation")
 
 def addCommonOptions(parser, configure_xiangshan=False):
+    parser.add_argument(
+        "--mdp-oracle", default="off",
+        choices=["off", "no_mdp", "ss_oracle_filter", "oracle_wait", "oracle_smb"],
+        help="KMHV3 MDP upper bound: off preserves native configuration; "
+             "no_mdp disables predicted waits; ss_oracle_filter removes false "
+             "StoreSet waits; oracle_wait waits for the true producer; "
+             "oracle_smb also bypasses ready store data. Enabled modes replace "
+             "value prediction and require single-hart NEMU DiffTest with a "
+             "memory-attachment-capable REF.")
+
     # start by adding the base options that do not assume an ISA
     addNoISAOptions(parser,configure_xiangshan=configure_xiangshan)
 

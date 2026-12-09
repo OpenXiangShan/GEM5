@@ -79,6 +79,8 @@ namespace gem5
 
 struct BaseO3CPUParams;
 
+namespace valuepred { class OracleMDP; }
+
 namespace o3
 {
 
@@ -111,6 +113,8 @@ class LSQUnit
 
     using LSQRequest = LSQ::LSQRequest;
   private:
+    valuepred::OracleMDP *oracle = nullptr;
+    void processOracleBypass();
     class LSQEntry
     {
       private:

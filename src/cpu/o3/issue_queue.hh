@@ -513,6 +513,10 @@ class Scheduler : public SimObject
     void setCPU(CPU* cpu, LSQ* lsq, IEW* iew);
     void resetDepGraph(uint64_t numPhysRegs);
     void setAllScoreBoard(PhysRegIdPtr reg);
+    bool regValueReady(PhysRegIdPtr reg) const
+    {
+        return reg->isFixedMapping() || bypassScoreboard[reg->flatIndex()];
+    }
     void setMemDepUnit(MemDepUnit* memDepUnit) { this->memDepUnit = memDepUnit; }
     void setMainRdpOpt(bool enable);
 

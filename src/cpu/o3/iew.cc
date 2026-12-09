@@ -64,6 +64,7 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/op_class.hh"
 #include "cpu/timebuf.hh"
+#include "cpu/valuepred/oracle_mdp.hh"
 #include "debug/Activity.hh"
 #include "debug/Counters.hh"
 #include "debug/DecoupleBP.hh"
@@ -807,6 +808,8 @@ IEW::notifyValueAvailable(const DynInstPtr &inst, RegVal actualValue)
     value_info.actualValue = actualValue;
     value_info.cycle = static_cast<uint64_t>(cpu->curCycle());
     valuePred->valueAvailable(value_info, inst->vpRecord.get());
+    if (auto *oracle = dynamic_cast<valuepred::OracleMDP *>(valuePred))
+        oracle->verify(inst, actualValue);
     unregisterLatePrediction(inst);
 
     DPRINTF(EgDiff,

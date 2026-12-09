@@ -123,6 +123,9 @@ def setKmhV3Params(args, system):
                 arb=CVPConfidenceArb(counterBits=6),
             )
 
+        if args.mdp_oracle != "off":
+            cpu.valuePred = OracleMDP(mode=args.mdp_oracle)
+
         # lsu
         cpu.StoreWbStage = 4
         cpu.EnableLdMissReplay = True

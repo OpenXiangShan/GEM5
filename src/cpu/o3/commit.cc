@@ -69,6 +69,7 @@
 #include "cpu/timebuf.hh"
 #include "cpu/valuepred/es_metadata.hh"
 #include "cpu/valuepred/example_value_predictor_metadata.hh"
+#include "cpu/valuepred/oracle_mdp.hh"
 #include "debug/Activity.hh"
 #include "debug/Commit.hh"
 #include "debug/CommitRate.hh"
@@ -2476,6 +2477,8 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
     }
 
     if (valuePred) {
+        if (auto *oracle = dynamic_cast<valuepred::OracleMDP *>(valuePred))
+            oracle->retire(head_inst);
         valuepred::VPCommitInfo commit_info;
         commit_info.seqNo = head_inst->seqNum;
         commit_info.tid = tid;

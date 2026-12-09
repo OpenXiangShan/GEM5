@@ -17,6 +17,15 @@ class ValuePredictor(SimObject):
     abstract = True
     numThreads = Param.Unsigned(Parent.numThreads, "Number of threads")
 
+
+class OracleMDP(ValuePredictor):
+    type = "OracleMDP"
+    cxx_class = "gem5::valuepred::OracleMDP"
+    cxx_header = "cpu/valuepred/oracle_mdp.hh"
+    mode = Param.String(
+        "oracle_wait", "MDP upper bound: no_mdp, ss_oracle_filter, oracle_wait, or oracle_smb")
+
+
 class EStride(ValuePredictor):
     type = "EStride"
     cxx_class = "gem5::valuepred::EStride"

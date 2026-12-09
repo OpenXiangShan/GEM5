@@ -72,6 +72,8 @@ struct SNHash
 
 struct BaseO3CPUParams;
 
+namespace valuepred { class OracleMDP; }
+
 namespace o3
 {
 
@@ -244,6 +246,7 @@ class MemDepUnit
      *  this unit what instruction the newly added instruction is dependent
      *  upon.
      */
+    valuepred::OracleMDP *oracle = nullptr;
     StoreSet depPred;
     PHAST phastPred;
 
