@@ -130,9 +130,11 @@ def setKmhV3IdealParams(args, system):
             cpu.branchPred.tage.numWays = [2, 2, 4, 2, 2, 2, 2, 2]
             cpu.branchPred.microtage.trainingStage = "Resolve"
             cpu.branchPred.microtage.usingS3Pred = False
-            # Enable 2 Taken on ideal KMHv3 config
-            cpu.branchPred.pairtage.enabled = True
-            cpu.branchPred.pairtage.enableTwoTaken = True
+            # Enable ideal 2-taken on ideal KMHv3 config (disable PairTAGE)
+            cpu.branchPred.pairtage.enabled = False
+            cpu.branchPred.pairtage.enableTwoTaken = False
+            if not args.smt:
+                cpu.branchPred.idealPredictionsPerCycle = 2
 
         # l1 cache per core
         if args.caches:
