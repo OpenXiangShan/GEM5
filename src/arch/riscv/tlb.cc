@@ -362,7 +362,9 @@ TLB::l2RefillLine(int level, Addr vpn)
     }
 
     const size_t victim = l2ReplacementFor(level).getVictim(first, ways);
-    // The superpage sizes share a bank and use its eviction counter.
+    // Superpage sizes share one bank and one eviction counter.
+    const int stats_level = std::min(level, static_cast<int>(L_L2sp3));
+    stats.l2TlbEvictions[stats_level]++;
     l2TLBRemove(victim * ptes_per_entry,
                 std::min(level, static_cast<int>(L_L2sp3)));
     return victim;
@@ -647,9 +649,27 @@ TLB::lookupL2TLB(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden, int f
         entry_l2 = entry_l2sp1;
     }
 
-    if (!hidden && entry_l2) {
-        l2ReplacementFor(f_level).touch(l2ReplacementUnit(entry_l2, f_level),
-                                        nextSeq());
+    if (!hidden) {
+        const int stats_level =
+            std::min(f_level, static_cast<int>(L_L2sp3));
+        if (mode == BaseMMU::Write) {
+            stats.l2TlbWriteAccesses[stats_level]++;
+            if (entry_l2)
+                stats.l2TlbWriteHits[stats_level]++;
+            else
+                stats.l2TlbWriteMisses[stats_level]++;
+        } else {
+            stats.l2TlbReadAccesses[stats_level]++;
+            if (entry_l2)
+                stats.l2TlbReadHits[stats_level]++;
+            else
+                stats.l2TlbReadMisses[stats_level]++;
+        }
+
+        if (entry_l2) {
+            l2ReplacementFor(f_level).touch(
+                l2ReplacementUnit(entry_l2, f_level), nextSeq());
+        }
     }
 
     if (sign_used) {
@@ -776,8 +796,10 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
         return newEntry;
     }
 
-    if (freeList.empty())
+    if (freeList.empty()) {
+        stats.l1tlbEvictions++;
         remove(l1Replacement.getVictim(0, size));
+    }
 
     newEntry = freeList.front();
     freeList.pop_front();
@@ -3047,6 +3069,20 @@ TLB::TlbStats::TlbStats(statistics::Group *parent)
                "write hits in l2tlb"),
       ADD_STAT(ReadL2Tlbl0Hits, statistics::units::Count::get(),
                "read hits in l2tlb"),
+      ADD_STAT(l2TlbReadHits, statistics::units::Count::get(),
+               "non-hidden read hits by L2 TLB bank"),
+      ADD_STAT(l2TlbReadMisses, statistics::units::Count::get(),
+               "non-hidden read misses by L2 TLB bank"),
+      ADD_STAT(l2TlbReadAccesses, statistics::units::Count::get(),
+               "non-hidden read accesses by L2 TLB bank"),
+      ADD_STAT(l2TlbWriteHits, statistics::units::Count::get(),
+               "non-hidden write hits by L2 TLB bank"),
+      ADD_STAT(l2TlbWriteMisses, statistics::units::Count::get(),
+               "non-hidden write misses by L2 TLB bank"),
+      ADD_STAT(l2TlbWriteAccesses, statistics::units::Count::get(),
+               "non-hidden write accesses by L2 TLB bank"),
+      ADD_STAT(l2TlbEvictions, statistics::units::Count::get(),
+               "capacity evictions by L2 TLB bank"),
       ADD_STAT(squashedInsertL2, statistics::units::Count::get(),
                "number of l2 squashe pte insert"),
       ADD_STAT(ALLInsertL2, statistics::units::Count::get(),
@@ -3057,6 +3093,8 @@ TLB::TlbStats::TlbStats(statistics::Group *parent)
                "l2 read squashed hits"),
       ADD_STAT(l1tlbRemove, statistics::units::Count::get(),
                "l1tlb remove num"),
+      ADD_STAT(l1tlbEvictions, statistics::units::Count::get(),
+               "L1 TLB capacity evictions"),
       ADD_STAT(l1tlbUsedRemove, statistics::units::Count::get(),
                "l1tlb used remove"),
       ADD_STAT(l1tlbUnusedRemove, statistics::units::Count::get(),
@@ -3114,6 +3152,27 @@ TLB::TlbStats::TlbStats(statistics::Group *parent)
                "Total TLB (read and write) accesses",
                readAccesses + writeAccesses)
 {
+    l2TlbReadHits.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbReadMisses.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbReadAccesses.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbWriteHits.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbWriteMisses.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbWriteAccesses.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbEvictions.init(L_L2SUM).flags(gem5::statistics::total);
+
+    const std::array<const char *, L_L2sp3 + 1> l2BankNames = {
+        "unused", "L3", "L2", "L1", "L0", "SP"};
+    for (int level = L_L2L3; level <= L_L2sp3; ++level) {
+        const char *bank = l2BankNames[level];
+        l2TlbReadHits.subname(level, bank);
+        l2TlbReadMisses.subname(level, bank);
+        l2TlbReadAccesses.subname(level, bank);
+        l2TlbWriteHits.subname(level, bank);
+        l2TlbWriteMisses.subname(level, bank);
+        l2TlbWriteAccesses.subname(level, bank);
+        l2TlbEvictions.subname(level, bank);
+    }
+
     l2tlbRemove
         .init(L_L2SUM)
         .flags(gem5::statistics::total);

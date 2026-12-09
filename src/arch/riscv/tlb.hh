@@ -157,12 +157,20 @@ class TLB : public BaseTLB
         statistics::Scalar ReadL2l0TlbMisses;
         statistics::Scalar writeL2Tlbl0Hits;
         statistics::Scalar ReadL2Tlbl0Hits;
+        statistics::Vector l2TlbReadHits;
+        statistics::Vector l2TlbReadMisses;
+        statistics::Vector l2TlbReadAccesses;
+        statistics::Vector l2TlbWriteHits;
+        statistics::Vector l2TlbWriteMisses;
+        statistics::Vector l2TlbWriteAccesses;
+        statistics::Vector l2TlbEvictions;
         statistics::Scalar squashedInsertL2;
         statistics::Scalar ALLInsertL2;
         statistics::Scalar writeL2l0TlbSquashedHits;
         statistics::Scalar ReadL2l0TlbSquashedHits;
 
         statistics::Scalar l1tlbRemove;
+        statistics::Scalar l1tlbEvictions;
         statistics::Scalar l1tlbUsedRemove;
         statistics::Scalar l1tlbUnusedRemove;
         statistics::Scalar l1CompressPotentialAttempts;
