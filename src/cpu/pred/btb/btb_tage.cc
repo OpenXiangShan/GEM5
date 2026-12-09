@@ -766,9 +766,8 @@ BTBTAGE::handleNewEntryAllocation(const Addr &startPC,
                                  AllocationTraceInfo &allocInfo) {
     const bool adaptive = numPredictors == 8;
     auto &state = allocation[usesTidPartitionedStorage() ? tid : 0];
-    unsigned budget = 1;
-    if (adaptive && state.pressure < 16)
-        budget = state.pressure < 4 ? 3 : 2;
+    // Only installations consume allocation writes, at most two per miss.
+    const unsigned budget = adaptive && state.pressure < 16 ? 2 : 1;
     unsigned installed = 0;
     unsigned blocked = 0;
     int &resetCnt = usesTidPartitionedStorage() ?
@@ -821,12 +820,6 @@ BTBTAGE::handleNewEntryAllocation(const Addr &startPC,
 
         if (selected_way != -1) {
             auto &victim = set[selected_way];
-            if (adaptive && victim.valid && std::abs(victim.counter * 2 + 1) > 3) {
-                victim.counter += victim.counter > 0 ? -1 : 1;
-                ++blocked;
-                ++tageStats.allocDecay;
-                continue;
-            }
             short newCounter = actual_taken ? 0 : -1;
             DPRINTF(TAGE, "allocating entry in table %d[%lu][%u], tag %lu (with pos %u), counter %d, pc %#lx\n",
                     ti, newIndex, selected_way, newTag, position, newCounter, entry.pc);
@@ -1417,7 +1410,6 @@ BTBTAGE::TageStats::TageStats(statistics::Group* parent, int numPredictors, int 
     ADD_STAT(updateAllocFailureNoValidTable, statistics::units::Count::get(), "alloc failure no valid table when update"),
     ADD_STAT(updateAllocSuccess, statistics::units::Count::get(), "alloc success when update"),
     ADD_STAT(allocMultiple, statistics::units::Count::get(), "requests installing multiple entries"),
-    ADD_STAT(allocDecay, statistics::units::Count::get(), "unused strong entries weakened"),
     ADD_STAT(allocCorrected, statistics::units::Count::get(), "raw errors corrected by final prediction"),
     ADD_STAT(allocSampled, statistics::units::Count::get(), "corrected errors sampled for allocation"),
     ADD_STAT(updateMispred, statistics::units::Count::get(), "mispred when update"),

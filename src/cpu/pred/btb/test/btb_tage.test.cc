@@ -610,7 +610,7 @@ TEST_F(BTBTAGETest, AsidChangesTagWithinSameRow)
     BTBTAGE native(8);
     const Addr start = 0x1000;
     const int table = 3;
-    auto branch = createBTBEntry(start, true, true, 0);
+    auto branch = createBTBEntry(start, true, true, -1);
     const auto index = native.getTageIndex(start, table);
     auto &row = native.tageTable[table][index];
     for (unsigned way = 0; way < 2; ++way) {
@@ -631,6 +631,12 @@ TEST_F(BTBTAGETest, NativeAllocationUsesFinalDirection)
 {
     BTBTAGE native(8);
     const Addr start = 0x1000;
+    // All eight candidate rows contain strong, replaceable non-matches.
+    for (unsigned t = 0; t < native.tageTable.size(); ++t) {
+        const Addr tag = native.getTageTag(start, t, 0, 0, 0, 0) ^ 1;
+        for (auto &way : native.tageTable[t][native.getTageIndex(start, t)])
+            way = BTBTAGE::TageEntry(tag, 3, start + 4);
+    }
     auto entry = createBTBEntry(start, true, true, 1);
     ASSERT_TRUE(predictTAGE(&native, start, {entry}, history, stagePreds));
     auto stream = createStream(start, entry, native.getPredictionMeta());
@@ -642,8 +648,14 @@ TEST_F(BTBTAGETest, NativeAllocationUsesFinalDirection)
     EXPECT_EQ(native.tageStats.updateAllocSuccess, 0u);
     stream.predTaken = true;
     native.update(PredictionUpdateContext(stream), packet);
-    EXPECT_EQ(native.tageStats.updateAllocSuccess, 3u);
+    EXPECT_EQ(native.tageStats.updateAllocSuccess, 2u);
     EXPECT_EQ(native.tageStats.allocMultiple, 1u);
+    unsigned changed = 0;
+    for (unsigned t = 0; t < native.tageTable.size(); ++t) {
+        for (const auto &way : native.tageTable[t][native.getTageIndex(start, t)])
+            changed += way.counter != 3;
+    }
+    EXPECT_EQ(changed, 2u);
 }
 
 // Test basic prediction functionality

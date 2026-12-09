@@ -385,7 +385,6 @@ class BTBTAGE : public TimedBaseBTBPredictor
         Scalar updateAllocFailureNoValidTable;
         Scalar updateAllocSuccess;
         Scalar allocMultiple{};
-        Scalar allocDecay{};
         Scalar allocCorrected{};
         Scalar allocSampled{};
         Scalar updateMispred;
