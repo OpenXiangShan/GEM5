@@ -46,6 +46,7 @@
 
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/frontend_topdown.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/reg_class.hh"
 #include "debug/Activity.hh"
@@ -531,11 +532,27 @@ Rename::tick()
         stallSig->decodeBlockReason[i] =
             stallSig->blockDecode[i] ? block_reason : StallReason::NoStall;
         toDecode->renameInfo[i].blockReason = stallSig->decodeBlockReason[i];
-        if (block && !fixedbuffer[i].empty()) {
+        if (fromCommit->commitInfo[i].squash ||
+            fromCommit->commitInfo[i].robSquashing) {
+            if (block && !fixedbuffer[i].empty()) {
+                if (auto *dip = cpu->getDip()) {
+                    dip->renameBlock(fixedbuffer[i].front(),
+                                     !can_rename || rab_full);
+                }
+            }
+            setAllStalls(
+                i, squashCauseToStallReason(fromCommit->commitInfo[i].squashCause));
+        } else if (block && !fixedbuffer[i].empty()) {
             if (auto *dip = cpu->getDip()) {
                 dip->renameBlock(fixedbuffer[i].front(), !can_rename || rab_full);
             }
-            setAllStalls(i, block_reason);
+            setAllStalls(i, block_reason != StallReason::NoStall ?
+                                block_reason :
+                                StallReason::OtherStall);
+        } else if (fixedbuffer[i].empty()) {
+            propagateEmptyStageLanes(renameStalls[i], renameWidth,
+                                     fromDecode->decodeStallReason[i],
+                                     StallReason::OtherFetchStall);
         }
         if (active) {
             active_tids.push_back(i);
@@ -607,17 +624,27 @@ Rename::tick()
         renamed_this_cycle += renamed;
         threads_renamed += renamed != 0;
 
+        const StallReason local_stall =
+            stallSig->blockRename[tid] ?
+                stallSig->renameBlockReason[tid] :
+                (!renameStalls[tid].empty() ? renameStalls[tid][0] :
+                                              StallReason::NoStall);
         if (stallSig->blockRename[tid]) {
-            setAllStalls(tid, stallSig->renameBlockReason[tid]);
             stats.smtStallEvents[stallSig->renameBlockReason[tid]].sample(tid);
-        } else if (!renameStalls[tid].empty() &&
-                   renameStalls[tid][0] == StallReason::NoStall) {
-            const auto &decode_stalls = fromDecode->decodeStallReason[tid];
-            for (unsigned lane = 0; lane < renameStalls[tid].size(); ++lane) {
-                renameStalls[tid][lane] = lane < renamed ?
-                    StallReason::NoStall :
+        }
+        const auto &decode_stalls = fromDecode->decodeStallReason[tid];
+        for (unsigned lane = 0; lane < renameStalls[tid].size(); ++lane) {
+            if (lane < renamed) {
+                renameStalls[tid][lane] = StallReason::NoStall;
+            } else if (local_stall != StallReason::NoStall) {
+                renameStalls[tid][lane] = local_stall;
+            } else {
+                const StallReason dr =
                     lane < decode_stalls.size() ? decode_stalls[lane] :
-                    StallReason::NoStall;
+                                                  StallReason::OtherFragStall;
+                renameStalls[tid][lane] =
+                    (dr == StallReason::NoStall) ? StallReason::OtherFragStall :
+                                                   dr;
             }
         }
         stallSig->decodeBlockReason[tid] =

@@ -1665,6 +1665,17 @@ TraceFetch::handleTraceBPValidation(ThreadID tid, const DynInstPtr &instruction,
                 Addr corr_target = traceInstr.getBranchTaken() && traceInstr.getHasBranchTarget()
                                     ? traceInstr.getBranchTarget()
                                     : ft_pc;
+                if (traceStallRemaining > Cycles(0) && fetch.dbpbtb) {
+                    RiscvISA::PCState corr_pc;
+                    corr_pc.set(corr_target);
+                    fetch.latchTracePenaltyStall(
+                        tid,
+                        fetch.dbpbtb->classifyControlRedirectBlame(
+                            instruction->getFtqId(), instruction->pcState(),
+                            corr_pc, instruction, instruction->staticInst,
+                            instruction->getInstBytes(),
+                            traceInstr.getBranchTaken(), tid, false));
+                }
                 DPRINTF(Fetch,
                         "[tid:%i] Trace/BP mismatch observed (predPC=0x%llx, corr=0x%llx); "
                         "defer correction to later stage squash\n",

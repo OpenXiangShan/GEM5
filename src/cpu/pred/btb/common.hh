@@ -294,6 +294,7 @@ struct FetchTarget
 
     int s1Source; // which stage the prediction comes from
     int s3Source; // which stage the prediction comes from
+    uint8_t rtlS3Source{0}; // RTL Bpu.scala:701-708 S3 prediction source kind
 
    FetchTarget()
        : tid(0),
@@ -533,6 +534,7 @@ struct FullBTBPrediction
     //only use for countering the source of the prediction
     int s1Source;
     int s3Source;
+    uint8_t rtlS3Source{0};
     FullBTBPrediction() :
         tid(0),
         asidHash(0),

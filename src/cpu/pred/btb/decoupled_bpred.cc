@@ -9,6 +9,7 @@
 #include "cpu/o3/bpu_update.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/frontend_topdown.hh"
 #include "cpu/o3/trace/TraceBranchTruth.hh"
 #include "cpu/pred/btb/folded_hist.hh"
 #include "cpu/thread_context.hh"
@@ -320,6 +321,11 @@ DecoupledBPUWithBTB::tick()
 {
     DPRINTF(Override, "DecoupledBPUWithBTB::tick()\n");
 
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        threads[tid].consumedOverrideBubbleThisTick = false;
+        threads[tid].blockedForUpdateThisTick = false;
+    }
+
     const auto scheduledTids = scheduleThreads();
     bool anyActiveThread = false;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
@@ -349,6 +355,7 @@ DecoupledBPUWithBTB::tick()
         if (threads[tid].blockPredictionPending) {
             DPRINTF(Override, "Prediction blocked to prioritize resolve update\n");
             dbpBtbStats.predictionBlockedForUpdate++;
+            threads[tid].blockedForUpdateThisTick = true;
             threads[tid].blockPredictionPending = false;
         } else {
             requestNewPrediction(tid);
@@ -366,6 +373,7 @@ DecoupledBPUWithBTB::tick()
         if (numOverrideBubbles > 0) {
             numOverrideBubbles--;
             dbpBtbStats.overrideBubbleNum++;
+            threads[tid].consumedOverrideBubbleThisTick = true;
             DPRINTF(Override, "Consuming override bubble, %d remaining\n", numOverrideBubbles);
         }
     }
@@ -495,6 +503,37 @@ DecoupledBPUWithBTB::setPredictionSources(ThreadID tid)
     // Source accounting uses saved base directions, not final taken bits.
     finalPred.s1Source = -1; // Fallthrough
     finalPred.s3Source = -1;
+    finalPred.rtlS3Source =
+        static_cast<uint8_t>(o3::RtlS3PredSource::Fallthrough);
+
+    const auto final_taken_entry = finalPred.getTakenEntry();
+    if (final_taken_entry.valid) {
+        // Mirror RTL BranchAttribute (Bpu.scala:445-446,701-708):
+        // PopAndPush (isReturn && isCall) is neither isReturn nor needIttage.
+        const bool rtl_is_return =
+            final_taken_entry.branch.isReturn &&
+            !final_taken_entry.branch.isCall;
+        const bool rtl_need_ittage =
+            final_taken_entry.branch.isIndirect &&
+            !final_taken_entry.branch.isReturn;
+        if (rtl_is_return && ras->isEnabled()) {
+            finalPred.rtlS3Source =
+                static_cast<uint8_t>(o3::RtlS3PredSource::Ras);
+        } else if (rtl_need_ittage &&
+                   ittage->metaHitAtPc(ittage->getPredictionMeta(tid),
+                                       final_taken_entry.branch.pc)) {
+            finalPred.rtlS3Source =
+                static_cast<uint8_t>(o3::RtlS3PredSource::Ittage);
+        } else if (final_taken_entry.branch.isCond) {
+            const bool sc_used = mgsc->metaUsedSc(
+                mgsc->getPredictionMeta(tid), final_taken_entry.branch.pc);
+            finalPred.rtlS3Source = static_cast<uint8_t>(
+                sc_used ? o3::RtlS3PredSource::Sc : o3::RtlS3PredSource::Tage);
+        } else {
+            finalPred.rtlS3Source =
+                static_cast<uint8_t>(o3::RtlS3PredSource::Mbtb);
+        }
+    }
 
     if (predsOfEachStage[0].btbEntries.size() != 0) {
         for (const auto &entry : predsOfEachStage[0].btbEntries) {
@@ -649,6 +688,24 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
     if (!pairtage->getSecondBlock(tid, secondPred)) {
         return;
     }
+    const auto second_taken = secondPred.getTakenEntry();
+    if (second_taken.valid) {
+        const bool rtl_ret =
+            second_taken.branch.isReturn && !second_taken.branch.isCall;
+        if (rtl_ret && ras->isEnabled()) {
+            secondPred.rtlS3Source =
+                static_cast<uint8_t>(o3::RtlS3PredSource::Ras);
+        } else if (second_taken.branch.isCond) {
+            secondPred.rtlS3Source =
+                static_cast<uint8_t>(o3::RtlS3PredSource::Tage);
+        } else {
+            secondPred.rtlS3Source =
+                static_cast<uint8_t>(o3::RtlS3PredSource::Mbtb);
+        }
+    } else {
+        secondPred.rtlS3Source =
+            static_cast<uint8_t>(o3::RtlS3PredSource::Fallthrough);
+    }
 
     // Enqueue the second block only if the FTQ needs it and has room.
     assert(ftq.fetchId(tid) <= ftq.backId(tid) + 1);
@@ -777,6 +834,52 @@ DecoupledBPUWithBTB::handleSquash(ThreadID tid, unsigned target_id,
     DPRINTF(DecoupleBP,
             "After squash, ftqId(next alloc)=%lu, fetchHeadFtqId=%lu, s0pc=%#lx\n",
             ftq.backId(tid) + 1, ftq.frontId(tid), redirect_pc);
+}
+
+o3::StallReason
+DecoupledBPUWithBTB::classifyControlRedirectBlame(
+    FetchTargetId target_id,
+    const PCStateBase &control_pc,
+    const PCStateBase &corr_target,
+    const DynInstPtr &inst,
+    const StaticInstPtr &static_inst,
+    unsigned control_inst_size,
+    bool actually_taken,
+    ThreadID tid,
+    bool fromPredecode) const
+{
+    auto actual = makeBranchInfo(
+        control_pc.instAddr(), corr_target.instAddr(), inst, static_inst,
+        control_inst_size);
+    o3::RtlControlBlameInput in;
+    in.fromPredecode = fromPredecode;
+    in.actualEndPos = actual.getEnd();
+    in.actualTaken = actually_taken;
+    in.actualIsCond = actual.isCond;
+    in.actualIsReturn = actual.isReturn && !actual.isCall;
+    in.actualIsIndirect = actual.isIndirect;
+    if (fromPredecode || !ftq.hasTarget(target_id, tid)) {
+        in.hasFtqTarget = false;
+        return o3::classifyRtlControlRedirectBlame(in);
+    }
+
+    const auto &target = ftq.get(target_id, tid);
+    in.hasFtqTarget = true;
+    in.predTaken = target.predTaken;
+    in.predEndPos = target.predTaken ? target.predBranchInfo.getEnd() :
+                                       target.predEndPC;
+    in.s3Source = static_cast<o3::RtlS3PredSource>(target.rtlS3Source);
+    in.isMatchInMbtb =
+        mbtb->isEnabled() &&
+        mbtb->getComponentIdx() < target.predMetas.size() &&
+        mbtb->metaMatchesBranch(
+            target.predMetas[mbtb->getComponentIdx()], actual);
+    in.matchBranchUseSc =
+        mgsc->isEnabled() &&
+        mgsc->getComponentIdx() < target.predMetas.size() &&
+        mgsc->metaUsedSc(
+            target.predMetas[mgsc->getComponentIdx()], actual.pc);
+    return o3::classifyRtlControlRedirectBlame(in);
 }
 
 void
@@ -1218,6 +1321,7 @@ DecoupledBPUWithBTB::createFetchTargetEntry(
 
     entry.s1Source = pred.s1Source;
     entry.s3Source = pred.s3Source;
+    entry.rtlS3Source = pred.rtlS3Source;
 
     // Save predictors' metadata
     for (int i = 0; i < numComponents; i++) {

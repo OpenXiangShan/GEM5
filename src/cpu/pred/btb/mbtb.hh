@@ -155,6 +155,24 @@ class MBTB : public TimedBaseBTBPredictor
      *  @return Returns the prediction meta
      */
     std::shared_ptr<void> getPredictionMeta(ThreadID tid = 0) override;
+    bool metaMatchesBranch(const std::shared_ptr<void> &raw_meta,
+                           const BranchInfo &actual) const
+    {
+        if (!raw_meta || !isEnabled()) {
+            return false;
+        }
+        const auto *meta = static_cast<const BTBMeta *>(raw_meta.get());
+        for (const auto &e : meta->hit_entries) {
+            if (e.valid && e.branch.getEnd() == actual.getEnd() &&
+                e.branch.isCond == actual.isCond &&
+                e.branch.isIndirect == actual.isIndirect &&
+                e.branch.isCall == actual.isCall &&
+                e.branch.isReturn == actual.isReturn) {
+                return true;
+            }
+        }
+        return false;
+    }
 #ifdef UNIT_TEST
     const std::vector<BTBEntry> &predictionStorageEntries(ThreadID tid = 0) const
     {
