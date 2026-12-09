@@ -57,11 +57,14 @@ BTBMGSC::advanceCallHistory(ThreadID tid, const DirectionHistoryUpdate &update,
 }
 
 void
-BTBMGSC::recoverCallHistory(const HistoryRecoveryContext &context)
+BTBMGSC::recoverCallHistory(const HistoryRecoveryContext &context,
+                            const DirectionHistoryUpdate &update,
+                            const BranchInfo &terminal, bool takenTerminal)
 {
     const auto meta = std::static_pointer_cast<MgscMeta>(
         context.predMetas[getComponentIdx()]);
     historyState(context.tid).calls.restore(meta->callCheckpoint);
+    advanceCallHistory(context.tid, update, terminal, takenTerminal);
 }
 
 void
