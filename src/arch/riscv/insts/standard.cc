@@ -153,7 +153,7 @@ CSROp::generateDisassembly(Addr pc, const loader::SymbolTable *symtab) const
         ss << data->second.name;
     else
         ss << "?? (" << std::hex << "0x" << csr << std::dec << ")";
-    if (machInst.funct3 & 4)
+    if (bits(machInst, 14))
         ss << ", " << uimm;
     else
         ss << ", " << registerName(RegId(IntRegClass, machInst.rs1));
