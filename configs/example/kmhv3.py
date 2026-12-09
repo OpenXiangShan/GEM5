@@ -188,6 +188,9 @@ def setKmhV3Params(args, system):
             cpu.dcache.size = '64kB'
             cpu.dcache.tag_load_read_ports = 100
             cpu.dcache.mshrs = 16
+            # Let the cache distinguish read hits from blocked read misses.
+            cpu.EnableLdHitUnderCacheBlock = True
+            cpu.dcache.hit_under_block = True
             cpu.dcache.do_fast_writeline = True
             cpu.dcache.simulate_dcache_refill = True
             cpu.dcache.prefetch_can_offload = False

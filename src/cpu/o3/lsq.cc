@@ -93,7 +93,7 @@ LSQ::DcachePort::DcachePort(LSQ *_lsq, CPU *_cpu) :
 std::list<LSQ::SingleDataRequest*> LSQ::SingleDataRequest::singleList;
 
 void
-LSQ::StoreBufferEntry::reset(ThreadID tid, InstSeqNum seq_num,
+LSQ::StoreBufferEntry::reset(ThreadID tid, InstSeqNum seq_num, Addr store_pc,
                              uint64_t block_vaddr, uint64_t block_paddr,
                              uint64_t offset, uint8_t *datas, uint64_t size,
                              const std::vector<bool> &mask)
@@ -111,6 +111,7 @@ LSQ::StoreBufferEntry::reset(ThreadID tid, InstSeqNum seq_num,
     this->seqNum = seq_num;
     this->blockVaddr = block_vaddr;
     this->blockPaddr = block_paddr;
+    this->storePC = store_pc;
     this->sending = false;
     this->inDcacheMainPipe = false;
     this->replayQueued = false;
@@ -645,6 +646,7 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       dcacheBankIndexBits(numBank ? floorLog2(numBank) : 0),
       dcacheSetBankBits(params.DcacheSetBits + dcacheBankIndexBits),
       _enableLdMissReplay(params.EnableLdMissReplay),
+      _enableLdHitUnderCacheBlock(params.EnableLdHitUnderCacheBlock),
       _enablePipeNukeCheck(params.EnablePipeNukeCheck),
       _enableReplayBasedMDP(params.EnableReplayBasedMDP),
       _storeWbStage(params.StoreWbStage),
@@ -3757,10 +3759,12 @@ void
 LSQ::SbufferRequest::addReq(Addr blockVaddr, Addr blockPaddr, const std::vector<bool> byteEnable)
 {
     assert(sbuffer_entry);
+    // Keep the original store VA and PC for L2 prefetch training.
     auto req = std::make_shared<Request>(
-        blockPaddr, _port.cacheLineSize(), Request::Flags(),
-        cpu->dataRequestorId());
-    req->setContext(cpu->getContext(_port.lsqID)->contextId());
+        blockVaddr, _port.cacheLineSize(), Request::Flags(),
+        cpu->dataRequestorId(), sbuffer_entry->storePC,
+        cpu->getContext(_port.lsqID)->contextId());
+    req->setPaddr(blockPaddr);
     req->setReqInstSeqNum(sbuffer_entry->seqNum);
     req->setByteEnable(byteEnable);
 
