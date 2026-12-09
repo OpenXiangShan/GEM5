@@ -45,18 +45,8 @@ action(AllocateTBE_Request, desc="") {
     // reserve a slot for this request
     storTBEs.incrementReserved();
 
-    // Only newly admitted demand reads/upgrades compete for the XS issue slot.
-    // Snoops, copybacks and previously credited retries keep their own paths.
     peek(reqInPort, CHIRequestMsg) {
-      Cycles delay := allocation_latency;
-      if (!in_msg.is_remote_pf &&
-          ((in_msg.type == CHIRequestType:ReadShared) ||
-           (in_msg.type == CHIRequestType:ReadNotSharedDirty) ||
-           (in_msg.type == CHIRequestType:ReadUnique) ||
-           (in_msg.type == CHIRequestType:CleanUnique) ||
-           (in_msg.type == CHIRequestType:MakeReadUnique))) {
-        delay := delay + cache.xsDemandIssueDelay(address);
-      }
+      Cycles delay := requestAdmissionDelay(in_msg);
       enqueue(reqRdyOutPort, CHIRequestMsg, delay) {
         assert(in_msg.addr == address);
         assert(in_msg.is_local_pf == false);
@@ -87,7 +77,8 @@ action(AllocateTBE_Request_WithCredit, desc="") {
   // Move request to rdy queue
   peek(reqInPort, CHIRequestMsg) {
     assert(in_msg.allowRetry == false);
-    enqueue(reqRdyOutPort, CHIRequestMsg, allocation_latency) {
+    Cycles delay := requestAdmissionDelay(in_msg);
+    enqueue(reqRdyOutPort, CHIRequestMsg, delay) {
       assert(in_msg.addr == address);
       out_msg := in_msg;
     }
@@ -3405,9 +3396,6 @@ action(Finalize_UpdateCacheFromTBE, desc="") {
       unset_cache_entry();
     }
   }
-  if (is_dcache && tbe.is_from_cpu && tbe.reqType == CHIRequestType:Load) {
-    sequencer.finishReadRefill(address, tbe.seqReq);
-  }
 }
 
 action(Finalize_UpdateDirectoryFromTBE, desc="") {
@@ -3706,9 +3694,6 @@ action(Callback_ExpressPrefetchHit, desc="") {
   assert(storTBEs.areNSlotsAvailable(1));
   assert(use_prefetcher);
 
-  if (is_valid(cache_entry)) {
-    cache.touchTransaction(cache_entry, true, false, true);
-  }
   cache.profilePrefetchHit();
   peek(reqRdyPort, CHIRequestMsg) {
     assert(in_msg.is_local_pf);
@@ -3863,9 +3848,7 @@ action(Profile_Hit, desc="") {
       assert(isWriteReqType(tbe.reqType));
     }
     pfProxy.notifyPfHit(tbe.seqReq, is_read, cache_entry.pfmeta, tbe.dataBlk);
-    if (is_read && is_demand && cache_entry.HWPrefetched) {
-      pfProxy.notifyHitToDownStream(tbe.seqReq, tbe.dataBlk);
-    }
+    pfProxy.notifyHitToDownStream(tbe.seqReq);
 
     cache_entry.HWPrefetched := false;
   }

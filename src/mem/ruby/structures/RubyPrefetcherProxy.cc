@@ -84,20 +84,15 @@ RubyPrefetcherProxy::PfProxyStat::PfProxyStat(statistics::Group *parent)
 void
 RubyPrefetcherProxy::scheduleNextPrefetch()
 {
-    prefetchQueueReady(prefetcher->nextPrefetchReadyTime());
-}
-
-void
-RubyPrefetcherProxy::prefetchQueueReady(Tick ready)
-{
-    if (ready == MaxTick)
+    if (pfEvent.scheduled())
         return;
 
-    const Tick next = std::max(ready, cacheCntrl->clockEdge(Cycles(1)));
-    if (!pfEvent.scheduled())
-        cacheCntrl->schedule(&pfEvent, next);
-    else if (next < pfEvent.when())
-        cacheCntrl->reschedule(&pfEvent, next);
+    Tick next_pf_time = std::max(prefetcher->nextPrefetchReadyTime(),
+                                 cacheCntrl->clockEdge(Cycles(1)));
+    if (next_pf_time != MaxTick) {
+        DPRINTF(HWPrefetch, "Next prefetch ready at %d\n", next_pf_time);
+        cacheCntrl->schedule(&pfEvent, next_pf_time);
+    }
 }
 
 void
@@ -175,11 +170,11 @@ RubyPrefetcherProxy::notifyPfHit(const RequestPtr& req, bool is_read, XsPFMetaDa
     assert(ppHit);
     assert(req);
     stat.notifyhit++;
-    const MemCmd cmd = is_read ? Packet::makeReadCmd(req) : Packet::makeWriteCmd(req);
-    // L1 trains on the original load/store. Lower levels see a cache line.
-    Packet pkt = level() == 1 ? Packet(req, cmd) :
-                                Packet(req, cmd, RubySystem::getBlockSizeBytes());
-    pkt.dataStaticConst(data_blk.getData(getOffset(pkt.getAddr()), pkt.getSize()));
+    Packet pkt(req, is_read ? Packet::makeReadCmd(req) :
+                              Packet::makeWriteCmd(req));
+    // NOTE: for now we only communicate physical address with prefetchers
+    pkt.dataStaticConst<uint8_t>(data_blk.getData(getOffset(req->getPaddr()),
+                                  pkt.getSize()));
     DPRINTF(HWPrefetch, "notify hit: %s\n", pkt.print());
     pkt.missOnLatePf = false;
     pkt.pfSource = pfmeta.prefetchSource;
@@ -225,13 +220,14 @@ RubyPrefetcherProxy::notifyPfFill(const RequestPtr& req,
 {
     assert(ppFill);
     assert(req);
-    Packet pkt(req, from_pf ? MemCmd::HardPFResp : MemCmd::ReadResp,
-               RubySystem::getBlockSizeBytes());
-    pkt.dataStaticConst(data_blk.getData(0, pkt.getSize()));
-    fillAddress = pkt.getAddr();
-    fillData = &data_blk;
+    Packet pkt(req, Packet::makeReadCmd(req));
+    if (from_pf)
+        pkt.cmd = Packet::Command::HardPFReq;
+    // NOTE: for now we only communicate physical address with prefetchers
+    pkt.dataStaticConst<uint8_t>(data_blk.getData(getOffset(req->getPaddr()),
+                                  pkt.getSize()));
+    DPRINTF(HWPrefetch, "notify fill: %s\n", pkt.print());
     ppFill->notify(&pkt);
-    fillData = nullptr;
     scheduleNextPrefetch();
 }
 
@@ -259,14 +255,9 @@ RubyPrefetcherProxy::pfHitInCache(const XsPFMetaData& pfmeta)
 }
 
 void
-RubyPrefetcherProxy::notifyHitToDownStream(const RequestPtr& req,
-                                           const DataBlock& data)
+RubyPrefetcherProxy::notifyHitToDownStream(const RequestPtr& req)
 {
-    if (prefetcher->hasHintDownStream()) {
-        Packet pkt(req, MemCmd::ReadResp, RubySystem::getBlockSizeBytes());
-        pkt.dataStaticConst(data.getData(0, pkt.getSize()));
-        prefetcher->nofityHitToDownStream(&pkt);
-    }
+    // TODO:
 }
 
 void

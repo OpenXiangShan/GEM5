@@ -563,7 +563,7 @@ def _configure_l2_prefetcher(prefetcher, prefetcher_name, options,
                              pf_buffer_enabled):
     # classic_l2 attaches the real L2 prefetcher directly to the L2 cache.
     # Aligned L2 uses this level only as a forwarder to l2_wrapper.
-    if options.classic_l2 or getattr(options, 'ruby', False):
+    if options.classic_l2:
         _configure_l2_composite(prefetcher, prefetcher_name, options)
         _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
         if options.l1_to_l2_pf_hint:
@@ -576,7 +576,7 @@ def _configure_l2_wrapper_prefetcher(prefetcher, prefetcher_name, options,
                                      pf_buffer_enabled):
     # Aligned L2 attaches the real L2 prefetcher to l2_wrapper.
     # Classic L2 has no wrapper-level real prefetcher.
-    if not options.classic_l2 or getattr(options, 'ruby', False):
+    if not options.classic_l2:
         _configure_l2_composite(prefetcher, prefetcher_name, options)
         _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
         if getattr(options, 'l2_wrapper_prefetch_train', False):

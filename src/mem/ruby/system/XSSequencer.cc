@@ -18,8 +18,17 @@ namespace gem5::ruby
 {
 
 XSSequencer::XSSequencer(const XSSequencerParams &p)
-    : Sequencer(p), writeStats(this)
+    : Sequencer(p), refillBusHoldCycles(p.refill_bus_hold_cycles),
+      writeStats(this)
 {}
+
+XSSequencer::~XSSequencer()
+{
+    for (const auto &[line, read] : hintedReads) {
+        if (read.pending)
+            deschedule(read.pending);
+    }
+}
 
 void
 XSSequencer::init()
@@ -35,6 +44,8 @@ XSSequencer::init()
 void
 XSSequencer::observeRefill(const Message &message, Tick arrival)
 {
+    if (!cpu)
+        return;
 #ifdef PROTOCOL_CHI
     const auto &data = dynamic_cast<const CHIDataMsg &>(message);
     switch (data.m_type) {
@@ -60,41 +71,73 @@ XSSequencer::observeRefill(const Message &message, Tick arrival)
         !m_controller->pendingDemandRead(line, req))
         return;
 
+    // Only one forwarding window per line. During an existing window a
+    // duplicate refill uses normal completion and leaves its clear intact.
+    auto [hint, inserted] = hintedReads.emplace(line, HintedRead{req});
+    if (!inserted)
+        return;
     const Tick when = arrival - cpu->clockPeriod();
     if (when == curTick()) {
-        sendRefillHint(line, req);
+        sendRefillHint(line);
     } else {
-        // The CPU packet may have completed before this event fires.
-        schedule(new EventFunctionWrapper([this, line, req] {
-            sendRefillHint(line, req);
-        }, name() + ".refillHint", true), when);
+        hint->second.pending = new EventFunctionWrapper(
+            [this, line] { sendRefillHint(line); }, name() + ".refillHint", true);
+        schedule(hint->second.pending, when);
     }
 #endif
 }
 
 void
-XSSequencer::sendRefillHint(Addr line, const RequestPtr &req)
+XSSequencer::readCallback(Addr address, DataBlock &data,
+                          const bool externalHit, const MachineType mach,
+                          const Cycles initialRequestTime,
+                          const Cycles forwardRequestTime,
+                          const Cycles firstResponseTime)
 {
-    const auto it = m_RequestTable.find(line);
-    if (it == m_RequestTable.end() || it->second.front().pkt->req != req ||
-        !m_controller->pendingDemandRead(line, req))
+    Sequencer::readCallback(address, data, externalHit, mach,
+                            initialRequestTime, forwardRequestTime,
+                            firstResponseTime);
+
+    const auto it = hintedReads.find(address);
+    if (it == hintedReads.end() || !it->second.port || it->second.pending)
         return;
-    PacketPtr pkt = it->second.front().pkt;
-    auto *state = pkt->findNextSenderState<RubyPort::SenderState>();
-    if (state && hintedReads.emplace(line, HintedRead{req, state->port}).second)
-        state->port->sendCustomSignal(pkt, DcacheRespType::Hint);
+
+    it->second.pending = new EventFunctionWrapper(
+        [this, address] { clearReadRefill(address); }, name() + ".busClear", true);
+    schedule(it->second.pending, cpu->clockEdge(refillBusHoldCycles));
 }
 
 void
-XSSequencer::finishReadRefill(Addr line, const RequestPtr &req)
+XSSequencer::sendRefillHint(Addr line)
+{
+    auto &hint = hintedReads.at(line);
+    hint.pending = nullptr;
+    const auto it = m_RequestTable.find(line);
+    if (it != m_RequestTable.end() &&
+        it->second.front().pkt->req == hint.request &&
+        m_controller->pendingDemandRead(line, hint.request)) {
+        PacketPtr pkt = it->second.front().pkt;
+        if (auto *state = pkt->findNextSenderState<RubyPort::SenderState>()) {
+            hint.port = state->port;
+            hint.port->sendCustomSignal(pkt, DcacheRespType::Hint);
+            return;
+        }
+    }
+    // A delayed hint may outlive the original read.
+    hintedReads.erase(line);
+    testDrainComplete();
+}
+
+void
+XSSequencer::clearReadRefill(Addr line)
 {
     const auto it = hintedReads.find(line);
-    if (it == hintedReads.end() || it->second.request != req)
-        return;
-    Packet clear(req, MemCmd::CustomBusClear);
+    assert(it != hintedReads.end());
+    Packet clear(it->second.request, MemCmd::CustomBusClear);
     clear.setAddr(line);
     it->second.port->sendCustomSignal(&clear, DcacheRespType::Bus_Clear);
     hintedReads.erase(it);
+    testDrainComplete();
 }
 
 XSSequencer::WriteStats::WriteStats(statistics::Group *parent)

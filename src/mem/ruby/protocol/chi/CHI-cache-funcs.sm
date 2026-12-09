@@ -290,6 +290,19 @@ Cycles tagLatency(bool from_sequencer) {
   }
 }
 
+// Charge slice issue exactly once, when an incoming demand is admitted.
+Cycles requestAdmissionDelay(CHIRequestMsg msg) {
+  if (!msg.is_remote_pf &&
+      ((msg.type == CHIRequestType:ReadShared) ||
+       (msg.type == CHIRequestType:ReadNotSharedDirty) ||
+       (msg.type == CHIRequestType:ReadUnique) ||
+       (msg.type == CHIRequestType:CleanUnique) ||
+       (msg.type == CHIRequestType:MakeReadUnique))) {
+    return allocation_latency + cache.xsDemandIssueDelay(msg.addr);
+  }
+  return allocation_latency;
+}
+
 Cycles dataLatency() {
   return cache.getDataLatency();
 }

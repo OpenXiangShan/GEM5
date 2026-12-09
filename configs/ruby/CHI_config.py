@@ -551,9 +551,6 @@ class CHI_RNF(CHI_Node):
                 self._ll_cntrls.append(c)
             if options.chi_l1d_refill_hint and isinstance(cpu.data_sequencer, XSSequencer):
                 cpu.data_sequencer.refill_hint_queue = cpu.l1d.datIn
-                if options.chi_kmhv3_timing:
-                    # Measured Classic interval from data return to Bus_Clear.
-                    cpu.l1d.fill_latency = 5
 
     def getSequencers(self):
         return self._seqs
@@ -585,24 +582,21 @@ class CHI_RNF(CHI_Node):
                 start_index_bit=self._block_size_bits, is_icache=False
             )
 
-            if options.chi_l2_replacement == "xs-drrip":
+            if (options.chi_l2_replacement == "xs-drrip" or
+                    (options.chi_l2_replacement is None and options.chi_kmhv3_timing)):
                 slices = options.l2_slices
                 ways = int(l2_cache.assoc)
                 slice_bytes = (1 << self._block_size_bits) * ways * slices
                 if ways < 1 or slices < 1 or slices & (slices - 1) or int(l2_cache.size) % slice_bytes:
                     m5.fatal("XS-DRRIP requires equal power-of-two interleaved slices")
                 sets = int(l2_cache.size) // slice_bytes
-                if sets < 4 or sets & (sets - 1):
-                    m5.fatal("XS-DRRIP requires a power of two and at least 4 sets per slice")
+                min_sets = 8 if slices > 1 else 4
+                if sets < min_sets or sets & (sets - 1):
+                    m5.fatal(f"XS-DRRIP requires a power of two and at least {min_sets} sets per slice")
                 l2_cache.replacement_policy = XSDRRIPRP(
                     mode=2, num_sets=sets, num_ways=ways, num_slices=slices)
 
-            # One Ruby controller owns all private L2 slices and their worker.
-            l2_pf = NULL
-            if not options.no_pf and options.l2_hwp_type:
-                level = 'l2_wrapper' if options.l2_hwp_type == 'PrefetcherForwarder' else 'l2'
-                l2_pf = create_prefetcher(cpu if isinstance(cpu, BaseCPU) else NULL,
-                                          level, options)
+            l2_pf = NULL if options.no_pf else create_prefetcher(NULL, 'l2', options)
             if (options.l1_to_l2_pf_hint and l2_pf != NULL and
                     cpu.l1d.prefetcher != NULL):
                 cpu.l1d.prefetcher.add_pf_downstream(l2_pf)

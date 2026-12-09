@@ -2,6 +2,12 @@
 
 单核 KMHV3 关闭预取，SPEC CPU2006 INT 采用 **20M 条指令预热 + 20M 条指令测量**。基线配置（`--chi-kmhv3-timing`）在 **12/12 个程序**上相对 Classic 的加权 IPC 差落在 ±5% 内，几何平均 **+0.57%**，89 个切片中有 83 个在 ±5% 内。Step A 使用独立配置 `--chi-kmhv3-timing=paths`，单独验证近端、主存和 LLC 争用，再看五个代表性切片。两组结果的参照都是同版本 Classic。
 
+## Known Limitations / Deferred Scope
+
+本 PR 只覆盖关闭预取的读路径对齐。CHI 的 `response_latency`（4/12/40 拍）、#1430 的双 bank L2、整行 store 的 `writeMask` 传递到 `StoreLine`，以及打开预取后的对齐，分别留给后续 PR。
+
+标准 89 点表 `ruby-chi-kmhv3-spec06-20m.csv` 的 Classic 运行清单记录的仓库提交为 `7ec85c9cb204870379acb09742c5d9ccb286905c`，复用的二进制构建自 `13c0ccef38e76f64aaa08e8b521328c0ea9f92a6`。历史短窗口表 `ruby-chi-kmhv3-spec06.csv` 的 Classic 运行清单也记录为后一个提交。
+
 ## Step A 三段依赖读校准
 
 这里测的是从一条 load 到下一条依赖 load 的间隔。例如，`p = *p` 必须等前一个指针返回后，才能发出下一次读。L2 命中、最后一级缓存（LLC）命中和 DRAM 各用单独的工作集测量。

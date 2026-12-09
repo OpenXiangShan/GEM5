@@ -96,8 +96,6 @@ class Sequencer : public RubyPort
     void writeCallbackScFail(Addr address,
                         DataBlock& data);
 
-    virtual void finishReadRefill(Addr, const RequestPtr &) {}
-
     // Public Methods
     virtual void wakeup(); // Used only for deadlock detection
     void resetStats() override;
@@ -119,7 +117,7 @@ class Sequencer : public RubyPort
                       Cycles(0), Cycles(0), true);
     }
 
-    void readCallback(Addr address,
+    virtual void readCallback(Addr address,
                       DataBlock& data,
                       const bool externalHit = false,
                       const MachineType mach = MachineType_NUM,

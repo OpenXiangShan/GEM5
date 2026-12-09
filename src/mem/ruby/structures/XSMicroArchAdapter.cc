@@ -18,10 +18,9 @@ XSMicroArchAdapter::XSMicroArchAdapter(const XSMicroArchAdapterParams &p)
       ADD_STAT(dataSameCycleOverlaps, statistics::units::Count::get(),
                "Additional data accesses to the same bank in the same cycle"),
       ADD_STAT(demandIssues, statistics::units::Count::get(),
-               "New demand reads and upgrades admitted by CHI"),
+               "Demand reads and upgrades admitted by CHI, including retries"),
       ADD_STAT(demandDirWriteConflicts, statistics::units::Count::get(),
-               "New demands arriving after a write to their directory bank "
-               "in the same cycle"),
+               "Demand issues delayed by a same-cycle directory bank write"),
       ADD_STAT(demandWaitCycles, statistics::units::Cycle::get(),
                "Total projected wait for a demand issue slot")
 {
@@ -73,7 +72,7 @@ XSMicroArchAdapter::acceptDemand(Addr line)
     auto &next = nextIssue[line & (slices - 1)];
     const auto &bank = directory[line & (directory.size() - 1)];
     const bool writeConflict = bank.cycle == now && bank.written;
-    if (writeConflict)
+    if (writeConflict && next <= now)
         ++demandDirWriteConflicts;
     // Give an already issued write priority at request admission. CHI still
     // schedules the actual tag lookup, snoops and completions independently.

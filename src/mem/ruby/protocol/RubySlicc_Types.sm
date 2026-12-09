@@ -123,7 +123,6 @@ structure (Sequencer, external = "yes") {
                     Cycles, Cycles, Cycles);
 
   void notifyMissCallback(Addr, bool, bool);
-  void finishReadRefill(Addr, RequestPtr);
   void checkL1DRefill(Addr, DataBlock, WriteMask);
   void TBEFullCancel(Addr);
 
@@ -287,7 +286,7 @@ structure(RubyPrefetcherProxy, external = "yes") {
     void notifyPfEvict(Addr, bool, XsPFMetaData, RequestorID);
     void completePrefetch(Addr);
     void pfHitInCache(XsPFMetaData);
-    void notifyHitToDownStream(RequestPtr, DataBlock);
+    void notifyHitToDownStream(RequestPtr);
     void offloadToDownStream();
     // SLICC controller must define its own regProbePoints and call
     // this for every RubyPrefetcherProxy object present

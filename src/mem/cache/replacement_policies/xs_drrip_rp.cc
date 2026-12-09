@@ -36,6 +36,9 @@ XSDRRIP::XSDRRIP(const Params &p)
     if (mode == DRRIP_MODE) {
         fatal_if(numSets < 4, "DRRIP mode requires at least 4 sets for proper set dueling");
 
+        fatal_if(numSlices > 1 && numSets < 8,
+                 "Sliced DRRIP requires at least 8 sets per slice");
+
         setBits = floorLog2(numSets);
         halfSetBits = setBits - setBits / 2 - 1;
         setMask = (1 << (setBits - setBits / 2)) - 1;

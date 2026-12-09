@@ -36,6 +36,8 @@
 import m5
 from m5.defines import buildEnv
 from m5.objects import *
+from m5.util.convert import anyToFrequency
+from m5.util import warn
 
 from .Ruby import create_topology
 
@@ -52,7 +54,7 @@ def define_options(parser):
     parser.add_argument("--chi-l2-adapter", choices=("off", "observe", "issue"),
                         default="off", help="XS private L2 array observation or demand issue timing")
     parser.add_argument("--chi-l2-replacement", choices=("tree-plru", "xs-drrip"),
-                        help="Private L2 replacement policy (kmhv3 uses xs-drrip)")
+                        help="Private L2 replacement policy (xs-drrip with KMHV3 timing, otherwise tree-plru)")
     parser.add_argument("--chi-l1d-refill-hint", action="store_true",
                         help="Wake the head O3 load one CPU cycle before a full-line L1D refill")
     parser.add_argument("--chi-kmhv3-timing", nargs="?", const="baseline",
@@ -81,6 +83,13 @@ def create_system(
 ):
     if buildEnv["PROTOCOL"] != "CHI":
         m5.panic("This script requires the CHI build")
+
+    if options.chi_kmhv3_timing == "paths" and (
+        options.network != "simple" or options.topology != "CustomMesh"
+    ):
+        m5.fatal("--chi-kmhv3-timing=paths requires --network=simple and --topology=CustomMesh")
+    if options.chi_kmhv3_timing and anyToFrequency(options.ruby_clock) != 3e9:
+        warn("KMHV3 CHI timing was calibrated at --ruby-clock=3GHz")
 
     if options.num_dirs < 1:
         m5.fatal("--num-dirs must be at least 1")

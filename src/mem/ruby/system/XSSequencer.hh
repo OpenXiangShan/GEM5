@@ -13,8 +13,18 @@ class XSSequencer : public Sequencer
   public:
     PARAMS(XSSequencer);
     explicit XSSequencer(const XSSequencerParams &p);
+    ~XSSequencer() override;
     void init() override;
-    void finishReadRefill(Addr line, const RequestPtr &req) override;
+    int outstandingCount() const override
+    {
+        return Sequencer::outstandingCount() + hintedReads.size();
+    }
+    void readCallback(Addr address, DataBlock &data,
+                      bool externalHit = false,
+                      MachineType mach = MachineType_NUM,
+                      Cycles initialRequestTime = Cycles(0),
+                      Cycles forwardRequestTime = Cycles(0),
+                      Cycles firstResponseTime = Cycles(0)) override;
 
   protected:
     void notifyLocalWrite(PacketPtr pkt) override;
@@ -22,12 +32,17 @@ class XSSequencer : public Sequencer
     bool llscStoreConditional(Addr address, ContextID context) override;
 
   private:
-    void sendRefillHint(Addr line, const RequestPtr &req);
+    void sendRefillHint(Addr line);
+    void clearReadRefill(Addr line);
     void observeRefill(const Message &message, Tick arrival);
+    const Cycles refillBusHoldCycles;
     struct HintedRead
     {
         RequestPtr request;
-        MemResponsePort *port;
+        MemResponsePort *port = nullptr;
+        // Non-owning while queued. The event queue deletes it on dispatch
+        // or cancellation. Null between sending the hint and the callback.
+        Event *pending = nullptr;
     };
     std::unordered_map<Addr, HintedRead> hintedReads;
 
