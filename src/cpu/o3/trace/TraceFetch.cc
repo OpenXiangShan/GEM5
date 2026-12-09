@@ -428,6 +428,9 @@ TraceFetch::resetStage()
     // Start consumed trace index from 1 to make indices human-friendly and
     // consistent with reader semantics used elsewhere.
     traceInstrConsumed = 1;
+    pendingTraceValid = false;
+    pendingTraceStaticInst = nullptr;
+    pendingTraceStaticInstSize = 4;
 }
 
 bool
@@ -492,6 +495,8 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
         if (stall != StallReason::NoStall)
             return stall;
         // RISC-V 32b nop: 0x00000013; 16b compressed nop: 0x0001
+        pendingTraceStaticInst = nullptr;
+        pendingTraceStaticInstSize = 4;
         TheISA::MachInst nop = (nop_size == 2)
             ? static_cast<TheISA::MachInst>(0x0001u)
             : static_cast<TheISA::MachInst>(0x00000013u);
@@ -514,7 +519,8 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
     const o3::TraceInstruction &head = traceExpectedStream[tid].front();
     const bool force_2b =
         traceEnableWrongPath && traceBPValidation &&
-        head.isCtrlFlowChange() && !head.isAnyBranch();
+        head.isCtrlFlowChange() && !head.isAnyBranch() &&
+        !head.hasMappedFallthrough();
     const uint8_t effective_size_bytes =
         force_2b ? 2 : head.getInstSizeBytes();
     const Addr head_pc = head.getPC();
@@ -534,8 +540,12 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
         effective_size_bytes ? effective_size_bytes : 4;
     fetch.pendingTraceInstructionPc[tid] = head_pc;
     fetch.pendingTraceSupplyValid[tid] = true;
+    const unsigned demand_bytes = head.hasRawInstBits()
+        ? instruction_size
+        : traceMetadataFetchBytes(
+              head_pc, instruction_size, fetch.fetchBufferSize);
     const auto stall = fetch.ensureInstructionBytes(
-        tid, head_pc, instruction_size, instruction_size);
+        tid, head_pc, demand_bytes, instruction_size);
     if (stall != StallReason::NoStall)
         return stall;
 
@@ -544,17 +554,34 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
         pendingTraceInstr.setInstSizeBytes(2);
     }
     pendingTraceValid = true;
-    TheISA::MachInst machInst = createMachInstFromTrace(pendingTraceInstr);
-    supplyTraceToDecoder(tid, this_pc, machInst, head_pc,
-                         "supplied 4B to decoder (from expected stream head)");
+    if (pendingTraceInstr.hasRawInstBits() && !traceUseSyntheticEnc) {
+        pendingTraceStaticInst = nullptr;
+        pendingTraceStaticInstSize = 4;
+        const TheISA::MachInst machInst =
+            createMachInstFromTrace(pendingTraceInstr);
+        supplyTraceToDecoder(
+            tid, this_pc, machInst, head_pc,
+            instruction_size == 2 ? "supplied 2B to decoder"
+                                  : "supplied 4B to decoder");
+    } else {
+        pendingTraceStaticInst =
+            traceStaticInstCache.getOrCreate(pendingTraceInstr);
+        pendingTraceStaticInstSize = static_cast<uint8_t>(instruction_size);
+        fetch.pendingTraceSupplyValid[tid] = false;
+        DPRINTF(Fetch,
+                "[tid:%i] Trace on-demand: supplied TraceStaticInst (%uB) "
+                "at PC=0x%llx\n",
+                tid, instruction_size, (unsigned long long)head_pc);
+    }
     return StallReason::NoStall;
 }
 
 void
-TraceFetch::supplyTraceToDecoder(ThreadID tid, const PCStateBase &this_pc,
+TraceFetch::supplyTraceToDecoder(ThreadID tid, PCStateBase &this_pc,
                                  TheISA::MachInst machInst, Addr instrPC,
                                  const char *tag)
 {
+    this_pc.as<RiscvISA::PCState>().compressed(false);
     auto *dec_ptr = fetch.decoder[tid];
     memcpy(dec_ptr->moreBytesPtr(), &machInst, sizeof(machInst));
     fetch.decoder[tid]->moreBytes(this_pc, instrPC);
@@ -679,6 +706,22 @@ void
 TraceFetch::clearPending()
 {
     pendingTraceValid = false;
+    pendingTraceStaticInst = nullptr;
+    pendingTraceStaticInstSize = 4;
+}
+
+StaticInstPtr
+TraceFetch::consumePendingTraceStaticInst(PCStateBase &pc)
+{
+    auto &rv_pc = pc.as<RiscvISA::PCState>();
+    const uint8_t sz =
+        pendingTraceStaticInstSize ? pendingTraceStaticInstSize : 4;
+    rv_pc.compressed(sz == 2);
+    if (sz != 2 && sz != 4)
+        rv_pc.customInstBytes(sz);
+    rv_pc.npc(rv_pc.pc() + sz);
+    pendingTraceStaticInstSize = 4;
+    return std::move(pendingTraceStaticInst);
 }
 
 void

@@ -609,6 +609,8 @@ class Commit
     /** Accumulate actual facts and emit a block at an FTQ-ID boundary. */
     void recordCommittedInst(const DynInstPtr &inst);
 
+    void recordRetirementCycle(ThreadID tid, bool mispredicted);
+
     /** Drop thread-local protocol state during context replacement. */
     void clearCommittedFetchBlock(ThreadID tid);
 

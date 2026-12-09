@@ -3337,7 +3337,11 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
     StaticInstPtr staticInst = nullptr;
     if (!curMacroop) {
         // Decode a new instruction if not currently in a macro-op.
-        staticInst = dec_ptr->decode(pc);
+        if (isTraceMode() && traceFetch->hasPendingTraceStaticInst()) {
+            staticInst = traceFetch->consumePendingTraceStaticInst(pc);
+        } else {
+            staticInst = dec_ptr->decode(pc);
+        }
         ++fetchStats.insts;
 
         if (staticInst->isMacroop()) {

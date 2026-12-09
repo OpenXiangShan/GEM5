@@ -206,6 +206,7 @@ public:
                                          const AddrMapConfig &cfg);
 
 protected:
+    static uint8_t metadataFallthroughBytes(Addr pc, Addr next_pc);
     static bool isApproxFallthrough(Addr pc, Addr next_pc);
     static void reconcilePendingWithNext(TraceInstruction &pending,
                                          TraceInstruction &next,

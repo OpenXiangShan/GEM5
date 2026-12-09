@@ -1940,8 +1940,8 @@ class DynInst : public ExecContext, public RefCounted
 
     unsigned getInstBytes()
     {
-        RiscvISA::PCState rpc = pc->as<RiscvISA::PCState>();
-        return rpc.compressed() ? 2 : 4;
+        const auto &rpc = pc->as<RiscvISA::PCState>();
+        return rpc.sizeBytes();
     }
 
   protected:
@@ -1987,8 +1987,20 @@ class DynInst : public ExecContext, public RefCounted
     bool vpMisprediction = false;
     bool vpSupported = false;
 
-    bool canLVP(){
-        return isLoad() && !isVector() && !isLoadReserved();
+    bool canLVP() const {
+        if (!isLoad() || isVector() || isLoadReserved()) {
+            return false;
+        }
+        // Native fusion retains the first load's predictor update. Trace
+        // metadata loads can have arbitrary register dependencies.
+        if (!cpu->isTraceMode()) {
+            return true;
+        }
+        if (numDestRegs() != 1) {
+            return false;
+        }
+        const RegId &dst = staticInst->destRegIdx(0);
+        return dst.is(IntRegClass) || dst.is(FloatRegClass);
     }
 };
 

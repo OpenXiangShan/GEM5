@@ -212,7 +212,8 @@ TraceRTLTraceReader::convertInstruction(const TraceRTLInstr &rec,
     const uint8_t mem_type = rec.mem_type_size & 0xF;
     const uint8_t size_code = rec.mem_type_size >> 4;
 
-    trace_instr.setPC(mapTracePcToVirtual(rec.instr_pc_va, cfg));
+    trace_instr.setMappedPC(
+        rec.instr_pc_va, mapTracePcToVirtual(rec.instr_pc_va, cfg));
     trace_instr.setSeqNum(getNextSeqNum());
     trace_instr.setInstSizeBytes(4);
     trace_instr.setValid(true);

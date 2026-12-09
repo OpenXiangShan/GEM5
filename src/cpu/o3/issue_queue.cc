@@ -2291,7 +2291,8 @@ Scheduler::insertNonSpec(const DynInstPtr& inst)
 void
 Scheduler::specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_queue)
 {
-    if (!opPipelined[inst->opClass()] || inst->numDestRegs() == 0 || inst->isLoad()) {
+    if (!opPipelined[inst->opClass()] || inst->numDestRegs() == 0 ||
+        inst->isLoad() || inst->isStore()) {
         return;
     }
 

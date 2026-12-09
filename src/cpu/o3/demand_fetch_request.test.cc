@@ -175,5 +175,30 @@ TEST(DemandFetch, LaterFaultWaitsForEarlierBytes)
     EXPECT_EQ(group.completedBytes(), 16);
 }
 
+TEST(DemandFetch, MetadataAtOddLineAndPageTails)
+{
+    constexpr unsigned line_size = 64;
+    constexpr unsigned capacity = 66;
+    for (const Addr pc : {Addr(0x83f), Addr(0xfff)}) {
+        for (unsigned size = 1; size <= 15; ++size) {
+            const unsigned bytes = traceMetadataFetchBytes(pc, size, capacity);
+            const auto range = demandFetchRange(pc, pc + bytes, line_size,
+                                                capacity);
+            EXPECT_EQ(range[0], 1u);
+            EXPECT_LE(range[1], line_size);
+            EXPECT_GE(range[0] + range[1], bytes);
+            EXPECT_EQ(bytes, pc == 0xfff ? 1u : size);
+        }
+    }
+}
+
+TEST(DemandFetch, MetadataLargerThanFetchBufferRequestsOnlyCapacity)
+{
+    constexpr unsigned capacity = 4;
+    EXPECT_EQ(traceMetadataFetchBytes(0x103, 7, capacity), 4u);
+    EXPECT_EQ(traceMetadataFetchBytes(0xffd, 7, capacity), 3u);
+    EXPECT_EQ(traceMetadataFetchBytes(0x103, 1, capacity), 1u);
+}
+
 } // anonymous namespace
 } // namespace gem5::o3

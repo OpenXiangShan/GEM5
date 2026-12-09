@@ -211,7 +211,7 @@ ChampSimTraceReader::convertInstruction(const ChampSimInstr &cs_instr,
     // CRITICAL FIX: Apply address mapping to PC to avoid page table faults
     uint64_t mapped_pc = mapTracePcToVirtual(cs_instr.ip, cfg);
     DPRINTF(TraceReader, "convertInstruction: Mapping PC 0x%lx -> 0x%lx\n", cs_instr.ip, mapped_pc);
-    trace_instr.setPC(mapped_pc);
+    trace_instr.setMappedPC(cs_instr.ip, mapped_pc);
     trace_instr.setSeqNum(getNextSeqNum());
     trace_instr.setInstSizeBytes(4);
     DPRINTF(TraceReader, "convertInstruction: Assigned SeqNum %lu\n", trace_instr.getSeqNum());
@@ -413,17 +413,22 @@ ChampSimTraceReader::extractRegisterDeps(const ChampSimInstr &cs_instr,
         return mapIntReg(r);
     };
 
-    // Extract source registers with normalization
+    trace_instr.setRegAbi(TraceInstruction::RegAbi::ChampSim);
+
+    // Extract source registers (both lossless raw IDs for TraceStaticInst and
+    // legacy normalized IDs for fallback/synthetic paths and reader tests).
     for (size_t i = 0; i < ChampSimInstr::NUM_INSTR_SOURCES; i++) {
         if (cs_instr.source_registers[i] != 0) {
+            trace_instr.addRawSrcReg(cs_instr.source_registers[i]);
             auto mapped = mapIntReg(cs_instr.source_registers[i]);
             trace_instr.addSrcReg(mapped);
         }
     }
 
-    // Extract destination registers with normalization
+    // Extract destination registers
     for (size_t i = 0; i < ChampSimInstr::NUM_INSTR_DESTINATIONS; i++) {
         if (cs_instr.destination_registers[i] != 0) {
+            trace_instr.addRawDstReg(cs_instr.destination_registers[i]);
             auto mapped = mapFpReg(cs_instr.destination_registers[i]);
             trace_instr.addDstReg(mapped);
         }
