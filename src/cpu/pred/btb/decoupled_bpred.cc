@@ -51,6 +51,7 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
     : BPredUnit(p),
 
       numPredictingThreads(p.smtNumPredictingThreads),
+      idealPredictionsPerCycle(p.idealPredictionsPerCycle),
       predictWidth(p.predictWidth),
       maxInstsNum(p.predictWidth / 2),
       historyBits(p.maxHistLen),
@@ -83,12 +84,19 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
       twoTakenMaxRunAhead(p.twoTakenMaxRunAhead),
       twoTakenFilterIndirectCallsAndReturns(
           p.twoTakenFilterIndirectCallsAndReturns),
-      dbpBtbStats(this, p.numStages, p.ftq_size, p.predictWidth, maxInstsNum, p.numThreads),
+      dbpBtbStats(this, p.numStages, p.ftq_size, p.predictWidth, maxInstsNum,
+                  p.numThreads,
+                  std::max(p.numThreads, p.idealPredictionsPerCycle)),
       twoTakenStats(this),
       profiler(p.enableBpuProfiler
                    ? std::make_unique<BPUProfiler>(name(), maxInstsNum)
                    : nullptr)
 {
+    panic_if(idealPredictionsPerCycle < 1 || idealPredictionsPerCycle > 2,
+             "idealPredictionsPerCycle must be one or two");
+    panic_if(idealPredictionsPerCycle > 1 &&
+             (numThreads != 1 || pairtage->isEnabled()),
+             "Serial double prediction requires one thread and no PairTAGE");
     panic_if(enableH2PTable && h2pAgeInsts == 0,
              "H2P counter aging period must be non-zero when enabled");
     panic_if(numPredictingThreads == 0 ||
@@ -345,6 +353,7 @@ DecoupledBPUWithBTB::tick()
     }
 
     unsigned predictionsStarted = 0;
+    std::vector<bool> startedFirstPrediction(numThreads, false);
     for (const ThreadID tid : scheduledTids) {
         if (threads[tid].blockPredictionPending) {
             DPRINTF(Override, "Prediction blocked to prioritize resolve update\n");
@@ -352,16 +361,38 @@ DecoupledBPUWithBTB::tick()
             threads[tid].blockPredictionPending = false;
         } else {
             requestNewPrediction(tid);
+            startedFirstPrediction[tid] = true;
             predictionsStarted++;
             dbpBtbStats.predictionsStartedByThread[tid]++;
         }
     }
-    dbpBtbStats.predictionsStartedPerCycle.sample(predictionsStarted);
 
     for (int tid = 0; tid < numThreads; tid++) {
+        const auto before_first_enq = ftq.size(tid);
         processNewPrediction(tid);
 
-        // Decrement override bubbles counter
+        // Ideal 2-taken with real override bubbles preserved:
+        // Only when the first prediction started in this tick enqueued without
+        // bubbles and no resolve priority block is pending, run one more full
+        // serial prediction from the updated s0PC / history / RAS state.
+        if (idealPredictionsPerCycle == 2 &&
+            startedFirstPrediction[tid] &&
+            ftq.size(tid) > before_first_enq &&
+            !threads[tid].blockPredictionPending &&
+            canStartPrediction(tid)) {
+            predictionsStarted++;
+            dbpBtbStats.idealSecondPredictionRequests++;
+            dbpBtbStats.predictionsStartedByThread[tid]++;
+            requestNewPrediction(tid);
+            const auto before_second_enq = ftq.size(tid);
+            processNewPrediction(tid);
+            if (ftq.size(tid) > before_second_enq) {
+                ftq.back(tid).isTwoTakenBlock = true;
+                dbpBtbStats.idealSecondPredictionEnqueues++;
+            }
+        }
+
+        // Decrement override bubbles counter once per cycle
         auto& numOverrideBubbles = threads[tid].numOverrideBubbles;
         if (numOverrideBubbles > 0) {
             numOverrideBubbles--;
@@ -369,6 +400,7 @@ DecoupledBPUWithBTB::tick()
             DPRINTF(Override, "Consuming override bubble, %d remaining\n", numOverrideBubbles);
         }
     }
+    dbpBtbStats.predictionsStartedPerCycle.sample(predictionsStarted);
 
     DPRINTF(Override, "Prediction cycle complete\n");
 }

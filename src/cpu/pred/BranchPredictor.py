@@ -1219,6 +1219,8 @@ class DecoupledBPUWithBTB(BranchPredictor):
     smtFTQThreshold = Param.Int(100, "SMT FTQ Threshold Sharing Parameter")
     smtNumPredictingThreads = Param.Unsigned(
         1, "Maximum number of distinct SMT threads predicted per cycle")
+    idealPredictionsPerCycle = Param.Unsigned(
+        1, "Serial prediction bandwidth upper bound; two requires one thread")
     fsq_size = Param.Unsigned(64, "Fetch stream queue size")
     maxHistLen = Param.Unsigned(970, "The length of history")
     enable_h2p_table = Param.Bool(True, "Enable hard-to-predict branch classification")
