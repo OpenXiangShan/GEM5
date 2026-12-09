@@ -1847,6 +1847,9 @@ Decode::applyFusion(const DynInstPtr &first_inst,
             instruction->threadNumber, inst_pair[0]->seqNum, inst_pair[1]->seqNum,
             inst_pair[0]->getPC(), inst_pair[1]->getPC(),
             instruction->isFastFetchAccepted());
+    if (inst_pair[0]->hasTraceMetadata()) {
+        instruction->copyTraceMetadataCacheFrom(*inst_pair[0]);
+    }
     if (compactionEnabled) {
         instruction->setLoopIteration(inst_pair[1]->getLoopIteration());
         instruction->fallThruPC = inst_pair[1]->pcState().getFallThruPC();

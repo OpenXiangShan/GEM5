@@ -92,6 +92,15 @@ CSROp::ordering() const
     }
 
     switch (csr) {
+#if GEM5_ENABLE_MATRIX
+      // Renamed tile reads have their own decoder. Keep the remaining
+      // Matrix CSR reads serialized as before.
+      case CSR_XMCSR:
+      case CSR_XMXRM ... CSR_XMSATEN:
+      case CSR_XTLENB ... CSR_XALENB:
+      case CSR_MSYNC:
+        return Ordering::Serialized;
+#endif
       case CSR_MIREG: case CSR_SIREG: case CSR_VSIREG:
       case CSR_MTOPI: case CSR_STOPI: case CSR_VSTOPI:
       case CSR_MTOPEI: case CSR_STOPEI: case CSR_VSTOPEI:
@@ -125,10 +134,10 @@ CSROp::generateDisassembly(Addr pc, const loader::SymbolTable *symtab) const
         ss << data->second.name;
     else
         ss << "?? (" << std::hex << "0x" << csr << std::dec << ")";
-    if (_numSrcRegs > 0)
-        ss << ", " << registerName(srcRegIdx(0));
+    if (machInst.funct3 & 4)
+        ss << ", " << uimm;
     else
-        ss << uimm;
+        ss << ", " << registerName(RegId(IntRegClass, machInst.rs1));
     return ss.str();
 }
 

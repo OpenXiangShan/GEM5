@@ -310,6 +310,7 @@ PairTAGE::trainFirstBlock(const LookupResult &lookup, const BranchPrediction &ex
             entry.confidence = 0;
         }
         entry.block.targetPC = targetPC;
+        entry.modelInfo.branchSize = taken ? exit.branch.size : 0;
         entry.useful = true;
         const auto &ti = lookup.tableIndexes[lookup.provider];
         writeEntry(lookup.provider, ti.index, lookup.providerWay, entry);
@@ -381,14 +382,16 @@ PairTAGE::trainSecondBlock(const LiveEntryInfo &live, const BranchPrediction &ex
     const Addr branchPC = exit.valid ? exit.branch.pc : 0;
     PTAGEEntry entry = live.entry;
 
-    // A second block naming the right exit is strengthened; anything else
-    // is replaced by the block that actually followed the first one
+    // A matching exit strengthens the pair unless its target changed.
     if (entry.b2Valid && entry.block2.branchPC == branchPC) {
-        entry.block2.updateCounter(exit.valid);
-        entry.block2.targetPC = targetPC;
-        if (live.firstCorrect && entry.confidence < confidenceSaturate) {
+        if (entry.block2.targetPC != targetPC) {
+            entry.confidence = 0;
+        } else if (live.firstCorrect && entry.confidence < confidenceSaturate) {
             entry.confidence++;
         }
+        entry.block2.updateCounter(exit.valid);
+        entry.block2.targetPC = targetPC;
+        entry.modelInfo.block2BranchSize = exit.valid ? exit.branch.size : 0;
         pairTageStats.trainSecondStrengthen++;
     } else {
 
@@ -418,7 +421,14 @@ PairTAGE::getSecondBlock(ThreadID tid, FullBTBPrediction &pred)
         return false;
     }
 
-    fillPrediction(entry.block2, entry.modelInfo.block2BranchSize, pred);
+    const auto &block = entry.block2;
+    if (block.taken() &&
+        (block.branchPC < pred.bbStart ||
+         block.branchPC >= pred.getFallThrough(predictWidth))) {
+        return false;
+    }
+
+    fillPrediction(block, entry.modelInfo.block2BranchSize, pred);
     return true;
 }
 
@@ -519,6 +529,10 @@ void
 PairTAGE::fillPrediction(const PTAGEBlockInfo &block, uint8_t branchSize,
                          FullBTBPrediction &pred)
 {
+    if (block.taken() && (block.branchPC < pred.bbStart ||
+                         block.branchPC >= pred.getFallThrough(predictWidth)))
+        return;
+
     pred.valid = true;
     pred.btbEntries.clear();
     pred.predTick = curTick();

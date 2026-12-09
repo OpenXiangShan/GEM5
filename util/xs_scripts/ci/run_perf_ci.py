@@ -25,6 +25,8 @@ def run(args):
     profile = resolve_benchmark(
         args.benchmark_type, args.checkpoint_path, args.json_path
     )
+    if args.workload_list:
+        profile = replace(profile, listing=args.workload_list)
     selected = list(workloads(profile, args.specific_benchmarks))
     cmd, extra, env, ref = prepare_command(repo, profile, args)
     if min(args.distributed_jobs_per_server, args.local_jobs) < 1:
@@ -167,6 +169,11 @@ def main():
         default=int(os.getenv("xsgem5_para_jobs", 63)),
     )
     parser.add_argument("--repo", type=Path, default=Path.cwd())
+    parser.add_argument(
+        "--workload-list",
+        type=Path,
+        help="Run the exact rows in this workload list",
+    )
     parser.add_argument("--archive-root", type=Path, default=ARCHIVES)
     parser.add_argument("--build-type", default="fast")
     parser.add_argument("--dry-run", action="store_true")

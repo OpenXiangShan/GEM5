@@ -409,6 +409,7 @@ IEW::IEWStats::IEWStats(CPU *cpu)
         {StallReason::TrapRecovery, "TrapRecovery"},
         {StallReason::ROBFull, "ROBFull"},
         {StallReason::RegFull, "RegFull"},
+        {StallReason::RABFull, "RABFull"},
         {StallReason::OtherStall, "OtherStall"},
         {StallReason::OtherFetchStall, "OtherFetchStall"},
         {StallReason::FTQBubble, "FTQBubble"},
@@ -1660,7 +1661,8 @@ IEW::dispatchInsts()
         bool rename_block = stallSig->blockIEW[i] || ldst_block;
         // LDST queue reservation gates new rename input, but the already
         // buffered tail must still drain through per-instruction LSQ checks.
-        bool active = !stallSig->blockIEW[i] && !fixedbuffer[i].empty();
+        bool active = !stallSig->blockIEW[i] &&
+                      !fixedbuffer[i].empty();
         StallReason block_reason = StallReason::NoStall;
         if (stallSig->blockIEW[i]) {
             block_reason = stallSig->iewBlockReason[i];
@@ -1718,13 +1720,19 @@ IEW::dispatchInsts()
             threads_dispatched += dispatched != 0;
 
             if (!fixedbuffer[tid].empty()) {
+                DPRINTF(IEW, "[tid:%i] Dispatch: Bandwidth Full. Blocking.\n", tid);
+                iewStats.stallEvents[DispBWFull]++;
+                iewStats.smtStallEvents[DispBWFull].sample(tid);
                 stallSig->blockRename[tid] = true;
                 stallSig->renameBlockReason[tid] =
                     blockReason == StallReason::NoStall ?
                         StallReason::OtherFragStall : blockReason;
                 DPRINTF(IEW,
-                        "Dispatch bandwidth full, blocking thread %i\n", tid);
+                        "Dispatch input remains, blocking thread %i\n", tid);
             }
+            for (int i = 0; i < dispatchStalls.size(); ++i)
+                DPRINTF(IEW, "[tid:%i] dispatchStalls[%d]=%d\n",
+                        tid, i, dispatchStalls[i]);
 
             auto &iew_info = toRename->iewInfo[tid];
             iew_info.robHeadStallReason =
@@ -1979,20 +1987,6 @@ IEW::dispatchInstFromRename(ThreadID tid, unsigned max_insts,
             }
         }
     }
-
-
-    for (int i = 0;i < dispatchStalls.size();i++) {
-        DPRINTF(IEW,"[tid:%i] dispatchStalls[%d]=%d\n", tid, i, dispatchStalls.at(i));
-    }
-
-    if (!insts_to_dispatch.empty()) {
-        DPRINTF(IEW,"[tid:%i] Dispatch: Bandwidth Full. Blocking.\n", tid);
-
-        iewStats.stallEvents[DispBWFull]++;
-        iewStats.smtStallEvents[DispBWFull].sample(tid);
-        
-    }
-
     return dispatched;
 }
 
@@ -2130,17 +2124,6 @@ IEW::classifyInstToDispQue(ThreadID tid, unsigned max_insts,
                 }
             }
         }
-    }
-
-
-    for (int i = 0;i < dispatchStalls.size();i++) {
-        DPRINTF(IEW,"[tid:%i] dispatchStalls[%d]=%d\n", tid, i, dispatchStalls.at(i));
-    }
-
-    if (!insts_to_dispatch.empty()) {
-        DPRINTF(IEW,"[tid:%i] Dispatch: Bandwidth Full. Blocking.\n", tid);
-        iewStats.stallEvents[DispBWFull]++;
-        iewStats.smtStallEvents[DispBWFull].sample(tid);
     }
     return dispatched;
 }

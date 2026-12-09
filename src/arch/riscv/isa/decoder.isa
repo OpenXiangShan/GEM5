@@ -886,13 +886,8 @@ decode QUADRANT {
                 0x5: AtomicMemOp::amocas_w({{
                     Rd_sd = Mem_sw;
                 }}, {{
-                    TypedAtomicOpFunctor<uint32_t> *amo_op =
-                          new AtomicGeneric3Op<uint32_t>(Rs2_uw, Rd_sd,
-                                  [](uint32_t* b, uint32_t desired,
-                                     uint32_t expected) {
-                                      if (*b == expected)
-                                          *b = desired;
-                                  });
+                    auto *amo_op = new AtomicCompareExchange(
+                        static_cast<uint32_t>(Rd_sd), static_cast<uint32_t>(Rs2_uw));
                 }}, mem_flags=ATOMIC_RETURN_OP, inst_flags=MemAtomicOp);
                 0x4: AtomicMemOp::amoxor_w({{
                     Rd_sd = Mem_sw;
@@ -970,13 +965,8 @@ decode QUADRANT {
                 0x5: AtomicMemOp::amocas_d({{
                     Rd_sd = Mem_sd;
                 }}, {{
-                    TypedAtomicOpFunctor<uint64_t> *amo_op =
-                          new AtomicGeneric3Op<uint64_t>(Rs2_ud, Rd_sd,
-                                  [](uint64_t* b, uint64_t desired,
-                                     uint64_t expected) {
-                                      if (*b == expected)
-                                          *b = desired;
-                                  });
+                    auto *amo_op = new AtomicCompareExchange(
+                        static_cast<uint64_t>(Rd_sd), static_cast<uint64_t>(Rs2_ud));
                 }}, mem_flags=ATOMIC_RETURN_OP, inst_flags=MemAtomicOp);
                 0x4: AtomicMemOp::amoxor_d({{
                     Rd_sd = Mem_sd;
@@ -1041,18 +1031,7 @@ decode QUADRANT {
 
                     Mem_tud = {Rd, RdHi};
                     std::array<uint64_t, 2> desired = {Rs2, Rs2Hi};
-                    TypedAtomicOpFunctor<uint64_t> *amo_op =
-                        new AtomicGenericPair3Op<uint64_t>(
-                                Mem_tud, desired,
-                                [](uint64_t *memory,
-                                   std::array<uint64_t, 2> &expected,
-                                   std::array<uint64_t, 2> desired) {
-                                    if (memory[0] == expected[0] &&
-                                        memory[1] == expected[1]) {
-                                        memory[0] = desired[0];
-                                        memory[1] = desired[1];
-                                    }
-                                });
+                    auto *amo_op = new AtomicCompareExchange(Mem_tud, desired);
                 }}, mem_flags=ATOMIC_RETURN_OP, inst_flags=MemAtomicOp);
             }
         }
@@ -2779,14 +2758,11 @@ decode QUADRANT {
                         write = RS1 != 0;
                     }}, IsSerializeAfter,IsNonSpeculative, No_OpClass);
                     0x100:csrrw_s({{
-                        auto v = xc->readMiscReg(MISCREG_VIRMODE);
-                        if(v)
-                            data = xc->readMiscReg(MISCREG_VSSTATUS) & NEMU_SSTATUS_RMASK;
                         Rd = data;
                         data = Rs1;
                         write = RS1 != 0;
                     }}, IsUpdateVsstatusSd,IsUpdateMstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrw({{
+                    default: MatrixCSRDispatch::csrrw({{
                         Rd = data;
                         data = Rs1;
                         write = RS1 != 0;
@@ -2799,14 +2775,11 @@ decode QUADRANT {
                         write = RS1 != 0;
                     }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     0x100:csrrs_s({{
-                        auto v = xc->readMiscReg(MISCREG_VIRMODE);
-                        if(v)
-                            data = xc->readMiscReg(MISCREG_VSSTATUS) & NEMU_SSTATUS_RMASK;
                         Rd = data;
                         data |= Rs1;
                         write = RS1 != 0;
                     }}, IsUpdateVsstatusSd,IsUpdateMstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrs({{
+                    default: MatrixCSRDispatch::csrrs({{
                         Rd = data;
                         data |= Rs1;
                         write = RS1 != 0;
@@ -2819,14 +2792,11 @@ decode QUADRANT {
                         write = RS1 != 0;
                     }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     0x100:csrrc_s({{
-                        auto v = xc->readMiscReg(MISCREG_VIRMODE);
-                        if(v)
-                            data = xc->readMiscReg(MISCREG_VSSTATUS) & NEMU_SSTATUS_RMASK;
                         Rd = data;
                         data &= ~Rs1;
                         write = RS1 != 0;
                     }}, IsUpdateVsstatusSd,IsUpdateMstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrc({{
+                    default: MatrixCSRDispatch::csrrc({{
                         Rd = data;
                         data &= ~Rs1;
                         write = RS1 != 0;
@@ -2839,14 +2809,11 @@ decode QUADRANT {
                         write = uimm != 0;
                     }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     0x100:csrrwi_s({{
-                        auto v = xc->readMiscReg(MISCREG_VIRMODE);
-                        if(v)
-                            data = xc->readMiscReg(MISCREG_VSSTATUS) & NEMU_SSTATUS_RMASK;
                         Rd = data;
                         data = uimm;
                         write = uimm != 0;
                     }}, IsUpdateVsstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrwi({{
+                    default: MatrixCSRDispatch::csrrwi({{
                         Rd = data;
                         data = uimm;
                         write = uimm != 0;
@@ -2859,14 +2826,11 @@ decode QUADRANT {
                         write = uimm != 0;
                     }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     0x100:csrrsi_s({{
-                        auto v = xc->readMiscReg(MISCREG_VIRMODE);
-                        if(v)
-                            data = xc->readMiscReg(MISCREG_VSSTATUS) & NEMU_SSTATUS_RMASK;
                         Rd = data;
                         data |= uimm;
                         write = uimm != 0;
                     }}, IsUpdateVsstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrsi({{
+                    default: MatrixCSRDispatch::csrrsi({{
                         Rd = data;
                         data |= uimm;
                         write = uimm != 0;
@@ -2879,14 +2843,11 @@ decode QUADRANT {
                         write = uimm != 0;
                     }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     0x100:csrrci_s({{
-                        auto v = xc->readMiscReg(MISCREG_VIRMODE);
-                        if(v)
-                            data = xc->readMiscReg(MISCREG_VSSTATUS) & NEMU_SSTATUS_RMASK;
                         Rd = data;
                         data &= ~uimm;
                         write = uimm != 0;
                     }}, IsUpdateVsstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrci({{
+                    default: MatrixCSRDispatch::csrrci({{
                         Rd = data;
                         data &= ~uimm;
                         write = uimm != 0;
@@ -2896,124 +2857,9 @@ decode QUADRANT {
             }
         }
 
-        0x0a: decode FUNCT7 {
-            0x40: decode RD {
-                0x0: MatrixConfOp::msyncreset({{
-                    auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                    assert(isa != nullptr);
-                    isa->matrixSyncReset(RS2);
-                }}, IsNonSpeculative, IsSerializeAfter, No_OpClass);
-            }
-            0x48: decode RD {
-                0x0: MatrixConfOp::mrelease({{
-                    auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                    assert(isa != nullptr);
-                    isa->matrixRelease(RS2);
-                }}, IsNonSpeculative, IsSerializeAfter, No_OpClass);
-            }
-            0x50: decode RD {
-                0x0: MatrixConfOp::macquire({{
-                    auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                    assert(isa != nullptr);
-                    isa->matrixAcquire(RS2, Rs1_ud);
-                }}, IsNonSpeculative, IsSerializeAfter, No_OpClass);
-            }
-            0x11: decode RS2 {
-                0x0: decode FUNCT3 {
-                    0x0: decode RD {
-                        0x0: MatrixConfOp::msettilem({{
-                            auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                            assert(isa != nullptr);
-                            isa->setMatrixTileM(Rs1_ud);
-                        }}, No_OpClass);
-                    }
-                }
-            }
-            0x09: decode RS2 {
-                0x0: decode FUNCT3 {
-                    0x0: decode RD {
-                        0x0: MatrixConfOp::msettilek({{
-                            auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                            assert(isa != nullptr);
-                            isa->setMatrixTileK(Rs1_ud);
-                        }}, No_OpClass);
-                    }
-                }
-            }
-            0x19: decode RS2 {
-                0x0: decode FUNCT3 {
-                    0x0: decode RD {
-                        0x0: MatrixConfOp::msettilen({{
-                            auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                            assert(isa != nullptr);
-                            isa->setMatrixTileN(Rs1_ud);
-                        }}, No_OpClass);
-                    }
-                }
-            }
-            0x06: decode RS2 {
-                0x0: decode RS1 {
-                    0x0: decode FUNCT3 {
-                        0x0: decode RD {
-                            0x4: MatrixConfOp::mzero1r({{
-                                auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                                assert(isa != nullptr);
-                                isa->matrixZeroAcc();
-                            }}, No_OpClass);
-                        }
-                    }
-                }
-            }
-            0x02: decode FUNCT3 {
-                0x0: decode RD {
-                    0x0: MatrixMemOp::mlae8({{
-                        auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                        assert(isa != nullptr);
-                        return isa->matrixLoadA8(xc, Rs1_ud, Rs2_ud);
-                    }}, No_OpClass);
-                }
-            }
-            0x0a: decode FUNCT3 {
-                0x0: decode RD {
-                    0x1: MatrixMemOp::mlbe8({{
-                        auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                        assert(isa != nullptr);
-                        return isa->matrixLoadB8(xc, Rs1_ud, Rs2_ud);
-                    }}, No_OpClass);
-                }
-            }
-            0x12: decode FUNCT3 {
-                0x0: decode RD {
-                    0x14: MatrixMemOp::mlce32({{
-                        auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                        assert(isa != nullptr);
-                        return isa->matrixLoadC32(xc, Rs1_ud, Rs2_ud);
-                    }}, No_OpClass);
-                }
-            }
-            0x13: decode FUNCT3 {
-                0x0: decode RD {
-                    0x14: MatrixMemOp::msce32({{
-                        auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                        assert(isa != nullptr);
-                        return isa->matrixStoreC32(xc, Rs1_ud, Rs2_ud);
-                    }}, No_OpClass);
-                }
-            }
-            0x0c: decode FUNCT3 {
-                0x0: decode RS1 {
-                    0x0: decode RS2 {
-                        0x19: decode RD {
-                            0x14: MatrixArithOp::mmacc_w_b({{
-                                auto *isa = dynamic_cast<RiscvISA::ISA *>(xc->tcBase()->getIsaPtr());
-                                assert(isa != nullptr);
-                                isa->matrixMMAccWB();
-                            }}, No_OpClass);
-                        }
-                    }
-                }
-            }
-        }
+#if GEM5_ENABLE_MATRIX
+##include "matrix/decode.isa"
+#endif
 
         0x1e: M5Op::M5Op();
 

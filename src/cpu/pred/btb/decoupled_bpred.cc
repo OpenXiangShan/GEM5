@@ -71,12 +71,26 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
       smtFTQThreshold(p.smtFTQThreshold),
       ftq(p.numThreads, p.ftq_size),
       resolveBlockThreshold(p.resolveBlockThreshold),
+      enableH2PTable(p.enable_h2p_table),
+      enableH2PWeakConfidence(p.enable_h2p_weak_confidence),
+      enableH2PProviderFilter(p.enable_h2p_provider_filter),
+      h2pMinProviderTable(p.h2p_min_provider_table),
+      h2pAgeInsts(p.h2p_age_insts),
+      h2pTable(p.h2p_table_entries, p.h2p_table_line_bytes, p.h2p_table_ways,
+               p.h2p_branches_per_entry, p.h2p_counter_bits,
+               p.h2p_counter_threshold),
+      h2pAgeRemaining(p.h2p_age_insts),
       twoTakenMaxRunAhead(p.twoTakenMaxRunAhead),
+      twoTakenFilterIndirectCallsAndReturns(
+          p.twoTakenFilterIndirectCallsAndReturns),
       dbpBtbStats(this, p.numStages, p.ftq_size, p.predictWidth, maxInstsNum, p.numThreads),
+      twoTakenStats(this),
       profiler(p.enableBpuProfiler
                    ? std::make_unique<BPUProfiler>(name(), maxInstsNum)
                    : nullptr)
 {
+    panic_if(enableH2PTable && h2pAgeInsts == 0,
+             "H2P counter aging period must be non-zero when enabled");
     panic_if(numPredictingThreads == 0 ||
              numPredictingThreads > numThreads ||
              numPredictingThreads > 2,
@@ -600,8 +614,16 @@ DecoupledBPUWithBTB::processNewPrediction(ThreadID tid)
     printTarget(ftq.back(tid));
     dbpBtbStats.ftqEntryEnqueued++;
 
-    // A second block may follow the first in the same cycle.
-    enqueueSecondBlock(tid);
+    if (!pairtage->isEnabled()) {
+        return;
+    }
+    if (pairtage->isFirstPhase(tid)) {
+        twoTakenStats.firstblockEnqueued++;
+        enqueueSecondBlock(tid);
+    } else {
+        recordTwoTakenBlockEnqueue(ftq.back(tid),
+                                  TwoTakenBlockKind::OrdinarySecond);
+    }
 }
 
 void
@@ -611,7 +633,7 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
 
     // Only a first block the final prediction agrees with may carry a
     // second block: an overridden one drops it, as the RTL flushes both
-    if (!pairtage->isEnabled() || thread.finalPred.predSource != 0) {
+    if (thread.finalPred.predSource != 0) {
         return;
     }
 
@@ -628,19 +650,22 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
         return;
     }
 
-    // Not enqueue 2 Taken when FTQ has enough entries since the second block
-    // cause MPKI increase and no improvement in this circumstance.
+    // Enqueue the second block only if the FTQ needs it and has room.
     assert(ftq.fetchId(tid) <= ftq.backId(tid) + 1);
     const unsigned runAhead = ftq.backId(tid) + 1 - ftq.fetchId(tid);
-    if (twoTakenMaxRunAhead && runAhead > twoTakenMaxRunAhead) {
-        dbpBtbStats.secondBlockRunAhead++;
+    if ((twoTakenMaxRunAhead && runAhead > twoTakenMaxRunAhead) ||
+        ftqFull(tid)) {
+        twoTakenStats.secondBlockFtqBlocked++;
         return;
     }
 
-    // Without room for both, the second block waits for the next cycle
-    if (ftqFull(tid)) {
-        dbpBtbStats.secondBlockFtqFull++;
-        return;
+    // Leave these target predictions to RAS and ITTAGE in the normal phase.
+    if (twoTakenFilterIndirectCallsAndReturns && !secondPred.btbEntries.empty()) {
+        const auto &branch = secondPred.btbEntries.front().branch;
+        if (branch.isReturn || (branch.isIndirect && branch.isCall)) {
+            twoTakenStats.secondBlockTypeFiltered++;
+            return;
+        }
     }
 
     // Every component records the meta the second block recovers from
@@ -651,13 +676,15 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
 
     // TODO: Currently the ABTB's ahead history is not updated for the second
     // which maybe a expected behavior due to the physical timing constraints.
+    recordTwoTakenBlockEnqueue(ftq.back(tid), TwoTakenBlockKind::TwoTakenFirst);
     enqueuePrediction(tid, secondPred);
     ftq.back(tid).isTwoTakenBlock = true;
+    recordTwoTakenBlockEnqueue(ftq.back(tid), TwoTakenBlockKind::TwoTakenSecond);
     DPRINTF(DecoupleBP, "Inserted second block %lu starting at PC %#lx\n",
             ftq.backId(tid), ftq.back(tid).startPC);
     printTarget(ftq.back(tid));
     dbpBtbStats.ftqEntryEnqueued++;
-    dbpBtbStats.secondBlockEnqueued++;
+    twoTakenStats.secondBlockEnqueued++;
 }
 
 /** Build branch identity, preferring trace facts over static decode. */
@@ -818,8 +845,10 @@ DecoupledBPUWithBTB::controlSquash(unsigned target_id,
 
 void
 DecoupledBPUWithBTB::nonControlSquash(unsigned target_id,
-                               const PCStateBase &inst_pc,
-                               const InstSeqNum seq, ThreadID tid, const unsigned &currentLoopIter)
+                                    const PCStateBase &inst_pc,
+                                    Addr redirect_pc, const InstSeqNum seq,
+                                    ThreadID tid,
+                                    const unsigned &currentLoopIter)
 {
     dbpBtbStats.nonControlSquash++;
     DPRINTF(DecoupleBP,
@@ -828,7 +857,7 @@ DecoupledBPUWithBTB::nonControlSquash(unsigned target_id,
             target_id, inst_pc.instAddr(), seq);
 
     // Call shared squash handling logic
-    handleSquash(tid, target_id, SQUASH_OTHER, inst_pc, inst_pc.instAddr());
+    handleSquash(tid, target_id, SQUASH_OTHER, inst_pc, redirect_pc);
 }
 
 void
@@ -851,6 +880,15 @@ DecoupledBPUWithBTB::notifyInstCommit(const DynInstPtr &inst)
     auto &target = ftq.get(inst->ftqId, inst->threadNumber);
     target.commitInstNum++;
     target.commitInstBytes += inst->getInstBytes();
+    if (target.twoTakenBlockKind != TwoTakenBlockKind::None &&
+        (!inst->isMicroop() || inst->isLastMicroop())) {
+        target.committedEndPC = inst->getNPC();
+    }
+
+    if (enableH2PTable && --h2pAgeRemaining == 0) {
+        h2pTable.age();
+        h2pAgeRemaining = h2pAgeInsts;
+    }
 
     DPRINTF(Profiling, "notifyInstCommit, inst=%s, commitInstNum=%d\n",
             inst->staticInst->disassemble(inst->pcState().instAddr()),
@@ -889,6 +927,7 @@ DecoupledBPUWithBTB::commitBranch(const DynInstPtr &inst, bool mispred)
 
     // ---------- Extract branch information ----------
     const auto outcome = o3::makeBranchOutcome(inst);
+    trainH2P(outcome, entry);
     Addr branchAddr = inst->pcState().instAddr();
     const auto &rv_pc = inst->pcState().as<RiscvISA::PCState>();
     Addr targetAddr = rv_pc.npc();
@@ -970,6 +1009,20 @@ DecoupledBPUWithBTB::commit(
         if (block_idx < committedBlocks.size() &&
             committedBlocks[block_idx].ftqId == committed_id) {
             const auto &block = committedBlocks[block_idx];
+
+            if (enableH2PTable) {
+                for (const auto &branch : block.branches) {
+                    if (!branch.branch.isCond)
+                        continue;
+                    const bool marked = std::find(
+                        target.h2pBranchPCs.begin(), target.h2pBranchPCs.end(),
+                        branch.branch.pc) != target.h2pBranchPCs.end();
+                    dbpBtbStats.h2pTruePositive += marked && branch.mispredicted;
+                    dbpBtbStats.h2pFalsePositive += marked && !branch.mispredicted;
+                    dbpBtbStats.h2pFalseNegative += !marked && branch.mispredicted;
+                }
+            }
+
             const PredictionUpdateContext context(target);
             const PreparedUpdate update(block.branches);
 
@@ -1145,6 +1198,7 @@ DecoupledBPUWithBTB::createFetchTargetEntry(
     entry.isHit = !pred.btbEntries.empty();
     entry.falseHit = false;
     entry.setPredictedBranches(pred.btbEntries);
+    classifyH2PBranches(entry, pred);
     entry.predTaken = taken;
     entry.predEndPC = fallThroughAddr;
 
@@ -1171,6 +1225,63 @@ DecoupledBPUWithBTB::createFetchTargetEntry(
     }
 
     return entry;
+}
+
+void
+DecoupledBPUWithBTB::classifyH2PBranches(
+    FetchTarget &target, FullBTBPrediction &pred)
+{
+    if (!enableH2PTable)
+        return;
+
+    const auto takenEntry = pred.getTakenEntry();
+    for (const auto &prediction : pred.btbEntries) {
+        const auto &branch = prediction.branch;
+        // Aligned BTB lookups may include branches before this fetch target.
+        if (!prediction.valid || branch.pc < target.startPC)
+            continue;
+
+        if (branch.isCond) {
+            const auto info = pred.tageInfoForMgscs.find(branch.pc);
+            const bool hasInfo = info != pred.tageInfoForMgscs.end();
+            const int provider = hasInfo ?
+                info->second.tage_final_provider_table : -1;
+            if (!enableH2PProviderFilter ||
+                (provider >= 0 && unsigned(provider) >= h2pMinProviderTable)) {
+                target.h2pAllocateBranchPCs.push_back(branch.pc);
+            }
+
+            const auto result = h2pTable.lookup(branch.pc);
+            if (result.h2p) {
+                const bool accepted = !enableH2PWeakConfidence ||
+                    (hasInfo && (info->second.tage_pred_conf_low ||
+                                 info->second.tage_pred_conf_mid));
+                if (accepted) {
+                    target.h2pBranchPCs.push_back(branch.pc);
+                }
+            }
+        }
+
+        // Candidates end at the taken branch.
+        if (takenEntry.valid && branch.pc == takenEntry.branch.pc)
+            break;
+    }
+}
+
+void
+DecoupledBPUWithBTB::trainH2P(
+    const BranchOutcome &branch, const FetchTarget &target)
+{
+    if (!enableH2PTable || !branch.branch.isCond || !branch.mispredicted)
+        return;
+
+    const bool allowAllocate = !enableH2PProviderFilter ||
+        std::find(target.h2pAllocateBranchPCs.begin(),
+                  target.h2pAllocateBranchPCs.end(), branch.branch.pc) !=
+            target.h2pAllocateBranchPCs.end();
+    const auto result = h2pTable.trainMispred(branch.branch.pc, allowAllocate);
+    dbpBtbStats.h2pAllocations += result.allocated;
+    dbpBtbStats.h2pAllocationDrops += result.dropped;
 }
 
 /**

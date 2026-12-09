@@ -26,10 +26,10 @@
 - ✅ 使用 GCC 编译 GEM5 opt 版本
 - ✅ 独立 job 使用 Clang 编译 GEM5 fast 版本，检查关闭断言和 tracing 后的编译错误
 - ✅ 单元测试 (Unit Tests)
-- ✅ 冒烟测试 (Difftest Check)
+- ✅ 符合条件的 PR 运行常规 SPEC06 切片并报告 IPC
 
 **说明**:
-- 遵循 DRY 原则，这些测试不会在 Post-Merge 阶段重复运行
+- 合入 `xs-dev` 后，Quick Check 会运行常规 SPEC06 切片并归档基线，供后续 PR 比较 IPC
 - 使用本地 DRAMSim3 缓存，避免网络IO
 
 ---
@@ -166,7 +166,6 @@ workflow 的并行 runner 传递。
 
 **已移除**（避免重复）:
 - ~~`unit_tests`~~ → 在 `pr-quick-check.yml`
-- ~~`difftest_check`~~ → 在 `pr-quick-check.yml`
 - ~~legacy GC/GCB checkpoint suite~~ → 覆盖陈旧且失败定位成本高
 - ~~standalone RV64GCBV checkpoint smoke~~ → 已有 vector micro-tests 和 RVV checkpoint 性能回归
 - ~~L2TLB checkpoint regression~~ → 长期未发现测试本体失败
@@ -279,8 +278,12 @@ python actions_gem5.py --token <github-token> --always-on
 
 ## 💡 常见问题
 
-**Q: 为什么 PR 不再自动运行性能测试？**
-A: 性能测试耗时长，会拖慢 PR 审查。现在改为按需触发，既节省资源，又保持灵活性。
+**Q: 哪些 PR 会自动收到 SPEC IPC 对比？**
+A: 同仓库、目标为 `xs-dev` 的 PR 改动模型源码、KMHv3 配置或相关 CI 路径时，Quick Check 会在 PR 中发布 SPEC06 IPC 评论。每次 push 到 `xs-dev`，CI 用仓库内的 `pr_slices.py` 读取共享盘上的权重和预计耗时，按 RTL 的常规选片规则，在预计耗时低于 30,000 秒的 GCC16 SPEC06 切片中为每个 benchmark 选权重最高的一片。CI 按主线提交 SHA 保存切片清单和结果。两边都用 `gem5.opt`，每片预热 100 万条、测量 400 万条，并发数取 runner 的 `xsgem5_para_jobs`，未设置时为 63。
+
+PR 每次只测本次测试合并提交，用它的第一个父提交（`HEAD^1`）查主线基线。缺少 SPEC 归档时，CI 可以沿主线回退，跨过连续标有 `[skip ci]` 的提交，并在评论里注明实际使用的基线。如果第一个未标记的提交也缺归档，PR 照常测量，评论给出本次 IPC 和基线缺失提示。基线就绪时，PR 沿用归档的切片清单，评论列出逐片 IPC、变化率和几何平均。SPEC 测量失败时，评论附上对应的 CI 日志入口。
+
+主线每次成功发布 SPEC 基线后，会按目录修改时间保留当前仓库最近的 200 份基线。其余 SHA 目录只有在超过 24 小时后才会被清理。
 
 **Q: 如何触发性能测试？**
 A: 在 PR 上添加 `perf` 或 `perf-align` 标签；需要自定义配置时使用 `manual-perf.yml`。

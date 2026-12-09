@@ -207,8 +207,7 @@ AheadBTB::processEntries(const std::vector<TickedBTBEntry>& entries, Addr startA
                            });
     processed_entries.erase(it, processed_entries.end());
 
-    Addr abtb_end = (startAddr + predictWidth) &
-                    ~mask(floorLog2(predictWidth) - 1);
+    Addr abtb_end = predictionBlockEnd(startAddr, predictWidth);
     it = std::remove_if(processed_entries.begin(), processed_entries.end(),
                         [abtb_end](const BTBEntry &e) {
                             return e.branch.pc >= abtb_end;
@@ -236,9 +235,12 @@ std::vector<AheadBTB::TickedBTBEntry>
 AheadBTB::processEntriesNoSideEffect(const std::vector<TickedBTBEntry>& entries,
                                      Addr startAddr) const
 {
-    (void)startAddr;
-
     auto processed_entries = entries;
+    const Addr end = predictionBlockEnd(startAddr, predictWidth);
+    processed_entries.erase(std::remove_if(processed_entries.begin(),
+        processed_entries.end(), [startAddr, end](const auto &entry) {
+            return entry.branch.pc < startAddr || entry.branch.pc >= end;
+        }), processed_entries.end());
     std::sort(processed_entries.begin(), processed_entries.end(),
              [](const BTBEntry &a, const BTBEntry &b) {
                  return a.branch.pc < b.branch.pc;
@@ -459,15 +461,24 @@ AheadBTB::lookupSingleBlock(Addr block_pc, ThreadID tid, uint8_t asidHash,
     }
     DPRINTF(ABTB, "BTB: Doing tag comparison for index 0x%lx tag %#lx\n",
         idx_prvStartpc, tag_curStartpc);
-    for (auto &way : set) {
+    bool refreshed = false;
+    for (size_t i = 0; i < set.size(); ++i) {
+        const auto &way = set[i];
         if (way.valid && way.tag == tag_curStartpc) {
             res.push_back(way);
-            way.tick = curTick();  // Update timestamp for MRU
-            if (state.currentLookupIndexValid) {
-                std::make_heap(mruList[idx_prvStartpc].begin(),
-                               mruList[idx_prvStartpc].end(), older());
+            // The queued set drives prediction, but its way may have been
+            // overwritten since the ahead read.
+            auto &live_way = btb[idx_prvStartpc][i];
+            if (live_way.valid && live_way.tag == way.tag &&
+                live_way.branch.pc == way.branch.pc) {
+                live_way.tick = curTick();
+                refreshed = true;
             }
         }
+    }
+    if (refreshed) {
+        auto &heap = mruList[idx_prvStartpc];
+        std::make_heap(heap.begin(), heap.end(), older());
     }
     return res;
 }
@@ -693,9 +704,9 @@ AheadBTB::updateUsingS3Pred(FullBTBPrediction &s3Pred, const Addr previousPC)
         return;
     }
 
-    Addr end_inst_pc = s3Pred.isTaken() ? s3Pred.getTakenEntry().branch.pc :
-                            (s3Pred.bbStart + predictWidth) &
-                                ~mask(floorLog2(predictWidth) - 1);
+    const Addr end_inst_pc = s3Pred.isTaken() ?
+        s3Pred.getTakenEntry().branch.pc :
+        s3Pred.getFallThrough(predictWidth) - 1;
     auto old_entries = processOldEntries(state.lastPredEntries, end_inst_pc);
 
     auto entries_to_update = collectEntriesToUpdateFromS3Pred(old_entries, s3Pred);

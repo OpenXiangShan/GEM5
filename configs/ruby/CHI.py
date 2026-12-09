@@ -277,7 +277,10 @@ def create_system(
     # virtual networks: 0=request, 1=snoop, 2=response, 3=data
     ruby_system.network.number_of_virtual_networks = 4
 
-    ruby_system.network.control_msg_size = params.cntrl_msg_size
+    # SimpleNetwork can model a separate control channel with zero payload.
+    # Garnet needs a header to inject a flit; use its default in that case.
+    if options.network == "simple" or params.cntrl_msg_size != 0:
+        ruby_system.network.control_msg_size = params.cntrl_msg_size
     ruby_system.network.data_msg_size = params.data_width
     if options.network == "simple":
         ruby_system.network.buffer_size = params.router_buffer_size

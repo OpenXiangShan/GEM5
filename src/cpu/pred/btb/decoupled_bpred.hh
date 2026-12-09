@@ -22,6 +22,7 @@
 #include "cpu/pred/btb/btb_ubtb.hh"
 #include "cpu/pred/btb/common.hh"
 #include "cpu/pred/btb/ftq.hh"
+#include "cpu/pred/btb/h2p_table.hh"
 #include "cpu/pred/btb/history_manager.hh"
 #include "cpu/pred/btb/mbtb.hh"
 #include "cpu/pred/btb/microtage.hh"
@@ -148,8 +149,16 @@ class DecoupledBPUWithBTB : public BPredUnit
     std::vector<HistoryManager> historyManagers;
     std::vector<unsigned> resolveDequeueFailCounters;
     const unsigned resolveBlockThreshold;
+    const bool enableH2PTable;
+    const bool enableH2PWeakConfidence;
+    const bool enableH2PProviderFilter;
+    const unsigned h2pMinProviderTable;
+    const uint64_t h2pAgeInsts;
+    H2PTable h2pTable;
+    uint64_t h2pAgeRemaining;
 
     const unsigned twoTakenMaxRunAhead;
+    const bool twoTakenFilterIndirectCallsAndReturns;
 
     bool sharedFTQMode() const;
     unsigned activeFTQThreads() const;
@@ -158,6 +167,8 @@ class DecoupledBPUWithBTB : public BPredUnit
     unsigned logicalMaxFTQEntries(ThreadID tid) const;
     unsigned logicalFreeFTQEntries(ThreadID tid) const;
     bool ftqFull(ThreadID tid) const;
+    void classifyH2PBranches(FetchTarget &target, FullBTBPrediction &prediction);
+    void trainH2P(const BranchOutcome &branch, const FetchTarget &target);
 
     bool isThreadActive(ThreadID tid) const;
     bool canStartPrediction(ThreadID tid) const;
@@ -165,6 +176,10 @@ class DecoupledBPUWithBTB : public BPredUnit
 
     void processNewPrediction(ThreadID tid);
     void enqueueSecondBlock(ThreadID tid);
+    void recordTwoTakenBlockEnqueue(FetchTarget &target,
+                                  TwoTakenBlockKind kind);
+    void recordTwoTakenBlockOutcome(const FetchTarget &target,
+                                  const PreparedUpdate &update);
 
     void enqueuePrediction(ThreadID tid, FullBTBPrediction &pred);
     FetchTarget createFetchTargetEntry(ThreadID tid, Addr startPC, FullBTBPrediction &pred);
@@ -253,6 +268,14 @@ class DecoupledBPUWithBTB : public BPredUnit
         statistics::Scalar returnMiss;   ///< Return mispredictions
         statistics::Scalar otherMiss;    ///< Other control mispredictions
 
+        statistics::Scalar h2pTruePositive;
+        statistics::Scalar h2pFalsePositive;
+        statistics::Scalar h2pFalseNegative;
+        statistics::Formula h2pCoverage;
+        statistics::Formula h2pPrecision;
+        statistics::Scalar h2pAllocations;
+        statistics::Scalar h2pAllocationDrops;
+
         // Fine-grained branch classification statistics
         statistics::Vector branchClassCounts; ///< Classified branch occurrences
         statistics::Vector branchClassMisses; ///< Mispredictions per class
@@ -277,9 +300,6 @@ class DecoupledBPUWithBTB : public BPredUnit
 
         statistics::Distribution ftqEntryDist;
         statistics::Scalar ftqEntryEnqueued;
-        statistics::Scalar secondBlockEnqueued;
-        statistics::Scalar secondBlockFtqFull;
-        statistics::Scalar secondBlockRunAhead;
         statistics::Scalar ftqEntryCommitted;
         statistics::Scalar controlSquashFromDecode;
         statistics::Scalar controlSquashFromCommit;
@@ -325,6 +345,19 @@ class DecoupledBPUWithBTB : public BPredUnit
                     unsigned ftqSize, unsigned predictWidth, unsigned maxInstsNum,
                     unsigned numThreads);
     } dbpBtbStats;
+
+    struct TwoTakenStats : public statistics::Group
+    {
+        explicit TwoTakenStats(statistics::Group *parent);
+
+        statistics::Scalar firstblockEnqueued;
+        statistics::Scalar secondBlockEnqueued;
+        statistics::Scalar secondBlockFtqBlocked;
+        statistics::Scalar secondBlockTypeFiltered;
+        statistics::Vector2d blockEnqueuedByType;
+        statistics::Vector2d blockCommitedByType;
+        statistics::Vector2d blockCorrectByType;
+    } twoTakenStats;
 
     std::unique_ptr<BPUProfiler> profiler;
 
@@ -453,8 +486,8 @@ class DecoupledBPUWithBTB : public BPredUnit
     // keep the target: original prediction might be right
     // For memory violation, target continues after squashing
     void nonControlSquash(unsigned fsq_id,
-                          const PCStateBase &inst_pc, const InstSeqNum seq,
-                          ThreadID tid, const unsigned &currentLoopIter);
+                          const PCStateBase &inst_pc, Addr redirect_pc,
+                          const InstSeqNum seq, ThreadID tid, const unsigned &currentLoopIter);
 
     // Not a control. But target is actually disturbed
     void trapSquash(unsigned fsq_id, Addr last_committed_pc,
@@ -472,11 +505,16 @@ class DecoupledBPUWithBTB : public BPredUnit
         assert(ftq.hasTarget(id, tid));
         const auto &target = ftq.get(id, tid);
         return {id, target.startPC, target.predEndPC, target.predTaken,
-                target.predBranchInfo.pc, target.predBranchInfo.target};
+                target.predBranchInfo.pc, target.predBranchInfo.target,
+                static_cast<unsigned>(target.predBranchInfo.size)};
     }
     bool ftqHasNext(ThreadID tid) const
     {
         return ftq.hasTarget(ftq.fetchId(tid) + 1, tid);
+    }
+    bool canFetchAcrossTargets(ThreadID tid) const
+    {
+        return ftqHasNext(tid) || !ftqFull(tid);
     }
     int getTargetTidByFetchQueueSize(const std::array<bool, MaxThreads> &eligible,
                                      unsigned *ineligibleSkips,

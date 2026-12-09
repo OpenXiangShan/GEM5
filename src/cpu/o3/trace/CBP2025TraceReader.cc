@@ -267,11 +267,11 @@ CBP2025TraceReader::parseInstruction(TraceInstruction &instr)
 
     instr.reset();
     const CBPInstClass cls = static_cast<CBPInstClass>(raw.type);
-    const auto cfg = getAddrMapConfig();
+    const auto &cfg = getAddrMapConfig();
 
     // Map PC/nextPc through VA mapping to keep FS happy.
     const Addr mapped_pc = mapTracePcToVirtual(raw.pc, cfg);
-    instr.setPC(mapped_pc);
+    instr.setMappedPC(raw.pc, mapped_pc);
     instr.setSeqNum(getNextSeqNum());
     instr.setValid(true);
     instr.setInstSizeBytes(4);
@@ -285,19 +285,17 @@ CBP2025TraceReader::parseInstruction(TraceInstruction &instr)
         }
     }
     if (!isBranch(cls) || (isCondBranch(cls) && !raw.taken)) {
-        const Addr mapped_next = mapTracePcToVirtual(raw.nextPc, cfg);
-        if (mapped_next >= mapped_pc) {
-            const uint64_t delta = mapped_next - mapped_pc;
-            if (delta > 0 && delta <= 8) {
-                instr.setInstSizeBytes(static_cast<uint8_t>(delta));
-            }
-        }
+        const auto size = metadataFallthroughBytes(raw.pc, raw.nextPc);
+        if (size)
+            instr.setInstSizeBytes(size);
     }
 
     if (isLoad(cls)) {
-        instr.addLoadAddress(mapTraceMemToVirtual(raw.effAddr, cfg), raw.memSize);
+        instr.addLoadAddress(
+            mapTraceMemToVirtual(raw.effAddr, cfg), raw.memSize);
     } else if (isStore(cls)) {
-        instr.addStoreAddress(mapTraceMemToVirtual(raw.effAddr, cfg), raw.memSize);
+        instr.addStoreAddress(
+            mapTraceMemToVirtual(raw.effAddr, cfg), raw.memSize);
     }
 
     extractRegisterDeps(raw, cls, instr);
@@ -311,10 +309,13 @@ CBP2025TraceReader::extractRegisterDeps(const CBPInstr &raw, CBPInstClass cls,
                                         TraceInstruction &instr)
 {
     // Anchored mapping table (CBPRegMap.hh; guards the x5 fix-of-fix chain
-    // 89b00fb712 -> a28e34a2cc -> 9d97cbb232).
+    // 89b00fb712 -> a28e34a2cc -> 9d97cbb232). Keep legacy normalized regs
+    // populated alongside lossless raw IDs consumed by TraceStaticInst.
+    instr.setRegAbi(TraceInstruction::RegAbi::CBP2025);
     const bool call_indirect = (cls == CBPInstClass::CALL_IND);
 
     for (auto reg : raw.inRegs) {
+        instr.addRawSrcReg(reg);
         auto mapped = regIsInt(reg)
                           ? CBPRegMap::mapIntReg(reg, call_indirect)
                           : CBPRegMap::mapFpReg(reg);
@@ -326,6 +327,7 @@ CBP2025TraceReader::extractRegisterDeps(const CBPInstr &raw, CBPInstClass cls,
         instr.addSrcReg(mapped);
     }
     for (auto reg : raw.outRegs) {
+        instr.addRawDstReg(reg);
         auto mapped = regIsInt(reg)
                           ? CBPRegMap::mapIntReg(reg, call_indirect)
                           : CBPRegMap::mapFpReg(reg);

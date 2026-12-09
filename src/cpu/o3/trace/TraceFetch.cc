@@ -211,7 +211,20 @@ TraceFetch::setupTraceTimingPTW(::gem5::ThreadContext *tc)
              (unsigned long long)pt_region_end);
 
     PortProxy &phys = system->physProxy;
-    phys.memsetBlob(pt_region_base, 0, tracePTReservedBytes);
+    {
+        // Zero-fill in 64 KiB chunks to avoid allocating a large temporary
+        // buffer (e.g., 64 MiB) inside PortProxy::memsetBlob.
+        static constexpr size_t kZeroChunkBytes = 64 * 1024;
+        static const uint8_t kZeroChunk[kZeroChunkBytes] = {};
+        uint64_t remaining = tracePTReservedBytes;
+        Addr cur_addr = pt_region_base;
+        while (remaining > 0) {
+            const size_t chunk = std::min<uint64_t>(remaining, kZeroChunkBytes);
+            phys.writeBlob(cur_addr, kZeroChunk, chunk);
+            cur_addr += chunk;
+            remaining -= chunk;
+        }
+    }
 
     const uint64_t first_vpn2 = va_start / kL1Coverage;
     const uint64_t last_vpn2 = (va_end - 1) / kL1Coverage;
@@ -415,6 +428,9 @@ TraceFetch::resetStage()
     // Start consumed trace index from 1 to make indices human-friendly and
     // consistent with reader semantics used elsewhere.
     traceInstrConsumed = 1;
+    pendingTraceValid = false;
+    pendingTraceStaticInst = nullptr;
+    pendingTraceStaticInstSize = 4;
 }
 
 bool
@@ -474,12 +490,13 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
             chooseWrongPathNopSize(tid, this_pc.instAddr());
         fetch.pendingTraceInstructionPc[tid] = this_pc.instAddr();
         fetch.pendingTraceSupplyValid[tid] = true;
-        if (!fetch.traceInstructionBytesReady(
-                tid, this_pc.instAddr(), nop_size)) {
-            fetch.threads[tid].valid = false;
-            return StallReason::IcacheStall;
-        }
+        const auto stall =
+            fetch.ensureInstructionBytes(tid, this_pc.instAddr(), nop_size, nop_size);
+        if (stall != StallReason::NoStall)
+            return stall;
         // RISC-V 32b nop: 0x00000013; 16b compressed nop: 0x0001
+        pendingTraceStaticInst = nullptr;
+        pendingTraceStaticInstSize = 4;
         TheISA::MachInst nop = (nop_size == 2)
             ? static_cast<TheISA::MachInst>(0x0001u)
             : static_cast<TheISA::MachInst>(0x00000013u);
@@ -497,49 +514,74 @@ TraceFetch::fetchTraceInstruction(ThreadID tid, PCStateBase &this_pc)
                 tid, traceReader->isEOF());
         return StallReason::IcacheStall;
     }
-    // Copy the expected-stream head straight into the pending slot (single
-    // copy; the former code copied to a local `head` first). All reads below
-    // see the same values the local copy exposed.
-    pendingTraceInstr = traceExpectedStream[tid].front();
-    pendingTraceValid = true;
-    // 对非分支/异常类 ctrl-flow-change，在 decoupled + wrong-path 校验场景下，
-    // 若缺乏可靠 nextPC，保守将长度标为 2B，避免后续进入 wrong-path 时跨过块内预测点。
-    if (traceEnableWrongPath && traceBPValidation &&
-        pendingTraceInstr.isCtrlFlowChange() && !pendingTraceInstr.isAnyBranch()) {
-        pendingTraceInstr.setInstSizeBytes(2);
-    }
-    if (this_pc.instAddr() != pendingTraceInstr.getPC()) {
+    // Borrow the expected-stream head by reference so I-cache stall cycles
+    // avoid repeatedly copying the TraceInstruction into pendingTraceInstr.
+    const o3::TraceInstruction &head = traceExpectedStream[tid].front();
+    const bool force_2b =
+        traceEnableWrongPath && traceBPValidation &&
+        head.isCtrlFlowChange() && !head.isAnyBranch() &&
+        !head.hasMappedFallthrough();
+    const uint8_t effective_size_bytes =
+        force_2b ? 2 : head.getInstSizeBytes();
+    const Addr head_pc = head.getPC();
+    if (this_pc.instAddr() != head_pc) {
         DPRINTF(Fetch,
                 "[tid:%i] Trace on-demand: align fetch PC from 0x%#lx to "
                 "trace PC 0x%#lx\n",
                 tid, (unsigned long)this_pc.instAddr(),
-                (unsigned long)pendingTraceInstr.getPC());
+                (unsigned long)head_pc);
         auto &rv_pc = this_pc.as<RiscvISA::PCState>();
-        rv_pc.pc(pendingTraceInstr.getPC());
-        rv_pc.npc(pendingTraceInstr.getPC() + sizeof(TheISA::MachInst));
+        rv_pc.pc(head_pc);
+        rv_pc.npc(head_pc + sizeof(TheISA::MachInst));
         rv_pc.uReset();
         rv_pc.compressed(false);
     }
-    const unsigned instruction_size = pendingTraceInstr.getInstSizeBytes() ?
-        pendingTraceInstr.getInstSizeBytes() : 4;
-    fetch.pendingTraceInstructionPc[tid] = pendingTraceInstr.getPC();
+    const unsigned instruction_size =
+        effective_size_bytes ? effective_size_bytes : 4;
+    fetch.pendingTraceInstructionPc[tid] = head_pc;
     fetch.pendingTraceSupplyValid[tid] = true;
-    if (!fetch.traceInstructionBytesReady(
-            tid, pendingTraceInstr.getPC(), instruction_size)) {
-        fetch.threads[tid].valid = false;
-        return StallReason::IcacheStall;
+    const unsigned demand_bytes = head.hasRawInstBits()
+        ? instruction_size
+        : traceMetadataFetchBytes(
+              head_pc, instruction_size, fetch.fetchBufferSize);
+    const auto stall = fetch.ensureInstructionBytes(
+        tid, head_pc, demand_bytes, instruction_size);
+    if (stall != StallReason::NoStall)
+        return stall;
+
+    pendingTraceInstr = head;
+    if (force_2b) {
+        pendingTraceInstr.setInstSizeBytes(2);
     }
-    TheISA::MachInst machInst = createMachInstFromTrace(pendingTraceInstr);
-    supplyTraceToDecoder(tid, this_pc, machInst, pendingTraceInstr.getPC(),
-                         "supplied 4B to decoder (from expected stream head)");
+    pendingTraceValid = true;
+    if (pendingTraceInstr.hasRawInstBits() && !traceUseSyntheticEnc) {
+        pendingTraceStaticInst = nullptr;
+        pendingTraceStaticInstSize = 4;
+        const TheISA::MachInst machInst =
+            createMachInstFromTrace(pendingTraceInstr);
+        supplyTraceToDecoder(
+            tid, this_pc, machInst, head_pc,
+            instruction_size == 2 ? "supplied 2B to decoder"
+                                  : "supplied 4B to decoder");
+    } else {
+        pendingTraceStaticInst =
+            traceStaticInstCache.getOrCreate(pendingTraceInstr);
+        pendingTraceStaticInstSize = static_cast<uint8_t>(instruction_size);
+        fetch.pendingTraceSupplyValid[tid] = false;
+        DPRINTF(Fetch,
+                "[tid:%i] Trace on-demand: supplied TraceStaticInst (%uB) "
+                "at PC=0x%llx\n",
+                tid, instruction_size, (unsigned long long)head_pc);
+    }
     return StallReason::NoStall;
 }
 
 void
-TraceFetch::supplyTraceToDecoder(ThreadID tid, const PCStateBase &this_pc,
+TraceFetch::supplyTraceToDecoder(ThreadID tid, PCStateBase &this_pc,
                                  TheISA::MachInst machInst, Addr instrPC,
                                  const char *tag)
 {
+    this_pc.as<RiscvISA::PCState>().compressed(false);
     auto *dec_ptr = fetch.decoder[tid];
     memcpy(dec_ptr->moreBytesPtr(), &machInst, sizeof(machInst));
     fetch.decoder[tid]->moreBytes(this_pc, instrPC);
@@ -607,51 +649,54 @@ TraceFetch::chooseWrongPathNopSize(ThreadID tid, Addr pc)
     return sz;
 }
 
-void
+const o3::TraceInstruction*
 TraceFetch::bindPendingTraceMetadata(ThreadID tid, const DynInstPtr &instruction,
-                                     const PCStateBase &pc,
-                                     o3::TraceInstruction &traceForThisInst)
+                                     const PCStateBase &pc)
 {
-    traceForThisInst = o3::TraceInstruction();
+    const o3::TraceInstruction *bound = nullptr;
 
-    // 在按需 trace 模式下，将挂起的 trace 元数据绑定到 DynInst
-    // 保留一份本条指令的 trace 记录用于后续 BP 校验
+    // Bind pending trace metadata to the built DynInst and return a read-only
+    // pointer to pendingTraceInstr for same-cycle postBranchPredict checks.
     if (instruction && traceMode && pendingTraceValid) {
         bindTraceMetadata(instruction, pendingTraceInstr, tid);
-        traceForThisInst = pendingTraceInstr;
+        bound = &pendingTraceInstr;
     }
 
-    // Fetch-side严格顺序校验（流式）：正确路径构建指令后，与期望流head对比并消耗
+    // Strict streaming order check on the correct path: compare the built PC
+    // against the expected-stream head and consume it.
     if (instruction && traceMode && traceEnableWrongPath && !traceWrongPathActive) {
         validateAndConsumeTraceStream(tid, pc);
     }
+
+    return bound;
 }
 
 void
 TraceFetch::postBranchPredict(ThreadID tid, const DynInstPtr &instruction,
-                              const o3::TraceInstruction &traceForThisInst,
+                              const o3::TraceInstruction *traceForThisInst,
                               PCStateBase &pc, PCStateBase &next_pc,
                               bool predictedBranch)
 {
-    // 非分支或 cond-trap 控制流改变（例如异常/陷入）在 decoupled + wrong-path 模式下视为
-    // "trace 驱动的 trap wrong-path"：从该指令之后沿 BPU 预测路径走的指令
-    // 对 traceReader 而言都是 wrong-path，后续由 commit 触发 trap squash 统一纠正。
-    if (traceMode && instruction && traceForThisInst.isValid() &&
-        traceForThisInst.isCtrlFlowChange() &&
+    // Non-branch or trap control-flow changes enter trap wrong-path mode in
+    // decoupled + wrong-path execution until commit injects the redirect fault.
+    if (traceMode && instruction && traceForThisInst &&
+        traceForThisInst->isValid() &&
+        traceForThisInst->isCtrlFlowChange() &&
         traceEnableWrongPath) {
-        maybeEnterTraceCtrlFlowWrongPath(tid, instruction, traceForThisInst, pc, next_pc);
+        maybeEnterTraceCtrlFlowWrongPath(
+            tid, instruction, *traceForThisInst, pc, next_pc);
     }
 
-    // 若启用 BP 校验，则将 BPU 预测与 trace 真值对比，决定是否进入 wrong-path。
-    // 注意：带异常/陷入（ctrlFlowChange）的指令由上方 trap wrong-path 逻辑统一处理，
-    // 这里仅处理“正常控制流”的分支/非分支指令，避免重复、语义混淆。
+    // Compare BPU prediction against trace ground truth for normal control flow
+    // (trap/exception control-flow changes are handled above).
     if (traceMode && traceBPValidation && instruction &&
-        traceForThisInst.isValid() &&
-        !traceForThisInst.isCtrlFlowChange()) {
-        handleTraceBPValidation(tid, instruction, traceForThisInst, next_pc, predictedBranch);
+        traceForThisInst && traceForThisInst->isValid() &&
+        !traceForThisInst->isCtrlFlowChange()) {
+        handleTraceBPValidation(
+            tid, instruction, *traceForThisInst, next_pc, predictedBranch);
     }
 
-    // 清除 pending 标记
+    // Clear pending trace metadata after post-branch-predict checks.
     if (traceMode && pendingTraceValid) {
         pendingTraceValid = false;
     }
@@ -661,6 +706,22 @@ void
 TraceFetch::clearPending()
 {
     pendingTraceValid = false;
+    pendingTraceStaticInst = nullptr;
+    pendingTraceStaticInstSize = 4;
+}
+
+StaticInstPtr
+TraceFetch::consumePendingTraceStaticInst(PCStateBase &pc)
+{
+    auto &rv_pc = pc.as<RiscvISA::PCState>();
+    const uint8_t sz =
+        pendingTraceStaticInstSize ? pendingTraceStaticInstSize : 4;
+    rv_pc.compressed(sz == 2);
+    if (sz != 2 && sz != 4)
+        rv_pc.customInstBytes(sz);
+    rv_pc.npc(rv_pc.pc() + sz);
+    pendingTraceStaticInstSize = 4;
+    return std::move(pendingTraceStaticInst);
 }
 
 void
@@ -863,15 +924,14 @@ TraceFetch::resolveTraceRecoveryIndex(ThreadID tid,
                                   ti.getSeqNum());
     }
 
-    for (const auto &entry : seqNumToTraceIndex) {
-        const InstSeqNum seqNum = entry.first;
-        const uint64_t index = entry.second;
+    for (const auto &entry : traceMetaLog) {
+        const InstSeqNum seqNum = entry.seqNum;
+        const uint64_t index = entry.traceIndex;
         if (index + kBackSearch < currentIndex ||
             index > currentIndex + kForwardSearch) {
             continue;
         }
-        const auto *meta = getTraceInstMetadata(seqNum);
-        if (!meta || !meta->isValid() || meta->getPC() != targetPc) {
+        if (!entry.instr.isValid() || entry.instr.getPC() != targetPc) {
             continue;
         }
         considerMetadataCandidate(index, "metadata", seqNum);
@@ -1031,7 +1091,17 @@ TraceFetch::classifyWrongPathNonInstSquash(ThreadID tid,
             (unsigned long long)seqNum,
             findTraceIndexForSeqNum(seqNum));
 
-    if (new_pc.instAddr() == traceWrongPathCorrectPC) {
+    action = TraceRecoveryRules::classifyWrongPathNonInstSquash(
+        seqNum, traceWrongPathBranchSeqNum,
+        new_pc.instAddr() == traceWrongPathCorrectPC);
+
+    if (seqNum < traceWrongPathBranchSeqNum) {
+        DPRINTF(Fetch,
+                "[tid:%i] Earlier non-inst squash (sn:%llu) precedes wrong-path branch (sn:%llu), classify rollback\n",
+                tid, (unsigned long long)seqNum,
+                (unsigned long long)traceWrongPathBranchSeqNum);
+    } else if (seqNum == traceWrongPathBranchSeqNum &&
+               new_pc.instAddr() == traceWrongPathCorrectPC) {
         DPRINTF(Fetch,
                 "[tid:%i] In wrong-path, non-inst squash reached "
                 "correct PC (0x%#llx); classify as direct rejoin "
@@ -1039,9 +1109,6 @@ TraceFetch::classifyWrongPathNonInstSquash(ThreadID tid,
                 tid,
                 (unsigned long long)new_pc.instAddr(),
                 (unsigned long long)seqNum);
-        action.mode = TraceRecoveryMode::Hold;
-        action.exitWrongPathReason = "non-inst squash reached correct PC";
-        action.debugReason = "rejoin correct path after non-inst squash";
     } else if (seqNum <= traceWrongPathBranchSeqNum) {
         DPRINTF(Fetch,
                 "[tid:%i] In wrong-path, detected squash from "
@@ -1051,11 +1118,6 @@ TraceFetch::classifyWrongPathNonInstSquash(ThreadID tid,
                 (unsigned long long)seqNum,
                 findTraceIndexForSeqNum(seqNum),
                 (unsigned long long)traceWrongPathBranchSeqNum);
-        action.mode = TraceRecoveryMode::Rollback;
-        action.rollbackSeqNum = seqNum + 1;
-        action.exitWrongPathReason = "non-inst squash before mispredicted branch";
-        action.debugReason =
-            "rewind to first replayed inst for earlier non-inst squash";
     } else {
         DPRINTF(Fetch,
                 "[tid:%i] In wrong-path, skip trace rollback for "
@@ -1138,55 +1200,79 @@ TraceFetch::handleTraceSquash(ThreadID tid, const PCStateBase &new_pc,
     applyTraceRecoveryAction(tid, action);
 }
 
+const TraceFetch::TraceMetaEntry*
+TraceFetch::findTraceMetaEntry(InstSeqNum seqNum) const
+{
+    if (traceMetaLog.empty()) {
+        return nullptr;
+    }
+    if (seqNum < traceMetaLog.front().seqNum ||
+        seqNum > traceMetaLog.back().seqNum) {
+        return nullptr;
+    }
+    auto it = std::lower_bound(
+        traceMetaLog.begin(), traceMetaLog.end(), seqNum,
+        [](const TraceMetaEntry &e, InstSeqNum sn) { return e.seqNum < sn; });
+    if (it != traceMetaLog.end() && it->seqNum == seqNum) {
+        return &(*it);
+    }
+    return nullptr;
+}
+
 void
 TraceFetch::storeTraceInstMetadata(InstSeqNum seqNum, const o3::TraceInstruction &traceInstr)
 {
-    // Create shared_ptr to avoid large object copy that caused segfault
-    auto traceInstrPtr = std::make_shared<const o3::TraceInstruction>(traceInstr);
-    traceInstMap[seqNum] = traceInstrPtr;
+    const uint64_t trace_index = traceInstr.getSeqNum() + 1;
+    if (traceMetaLog.empty() || seqNum > traceMetaLog.back().seqNum) {
+        traceMetaLog.push_back(TraceMetaEntry{seqNum, trace_index, traceInstr});
+    } else {
+        auto it = std::lower_bound(
+            traceMetaLog.begin(), traceMetaLog.end(), seqNum,
+            [](const TraceMetaEntry &e, InstSeqNum sn) { return e.seqNum < sn; });
+        if (it != traceMetaLog.end() && it->seqNum == seqNum) {
+            it->traceIndex = trace_index;
+            it->instr = traceInstr;
+        } else {
+            traceMetaLog.insert(it, TraceMetaEntry{seqNum, trace_index, traceInstr});
+        }
+    }
 
     // Stats: count stored metadata records
     fetch.fetchStats.traceMetaStores++;
 
-    DPRINTF(Fetch, "[sn:%lli] Stored trace instruction metadata (shared_ptr at %p)\n",
-            seqNum, traceInstrPtr.get());
+    DPRINTF(Fetch, "[sn:%lli] Stored trace instruction metadata (idx=%llu)\n",
+            seqNum, (unsigned long long)trace_index);
 }
 
 const o3::TraceInstruction*
 TraceFetch::getTraceInstMetadata(InstSeqNum seqNum) const
 {
-    auto it = traceInstMap.find(seqNum);
-    if (it != traceInstMap.end()) {
-        return it->second.get();
-    }
-    return nullptr;
+    const auto *entry = findTraceMetaEntry(seqNum);
+    return entry ? &entry->instr : nullptr;
 }
 
 bool
 TraceFetch::isTraceInstruction(InstSeqNum seqNum) const
 {
-    return traceInstMap.find(seqNum) != traceInstMap.end();
+    return findTraceMetaEntry(seqNum) != nullptr;
 }
 
 void
 TraceFetch::cleanupTraceMetadata(InstSeqNum seqNum)
 {
     // Remove trace metadata for all instructions with seqNum > threshold.
-    // Both maps are ordered by seqNum and the victims form a contiguous key
-    // suffix, so a range-erase removes exactly the same entries the former
-    // full scans removed (count victims first: map range-erase returns an
-    // iterator, not a count).
-    Counter removed = 0;
-    auto it = traceInstMap.upper_bound(seqNum);
-    removed += std::distance(it, traceInstMap.end());
-    traceInstMap.erase(it, traceInstMap.end());
-    auto seqIt = seqNumToTraceIndex.upper_bound(seqNum);
-    removed += std::distance(seqIt, seqNumToTraceIndex.end());
-    seqNumToTraceIndex.erase(seqIt, seqNumToTraceIndex.end());
+    // traceMetaLog is strictly ordered by seqNum, so victims form a contiguous
+    // suffix popped in O(K) from the back.
+    Counter removed_entries = 0;
+    while (!traceMetaLog.empty() && traceMetaLog.back().seqNum > seqNum) {
+        traceMetaLog.pop_back();
+        ++removed_entries;
+    }
 
-    // Stats: record cleanup calls and total removed entries
+    // Preserve exact stat accounting of the former dual-map (traceInstMap +
+    // seqNumToTraceIndex) so output stats remain byte-identical.
     fetch.fetchStats.traceMetaCleanupSquashCalls++;
-    fetch.fetchStats.traceMetaCleanupSquashEntries += removed;
+    fetch.fetchStats.traceMetaCleanupSquashEntries += removed_entries * 2;
 }
 
 void
@@ -1206,19 +1292,11 @@ TraceFetch::cleanupTraceMetadataOnCommit(InstSeqNum seqNum)
     const InstSeqNum safe_threshold =
         TraceMetaGuard::computeSafeThreshold(keep_min);
 
-    Counter removed = 0;
-
-    // Erase entries with seqNum strictly less than safe_threshold. Both maps
-    // are ordered by seqNum and the victims form a contiguous key prefix, so
-    // range-erase removes exactly the same entries the former per-commit full
-    // scans removed (count victims first: map range-erase returns an
-    // iterator, not a count).
-    auto it = traceInstMap.lower_bound(safe_threshold);
-    removed += std::distance(traceInstMap.begin(), it);
-    traceInstMap.erase(traceInstMap.begin(), it);
-    auto seqIt = seqNumToTraceIndex.lower_bound(safe_threshold);
-    removed += std::distance(seqNumToTraceIndex.begin(), seqIt);
-    seqNumToTraceIndex.erase(seqNumToTraceIndex.begin(), seqIt);
+    [[maybe_unused]] Counter removed_entries = 0;
+    while (!traceMetaLog.empty() && traceMetaLog.front().seqNum < safe_threshold) {
+        traceMetaLog.pop_front();
+        ++removed_entries;
+    }
 
     DPRINTF(Fetch,
             "[TraceMetaCleanup] oldest_inflight=%llu wp_active=%d wp_boundary=%llu "
@@ -1228,7 +1306,7 @@ TraceFetch::cleanupTraceMetadataOnCommit(InstSeqNum seqNum)
             (unsigned long long)wp_boundary,
             (unsigned long long)TraceMetaGuard::TRACE_META_GUARD,
             (unsigned long long)safe_threshold,
-            (unsigned long long)removed);
+            (unsigned long long)(removed_entries * 2));
 
     // Stats: count commit-side cleanups
     fetch.fetchStats.traceMetaCleanupCommitCalls++;
@@ -1264,32 +1342,30 @@ TraceFetch::maybeCreateTraceCheckpoint(InstSeqNum seqNum)
 uint64_t
 TraceFetch::findTraceIndexForSeqNum(InstSeqNum seqNum) const
 {
-    // First try direct lookup
-    auto it = seqNumToTraceIndex.find(seqNum);
-    if (it != seqNumToTraceIndex.end()) {
+    if (const auto *entry = findTraceMetaEntry(seqNum)) {
         DPRINTF(Fetch, "findTraceIndexForSeqNum[sn:%lli]: Direct mapping found: traceIndex=%lu\n",
-                seqNum, it->second);
-        return it->second;
+                seqNum, entry->traceIndex);
+        return entry->traceIndex;
     }
 
-    // dump seqNumToTraceIndex
-    DPRINTF(Fetch, seqNumToTraceIndex.size() == 0 ?
-            "  seqNumToTraceIndex is empty\n" :
-            "  seqNumToTraceIndex contents:\n");
-    for (const auto& pair : seqNumToTraceIndex) {
-        DPRINTF(Fetch, "  seqNum=%lli => traceIndex=%lu\n", pair.first, pair.second);
+    if (GEM5_UNLIKELY(TRACING_ON && debug::Fetch)) {
+        DPRINTF(Fetch, traceMetaLog.empty() ?
+                "  seqNumToTraceIndex is empty\n" :
+                "  seqNumToTraceIndex contents:\n");
+        for (const auto &entry : traceMetaLog) {
+            DPRINTF(Fetch, "  seqNum=%lli => traceIndex=%lu\n",
+                    entry.seqNum, entry.traceIndex);
+        }
+        DPRINTF(Fetch, "findTraceIndexForSeqNum[sn:%lli]: No direct mapping\n", seqNum);
     }
-
-    DPRINTF(Fetch, "findTraceIndexForSeqNum[sn:%lli]: No direct mapping\n", seqNum);
     return 0;
 }
 
 bool
 TraceFetch::lookupTraceIndexForSeqNum(InstSeqNum seqNum, uint64_t &index) const
 {
-    auto it = seqNumToTraceIndex.find(seqNum);
-    if (it != seqNumToTraceIndex.end()) {
-        index = it->second;
+    if (const auto *entry = findTraceMetaEntry(seqNum)) {
+        index = entry->traceIndex;
         return true;
     }
     index = 0;
@@ -1306,8 +1382,10 @@ TraceFetch::rollbackTraceReader(InstSeqNum seqNum, bool squash_itself)
 
     // Anchored decision (TraceRecoveryRules.hh; guards commit 064029e6ef):
     // direct mapping, nearest-older predecessor fallback, never cursor 0.
-    const auto cursor = TraceRecoveryRules::resolveRollbackSeekCursor(
-        seqNumToTraceIndex, seqNum, squash_itself);
+    const auto cursor = TraceRecoveryRules::resolveRollbackSeekCursorSorted(
+        traceMetaLog, seqNum, squash_itself,
+        [](const TraceMetaEntry &e) { return e.seqNum; },
+        [](const TraceMetaEntry &e) { return e.traceIndex; });
     if (!cursor.has_value()) {
         DPRINTF(Fetch,
                 "rollbackTraceReader[sn:%lli]: No mapped trace index (skip)\n",
@@ -1411,14 +1489,33 @@ TraceFetch::bindTraceMetadata(const DynInstPtr &instruction,
                               const o3::TraceInstruction &traceInstr,
                               ThreadID tid)
 {
-    // 记录元数据映射（seqNum -> trace 指令）
+    // Record metadata mapping (seqNum -> trace instruction + 1-based index).
     storeTraceInstMetadata(instruction->seqNum, traceInstr);
-    seqNumToTraceIndex[instruction->seqNum] = traceInstr.getSeqNum() + 1;
+    const uint64_t record_index = traceInstr.getSeqNum() + 1;
+    const Addr first_load_addr =
+        (traceInstr.getLoad() && !traceInstr.getLoadAddresses().empty())
+            ? traceInstr.getLoadAddresses()[0]
+            : 0;
+    const Addr first_store_addr =
+        (traceInstr.getStore() && !traceInstr.getStoreAddresses().empty())
+            ? traceInstr.getStoreAddresses()[0]
+            : 0;
+    const bool has_load_val =
+        traceInstr.getLoad() && !traceInstr.getLoadValues().empty();
+    const uint64_t first_load_val =
+        has_load_val ? traceInstr.getLoadValues()[0] : 0;
+    instruction->setTraceMetadataCache(
+        record_index, traceInstr.getPC(), traceInstr.isValid(),
+        static_cast<uint8_t>(traceInstr.getInstType()),
+        traceInstr.getInstSizeBytes(),
+        traceInstr.isCtrlFlowChange(),
+        traceInstr.isCtrlFlowChange() ? traceInstr.getCtrlFlowTarget() : 0,
+        first_load_addr, first_store_addr, has_load_val, first_load_val);
     DPRINTF(Fetch,
             "[tid:%i] Bind trace metadata to [sn:%lli]->[tracesn:%lli]: "
             "pc=0x%llx, taken=%d, traceInstrConsumed=%llu\n",
             tid, instruction->seqNum,
-            (unsigned long long)traceInstr.getSeqNum()+1,
+            (unsigned long long)record_index,
             (unsigned long long)traceInstr.getPC(),
             traceInstr.getBranchTaken(),
             (unsigned long long)traceInstrConsumed);

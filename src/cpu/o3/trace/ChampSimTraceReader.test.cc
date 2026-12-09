@@ -140,39 +140,21 @@ writeCBPTraceFile(const std::string &path, const std::vector<uint64_t> &pcs,
     return gz.good();
 }
 
-// Replicate the reader's hash mapping to validate expectations.
-static inline uint64_t
-mapHash(uint64_t trace_addr,
-        uint64_t base = 0x10000000ULL,
-        uint64_t size = 0x40000000ULL,
-        bool page_align = true)
+// Reader tests verify record conversion. The mapping itself is checked in
+// trace_addr_map.test.cc.
+static uint64_t
+mapHash(uint64_t trace_addr, uint64_t base = 0x10000000ULL,
+        uint64_t size = 0x40000000ULL, bool page_align = true)
 {
-    constexpr uint64_t PAGE_SIZE = 4096ULL;
-    uint64_t hash = (trace_addr ^ (trace_addr >> 16)) & 0x3FFFFFFFULL;
-    uint64_t mapped = base + (hash % size);
-    if (page_align) {
-        mapped = (mapped / PAGE_SIZE) * PAGE_SIZE + (trace_addr % PAGE_SIZE);
-        if ((mapped - base) >= size) {
-            mapped = base + (trace_addr % size);
-        }
-    }
-    return mapped;
+    return gem5::o3::TraceReader::mapTracePcToVirtual(
+        trace_addr, {base, size, "hash", page_align});
 }
 
-static inline uint64_t
+static uint64_t
 mapLinear(uint64_t trace_addr, uint64_t base, uint64_t size, bool page_align)
 {
-    constexpr uint64_t PAGE_SIZE = 4096ULL;
-    uint64_t mapped;
-    if (page_align) {
-        uint64_t page_offset = trace_addr % PAGE_SIZE;
-        uint64_t trace_page = trace_addr / PAGE_SIZE;
-        uint64_t mapped_page = trace_page % (size / PAGE_SIZE);
-        mapped = base + mapped_page * PAGE_SIZE + page_offset;
-    } else {
-        mapped = base + (trace_addr % size);
-    }
-    return mapped;
+    return gem5::o3::TraceReader::mapTracePcToVirtual(
+        trace_addr, {base, size, "linear", page_align});
 }
 
 static inline void
@@ -409,7 +391,7 @@ TEST(ChampSimTraceReaderTest, HashMappingWrapsWithinConfiguredWindow)
     EXPECT_EQ(instr.getPC(), expected);
 }
 
-TEST(ChampSimTraceReaderTest, HashMappingWithoutPageAlignStillAlignsToWord)
+TEST(ChampSimTraceReaderTest, HashMappingWithoutPageAlignUsesByteOffset)
 {
     const std::string path = "champsim_reader_test_hash_no_align.bin";
     TraceFileGuard guard(path);
@@ -962,4 +944,145 @@ TEST(TraceReaderCapacity, MetaGuardMatchesReaderHistoryCapacity)
               gem5::o3::TraceReader::HISTORY_CAPACITY)
         << "TRACE_META_GUARD must equal HISTORY_CAPACITY: retention must "
            "cover exactly the soft-replayable range (see e87d6b5db4)";
+}
+
+TEST(TraceInstructionContainers, FixedAndSmallVecInlineAndOverflow)
+{
+    gem5::o3::TraceFixedVec<uint8_t, 4> regs;
+    EXPECT_TRUE(regs.empty());
+    for (uint8_t r = 1; r <= 6; ++r) {
+        regs.push_back(r);
+    }
+    EXPECT_EQ(regs.size(), 4u);
+    const std::vector<uint8_t> expected_regs = {1, 2, 3, 4};
+    EXPECT_EQ(regs, expected_regs);
+    EXPECT_EQ(expected_regs, regs);
+    regs.clear();
+    EXPECT_TRUE(regs.empty());
+
+    gem5::o3::TraceSmallVec<uint64_t, 2> addrs;
+    addrs.push_back(0x1000);
+    addrs.push_back(0x2000);
+    const std::vector<uint64_t> expected_inline = {0x1000, 0x2000};
+    EXPECT_EQ(addrs, expected_inline);
+
+    // Copy and move while inline.
+    auto addrs_copy = addrs;
+    EXPECT_EQ(addrs_copy, expected_inline);
+    auto addrs_moved = std::move(addrs_copy);
+    EXPECT_EQ(addrs_moved, expected_inline);
+    EXPECT_TRUE(addrs_copy.empty());
+
+    // Spill to overflow storage beyond InlineCap=2.
+    addrs_moved.push_back(0x3000);
+    addrs_moved.push_back(0x4000);
+    const std::vector<uint64_t> expected_overflow = {
+        0x1000, 0x2000, 0x3000, 0x4000
+    };
+    EXPECT_EQ(addrs_moved.size(), 4u);
+    EXPECT_EQ(addrs_moved, expected_overflow);
+    EXPECT_EQ(expected_overflow, addrs_moved);
+
+    // Copy/assign from overflow, self-assign, move-assign, and reset via clear.
+    gem5::o3::TraceSmallVec<uint64_t, 2> overflow_copy(addrs_moved);
+    EXPECT_EQ(overflow_copy, expected_overflow);
+    const auto &self_ref = overflow_copy;
+    overflow_copy = self_ref;
+    EXPECT_EQ(overflow_copy, expected_overflow);
+
+    gem5::o3::TraceSmallVec<uint64_t, 2> overflow_moved;
+    overflow_moved = std::move(overflow_copy);
+    EXPECT_EQ(overflow_moved, expected_overflow);
+    EXPECT_TRUE(overflow_copy.empty());
+
+    overflow_moved = addrs;
+    EXPECT_EQ(overflow_moved, expected_inline);
+    addrs_moved.clear();
+    EXPECT_TRUE(addrs_moved.empty());
+    addrs_moved.push_back(0x5000);
+    EXPECT_EQ(addrs_moved.size(), 1u);
+    EXPECT_EQ(addrs_moved.front(), 0x5000u);
+}
+
+TEST(ChampSimTraceReaderTest,
+     PreservesOddPCsAndVariableLengthX86Fallthrough)
+{
+    const std::string path =
+        "champsim_reader_test_x86_odd_varlen.bin";
+    TraceFileGuard guard(path);
+
+    CSInstr taken_br = makeInstr(0x1018, /*is_branch*/true, /*taken*/true);
+    markAsCondBranch(taken_br, /*taken*/true);
+
+    const std::vector<CSInstr> insts = {
+        makeInstr(0x1000),  // 3B -> 0x1003
+        makeInstr(0x1003),  // 1B (odd PC) -> 0x1004
+        makeInstr(0x1004),  // 5B -> 0x1009
+        makeInstr(0x1009),  // 15B (odd PC) -> 0x1018
+        taken_br,           // taken -> odd target 0x2005
+        makeInstr(0x2005),  // odd PC, discontinuity -> 0x3005
+        makeInstr(0x3005),  // tail marker
+    };
+    ASSERT_TRUE(writeTraceFile(path, insts));
+
+    constexpr uint64_t kBase = 0x20000000ULL;
+    constexpr uint64_t kSize = 0x10000ULL;
+    ChampSimTraceReader reader(path, "unit.reader.x86_odd_varlen");
+    reader.setAddressMapping(kBase, kSize, "linear", /*page_align*/true);
+    ASSERT_TRUE(reader.init());
+
+    auto exp_pc = [&](uint64_t raw_pc) {
+        return mapLinear(raw_pc, kBase, kSize, /*page_align*/true);
+    };
+
+    const uint8_t expected_sizes[] = {3, 1, 5, 15};
+    for (int i = 0; i < 4; ++i) {
+        const auto rec = reader.getNextInstruction();
+        ASSERT_TRUE(rec.isValid()) << "idx=" << i;
+        EXPECT_EQ(rec.getPC(), exp_pc(insts[i].ip)) << "idx=" << i;
+        EXPECT_EQ(rec.getInstSizeBytes(), expected_sizes[i])
+            << "idx=" << i;
+        EXPECT_FALSE(rec.isCtrlFlowChange()) << "idx=" << i;
+    }
+
+    const auto br = reader.getNextInstruction();
+    ASSERT_TRUE(br.isValid());
+    EXPECT_EQ(br.getPC(), exp_pc(0x1018));
+    EXPECT_TRUE(br.getBranchTaken());
+    EXPECT_TRUE(br.getHasBranchTarget());
+    EXPECT_EQ(br.getBranchTarget(), exp_pc(0x2005));
+    EXPECT_FALSE(br.isCtrlFlowChange());
+
+    const auto disc = reader.getNextInstruction();
+    ASSERT_TRUE(disc.isValid());
+    EXPECT_EQ(disc.getPC(), exp_pc(0x2005));
+    EXPECT_TRUE(disc.isCtrlFlowChange());
+    EXPECT_TRUE(disc.getHasCtrlFlowTarget());
+    EXPECT_EQ(disc.getCtrlFlowTarget(), exp_pc(0x3005));
+}
+
+TEST(ChampSimTraceReaderTest, InfersThreeByteFallthroughAcrossMappedWindow)
+{
+    const std::string path = "champsim_reader_test_mapped_fallthrough.bin";
+    TraceFileGuard guard(path);
+    ASSERT_TRUE(writeTraceFile(
+        path, {makeInstr(0xeffe), makeInstr(0xf001), makeInstr(0xf002)}));
+
+    ChampSimTraceReader reader(path, "unit.reader.mapped_fallthrough");
+    reader.setAddressMapping(0x20000000, 0x10000, "linear", true);
+    ASSERT_TRUE(reader.init());
+
+    const auto first = reader.getNextInstruction();
+    ASSERT_TRUE(first.isValid());
+    EXPECT_EQ(first.getPC(), 0x2000effeu);
+    EXPECT_EQ(first.getInstSizeBytes(), 3u);
+    EXPECT_TRUE(first.hasMappedFallthrough());
+    EXPECT_TRUE(first.isCtrlFlowChange());
+    EXPECT_EQ(first.getCtrlFlowTarget(), 0x20000001u);
+
+    const auto next = reader.getNextInstruction();
+    ASSERT_TRUE(next.isValid());
+    EXPECT_EQ(next.getPC(), first.getCtrlFlowTarget());
+    EXPECT_EQ(next.getInstSizeBytes(), 1u);
+    EXPECT_FALSE(next.isCtrlFlowChange());
 }

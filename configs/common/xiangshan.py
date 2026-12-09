@@ -90,13 +90,48 @@ def _warn_if_deprecated_xiangshan_entrypoint():
         _warned_deprecated_entrypoint = True
 
 
+def _compute_trace_ptw_reserved_bytes(
+    va_start: int, total_mem_bytes: int, leaf_page_size: int
+) -> int:
+    """Compute minimal 4KiB/2MiB-aligned physical bytes needed for SV39 static
+    page tables covering [va_start, va_start + total_mem_bytes)."""
+    k_page_size = 4 * 1024
+    k_l0_cov = 512 * k_page_size       # 2 MiB
+    k_l1_cov = 512 * k_l0_cov          # 1 GiB
+
+    aligned_start = (va_start // k_page_size) * k_page_size
+    aligned_end = (
+        (va_start + total_mem_bytes + k_page_size - 1) // k_page_size
+    ) * k_page_size
+    if aligned_end <= aligned_start:
+        return k_l0_cov
+
+    first_vpn2 = aligned_start // k_l1_cov
+    last_vpn2 = (aligned_end - 1) // k_l1_cov
+    num_l1_pages = last_vpn2 - first_vpn2 + 1
+
+    num_leaf_pages = 0
+    if leaf_page_size == k_page_size:
+        first_vpn1 = aligned_start // k_l0_cov
+        last_vpn1 = (aligned_end - 1) // k_l0_cov
+        num_leaf_pages = last_vpn1 - first_vpn1 + 1
+
+    total_pt_pages = 1 + num_l1_pages + num_leaf_pages
+    required_bytes = total_pt_pages * k_page_size
+    # Round up to 2 MiB (or 4 KiB for tiny memories) so pt_region_base stays
+    # cleanly aligned and leaves comfortable headroom.
+    gran = k_l0_cov if total_mem_bytes > 2 * k_l0_cov else k_page_size
+    return ((required_bytes + gran - 1) // gran) * gran
+
+
 def _trace_timing_ptw_settings(args: argparse.Namespace):
     enabled = bool(getattr(args, 'trace_timing_ptw', False))
     if not enabled:
-        return False, 0, 0
+        return False, None, 0
 
-    reserved_bytes = int(getattr(args, 'trace_ptw_reserved_bytes', 64 * 1024 * 1024))
-    if reserved_bytes <= 0:
+    raw_reserved = getattr(args, 'trace_ptw_reserved_bytes', None)
+    reserved_bytes = None if raw_reserved is None else int(raw_reserved)
+    if reserved_bytes is not None and reserved_bytes <= 0:
         fatal(f"--trace-ptw-reserved-bytes must be > 0 (got {reserved_bytes})")
 
     page_size = getattr(args, 'trace_ptw_page_size', '4k')
@@ -111,27 +146,31 @@ def _trace_timing_ptw_settings(args: argparse.Namespace):
 
 
 def _apply_trace_timing_ptw_cpu_params(args: argparse.Namespace, cpus, *, shrink_window: bool = True):
-    enabled, reserved_bytes, leaf_page_size = _trace_timing_ptw_settings(args)
+    enabled, explicit_reserved, leaf_page_size = _trace_timing_ptw_settings(args)
     if not enabled:
         return
 
     for cpu in cpus:
+        window_size = int(cpu.traceAddrSize)
+        reserved_bytes = (
+            explicit_reserved
+            if explicit_reserved is not None
+            else _compute_trace_ptw_reserved_bytes(
+                int(cpu.traceAddrBase), window_size, leaf_page_size
+            )
+        )
         cpu.traceTimingPTW = True
         cpu.tracePTReservedBytes = reserved_bytes
         cpu.tracePTLeafPageSize = leaf_page_size
 
-    if not shrink_window:
-        return
-
-    for cpu in cpus:
-        if int(cpu.traceAddrSize) <= reserved_bytes:
-            fatal(
-                "Trace timing PTW requires traceAddrSize > reserved bytes "
-                f"(traceAddrSize=0x{int(cpu.traceAddrSize):x}, "
-                f"reserved=0x{reserved_bytes:x})."
-            )
-
-        cpu.traceAddrSize = int(cpu.traceAddrSize) - reserved_bytes
+        if shrink_window:
+            if window_size <= reserved_bytes:
+                fatal(
+                    "Trace timing PTW requires traceAddrSize > reserved bytes "
+                    f"(traceAddrSize=0x{window_size:x}, "
+                    f"reserved=0x{reserved_bytes:x})."
+                )
+            cpu.traceAddrSize = window_size - reserved_bytes
 
 
 def resolve_linux_cmdline(args: argparse.Namespace, default_cmdline: str) -> str:
@@ -325,6 +364,13 @@ def resolve_xiangshan_ref_so(args: argparse.Namespace):
 
 
 def get_xiangshan_cpu_class(args: argparse.Namespace):
+    if getattr(args, 'matrix', False):
+        if not buildEnv['GEM5_ENABLE_MATRIX']:
+            fatal("Matrix configuration requires a build with --enable-matrix")
+        if args.xiangshan_ecore:
+            fatal("Matrix configuration requires the Kunminghu O3 preset")
+        from common.MatrixConfig import MatrixXiangshanCore
+        return MatrixXiangshanCore
     if args.xiangshan_ecore:
         args.cpu_clock = '2.4GHz'
         return XiangshanECore
@@ -454,6 +500,9 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         test_sys.multi_thread = True
 
     for cpu in test_sys.cpu:
+        if getattr(args, 'disable_split_l1_dtlb', False):
+            cpu.mmu.stb = NULL
+            cpu.mmu.ptb = NULL
         if args.smt:
             cpu.numThreads = 2
         cpu.enableSpMT = args.enable_spmt
@@ -547,8 +596,7 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
             cpu.traceEnableWrongPath = (not args.trace_disable_wrongpath)
             if hasattr(args, 'trace_wrongpath_use_traceinst') and args.trace_wrongpath_use_traceinst:
                 cpu.traceWrongPathUseTraceInst = True
-            # A/B diagnostic: force synthetic encoding even when the trace
-            # records the real instruction bits (tracertl).
+            # Allow diagnostic comparisons with metadata-only TraceRTL replay.
             if getattr(args, 'trace_use_synthetic_enc', False):
                 cpu.traceUseSyntheticEnc = True
 
@@ -575,12 +623,14 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         if bool(getattr(args, 'trace_timing_ptw', False)):
             print(
                 "  Timing PTW: enabled "
-                f"(ptw_page_size={getattr(args, 'trace_ptw_page_size', '4k')}, "
-                f"reserved_bytes=0x{int(getattr(args, 'trace_ptw_reserved_bytes', 0)):x})"
+                f"(ptw_page_size={getattr(args, 'trace_ptw_page_size', '4k')})"
             )
 
     # ruby will overwrite the store_prefetch_train
     if ruby:
+        if getattr(args, 'matrix', False):
+            from common.MatrixConfig import config_matrix
+            config_matrix(args, test_sys)
         test_sys._dma_ports = []
         bootmem = getattr(test_sys, '_bootmem', None)
         Ruby.create_system(args, True, test_sys, test_sys.iobus,
@@ -626,8 +676,8 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
             _apply_trace_timing_ptw_cpu_params(args, test_sys.cpu)
             if aligned_base is not None:
                 final_size = int(test_sys.cpu[0].traceAddrSize)
-                reserved_bytes = int(getattr(args, 'trace_ptw_reserved_bytes', 0))
                 if bool(getattr(args, 'trace_timing_ptw', False)):
+                    reserved_bytes = int(test_sys.cpu[0].tracePTReservedBytes)
                     print(
                         f"Trace mode: Align trace mapping to mem: base=0x{aligned_base:x}, "
                         f"size=0x{final_size:x} (reserved=0x{reserved_bytes:x})"
@@ -662,6 +712,10 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
                 if hasattr(args, opt) and not getattr(args, opt):
                     setattr(args, opt, True)
 
+        if getattr(args, 'matrix', False):
+            from common.MatrixConfig import config_matrix
+            config_matrix(args, test_sys)
+
         if args.xiangshan_ecore and args.no_l3cache:
             args.l2_size = '4MB'
 
@@ -691,8 +745,8 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
             _apply_trace_timing_ptw_cpu_params(args, test_sys.cpu)
             if aligned_base is not None:
                 final_size = int(test_sys.cpu[0].traceAddrSize)
-                reserved_bytes = int(getattr(args, 'trace_ptw_reserved_bytes', 0))
                 if bool(getattr(args, 'trace_timing_ptw', False)):
+                    reserved_bytes = int(test_sys.cpu[0].tracePTReservedBytes)
                     print(
                         f"Trace mode: Align trace mapping to mem: base=0x{aligned_base:x}, "
                         f"size=0x{final_size:x} (reserved=0x{reserved_bytes:x})"
@@ -893,8 +947,9 @@ def build_xiangshan_system(args):
     test_sys.num_cpus = np
     test_sys.xiangshan_system = True
     test_sys.enable_difftest = args.enable_difftest
-    # Ruby/CHI executes writes inside its protocol and retains the legacy path.
-    test_sys.golden_mem_at_write = not ruby
+    # With a separate backing store Ruby supplies timing only.
+    test_sys.golden_mem_at_write = not ruby or (
+        buildEnv["PROTOCOL"] == "CHI" and not args.access_backing_store)
 
     if hasattr(args, 'enable_trace_mode') and args.enable_trace_mode:
         args.difftest_ref_so = None
@@ -907,15 +962,24 @@ def build_xiangshan_system(args):
             root_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
             args.dramsim3_ini = os.path.join(root_dir,
                                              'ext/dramsim3/xiangshan_configs/xiangshan_DDR4_8Gb_x8_3200_2ch.ini')
-
-        if bool(getattr(args, 'trace_timing_ptw', False)):
-            print("Trace mode: Timing MMU will be applied for timing-PTW")
-        else:
-            print("Trace mode: FS mode with functional TLB configured to bypass MMU translation issues")
     else:
         config_xiangshan_inputs(args, test_sys)
 
     return _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby)
+
+
+def configure_kmhv3_rob(cpu, args):
+    if args.smt:
+        cpu.RobCompressPolicy = 'none'
+        cpu.CROB_instPerGroup = 1
+        default_entries = 352
+    else:
+        cpu.RobCompressPolicy = 'hybrid'
+        cpu.CROB_instPerGroup = 8
+        default_entries = 160
+
+    cpu.numROBEntries = (default_entries if args.rob_total_entry is None
+                         else args.rob_total_entry)
 
 
 def xiangshan_system_init(*, smt=False):
@@ -937,6 +1001,10 @@ def xiangshan_system_init(*, smt=False):
         action="store_true",
         default=False,
         help="Use BTBTAGEUpperBound in kmhv3 instead of the default BTBTAGE",
+    )
+    parser.add_argument(
+        "--disable-split-l1-dtlb", action="store_true", default=False,
+        help="Use a unified L1 DTLB instead of separate load/store/prefetch TLBs",
     )
     parser.add_argument(
         "--disable-l1-direct-compression",
@@ -1057,8 +1125,8 @@ def xiangshan_system_init(*, smt=False):
     parser.add_argument(
         "--rob-total-entry",
         type=int,
-        default=160,
-        help="Number of reorder buffer entries",
+        help="Override the KMHV3 ROB capacity (default: 352 entries with SMT, "
+             "160 with a single thread)",
     )
     parser.add_argument(
         "--standalone-sc",
@@ -1080,7 +1148,8 @@ def xiangshan_system_init(*, smt=False):
     )
     parser.add_argument(
         "--enable-dip", dest="enable_dip", action="store_true", default=None,
-        help="Enable DIP dispatch per-instruction cycle stacks",
+        help="Enable DIP dispatch per-instruction cycle stacks "
+             "(default for Classic without SMT)",
     )
     parser.add_argument(
         "--disable-dip", dest="enable_dip", action="store_false", default=None,
@@ -1096,13 +1165,14 @@ def xiangshan_system_init(*, smt=False):
     parser.add_argument(
         "--enable-tea",
         action="store_true",
-        default=True,
-        help="Enable O3 Timing Event Attribution sampling (default)",
+        default=None,
+        help="Enable O3 Timing Event Attribution sampling (default for Classic)",
     )
     parser.add_argument(
         "--disable-tea",
         dest="enable_tea",
         action="store_false",
+        default=None,
         help="Disable O3 Timing Event Attribution sampling",
     )
     parser.add_argument(
@@ -1241,8 +1311,11 @@ def xiangshan_system_init(*, smt=False):
         Ruby.define_options(parser)
     args = parser.parse_args()
 
+    # Ruby does not supply the cache access depth used by either profiler.
+    if args.enable_tea is None:
+        args.enable_tea = not args.ruby
     if args.enable_dip is None:
-        args.enable_dip = not args.smt
+        args.enable_dip = not args.ruby and not args.smt
 
     if args.enable_dip and args.smt:
         parser.error("--enable-dip is not supported with --smt; "
@@ -1251,14 +1324,12 @@ def xiangshan_system_init(*, smt=False):
     if args.enable_tea and args.ruby:
         parser.error("--enable-tea is not supported with --ruby. "
                      "Ruby memory system does not populate cacheAccessDepth "
-                     "required for TEA cache event attribution; "
-                     "use --disable-tea --disable-dip with --ruby.")
+                     "required for TEA cache event attribution.")
 
     if args.enable_dip and args.ruby:
         parser.error("--enable-dip is not supported with --ruby. "
                      "Ruby memory system does not populate cacheAccessDepth "
-                     "required for DIP cache event attribution; "
-                     "use --disable-dip with --ruby.")
+                     "required for DIP cache event attribution.")
 
     # Validate MLP-aware policy combinations before CPU construction:
     # MlpAwarePolicy needs its predictor and a non-BaseLine fetch block

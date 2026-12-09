@@ -866,6 +866,72 @@ class DynInst : public ExecContext, public RefCounted
     bool traceIsReturn() const { return traceIsReturnValue; }
     bool traceIsIndirect() const { return traceIsIndirectValue; }
 
+    // Cached hot trace metadata to avoid per-instruction metadata lookups
+    // in Execute, LSQ, and Commit.
+    uint64_t traceRecordIndexValue = 0;
+    Addr traceMetaPCValue = 0;
+    Addr traceCtrlFlowTargetValue = 0;
+    Addr traceFirstLoadAddrValue = 0;
+    Addr traceFirstStoreAddrValue = 0;
+    uint64_t traceFirstLoadValueData = 0;
+    bool traceMetaBoundFlag = false;
+    bool traceMetaValidFlag = false;
+    bool traceMetaCtrlFlowChangeFlag = false;
+    bool traceFirstLoadValueValid = false;
+    uint8_t traceInstTypeRawValue = 11; // TraceInstruction::InstType::UNDEFINED
+    uint8_t traceInstSizeBytesValue = 4;
+
+    void setTraceMetadataCache(uint64_t record_idx, Addr meta_pc,
+                               bool meta_valid, uint8_t inst_type_raw,
+                               uint8_t inst_size_bytes,
+                               bool meta_ctrl_flow_change,
+                               Addr ctrl_flow_target,
+                               Addr first_load_addr, Addr first_store_addr,
+                               bool has_load_val, uint64_t first_load_val)
+    {
+        traceRecordIndexValue = record_idx;
+        traceMetaPCValue = meta_pc;
+        traceCtrlFlowTargetValue = ctrl_flow_target;
+        traceFirstLoadAddrValue = first_load_addr;
+        traceFirstStoreAddrValue = first_store_addr;
+        traceFirstLoadValueData = first_load_val;
+        traceMetaBoundFlag = true;
+        traceMetaValidFlag = meta_valid;
+        traceMetaCtrlFlowChangeFlag = meta_ctrl_flow_change;
+        traceFirstLoadValueValid = has_load_val;
+        traceInstTypeRawValue = inst_type_raw;
+        traceInstSizeBytesValue = inst_size_bytes;
+    }
+
+    void copyTraceMetadataCacheFrom(const DynInst &src)
+    {
+        traceRecordIndexValue = src.traceRecordIndexValue;
+        traceMetaPCValue = src.traceMetaPCValue;
+        traceCtrlFlowTargetValue = src.traceCtrlFlowTargetValue;
+        traceFirstLoadAddrValue = src.traceFirstLoadAddrValue;
+        traceFirstStoreAddrValue = src.traceFirstStoreAddrValue;
+        traceFirstLoadValueData = src.traceFirstLoadValueData;
+        traceMetaBoundFlag = src.traceMetaBoundFlag;
+        traceMetaValidFlag = src.traceMetaValidFlag;
+        traceMetaCtrlFlowChangeFlag = src.traceMetaCtrlFlowChangeFlag;
+        traceFirstLoadValueValid = src.traceFirstLoadValueValid;
+        traceInstTypeRawValue = src.traceInstTypeRawValue;
+        traceInstSizeBytesValue = src.traceInstSizeBytesValue;
+    }
+
+    bool hasTraceMetadata() const { return traceMetaBoundFlag; }
+    bool hasTraceMetaValid() const { return traceMetaValidFlag; }
+    bool hasTraceMetaCtrlFlowChange() const { return traceMetaCtrlFlowChangeFlag; }
+    uint64_t getTraceRecordIndex() const { return traceRecordIndexValue; }
+    Addr getTraceMetaPC() const { return traceMetaPCValue; }
+    uint8_t getTraceInstTypeRaw() const { return traceInstTypeRawValue; }
+    uint8_t getTraceInstSizeBytes() const { return traceInstSizeBytesValue; }
+    Addr getTraceCtrlFlowTarget() const { return traceCtrlFlowTargetValue; }
+    Addr getTraceFirstLoadAddr() const { return traceFirstLoadAddrValue; }
+    Addr getTraceFirstStoreAddr() const { return traceFirstStoreAddrValue; }
+    bool hasTraceFirstLoadValue() const { return traceFirstLoadValueValid; }
+    uint64_t getTraceFirstLoadValue() const { return traceFirstLoadValueData; }
+
     // 标记并查询该动态指令是否对应 trace 流中的最后一条，用于
     // 在 commit 阶段识别“最后一条 trace 指令已提交”，实现自然退出。
     void setLastTraceInst(bool v) { lastTraceInstFlag = v; }
@@ -1094,6 +1160,10 @@ class DynInst : public ExecContext, public RefCounted
 
     /** Returns the number of destination registers. */
     size_t numDestRegs() const { return numDests(); }
+
+    // Destination mappings cached at Rename input, or counted during renaming
+    // when the single-thread RAB has unlimited capacity.
+    unsigned rabMappings = 0;
 
     size_t
     numDestRegs(RegClassType type) const
@@ -1889,8 +1959,8 @@ class DynInst : public ExecContext, public RefCounted
 
     unsigned getInstBytes()
     {
-        RiscvISA::PCState rpc = pc->as<RiscvISA::PCState>();
-        return rpc.compressed() ? 2 : 4;
+        const auto &rpc = pc->as<RiscvISA::PCState>();
+        return rpc.sizeBytes();
     }
 
   protected:
@@ -1936,8 +2006,20 @@ class DynInst : public ExecContext, public RefCounted
     bool vpMisprediction = false;
     bool vpSupported = false;
 
-    bool canLVP(){
-        return isLoad() && !isVector() && !isLoadReserved();
+    bool canLVP() const {
+        if (!isLoad() || isVector() || isLoadReserved()) {
+            return false;
+        }
+        // Native fusion retains the first load's predictor update. Trace
+        // metadata loads can have arbitrary register dependencies.
+        if (!cpu->isTraceMode()) {
+            return true;
+        }
+        if (numDestRegs() != 1) {
+            return false;
+        }
+        const RegId &dst = staticInst->destRegIdx(0);
+        return dst.is(IntRegClass) || dst.is(FloatRegClass);
     }
 };
 

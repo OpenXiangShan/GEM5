@@ -162,6 +162,7 @@ class PrefetcherForwarder(BasePrefetcher):
 
 
 class QueuedPrefetcher(BasePrefetcher):
+    prefetch_tlb = Param.BaseTLB(NULL, "Optional L1 for selected VA producers")
     type = "QueuedPrefetcher"
     abstract = True
     cxx_class = 'gem5::prefetch::Queued'
@@ -338,6 +339,9 @@ class XsStreamPrefetcher(QueuedPrefetcher):
     xs_stream_l2_depth = Param.Unsigned(
         640,
         "L2 stream lookahead in cache blocks; zero derives from depth << 2"
+    )
+    xs_stream_l3_depth = Param.Unsigned(
+        0, "L3 stream lookahead in cache blocks; zero uses eight times the L1 depth"
     )
     enable_auto_depth = Param.Bool(False, "enable autp depth.")
     enable_l3_stream_pre = Param.Bool(False, "enable l3 stream pre.")

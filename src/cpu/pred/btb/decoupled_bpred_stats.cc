@@ -232,7 +232,76 @@ classifyBranchImpl(const InstPtr &inst)
     return BranchClass::Unknown;
 }
 
+constexpr size_t NumPairTAGEBlockKinds =
+    static_cast<size_t>(TwoTakenBlockKind::None);
+constexpr size_t FallthroughExit = DecoupledBPUWithBTB::NumBranchClasses;
+constexpr std::array<const char *, NumPairTAGEBlockKinds> PairTAGEBlockLabels = {
+    "two_taken_first", "two_taken_second", "ordinary_second"
+};
+
+size_t
+predictedExitType(const FetchTarget &target)
+{
+    using BranchClass = DecoupledBPUWithBTB::BranchClass;
+    if (!target.predTaken) {
+        return FallthroughExit;
+    }
+
+    const auto &branch = target.predBranchInfo;
+    if (branch.isReturn) {
+        return static_cast<size_t>(BranchClass::Return);
+    }
+    if (branch.isCall) {
+        return static_cast<size_t>(branch.isIndirect ?
+                BranchClass::IndirectCall : BranchClass::DirectCall);
+    }
+    if (branch.isCond) {
+        return static_cast<size_t>(BranchClass::CondBranch);
+    }
+    if (branch.isIndirect) {
+        return static_cast<size_t>(BranchClass::IndirectJump);
+    }
+    return static_cast<size_t>(branch.isDirect ? BranchClass::DirectJump :
+                                               BranchClass::Unknown);
+}
+
 } // anonymous namespace
+
+DecoupledBPUWithBTB::TwoTakenStats::TwoTakenStats(statistics::Group *parent)
+    : statistics::Group(parent, "twoTaken"),
+      ADD_STAT(firstblockEnqueued, statistics::units::Count::get(),
+               "FTQ entries enqueued in PairTAGE's first-block phase"),
+      ADD_STAT(secondBlockEnqueued, statistics::units::Count::get(),
+               "second blocks enqueued in the same cycle as their first block"),
+      ADD_STAT(secondBlockFtqBlocked, statistics::units::Count::get(),
+               "available second blocks not enqueued due to FTQ capacity or "
+               "run-ahead"),
+      ADD_STAT(secondBlockTypeFiltered, statistics::units::Count::get(),
+               "available second blocks left to the normal predictor by exit "
+               "type"),
+      ADD_STAT(blockEnqueuedByType, statistics::units::Count::get(),
+               "PairTAGE pair blocks enqueued, by role and predicted exit "
+               "type"),
+      ADD_STAT(blockCommitedByType, statistics::units::Count::get(),
+               "PairTAGE pair blocks evaluated at commit, by role and "
+               "predicted exit type"),
+      ADD_STAT(blockCorrectByType, statistics::units::Count::get(),
+               "correct PairTAGE pair blocks at commit, by role and predicted "
+               "exit type")
+{
+    for (auto *stat : {&blockEnqueuedByType, &blockCommitedByType,
+                       &blockCorrectByType}) {
+        stat->init(NumPairTAGEBlockKinds, NumBranchClasses + 1)
+            .flags(statistics::total);
+        for (size_t i = 0; i < NumPairTAGEBlockKinds; ++i) {
+            stat->subname(i, PairTAGEBlockLabels[i]);
+        }
+        for (size_t i = 0; i < NumBranchClasses; ++i) {
+            stat->ysubname(i, BranchClassLabels[i]);
+        }
+        stat->ysubname(FallthroughExit, "fallthrough");
+    }
+}
 
 DecoupledBPUWithBTB::DBPBTBStats::DBPBTBStats(
     statistics::Group* parent, unsigned numStages, unsigned ftqSize,
@@ -246,6 +315,22 @@ DecoupledBPUWithBTB::DBPBTBStats::DBPBTBStats(
     ADD_STAT(uncondMiss, statistics::units::Count::get(), "the number of uncond branch misses"),
     ADD_STAT(returnMiss, statistics::units::Count::get(), "the number of return branch misses"),
     ADD_STAT(otherMiss, statistics::units::Count::get(), "the number of other branch misses"),
+    ADD_STAT(h2pTruePositive, statistics::units::Count::get(),
+             "H2P-marked committed conditional branches that mispredicted"),
+    ADD_STAT(h2pFalsePositive, statistics::units::Count::get(),
+             "H2P-marked committed conditional branches that were correct"),
+    ADD_STAT(h2pFalseNegative, statistics::units::Count::get(),
+             "unmarked committed conditional branches that mispredicted"),
+    ADD_STAT(h2pCoverage, statistics::units::Ratio::get(),
+             "H2P misprediction coverage: TP / (TP + FN)",
+             h2pTruePositive / (h2pTruePositive + h2pFalseNegative)),
+    ADD_STAT(h2pPrecision, statistics::units::Ratio::get(),
+             "H2P precision: TP / (TP + FP)",
+             h2pTruePositive / (h2pTruePositive + h2pFalsePositive)),
+    ADD_STAT(h2pAllocations, statistics::units::Count::get(),
+             "new H2P branch slots allocated"),
+    ADD_STAT(h2pAllocationDrops, statistics::units::Count::get(),
+             "H2P allocations dropped because all branch slots in a line are live"),
     ADD_STAT(branchClassCounts, statistics::units::Count::get(), "branch counts by fine-grained class"),
     ADD_STAT(branchClassMisses, statistics::units::Count::get(), "branch mispredictions by fine-grained class"),
     ADD_STAT(branchClassCountsTotal, statistics::units::Count::get(), "total number of classified branches"),
@@ -270,12 +355,6 @@ DecoupledBPUWithBTB::DBPBTBStats::DBPBTBStats(
              "the distribution of number of entries in ftq"),
     ADD_STAT(ftqEntryEnqueued, statistics::units::Count::get(),
              "the number of ftq entries enqueued"),
-    ADD_STAT(secondBlockEnqueued, statistics::units::Count::get(),
-             "second blocks enqueued in the same cycle as their first block"),
-    ADD_STAT(secondBlockFtqFull, statistics::units::Count::get(),
-             "second blocks dropped because the FTQ had no room left"),
-    ADD_STAT(secondBlockRunAhead, statistics::units::Count::get(),
-             "second blocks dropped because fetch had enough blocks queued"),
     ADD_STAT(ftqEntryCommitted, statistics::units::Count::get(),
              "the number of ftq entries committed"),
     ADD_STAT(controlSquashFromDecode, statistics::units::Count::get(),
@@ -334,6 +413,8 @@ DecoupledBPUWithBTB::DBPBTBStats::DBPBTBStats(
     commitFtqEntryHasInsts.init(0, maxInstsNum >> 1, 1);
     commitFtqEntryFetchedInsts.init(0, maxInstsNum >> 1, 1);
     s1PredWrongBySourceAndReason.init(NumS1SourceBuckets, NumOverrideReasonBuckets);
+    h2pCoverage.precision(6);
+    h2pPrecision.precision(6);
     branchClassCounts.init(NumBranchClasses);
     predictionsStartedPerCycle.init(0, numThreads, 1);
     predictionsStartedByThread.init(numThreads);
@@ -430,9 +511,58 @@ DecoupledBPUWithBTB::addControlSquashCommitStat(BranchClass cls)
 }
 
 void
+DecoupledBPUWithBTB::recordTwoTakenBlockEnqueue(FetchTarget &target,
+                                               TwoTakenBlockKind kind)
+{
+    target.twoTakenBlockKind = kind;
+    const auto role = static_cast<size_t>(kind);
+    twoTakenStats.blockEnqueuedByType[role][predictedExitType(target)]++;
+}
+
+void
+DecoupledBPUWithBTB::recordTwoTakenBlockOutcome(
+    const FetchTarget &target, const PreparedUpdate &update)
+{
+    if (target.twoTakenBlockKind == TwoTakenBlockKind::None) {
+        return;
+    }
+
+    // Use the original prediction: Decode and predecode may have already
+    // repaired the dynamic instruction's prediction by the time it retires.
+    const auto exit = std::find_if(update.branches.begin(), update.branches.end(),
+        [](const BranchOutcome &branch) { return branch.taken; });
+    bool correct;
+    if (exit != update.branches.end()) {
+        correct = target.predTaken && target.predBranchInfo.pc == exit->branch.pc &&
+            target.predBranchInfo.target == exit->branch.target;
+    } else if (target.predTaken) {
+        if (target.committedEndPC <= target.predBranchInfo.pc) {
+            return; // Interrupted before the predicted exit was reached.
+        }
+        correct = false;
+    } else {
+        // Fetch treats a sequential instruction spanning the end as
+        // consuming the block, so its next PC may be beyond predEndPC.
+        if (target.committedEndPC < target.predEndPC) {
+            return;
+        }
+        correct = true;
+    }
+
+    const auto kind = static_cast<size_t>(target.twoTakenBlockKind);
+    const auto exitType = predictedExitType(target);
+    twoTakenStats.blockCommitedByType[kind][exitType]++;
+    if (correct) {
+        twoTakenStats.blockCorrectByType[kind][exitType]++;
+    }
+}
+
+void
 DecoupledBPUWithBTB::updateStatistics(
     const FetchTarget &target, const PreparedUpdate &update)
 {
+    recordTwoTakenBlockOutcome(target, update);
+
     if (profiler && profiler->recordFetchBlock(target, update)) {
         dbpBtbStats.btbEntriesWithDifferentStart++;
     }

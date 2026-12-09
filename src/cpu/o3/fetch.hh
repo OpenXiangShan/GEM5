@@ -56,6 +56,7 @@
 #include "base/statistics.hh"
 #include "config/the_isa.hh"
 #include "cpu/o3/comm.hh"
+#include "cpu/o3/demand_fetch_request.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/iew.hh"
 #include "cpu/o3/limits.hh"
@@ -151,41 +152,6 @@ class Fetch
         }
     };
 
-  private:
-    /* Event to delay delivery of a fetch translation result in case of
-     * a fault and the nop to carry the fault cannot be generated
-     * immediately */
-    class FinishTranslationEvent : public Event
-    {
-      private:
-        Fetch *fetch;
-        Fault fault;
-        RequestPtr req;
-
-      public:
-        FinishTranslationEvent(Fetch *_fetch)
-            : fetch(_fetch), req(nullptr)
-        {}
-
-        void setFault(Fault _fault) { fault = _fault; }
-        void setReq(const RequestPtr &_req) { req = _req; }
-        RequestPtr getReq() { return req; }
-
-        /** Process the delayed finish translation */
-        void
-        process()
-        {
-            assert(fetch->numInst < fetch->fetchWidth);
-            fetch->finishTranslation(fault, req);
-        }
-
-        const char *
-        description() const
-        {
-            return "CPU FetchFinishTranslation";
-        }
-      };
-
   public:
     /** Overall fetch status. Used to determine if the CPU can
      * deschedule itsef due to a lack of activity.
@@ -217,20 +183,6 @@ class Fetch
         {WaitingCache, "WaitingCache"}
     };
 
-    /** Cache request status for new state management system.
-     * Manages the lifecycle of individual cache access requests.
-     */
-    enum CacheRequestStatus
-    {
-        CacheIdle,              // No active request
-        TlbWait,               // Waiting for TLB translation completion
-        CacheWaitResponse,     // Waiting for cache data return
-        CacheWaitRetry,        // Waiting for cache retry opportunity
-        AccessComplete,        // Access completed, data available
-        AccessFailed,          // Access failed (invalid address etc.)
-        Cancelled,             // Request cancelled (squash etc.)
-        NumCacheRequestStatus
-    };
 
   private:
     friend class TraceFetch;
@@ -398,6 +350,7 @@ class Fetch
 
     /** Retry queued I-cache packets once, stopping at the first new block. */
     void retryPendingIcacheRequests();
+    bool sendDemandPacket(PacketPtr pkt);
 
     /** Changes the status of this stage to active, and indicates this
      * to the CPU.
@@ -468,74 +421,25 @@ class Fetch
                                bool &continued_to_next_target,
                                bool &false_hit);
 
-    /**
-     * Fetches the cache line that contains the fetch PC.  Returns any
-     * fault that happened.  Puts the data into the class variable
-     * fetchBuffer, which may not hold the entire fetched cache line.
-     * @param vaddr The memory address that is being fetched from.
-     * @param ret_fault The fault reference that will be set to the result of
-     * the icache access.
-     * @param tid Thread id.
-     * @param pc The actual PC of the current instruction.
-     * @return Any fault that occured.
-     */
-    bool fetchCacheLine(Addr vaddr, ThreadID tid, Addr pc);
-
-    /**
-     * Send a pipelined I-cache access request for the next FTQ entry.
-     * @param tid Thread ID
-     * @param pc_state The PC state of the current instruction.
-     * @return true if the request group was started, false if it was blocked.
-     */
+    /** Start all requests for the current FTQ block. */
     bool sendNextCacheRequest(ThreadID tid, const PCStateBase &pc_state);
-
-    bool traceInstructionBytesReady(
-        ThreadID tid, Addr instruction_pc, unsigned instruction_size) const;
 
     Addr pendingTraceInstructionPc[MaxThreads]{};
     bool pendingTraceSupplyValid[MaxThreads]{};
 
+    void translateCacheRequests(ThreadID tid, size_t first);
     void finishTranslation(const Fault &fault, const RequestPtr &mem_req,
                            bool delayed = false);
-
-    /** Validate if a translation request is expected and should be processed.
-     * @param tid Thread ID
-     * @param mem_req The memory request to validate
-     * @return true if request should be processed, false if should be ignored
-     */
-    bool validateTranslationRequest(ThreadID tid, const RequestPtr &mem_req);
-
-    /** Handle successful translation and initiate cache access.
-     * @param tid Thread ID
-     * @param mem_req The memory request
-     * @param fetchPC The fetch PC address
-     */
-    void handleSuccessfulTranslation(ThreadID tid, const RequestPtr &mem_req, Addr fetchPC);
-
-    /** Handle translation fault by building a noop instruction.
-     * @param tid Thread ID
-     * @param mem_req The memory request that faulted
-     * @param fault The translation fault
-     */
-    void handleTranslationFault(ThreadID tid, const RequestPtr &mem_req, const Fault &fault);
-
-    /** Handle multi-cacheline fetch that spans two cache lines.
-     * Creates and sends two separate cache requests.
-     * @param vaddr Starting virtual address
-     * @param tid Thread ID
-     * @param pc Program counter
-     * @return true if requests were successfully initiated
-     */
-    bool handleMultiCacheLineFetch(Addr vaddr, ThreadID tid, Addr pc);
-
-    /** Process multi-cacheline fetch completion when both packets have arrived.
-     * Merges data from both cache lines into the fetch buffer.
-     * @param tid Thread ID
-     * @param pkt Most recently arrived packet
-     * @return true if all packets have arrived and data is merged, false if still waiting
-     */
-    bool processMultiCacheLineCompletion(ThreadID tid, PacketPtr pkt);
-
+    void handleSuccessfulTranslation(
+        ThreadID tid, DemandFetchRequest::Line &line);
+    void updateCacheRequest(ThreadID tid);
+    void clearCacheRequest(ThreadID tid);
+    void discardRetryPackets(ThreadID tid);
+    void deliverFetchFault(ThreadID tid, const Fault &fault);
+    StallReason ensureInstructionBytes(ThreadID tid, Addr pc, unsigned size,
+                                       unsigned instruction_size);
+    void addCacheRequest(ThreadID tid, Addr addr, unsigned size, Addr pc);
+    bool saveFetchHalfword(ThreadID tid, Addr pc, const uint8_t *bytes);
 
     /** Check if an interrupt is pending and that we need to handle
      */
@@ -845,282 +749,50 @@ class Fetch
     const unsigned fastFetchBytes;
 
     /** Is the cache blocked?  If so no threads can access it. */
-    bool cacheBlocked;
+    bool cacheBlocked = false;
+    EventFunctionWrapper retryTagRead;
 
-    /** Packets waiting for the next cache-issued retry callback. */
-    std::vector<PacketPtr> retryPkt;
+    /** Rejected packets and their queued siblings, in send order. */
+    std::deque<std::unique_ptr<Packet>> retryPkt;
 
     /** Cache block size. */
     unsigned int cacheBlkSize;
 
-    // Constants for misaligned fetch handling
-    static constexpr unsigned CACHE_LINE_SIZE_BYTES = 64;
-
-    /**
-     * Unified cache request structure to handle multiple cacheline accesses.
-     * Replaces multiple separate state variables for cleaner state management.
-     * Supports extensibility for future 2fetch implementation.
-     */
-    struct CacheRequest
-    {
-        /** Vector of packet pointers for multiple cache line requests */
-        std::vector<PacketPtr> packets;
-
-        /** Vector of corresponding request pointers */
-        std::vector<RequestPtr> requests;
-
-        /** Vector of status for each cache request (NEW) */
-        std::vector<CacheRequestStatus> requestStatus;
-
-        /** Base address of the fetch request */
-        Addr baseAddr;
-
-        /** Total size of the fetch request in bytes */
-        unsigned totalSize;
-
-        /** Number of completed packets received */
-        unsigned completedPackets;
-        /** Pending events for the two demand cache-line requests. */
-        std::array<uint16_t, 2> teaPsv{};
-
-        /** Constructor */
-        CacheRequest() : baseAddr(0), totalSize(0), completedPackets(0) {}
-
-        /** Check if all packets have been completed */
-        bool allCompleted() const {
-            return completedPackets >= packets.size() && packets.size() > 0;
-        }
-
-        /** Check if any request has failed (NEW) */
-        bool anyFailed() const {
-            for (const auto& status : requestStatus) {
-                if (status == AccessFailed) return true;
-            }
-            return false;
-        }
-
-        /** Check if all requests are ready for processing (NEW) */
-        bool allReady() const {
-            if (requestStatus.empty()) return false;
-            for (const auto& status : requestStatus) {
-                if (status != AccessComplete) return false;
-            }
-            return true;
-        }
-
-        /** Get overall status of the cache request group (NEW) */
-        CacheRequestStatus getOverallStatus() const {
-            if (requestStatus.empty()) return CacheIdle;
-
-            // Check for specific priority states first
-            for (const auto& status : requestStatus) {
-                if (status == AccessFailed) return AccessFailed;
-                if (status == CacheWaitRetry) return CacheWaitRetry;
-                if (status == TlbWait) return TlbWait;
-                if (status == CacheWaitResponse) return CacheWaitResponse;
-            }
-
-            // Check if all are completed
-            if (allReady()) return AccessComplete;
-
-            return CacheIdle;
-        }
-
-        /** Reset the cache request state */
-        void reset() {
-            packets.clear();
-            requests.clear();
-            requestStatus.clear();
-            baseAddr = 0;
-            totalSize = 0;
-            completedPackets = 0;
-            teaPsv.fill(0);
-        }
-
-        /** Add a new request */
-        void addRequest(RequestPtr req) {
-            requests.push_back(req);
-            packets.push_back(nullptr);  // Initialize with null packet
-            requestStatus.push_back(CacheIdle);  // Initialize status
-        }
-
-        /** Consume events only from requests supplying instruction bytes. */
-        uint16_t takeTeaEvents(Addr pc, unsigned size)
-        {
-            uint16_t psv = 0;
-            for (size_t i = 0; i < requests.size(); ++i) {
-                const auto &req = requests[i];
-                if (pc < req->getVaddr() + req->getSize() &&
-                    req->getVaddr() < pc + size) {
-                    psv |= teaPsv[i];
-                    teaPsv[i] = 0;
-                }
-            }
-            return psv;
-        }
-
-        /** Mark a specific request as failed (NEW) */
-        void markRequestFailed(size_t index) {
-            if (index < requestStatus.size()) {
-                requestStatus[index] = AccessFailed;
-            }
-        }
-
-        /** Cancel all active requests (NEW) */
-        void cancelAllRequests() {
-            for (auto& status : requestStatus) {
-                if (status != AccessComplete && status != AccessFailed) {
-                    status = Cancelled;
-                }
-            }
-        }
-
-        /** Update status for a specific request by index (NEW) */
-        void updateRequestStatus(size_t index, CacheRequestStatus status) {
-            if (index < requestStatus.size()) {
-                requestStatus[index] = status;
-            }
-        }
-
-        /** Find request index by RequestPtr (NEW) */
-        size_t findRequestIndex(const RequestPtr& req) const {
-            for (size_t i = 0; i < requests.size(); ++i) {
-                if (requests[i] == req) {
-                    return i;
-                }
-            }
-            return SIZE_MAX;  // Not found
-        }
-
-        /** Get status summary string for debugging (NEW) */
-        std::string getStatusSummary() const {
-            std::string summary = "CacheRequest[";
-            for (size_t i = 0; i < requestStatus.size(); ++i) {
-                if (i > 0) summary += ",";
-                switch (requestStatus[i]) {
-                    case CacheIdle: summary += "Idle"; break;
-                    case TlbWait: summary += "TlbWait"; break;
-                    case CacheWaitResponse: summary += "CacheWait"; break;
-                    case CacheWaitRetry: summary += "Retry"; break;
-                    case AccessComplete: summary += "Complete"; break;
-                    case AccessFailed: summary += "Failed"; break;
-                    case Cancelled: summary += "Cancelled"; break;
-                    default: summary += "Unknown"; break;
-                }
-            }
-            summary += "]";
-            return summary;
-        }
-
-        /** Mark a packet as completed by matching request */
-        bool markCompletedAndStorePacket(PacketPtr pkt) {
-          // return false if the packet is not found in the requests
-          bool found_packet = false;
-            // Find and mark the packet as completed by matching the request
-            for (size_t i = 0; i < requests.size(); ++i) {
-                if (requests[i] == pkt->req) {
-                    // Only increment count if this packet wasn't already stored
-                    if (packets[i] == nullptr) {
-                        packets[i] = pkt;  // Store the packet
-                        completedPackets++;
-                        found_packet = true;
-                        // Update status to AccessComplete
-                        if (i < requestStatus.size()) {
-                            requestStatus[i] = AccessComplete;
-                        }
-                    }
-                }
-            }
-            if (!found_packet) {
-                return false;
-            }
-            return true;
-        }
-
-        /** Get the number of pending packets */
-        unsigned getPendingCount() const {
-            return packets.size() - completedPackets;
-        }
-    };
-
-    /** The size of the fetch buffer in bytes. Default is 66 bytes,
-    *  make sure we could decode tail 4bytes if it is in [62, 66)
-     */
+    /** Capacity of the fetch buffer, including room for a split instruction. */
     unsigned fetchBufferSize;
 
-    /**
-     * Fetch buffer structure to encapsulate instruction fetch data.
-     * Encapsulates buffer data, PC tracking, validity state, and size.
-     * Designed to prepare for 2fetch implementation with potential multi-stream support.
-     */
     struct FetchBuffer
     {
         std::unique_ptr<PCStateBase> fetchpc;
-        CacheRequest cacheReq;
+        DemandFetchRequest cacheReq;
+        std::unique_ptr<uint8_t[]> data;
+        Addr startPC = 0;
+        unsigned validBytes = 0;
+        unsigned refillInstructionSize = 0;
+        uint8_t splitWaitKind = 0;
+        Tick splitWaitStart = 0;
 
-        /** Pointer to the fetch data buffer */
-        uint8_t *data;
+        /** The request group is ready to be consumed, possibly with a fault. */
+        bool valid = false;
+        bool usedForTwoFetch = false;
 
-        /** PC of the first instruction loaded into the fetch buffer */
-        Addr startPC;
-
-        /** Whether the fetch buffer data is valid */
-        bool valid;
-
-        /** Whether this buffer has already crossed one FTQ boundary. */
-        bool usedForTwoFetch;
-
-        /** Size of the fetch buffer in bytes. Set by Fetch class during init. */
-        unsigned size;
-
-        /** Constructor initializes buffer with default size */
-        FetchBuffer()
-            : data(nullptr), startPC(0), valid(false),
-              usedForTwoFetch(false), size(0)
+        void reset()
         {
-        }
-
-        /** Destructor is not needed as Fetch class manages memory */
-        ~FetchBuffer() {
-        }
-
-        /** Reset buffer state */
-        void reset() {
             valid = false;
+            validBytes = 0;
+            refillInstructionSize = 0;
             startPC = 0;
             usedForTwoFetch = false;
-            // No need to clear data as it will be overwritten
-        }
-
-        /** Check if a PC is within the current buffer range */
-        bool contains(Addr pc) const {
-            return valid && (pc >= startPC) && (pc < startPC + size);
-        }
-
-        /** Get offset of PC within the buffer */
-        unsigned getOffset(Addr pc) const {
-            assert(contains(pc));
-            return pc - startPC;
-        }
-
-        /** Set buffer data and update metadata */
-        void setData(Addr pc, const uint8_t* src_data, unsigned bytes_copied) {
-            startPC = pc;
-            valid = true;
-            memcpy(data, src_data, bytes_copied);
-        }
-
-        /** Get end PC of the buffer */
-        Addr getEndPC() const {
-            return startPC + size;
+            splitWaitKind = 0;
         }
     };
 
+    unsigned fetchLineRequestsCreated = 0;
+
     /** Fetch buffer for each thread */
     FetchBuffer threads[MaxThreads];
-
-    // /** Cache request for each thread, replacing multiple redundant state variables */
-    // CacheRequest cacheReq[MaxThreads];
+    std::array<std::optional<PendingFetchHalfword>, MaxThreads>
+        pendingHalfword;
 
     /** The size of the fetch queue in micro-ops */
     unsigned fetchQueueSize;
@@ -1163,10 +835,6 @@ class Fetch
     /** Instruction port. Note that it has to appear after the fetch stage. */
     IcachePort icachePort;
 
-    /** Per-thread events used to delay translation fault generation. */
-    std::vector<std::unique_ptr<FinishTranslationEvent>>
-        finishTranslationEvents;
-
     // NOTE: This Fetch implementation is decoupled+BTB-only; no coupled mode.
 
     bool isBTBPred() const { return branchPred->isBTB(); }
@@ -1198,49 +866,7 @@ class Fetch
      */
     bool canFetchInstructions(ThreadID tid) const;
 
-    /**
-     * Check if there are pending cache requests for this thread
-     * @param tid Thread ID
-     * @return true if there are active cache requests
-     */
-    bool hasPendingCacheRequests(ThreadID tid) const;
-
-
-
-    /**
-     * State setting interfaces for new state system
-     */
-
-    /**
-     * Set the thread status with unified interface
-     * @param tid Thread ID
-     * @param status New thread status
-     */
     void setThreadStatus(ThreadID tid, ThreadStatus status);
-
-    /**
-     * Update cache request status for specific request
-     * @param tid Thread ID
-     * @param reqIndex Request index
-     * @param status New cache request status
-     */
-    void updateCacheRequestStatus(ThreadID tid, size_t reqIndex, CacheRequestStatus status);
-
-    /**
-     * Helper function to update cache request status by RequestPtr
-     * Combines findRequestIndex + updateCacheRequestStatus + warn pattern
-     * @param tid Thread ID
-     * @param req Request pointer to find and update
-     * @param status New cache request status
-     */
-    void updateCacheRequestStatusByRequest(ThreadID tid, const RequestPtr& req,
-                                          CacheRequestStatus status);
-
-    /**
-     * Cancel all cache requests for thread (used in squash)
-     * @param tid Thread ID
-     */
-    void cancelAllCacheRequests(ThreadID tid);
 
   protected:
     struct FetchStatGroup : public statistics::Group
@@ -1294,6 +920,15 @@ class Fetch
         statistics::Scalar icacheWaitRetryStallCycles;
         /** Stat for total number of fetched cache lines. */
         statistics::Scalar cacheLines;
+        statistics::Scalar secondDemandLineRequests;
+        statistics::Scalar instructionRefetchSameLine;
+        statistics::Scalar instructionRefetchNextLine;
+        statistics::Scalar instructionRefetchNextPage;
+        statistics::Scalar splitLineJoins;
+        statistics::Scalar splitPageJoins;
+        statistics::Scalar fetchBufferRefills;
+        statistics::Scalar splitLineWaitCycles;
+        statistics::Scalar splitPageWaitCycles;
         /** Total number of outstanding icache accesses that were dropped
          * due to a squash.
          */

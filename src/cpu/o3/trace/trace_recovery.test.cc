@@ -34,6 +34,7 @@ namespace
 
 using gem5::o3::TraceRecoveryRules::ExpectedStreamDisposition;
 using gem5::o3::TraceRecoveryRules::expectedStreamDisposition;
+using gem5::o3::TraceRecoveryRules::classifyWrongPathNonInstSquash;
 using gem5::o3::TraceRecoveryRules::rollbackContextComplete;
 using gem5::o3::TraceRecoveryRules::TraceRecoveryAction;
 using gem5::o3::TraceRecoveryRules::TraceRecoveryMode;
@@ -47,6 +48,36 @@ TEST(TraceRecoveryPlan, ReaderNotRepositionedNeverClearsExpectedStream)
     // reader had already advanced past.
     EXPECT_EQ(expectedStreamDisposition(/*reader_repositioned=*/false),
               ExpectedStreamDisposition::Reconcile);
+}
+
+TEST(TraceRecoveryPlan, EarlierNonInstSquashRollsBackEvenAtCorrectPc)
+{
+    const auto action = classifyWrongPathNonInstSquash(9, 10, true);
+    EXPECT_EQ(action.mode, TraceRecoveryMode::Rollback);
+    EXPECT_EQ(action.rollbackSeqNum, 10);
+    EXPECT_NE(action.exitWrongPathReason, nullptr);
+}
+
+TEST(TraceRecoveryPlan, BranchBoundaryAtCorrectPcExitsWrongPath)
+{
+    const auto action = classifyWrongPathNonInstSquash(10, 10, true);
+    EXPECT_EQ(action.mode, TraceRecoveryMode::Hold);
+    EXPECT_NE(action.exitWrongPathReason, nullptr);
+}
+
+TEST(TraceRecoveryPlan, BranchBoundaryAwayFromCorrectPcRollsBack)
+{
+    const auto action = classifyWrongPathNonInstSquash(10, 10, false);
+    EXPECT_EQ(action.mode, TraceRecoveryMode::Rollback);
+    EXPECT_EQ(action.rollbackSeqNum, 11);
+    EXPECT_NE(action.exitWrongPathReason, nullptr);
+}
+
+TEST(TraceRecoveryPlan, YoungerNonInstSquashHoldsWrongPath)
+{
+    const auto action = classifyWrongPathNonInstSquash(11, 10, true);
+    EXPECT_EQ(action.mode, TraceRecoveryMode::Hold);
+    EXPECT_EQ(action.exitWrongPathReason, nullptr);
 }
 
 TEST(TraceRecoveryPlan, ReaderRepositionedClearsExpectedStream)
