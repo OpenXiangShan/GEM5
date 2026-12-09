@@ -108,6 +108,13 @@ class SDBPRP(BaseReplacementPolicy):
     crc_live_update = Param.Bool(True, "Halve odd tables on live training")
     enable_bypass = Param.Bool(False, "Bypass predicted-dead fills to full sets")
 
+class LeewayRP(BaseReplacementPolicy):
+    type = 'LeewayRP'
+    cxx_class = 'gem5::replacement_policy::Leeway'
+    cxx_header = "mem/cache/replacement_policies/leeway_rp.hh"
+
+    enable_bypass = Param.Bool(False, "Bypass eligible predicted-dead fills")
+
 class LIPRP(BIPRP):
     btp = 0
 

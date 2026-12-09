@@ -56,6 +56,7 @@
 #include "mem/cache/base.hh"
 #include "mem/cache/cache_blk.hh"
 #include "mem/cache/replacement_policies/base.hh"
+#include "mem/cache/replacement_policies/leeway_rp.hh"
 #include "mem/cache/replacement_policies/replaceable_entry.hh"
 #include "mem/cache/replacement_policies/sdbp_rp.hh"
 #include "mem/cache/tags/base.hh"
@@ -90,6 +91,7 @@ class BaseSetAssoc : public BaseTags
 
     /** Optional sampler hook, bound once for conventional tag stores. */
     replacement_policy::SDBP *sdbpPolicy;
+    replacement_policy::Leeway *leewayPolicy;
 
   public:
     /** Convenience typedef. */
@@ -113,6 +115,12 @@ class BaseSetAssoc : public BaseTags
     unsigned replacementVictimClass(const CacheBlk *blk) const
     {
         return sdbpPolicy ? sdbpPolicy->victimClass(blk->replacementData) : 0;
+    }
+
+    void observeReplacement(const CacheBlk *blk) const
+    {
+        if (leewayPolicy)
+            leewayPolicy->observeEviction(blk->replacementData);
     }
 
     /**
@@ -140,6 +148,10 @@ class BaseSetAssoc : public BaseTags
         if (sdbpPolicy) {
             sdbpPolicy->observe(pkt, indexingPolicy->extractSet(pkt->getAddr()),
                                 extractTag(pkt->getAddr()), blk != nullptr);
+        }
+        if (leewayPolicy) {
+            leewayPolicy->observe(pkt,
+                indexingPolicy->extractSet(pkt->getAddr()), blk != nullptr);
         }
 
         // Access all tags in parallel, hence one in each way.  The data side

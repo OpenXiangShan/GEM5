@@ -57,7 +57,8 @@ BaseSetAssoc::BaseSetAssoc(const Params &p)
     :BaseTags(p), allocAssoc(p.assoc), blks(p.size / p.block_size),
      sequentialAccess(p.sequential_access),
      replacementPolicy(p.replacement_policy),
-     sdbpPolicy(dynamic_cast<replacement_policy::SDBP *>(replacementPolicy))
+     sdbpPolicy(dynamic_cast<replacement_policy::SDBP *>(replacementPolicy)),
+     leewayPolicy(dynamic_cast<replacement_policy::Leeway *>(replacementPolicy))
 {
     // There must be a indexing policy
     fatal_if(!p.indexing_policy, "An indexing policy is required");
@@ -77,6 +78,12 @@ BaseSetAssoc::tagsInit()
                  "SDBP requires BaseSetAssoc with SetAssociative indexing");
         sdbpPolicy->bindCache(numBlocks / allocAssoc);
     }
+    if (leewayPolicy) {
+        fatal_if(typeid(*this) != typeid(BaseSetAssoc) ||
+                 typeid(*indexingPolicy) != typeid(SetAssociative),
+                 "Leeway requires BaseSetAssoc with SetAssociative indexing");
+        leewayPolicy->bindCache(numBlocks / allocAssoc, allocAssoc);
+    }
     // Initialize all blocks
     for (unsigned blk_index = 0; blk_index < numBlocks; blk_index++) {
         // Locate next cache block
@@ -90,6 +97,8 @@ BaseSetAssoc::tagsInit()
 
         // Associate a replacement data entry to the block
         blk->replacementData = replacementPolicy->instantiateEntry();
+        if (leewayPolicy)
+            leewayPolicy->bindEntry(*blk);
     }
 }
 
@@ -98,11 +107,13 @@ BaseSetAssoc::findVictim(PacketPtr pkt, const bool is_secure,
                         const std::size_t size,
                         std::vector<CacheBlk *> &evict_blks)
 {
-    if (!sdbpPolicy)
+    if (!sdbpPolicy && !leewayPolicy)
         return findVictim(pkt->getAddr(), is_secure, size, evict_blks);
 
-    auto *victim = static_cast<CacheBlk *>(sdbpPolicy->getVictim(
-        indexingPolicy->getPossibleEntries(pkt->getAddr()), pkt));
+    const auto entries = indexingPolicy->getPossibleEntries(pkt->getAddr());
+    auto *victim = static_cast<CacheBlk *>(sdbpPolicy ?
+        sdbpPolicy->getVictim(entries, pkt) :
+        leewayPolicy->getVictim(entries, pkt));
     if (victim)
         evict_blks.push_back(victim);
     return victim;

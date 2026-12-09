@@ -1809,6 +1809,8 @@ BaseCache::handleEvictions(std::vector<CacheBlk*> &evict_blks,
                 const auto *set_assoc = dynamic_cast<BaseSetAssoc *>(tags);
                 const unsigned victim_class = set_assoc ?
                     set_assoc->replacementVictimClass(blk) : 0;
+                if (set_assoc)
+                    set_assoc->observeReplacement(blk);
                 const auto previous_size = writebacks.size();
                 ++stats.committedReplacementBlocks;
                 evictBlock(blk, writebacks, evicted_dirty);

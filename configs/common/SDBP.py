@@ -1,11 +1,11 @@
 # Copyright (c) 2026 Institute of Computing Technology, CAS
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Explicit L2 LRU/SDBP overrides applied after Kunminghu cache defaults."""
+"""Explicit L2 replacement overrides applied after Kunminghu cache defaults."""
 
 import argparse
 
-from m5.objects import LRURP, SDBPRP
+from m5.objects import LRURP, LeewayRP, SDBPRP
 
 
 def nonnegative_int(value):
@@ -18,7 +18,7 @@ def nonnegative_int(value):
 def add_sdbp_options(parser):
     parser.add_argument(
         "--l2-replacement-policy",
-        choices=("default", "lru", "sdbp"),
+        choices=("default", "lru", "sdbp", "leeway"),
         default="default",
         help="Override L2 replacement after platform defaults",
     )
@@ -57,12 +57,21 @@ def add_sdbp_options(parser):
         default="xor_fold",
     )
     parser.add_argument("--sdbp-pc-shift", type=int, default=1)
+    parser.add_argument(
+        "--leeway-enable-bypass",
+        action="store_true",
+        help="Let Leeway bypass eligible predicted-dead fills to full sets",
+    )
 
 
 def configure_sdbp(args, system):
     def configure(cache, policy, cpu):
         if policy == "lru":
             cache.replacement_policy = LRURP()
+        elif policy == "leeway":
+            cache.replacement_policy = LeewayRP(
+                enable_bypass=args.leeway_enable_bypass,
+            )
         elif policy == "sdbp":
             # Query only the owning core's resident L1I/L1D tags.
             cache.sdbp_l1_caches = (
