@@ -415,6 +415,7 @@ class Fetch
     bool lookupAndUpdateNextPC(const DynInstPtr &inst, PCStateBase &next_pc,
                                bool allow_two_fetch,
                                bool &continued_to_next_target,
+                               bool &stop_fetch_this_cycle,
                                bool &false_hit);
 
     /** Start all requests for the current FTQ block. */
@@ -424,17 +425,23 @@ class Fetch
     bool pendingTraceSupplyValid[MaxThreads]{};
 
     void translateCacheRequests(ThreadID tid, size_t first);
+    void translatePairedRequests(ThreadID tid);
     void finishTranslation(const Fault &fault, const RequestPtr &mem_req,
                            bool delayed = false);
     void handleSuccessfulTranslation(
-        ThreadID tid, DemandFetchRequest::Line &line);
+        ThreadID tid, DemandFetchRequest::Line &line, bool is_paired = false);
     void updateCacheRequest(ThreadID tid);
+    void updatePairedCacheRequest(ThreadID tid);
     void clearCacheRequest(ThreadID tid);
     void discardRetryPackets(ThreadID tid);
+    void discardRetryPacketsForReq(const DemandFetchRequest &req_group);
+    void clearPairedSlot(ThreadID tid);
+    void promotePairedSlot(ThreadID tid, bool same_cycle_continue);
     void deliverFetchFault(ThreadID tid, const Fault &fault);
     StallReason ensureInstructionBytes(ThreadID tid, Addr pc, unsigned size,
                                        unsigned instruction_size);
     void addCacheRequest(ThreadID tid, Addr addr, unsigned size, Addr pc);
+    void addPairedCacheRequest(ThreadID tid, Addr addr, unsigned size, Addr pc);
     bool saveFetchHalfword(ThreadID tid, Addr pc, const uint8_t *bytes);
 
     /** Check if an interrupt is pending and that we need to handle
@@ -618,7 +625,8 @@ class Fetch
     bool processSingleInstruction(ThreadID tid, PCStateBase &pc,
                                   StaticInstPtr &curMacroop,
                                   bool allow_two_fetch,
-                                  bool &continued_to_next_target);
+                                  bool &continued_to_next_target,
+                                  bool &stop_fetch_this_cycle);
 
     /**
      * Checks if the decoder requires more memory to proceed and fetches
@@ -723,6 +731,9 @@ class Fetch
     /** Enable consuming two consecutive FTQ targets from one fetch buffer. */
     const bool enableTwoFetch;
 
+    /** Enable prefetching and consuming an independent second FTQ block. */
+    const bool idealTwoFetch;
+
     /** Maximum byte window covered by limited two-fetch. */
     const unsigned twoFetchMaxBytes;
 
@@ -744,6 +755,27 @@ class Fetch
 
     struct FetchBuffer
     {
+        struct PairedSlot
+        {
+            DemandFetchRequest cacheReq;
+            std::unique_ptr<uint8_t[]> data;
+            Addr startPC = 0;
+            uint64_t ftqId = 0;
+            unsigned validBytes = 0;
+            bool active = false;
+            bool valid = false;
+
+            void reset()
+            {
+                cacheReq.reset();
+                startPC = 0;
+                ftqId = 0;
+                validBytes = 0;
+                active = false;
+                valid = false;
+            }
+        };
+
         std::unique_ptr<PCStateBase> fetchpc;
         DemandFetchRequest cacheReq;
         std::unique_ptr<uint8_t[]> data;
@@ -756,6 +788,7 @@ class Fetch
         /** The request group is ready to be consumed, possibly with a fault. */
         bool valid = false;
         bool usedForTwoFetch = false;
+        PairedSlot nextSlot;
 
         void reset()
         {
@@ -981,6 +1014,12 @@ class Fetch
         statistics::Scalar twoFetchAttempts;
         /** FTQ boundaries crossed using the current fetch buffer. */
         statistics::Scalar twoFetchSuccesses;
+        /** Independent second FTQ blocks prefetched alongside the primary block. */
+        statistics::Scalar idealTwoFetchPairsIssued;
+        /** FTQ boundaries crossed into a ready paired block in the same cycle. */
+        statistics::Scalar idealTwoFetchSameCycleCrossings;
+        /** Paired second blocks promoted while still awaiting I-cache/ITLB. */
+        statistics::Scalar idealTwoFetchWaitMiss;
 
         // Trace metadata accounting (trace mode)
         /** Number of stored trace metadata records (seqNum -> traceInst). */
