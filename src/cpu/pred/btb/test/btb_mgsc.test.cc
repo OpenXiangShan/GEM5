@@ -410,6 +410,99 @@ TEST(BTBMGSCTest, RestoreAfterStackAndJournalWrap)
     EXPECT_EQ(history.current(), ((value << 2) | 3) & ((1ULL << 47) - 1));
 }
 
+class CallHistoryTest : public ::testing::Test
+{
+  protected:
+    static constexpr Addr start = 0x1000;
+    const BTBEntry entry = makeCondBTBEntry(start + 20); // lane 5
+    BTBMGSC mgsc;
+
+    FetchTarget lookup()
+    {
+        std::vector<FullBTBPrediction> stages(2);
+        for (auto &stage : stages) {
+            stage.bbStart = start;
+            stage.btbEntries = {entry};
+            stage.tageInfoForMgscs[entry.branch.pc] = TageInfoForMGSC();
+        }
+        mgsc.putPCHistory(start, boost::dynamic_bitset<>(64), stages);
+        FetchTarget target;
+        target.startPC = start;
+        target.setPredictedBranches({entry});
+        target.predMetas[mgsc.getComponentIdx()] = mgsc.getPredictionMeta();
+        return target;
+    }
+
+    auto rows() { return BTBMGSC::TestAccess::callIndices(mgsc); }
+};
+
+TEST_F(CallHistoryTest, CombinedReturnCallReplacesFrameAndRollsBack)
+{
+    BranchInfo call, ret, both;
+    call.isCall = both.isCall = true;
+    ret.isReturn = both.isReturn = true;
+    lookup();
+    const auto empty = rows();
+    mgsc.advanceCallHistory(0, {1, true}, entry.branch, true);
+    mgsc.advanceCallHistory(0, {}, call, true); // parent history now 0b11
+    mgsc.advanceCallHistory(0, {1, true}, entry.branch, true);
+    const auto outgoing = lookup();
+    const auto oldRows = rows();
+    ASSERT_NE(oldRows, empty);
+
+    mgsc.advanceCallHistory(0, {}, both, true);
+    lookup();
+    EXPECT_EQ(rows(), empty);
+    mgsc.advanceCallHistory(0, {1, true}, entry.branch, true);
+    mgsc.advanceCallHistory(0, {}, ret, true);
+    lookup();
+    const auto parentRows = rows();
+    ASSERT_NE(parentRows, oldRows);
+    ASSERT_NE(parentRows, empty);
+
+    // Roll back both writes to the replaced frame and the younger return.
+    mgsc.recoverCallHistory(HistoryRecoveryContext(outgoing), {}, {}, false);
+    lookup();
+    EXPECT_EQ(rows(), oldRows);
+
+    // Replay a resolved jalr x1, 0(x5) and return to its original parent.
+    mgsc.recoverCallHistory(HistoryRecoveryContext(outgoing), {}, both, true);
+    lookup();
+    EXPECT_EQ(rows(), empty);
+    mgsc.advanceCallHistory(0, {}, ret, true);
+    lookup();
+    EXPECT_EQ(rows(), parentRows);
+}
+
+TEST_F(CallHistoryTest, TrainSavedRowsAfterRecoveryAndYoungerLookup)
+{
+    lookup();
+    const auto empty = rows();
+    mgsc.advanceCallHistory(0, {1, true}, entry.branch, true);
+    const auto older = lookup();
+    const auto saved = rows();
+    ASSERT_NE(saved, empty);
+    const bool actual = BTBMGSC::TestAccess::preds(mgsc).at(entry.branch.pc).total_sum < 0;
+
+    mgsc.advanceCallHistory(0, {1, true}, entry.branch, true);
+    lookup();
+    const auto wrongPath = rows();
+    mgsc.recoverCallHistory(HistoryRecoveryContext(older), {1, false},
+                            entry.branch, false);
+    lookup();
+    const auto younger = rows();
+    ASSERT_NE(younger, wrongPath);
+    auto expected = BTBMGSC::TestAccess::callTables(mgsc);
+    for (unsigned t = 0; t < saved.size(); ++t) {
+        ASSERT_NE(younger[t], saved[t]);
+        expected[t][saved[t]][5] += actual ? 1 : -1;
+    }
+    PreparedUpdate update(std::vector<BranchOutcome>{
+        makeBranchOutcome(entry, actual, true)});
+    mgsc.update(PredictionUpdateContext(older), update);
+    EXPECT_EQ(BTBMGSC::TestAccess::callTables(mgsc), expected);
+}
+
 TEST(BTBMGSCTest, GateHighConfUsesSCWhenStrong)
 {
     BTBMGSC mgsc;
