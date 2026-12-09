@@ -1937,36 +1937,16 @@ Fetch::sendInstructionsToDecode()
             !cpu->isDraining() && cpu->getDecode()->canStartEmptyFastFetch(tid)) {
             startFastFetch(tid, true);
         }
-        bool first_fast = fastFetchRouting && !insts.empty() &&
-                          prepareFastFetchMask(insts.front());
         const auto packet_block = insts.empty() ? 0 : insts.front()->getFtqId();
-        if (first_fast) {
-            // Keep a fusible FTQ boundary in the original normal packet.
-            const unsigned packet_size = std::min<size_t>(decodeWidth,
-                                                          insts.size());
-            for (unsigned index = 1; index < packet_size; ++index) {
-                if (insts[index]->getFtqId() != packet_block) {
-                    if (cpu->getDecode()->canFuse(insts[index - 1],
-                                                  insts[index])) {
-                        first_fast = false;
-                        stopFastFetchEpoch(tid, fastFetchEpoch[tid]);
-                        toDecode->fastFetchStopReason =
-                            FastFetchStopReason::Fusion;
-                    }
-                    break;
-                }
-            }
-        }
-        const bool split_block = first_fast;
         if (fastFetchRouting) {
             toDecode->fastFetchEpoch = fastFetchEpoch[tid];
         }
-        while (!insts.empty() && thread_insts < decodeWidth &&
-               (!split_block || insts.front()->getFtqId() == packet_block)) {
+        // Preserve the normal packet boundaries; Decode bypasses a whole
+        // packet or leaves it on the normal link.
+        while (!insts.empty() && thread_insts < decodeWidth) {
             assert(toDecode->size < MaxWidth);
             const auto &inst = insts.front();
-            if (fastFetchRouting &&
-                (thread_insts == 0 ? first_fast : prepareFastFetchMask(inst))) {
+            if (fastFetchRouting && prepareFastFetchMask(inst)) {
                 toDecode->fastFetchMask.set(toDecode->size);
             }
             toDecode->normalFetchMask.set(toDecode->size);
@@ -3120,8 +3100,13 @@ Fetch::predecodeEnabled(ThreadID tid, const StaticInstPtr &staticInst,
 void
 Fetch::clearPredecodePipeline(ThreadID tid)
 {
-    predecodeStage0[tid].clear();
-    predecodeStage1[tid].clear();
+    for (auto *stage : {&predecodeStage0[tid], &predecodeStage1[tid]}) {
+        for (unsigned index = 0; index < stage->size; ++index) {
+            if (stage->entries[index].instruction)
+                stage->entries[index].instruction->setPredecodePending(false);
+        }
+        stage->clear();
+    }
 }
 
 bool
@@ -3662,6 +3647,7 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
         !false_hit) {
         auto &stage = predecodeStage0[tid];
         assert(stage.size < MaxWidth);
+        instruction->setPredecodePending();
         stage.entries[stage.size++].instruction = instruction;
         DPRINTF(Fetch,
                 "[tid:%i] Predecode stage0 at PC %#lx, seq=%llu\n",

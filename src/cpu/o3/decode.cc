@@ -85,7 +85,6 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
                        !params.enableTraceMode &&
                        !params.enableDecodeFusionCompaction &&
                        params.fetchToDecodeDelay >= Cycles(3)),
-      decodeToFetchDelay(params.decodeToFetchDelay),
       decodeWidth(params.decodeWidth),
       numPreDispatchThreads(params.smtNumPreDispatchThreads),
       aggregateDecodeWidth(decodeWidth * numPreDispatchThreads),
@@ -139,9 +138,8 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
     }
     // This buffer preserves the fetch->decode pipeline contents when decode
     // stalls while TimeBuffer keeps advancing. Its depth matches the original
-    // forward pipeline window; fetch is backpressured before full to absorb
-    // both the decode->fetch feedback delay and the request already issued in
-    // the current cycle before decode computes backpressure.
+    // forward pipeline window. Backpressure accounts for every normal group
+    // still in flight and the packet Fetch could send later in this tick.
     // In SMT mode, each thread has its own stall buffer for isolation.
     const auto stallGroupDepth = fetchToDecodeDelay + 1;
     for (int i=0; i<numThreads; i++) {
@@ -709,11 +707,10 @@ Decode::routeFastFetchPacket()
         }
     }
 
-    unsigned count = 0;
-    while (count < static_cast<unsigned>(packet.size) &&
-           packet.fastFetchMask.test(count) && valid_mask.test(count)) {
-        ++count;
-    }
+    // Routing is atomic at the original Fetch packet boundary. A rejected
+    // lane keeps the whole packet on the normal path, including invalid slots.
+    unsigned count = packet.fastFetchMask.count() == packet.size &&
+                     valid_mask.count() == packet.size ? packet.size : 0;
     auto reason = packet.fastFetchStopReason;
     const bool continuation = fastFetchContinuing[tid];
     if (!enableFastFetch || !current_epoch || fastFetchNormalOnly[tid] ||
@@ -727,23 +724,17 @@ Decode::routeFastFetchPacket()
         count = 0;
         reason = FastFetchStopReason::Blocked;
     }
-    while (count && count < static_cast<unsigned>(packet.size) &&
-           valid_mask.test(count) &&
-           prepareFusion(packet.insts[count - 1], packet.insts[count], false)) {
-        --count;
-        reason = FastFetchStopReason::Fusion;
-    }
     std::bitset<MaxWidth> fast_mask;
     if (count) {
-        const auto block = packet.insts[0]->getFtqId();
-        if (fastFetchBlockInsts[tid] && block != fastFetchBlockId[tid]) {
-            fastFetchBlockInsts[tid] = 0;
-        }
-        fastFetchBlockId[tid] = block;
-        fastFetchBlockInsts[tid] += count;
-        panic_if(fastFetchBlockInsts[tid] > decodeWidth,
-                 "Fast fetch exceeded its per-block instruction budget");
         for (unsigned index = 0; index < count; ++index) {
+            const auto block = packet.insts[index]->getFtqId();
+            if (block != fastFetchBlockId[tid]) {
+                fastFetchBlockInsts[tid] = 0;
+                fastFetchBlockId[tid] = block;
+            }
+            ++fastFetchBlockInsts[tid];
+            panic_if(fastFetchBlockInsts[tid] > decodeWidth,
+                     "Fast fetch exceeded its per-block instruction budget");
             fast_mask.set(index);
             packet.insts[index]->setFastFetchAccepted();
             fixedbuffer[tid].push_back(packet.insts[index]);
@@ -790,6 +781,26 @@ Decode::routeFastFetchPacket()
                 packet.insts[index]->getFetchBlockStartPC(),
                 packet.insts[index]->getFetchBlockEndPC());
     }
+}
+
+unsigned
+Decode::inFlightFetchGroups(ThreadID tid) const
+{
+    unsigned groups = 0;
+    // Decode runs before Fetch and updates the shared stall signal directly.
+    // Reserve all existing normal groups; allowing Fetch to send this cycle
+    // requires one more free group beyond this count.
+    for (int offset = 1; offset < static_cast<int>(fetchToDecodeDelay); ++offset) {
+        const auto &packet = *fetchQueue->getWire(-offset);
+        for (int index = 0; index < packet.size; ++index) {
+            if (packet.insts[index]->threadNumber == tid &&
+                (!fastFetchRouting || packet.normalFetchMask.test(index))) {
+                ++groups;
+                break;
+            }
+        }
+    }
+    return groups;
 }
 
 bool
@@ -994,7 +1005,6 @@ Decode::tick()
         toFetch->decodeInfo[tid].blockReason =
             stallSig->fetchBlockReason[tid];
     };
-    const auto fetchFeedbackReserve = decodeToFetchDelay + Cycles(1);
 
     // Per-thread FIFO backpressure judgment
     // Each thread's stallBuffer is independent, so we check per-thread
@@ -1004,7 +1014,7 @@ Decode::tick()
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         if (!stallBuffer[tid].empty()) {
             thread_fifo_bp[tid] =
-                eachstallSize[tid].size() + fetchFeedbackReserve >=
+                eachstallSize[tid].size() + inFlightFetchGroups(tid) >=
                 eachstallSize[tid].capacity();
 
             if (thread_fifo_bp[tid] && stallSig->blockDecode[tid]) {
@@ -1541,7 +1551,15 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
 StallReason
 Decode::processInstControl(const DynInstPtr &inst, ThreadID tid)
 {
-    const bool deferFrontendCheck = inst->isFastFetchAccepted();
+    // Fast acceptance alone does not assign a checker: false-hit recovery
+    // deliberately skips Fetch predecode and must retain Decode's checks.
+    const bool deferFrontendCheck = inst->isFastFetchAccepted() &&
+                                    inst->isPredecodePending();
+    DPRINTF(FastFetch,
+            "control-check tid=%u seq=%llu pc=%#lx fast=%u pending=%u "
+            "checked=%u deferred=%u\n", tid, inst->seqNum, inst->getPC(),
+            inst->isFastFetchAccepted(), inst->isPredecodePending(),
+            inst->isPredecodeChecked(), deferFrontendCheck);
 
     if (inst->staticInst->isVectorConfig()) {
         inst->setSerializeBefore();
@@ -1709,7 +1727,7 @@ Decode::checkAndFuseInsts(std::vector<DynInstPtr> &vec, DynInstPtr& cur)
 
 StaticInstPtr
 Decode::prepareFusion(const DynInstPtr &first_inst,
-                      const DynInstPtr &second_inst, bool update_ignore_pc)
+                      const DynInstPtr &second_inst)
 {
     if (first_inst->faulted() || second_inst->faulted()) {
         return nullptr;
@@ -1719,8 +1737,7 @@ Decode::prepareFusion(const DynInstPtr &first_inst,
     }
     if (first_inst->getPC() >= ignoreFusionPC && first_inst->getPC() < ignoreFusionPC + 8) {
         // ignore fusion for this pc range
-        if (update_ignore_pc &&
-            cpu->ticksToCycles(curTick() - lastSetIgnoreTick) > keepIgnoreFusionCycles) {
+        if (cpu->ticksToCycles(curTick() - lastSetIgnoreTick) > keepIgnoreFusionCycles) {
             ignoreFusionPC = 0;
         }
         return nullptr;

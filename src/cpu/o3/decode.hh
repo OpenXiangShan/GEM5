@@ -154,10 +154,6 @@ class Decode
 
     void setIgnoreNextFusion(Addr pc) { ignoreFusionPC = pc; lastSetIgnoreTick = curTick(); }
 
-    /** Probe fusion without changing the ignored-PC state. */
-    bool canFuse(const DynInstPtr &first, const DynInstPtr &second)
-    { return static_cast<bool>(prepareFusion(first, second, false)); }
-
   private:
 
     void checkAndFuseInsts(std::vector<DynInstPtr> &vec, DynInstPtr& cur);
@@ -165,8 +161,7 @@ class Decode
     /** Common control checks, performed only after consuming the instruction. */
     StallReason processInstControl(const DynInstPtr &inst, ThreadID tid);
     StaticInstPtr prepareFusion(const DynInstPtr &first,
-                                const DynInstPtr &second,
-                                bool update_ignore_pc = true);
+                                const DynInstPtr &second);
     DynInstPtr applyFusion(const DynInstPtr &first, const DynInstPtr &second,
                           const StaticInstPtr &fused_inst);
 
@@ -208,6 +203,7 @@ class Decode
      */
     void moveInstsToBuffer();
     void routeFastFetchPacket();
+    unsigned inFlightFetchGroups(ThreadID tid) const;
 
     void checkSquash();
 
@@ -321,9 +317,6 @@ class Decode
     const bool enableFastFetch;
     /** Keep mask routing active for matched fast-disabled controls. */
     const bool fastFetchRouting;
-
-    /** Decode to fetch feedback delay for stage backpressure. */
-    Cycles decodeToFetchDelay;
 
     /** The width of decode, in instructions. */
     unsigned decodeWidth;

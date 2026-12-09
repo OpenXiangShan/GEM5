@@ -460,6 +460,8 @@ class DynInst : public ExecContext, public RefCounted
     // Fetch-side RISC-V predecode has checked this instruction. Decode must
     // not re-run its frontend redirect checks for it.
     bool predecodeChecked = false;
+    /** A live Fetch predecode entry owns the outstanding control check. */
+    bool predecodePending = false;
 
     /** This instruction was accepted by the post-recovery fast path. */
     bool fastFetchAccepted = false;
@@ -783,7 +785,13 @@ class DynInst : public ExecContext, public RefCounted
     /** Returns whether the instruction was predicted taken or not. */
     bool readPredTaken() { return instFlags[PredTaken]; }
 
-    void setPredecodeChecked() { predecodeChecked = true; }
+    void setPredecodeChecked()
+    {
+        predecodeChecked = true;
+        predecodePending = false;
+    }
+    void setPredecodePending(bool pending = true) { predecodePending = pending; }
+    bool isPredecodePending() const { return predecodePending; }
     bool isPredecodeChecked() const
     {
         return predecodeChecked;
