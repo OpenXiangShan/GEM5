@@ -190,6 +190,13 @@ class XSCompositePrefetcher : public Queued
 
   public:
     XSCompositePrefetcher(const XSCompositePrefetcherParams &p);
+    using Queued::prefetchUnused;
+    using Queued::recordPrefetchDequeued;
+    void notifyDemandAccess(Addr paddr, bool secure, bool miss) override;
+    void notifyLatePrefetch(PrefetchSourceType source) override;
+    void notifyPrefetchUseful(PrefetchSourceType source) override;
+    void prefetchUnused(PrefetchSourceType source) override;
+    void recordPrefetchDequeued(PrefetchSourceType source) override;
 
     // dummy implementation, calc(3 args) will not call it
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses) override

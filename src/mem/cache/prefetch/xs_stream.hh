@@ -10,6 +10,8 @@
 #include "base/types.hh"
 #include "debug/XsStreamPrefetcher.hh"
 #include "mem/cache/prefetch/associative_set.hh"
+#include "mem/cache/prefetch/stream_depth.hh"
+#include "mem/cache/prefetch/stream_depth_trial.hh"
 // #include "mem/cache/prefetch/queued.hh"
 #include "mem/packet.hh"
 #include "params/XsStreamPrefetcher.hh"
@@ -38,6 +40,25 @@ class XsStreamPrefetcher : public Queued
     const bool strictActive;
     const unsigned l2Depth;
     const unsigned l3Depth;
+    const unsigned initialDepth;
+    const bool enableFeedbackDepth;
+    StreamDepthControl depthControl;
+    const bool enableDepthTrial;
+    StreamDepthTrial depthTrial;
+    bool feedbackClockStarted = false;
+    Tick feedbackWindowStart = 0;
+    uint64_t feedbackMisses = 0;
+    struct DepthFeedbackStats : public statistics::Group
+    {
+        explicit DepthFeedbackStats(statistics::Group *parent);
+        statistics::Scalar demands, useful, unused, late, dequeued;
+        statistics::Scalar windows, increases, decreases, sparse, cooldown;
+        statistics::Scalar fallbacks, fixedWindows;
+        statistics::Scalar trials, acceptedTrials, rejectedTrials;
+        statistics::Scalar trialFixedWindows, trialAdaptiveWindows;
+        statistics::Scalar trialLockedWindows;
+        statistics::Vector windowsByDepth;
+    } depthFeedback;
     const int l2Ratio = 2;
     const int l3Ratio = 3;
     const int DEPTHRIGHT = 1 << 9;
@@ -103,6 +124,11 @@ class XsStreamPrefetcher : public Queued
     const unsigned pfFilterSize{256};
     boost::compute::detail::lru_cache<Addr, Addr> streamBlkFilter;
     XsStreamPrefetcher(const XsStreamPrefetcherParams &p);
+    void feedbackDemand(bool miss);
+    void feedbackUseful();
+    void feedbackUnused();
+    void feedbackLate();
+    void feedbackDequeued();
     using Queued::calculatePrefetch;
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses) override
     {

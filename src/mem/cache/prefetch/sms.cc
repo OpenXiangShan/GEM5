@@ -153,6 +153,45 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
 }
 
 void
+XSCompositePrefetcher::notifyDemandAccess(Addr paddr, bool secure, bool miss)
+{
+    Queued::notifyDemandAccess(paddr, secure, miss);
+    if (enableXsstream && Xsstream)
+        Xsstream->feedbackDemand(miss);
+}
+
+void
+XSCompositePrefetcher::notifyPrefetchUseful(PrefetchSourceType source)
+{
+    Queued::notifyPrefetchUseful(source);
+    if (enableXsstream && Xsstream && source == PrefetchSourceType::SStream)
+        Xsstream->feedbackUseful();
+}
+
+void
+XSCompositePrefetcher::prefetchUnused(PrefetchSourceType source)
+{
+    Queued::prefetchUnused(source);
+    if (enableXsstream && Xsstream && source == PrefetchSourceType::SStream)
+        Xsstream->feedbackUnused();
+}
+
+void
+XSCompositePrefetcher::recordPrefetchDequeued(PrefetchSourceType source)
+{
+    Queued::recordPrefetchDequeued(source);
+    if (enableXsstream && Xsstream && source == PrefetchSourceType::SStream)
+        Xsstream->feedbackDequeued();
+}
+
+void
+XSCompositePrefetcher::notifyLatePrefetch(PrefetchSourceType source)
+{
+    if (enableXsstream && Xsstream && source == PrefetchSourceType::SStream)
+        Xsstream->feedbackLate();
+}
+
+void
 XSCompositePrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, bool late,
                                  PrefetchSourceType pf_source, bool miss_repeat)
 {

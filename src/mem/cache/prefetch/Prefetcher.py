@@ -344,6 +344,34 @@ class XsStreamPrefetcher(QueuedPrefetcher):
         0, "L3 stream lookahead in cache blocks; zero uses eight times the L1 depth"
     )
     enable_auto_depth = Param.Bool(False, "enable autp depth.")
+    enable_feedback_depth = Param.Bool(
+        False, "Adapt L1 stream lookahead from composite-cache outcomes")
+    enable_depth_trial = Param.Bool(False,
+        "Start fixed and test shadow depth proposals with fixed reference windows")
+    stream_depth_trial_windows = Param.Unsigned(8, "Measurement windows per trial phase")
+    stream_depth_trial_settle = Param.Unsigned(2, "Discard windows after depth switches")
+    stream_depth_trial_gain_pct = Param.Percent(1, "Minimum trial time gain against both fixed references")
+    stream_depth_trial_loss_pct = Param.Percent(5, "Early abort threshold for trial time loss")
+    stream_depth_trial_miss_tolerance_pct = Param.Percent(2, "Maximum trial demand-miss growth")
+    stream_depth_trial_max_rejects = Param.Unsigned(2, "Rejected trials before locking fixed depth")
+    stream_depth_trial_hold_windows = Param.Unsigned(64, "Accepted-depth lease before rechecking fixed")
+    stream_depth_min = Param.Unsigned(16, "Minimum adaptive L1 depth in blocks")
+    stream_depth_max = Param.Unsigned(128, "Maximum adaptive L1 depth in blocks")
+    stream_depth_window = Param.Unsigned(4096, "Demand accesses per depth window")
+    stream_depth_min_samples = Param.Unsigned(128, "Minimum timely, late or unused outcomes")
+    stream_depth_low_useful_pct = Param.Percent(40, "Shrink below this timely-or-late matched share")
+    stream_depth_high_useful_pct = Param.Percent(75, "Timely-or-late matched share needed to grow")
+    stream_depth_late_pct = Param.Percent(20, "Grow above this demand lateness share")
+    stream_depth_confirm_windows = Param.Unsigned(2, "Consecutive votes per change")
+    stream_depth_cooldown_windows = Param.Unsigned(1, "Ignore windows after a change")
+    stream_depth_shrink_timely = Param.Bool(False, "Explore shorter depth when timely")
+    stream_depth_timely_pct = Param.Percent(2, "Maximum late share for timely shrinking")
+    stream_depth_fallback_reversals = Param.Unsigned(
+        0, "Latch initial fixed depth after this many reversals; zero disables")
+    stream_depth_fallback_low_quality = Param.Unsigned(
+        0, "Latch initial fixed depth after consecutive poor windows; zero disables")
+    stream_depth_fallback_window = Param.Unsigned(
+        64, "Bounded monitoring interval for depth reversals")
     enable_l3_stream_pre = Param.Bool(False, "enable l3 stream pre.")
     strict_active = Param.Bool(
         True,

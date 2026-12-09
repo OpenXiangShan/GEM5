@@ -377,6 +377,7 @@ class Queued : public Base
     virtual ~Queued();
 
     void notify(const PacketPtr &pkt, const PrefetchInfo &pfi) override;
+    virtual void notifyLatePrefetch(PrefetchSourceType source) {}
 
     void insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &addr_prio);
 
