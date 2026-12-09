@@ -20,6 +20,8 @@ namespace prefetch
 {
 class LLDPrefetcher : public Queued
 {
+    friend class LldpTpCooperation;
+    LldpTpCooperation *cooperation = nullptr;
   private:
     static constexpr unsigned TableEntries = 64;
     static constexpr unsigned SubEntries = 1;

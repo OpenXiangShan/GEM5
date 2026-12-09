@@ -5,6 +5,7 @@
 
 #include "cpu/base.hh"
 #include "debug/LLDPrefetcher.hh"
+#include "mem/cache/prefetch/lldp_tp_cooperation.hh"
 #include "params/LLDPrefetcher.hh"
 
 namespace gem5
@@ -291,6 +292,8 @@ LLDPrefetcher::prefetchDropped(const DeferredPacket &dpp)
 {
     const auto metadata = dpp.pfInfo.getXsMetadata();
     if (metadata.prefetchCandidateId) {
+        if (cooperation)
+            cooperation->onDrop(metadata.prefetchCandidateId);
         if (candidateOwners.erase(metadata.prefetchCandidateId))
             stats.candidateDropped++;
     }
@@ -457,6 +460,19 @@ LLDPrefetcher::validChildren(const Entry &entry) const
                          [](const SubEntry &s) { return s.valid; });
 }
 
+static bool
+sameReplayOperations(const lldp::ReplayDescriptor &a,
+                     const lldp::ReplayDescriptor &b)
+{
+    return a.replayLength == b.replayLength &&
+        a.producerFloating == b.producerFloating &&
+        std::equal(a.ops.begin(), a.ops.end(), b.ops.begin(),
+            [](const auto &lhs, const auto &rhs) {
+                return lhs.op == rhs.op && lhs.imm == rhs.imm &&
+                    lhs.word == rhs.word && lhs.replayable == rhs.replayable;
+            });
+}
+
 void
 LLDPrefetcher::commitUpdate(const Update &update)
 {
@@ -528,6 +544,18 @@ LLDPrefetcher::commitUpdate(const Update &update)
             sub.demandHitCount = std::max(
                 sub.demandHitCount, oldSub.demandHitCount);
         }
+    }
+    if (cooperation && old.valid && old.context == 0) {
+        const auto &before = old.consumers[0];
+        const auto &after = committed.consumers[0];
+        if (old.generation != committed.generation || !after.valid ||
+            before.aliasGeneration != after.aliasGeneration ||
+            before.loadImm != after.loadImm ||
+            before.loadSizeLog2 != after.loadSizeLog2 ||
+            before.loadSigned != after.loadSigned ||
+            before.loadReplayable != after.loadReplayable ||
+            !sameReplayOperations(before.chain, after.chain))
+            cooperation->invalidate(update.row);
     }
     table[update.row] = committed;
     replacement.touch(update.row);
@@ -660,7 +688,8 @@ LLDPrefetcher::loadTrain(const PacketPtr &pkt, bool miss)
             stats.hints++;
             if (spatial_pf)
                 stats.spatialHints++;
-        } else if (!chained_pf) {
+        } else if (!chained_pf &&
+                   (!cooperation || !cooperation->prepareFieldReplay(pkt, hint))) {
             stats.hitHintsDiscarded++;
             hint.valid = false;
         }
@@ -716,10 +745,26 @@ LLDPrefetcher::queueCandidate(const PacketPtr &demand,
 
     ++entry.candidateCount;
     ++sub.candidateCount;
+    if (hint.cooperativeReplay &&
+        !cooperation->canQueue(LldpTpCooperation::Field, hint.cooperativeLane,
+                               hint.cooperativeRef, curCycle()))
+        return;
     if (!insert(demand, candidate, command))
         return;
 
     stats.candidateQueued++;
+    if (hint.cooperativeReplay)
+        cooperation->queued(id, LldpTpCooperation::Field, hint.cooperativeRef,
+                            hint.cooperativeLane);
+    if (cooperation && source == PrefetchSourceType::LLDP &&
+        demand->isDemand() && hint.valueReplayable &&
+        LldpTpCooperation::eligible(demand)) {
+        const auto field = LldpTpCooperation::fieldCode(hint.offset, hint.size,
+                                                        hint.signExtend);
+        if (field)
+            cooperation->bindTraining(id, row, *field,
+                                      demand->getAddr() / blkSize, curCycle());
+    }
     candidateOwners[id] = {row, consumer, hint.generation,
                            sub.consumerPC, source, sub.aliasGeneration};
 }
@@ -750,6 +795,8 @@ LLDPrefetcher::hintData(const lldp::Hint &hint, const PacketPtr &demand,
         stats.staleHints++;
         return;
     }
+    if (hint.cooperativeReplay && !cooperation->ruleCurrent(demand, hint))
+        return;
     uint64_t value = 0;
     for (unsigned byte = 0; byte < hint.size; ++byte)
         value |= uint64_t(data[hint.offset + byte]) << (8 * byte);
@@ -757,7 +804,8 @@ LLDPrefetcher::hintData(const lldp::Hint &hint, const PacketPtr &demand,
         (value & (uint64_t(1) << (hint.size * 8 - 1))))
         value |= (~uint64_t(0)) << (hint.size * 8);
     std::set<Addr> generated;
-    for (unsigned col = 0; col < SubEntries; ++col) {
+    const unsigned consumers = hint.cooperativeReplay ? 1 : SubEntries;
+    for (unsigned col = 0; col < consumers; ++col) {
         auto &sub = table[row].consumers[col];
         if (!sub.valid || sub.cConf < consumerThreshold || sub.immConf < immediateThreshold)
             continue;

@@ -70,6 +70,7 @@
 #include "mem/cache/compressors/base.hh"
 #include "mem/cache/mshr.hh"
 #include "mem/cache/prefetch/associative_set_impl.hh"
+#include "mem/cache/prefetch/lldp_tp_cooperation.hh"
 #include "mem/cache/queue_entry.hh"
 #include "mem/cache/tags/compressed_tags.hh"
 #include "mem/cache/tags/super_blk.hh"
@@ -403,10 +404,29 @@ BaseCache::checkAndAllocateMSHRCycle(PacketPtr pkt)
     return false;
 }
 
+prefetch::LldpTpCooperation *
+BaseCache::lldpTpCooperation() const
+{
+    return cacheLevel == 1 && !isReadOnly && prefetcher ?
+        prefetcher->lldpTpCooperation() : nullptr;
+}
+
 void
 BaseCache::handleTimingReqHit(PacketPtr pkt, CacheBlk *blk, Tick request_time, bool first_acc_after_pf)
 {
     DPRINTF(Cache, "%s for %s hit\n", __func__, pkt->print());
+    const auto &hint = pkt->lldpHint;
+    // The hit path has copied the demand bytes before changing the command.
+    if (hint.valid && hint.cooperativeReplay && blk && blk->isValid() &&
+        blk->getXsMetadata().prefetchSource == PrefetchSourceType::TP &&
+        !pkt->isLockedRMW() && pkt->isRead() && pkt->isDemand() &&
+        pkt->isRequest() && pkt->hasRespData() && hint.size == pkt->getSize()) {
+        if (auto *joint = lldpTpCooperation()) {
+            const Tick when = std::max(request_time, clockEdge(Cycles(1))) +
+                clockPeriod();
+            joint->scheduleFieldReplay(pkt, hint, when);
+        }
+    }
     // handle special cases for LockedRMW transactions
     if (pkt->isLockedRMW()) {
         Addr blk_addr = pkt->getBlockAddr(blkSize);
@@ -595,6 +615,17 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
                 // buffer and to schedule an event to the queued
                 // port and also takes into account the additional
                 // delay of the xbar.
+                if (auto *joint = lldpTpCooperation(); joint &&
+                    mshr->hasFromPref() && pkt->isDemand() && pkt->isRead() &&
+                    !pkt->req->isInstFetch() && !pkt->req->isUncacheable() &&
+                    !pkt->req->isCacheMaintenance()) {
+                    const auto *origin = mshr->getTarget()->pkt;
+                    if (origin->cmd.isHWPrefetch() && origin->req->hasXsMetadata()) {
+                        joint->onDemand(
+                            origin->req->getXsMetadata().prefetchCandidateId,
+                            false, 0);
+                    }
+                }
                 mshr->allocateTarget(pkt, forward_time, order++,
                                      allocOnFill(pkt->cmd));
                 if (mshr->getNumTargets() >= numTarget) {
@@ -810,7 +841,19 @@ BaseCache::recvTimingReq(PacketPtr pkt)
 
     // Resolve this packet's hint after the tag result, before allocating or
     // merging its MSHR target. No global pipeline-indexed hint state is used.
+    auto *joint = lldpTpCooperation();
+    const bool demandRead = joint && pkt->isDemand() && pkt->isRead() &&
+        !pkt->req->isInstFetch();
+    const bool ready = demandRead && satisfied && blk &&
+        blk->getWhenReady() <= curTick();
+    if (demandRead && pkt->req->hasContextId())
+        joint->noteDemand(pkt, ready);
     pkt->lldpHint = prefetcher ? prefetcher->loadTrain(pkt, !satisfied) : lldp::Hint();
+    if (demandRead && satisfied && blk && blk->isValid() &&
+        !pkt->req->isUncacheable() && !pkt->req->isCacheMaintenance()) {
+        joint->onDemand(blk->getXsMetadata().prefetchCandidateId, ready,
+                        pkt->req->hasPC() ? pkt->req->getPC() : 0);
+    }
 
     // Observe TP load use independently of wasPrefetched: an earlier store
     // may have cleared that flag without consuming the prefetched load data.
@@ -1136,6 +1179,15 @@ BaseCache::recvTimingResp(PacketPtr pkt)
             prefetcher->notifyCachelineRefill(pkt->getAddr(), pkt->isSecure());
         }
         ppFill->notify(pkt);
+    }
+
+    if (auto *joint = lldpTpCooperation(); joint &&
+        initial_tgt->pkt->cmd.isHWPrefetch() &&
+        initial_tgt->pkt->req->hasXsMetadata()) {
+        const bool resident = is_fill && !is_error && pkt->isRead() &&
+            pkt->hasData() && blk != tempBlock;
+        const auto id = initial_tgt->pkt->req->getXsMetadata().prefetchCandidateId;
+        joint->onFill(id, resident, pure_prefetch_fill);
     }
 
     // Don't want to promote the Locked RMW Read until
@@ -1581,7 +1633,12 @@ BaseCache::getNextQueueEntry()
                 const uint64_t candidate_id =
                     pkt->req->hasXsMetadata() ?
                     pkt->req->getXsMetadata().prefetchCandidateId : 0;
+                auto *joint = lldpTpCooperation();
+                if (joint)
+                    joint->onDuplicate(candidate_id);
                 prefetcher->pfHitInCache(pf_type, candidate_id);
+                if (joint && pf_type == PrefetchSourceType::LLDP)
+                    joint->hintTemporal(pkt, true);
                 if (pf_type == PrefetchSourceType::SStream)
                     prefetcher->streamPflate();
                 // free the request and packet
@@ -1592,6 +1649,8 @@ BaseCache::getNextQueueEntry()
                 const uint64_t candidate_id =
                     pkt->req->hasXsMetadata() ?
                     pkt->req->getXsMetadata().prefetchCandidateId : 0;
+                if (auto *joint = lldpTpCooperation())
+                    joint->onDuplicate(candidate_id);
                 prefetcher->pfHitInMSHR(pf_type, candidate_id);
                 if (pf_type == PrefetchSourceType::SStream)
                     prefetcher->streamPflate();
@@ -1603,6 +1662,8 @@ BaseCache::getNextQueueEntry()
                 const uint64_t candidate_id =
                     pkt->req->hasXsMetadata() ?
                     pkt->req->getXsMetadata().prefetchCandidateId : 0;
+                if (auto *joint = lldpTpCooperation())
+                    joint->onDuplicate(candidate_id);
                 prefetcher->pfHitInWB(pf_type, candidate_id);
                 if (pf_type == PrefetchSourceType::SStream)
                     prefetcher->streamPflate();
@@ -2533,6 +2594,8 @@ BaseCache::invalidateBlock(CacheBlk *blk)
         blk->getXsMetadata().prefetchSource == PrefetchSourceType::TP)
         prefetcher->notifyPrefetchResidencyEnd(
             blk->getXsMetadata().prefetchCandidateId);
+    if (auto *joint = lldpTpCooperation(); joint && blk->isValid())
+        joint->onEviction(blk->getXsMetadata().prefetchCandidateId);
     // If block is still marked as prefetched, then it hasn't been used
     if (blk->wasPrefetched()) {
         const auto metadata = blk->getXsMetadata();

@@ -94,6 +94,7 @@ GEM5_DEPRECATED_NAMESPACE(Prefetcher, prefetch);
 namespace prefetch
 {
     class Base;
+    class LldpTpCooperation;
 }
 class MSHR;
 class RequestPort;
@@ -426,6 +427,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     /** Prefetcher */
     prefetch::Base *prefetcher;
+    prefetch::LldpTpCooperation *lldpTpCooperation() const;
 
     /** To probe when a cache hit occurs */
     ProbePointArg<PacketPtr> *ppHit;

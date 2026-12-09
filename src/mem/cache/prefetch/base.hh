@@ -74,6 +74,8 @@ GEM5_DEPRECATED_NAMESPACE(Prefetcher, prefetch);
 namespace prefetch
 {
 
+class LldpTpCooperation;
+
 class PrefetcherForwarder;
 struct CustomPfInfo
 {
@@ -1031,6 +1033,7 @@ class Base : public ClockedObject
     {}
 
     // LLDP sideband ports are synchronous at the cache tag/data boundary.
+    virtual LldpTpCooperation *lldpTpCooperation() { return nullptr; }
     virtual lldp::Hint loadTrain(const PacketPtr &pkt, bool miss) { return {}; }
     virtual void hintData(const lldp::Hint &hint, const PacketPtr &demand,
                           Addr addr_p, const uint8_t *data, unsigned size) {}

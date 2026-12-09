@@ -195,7 +195,10 @@ def setKmhV3Params(args, system):
 if __name__ == '__m5_main__':
     FutureClass = None
 
-    args = xiangshan_system_init()
+    args = xiangshan_system_init(enable_lldp_tp_cooperation=True)
+    args.l1d_lldp_tp_cooperation = (
+        args.num_cpus == 1 and not args.l1d_disable_lldp_tp_cooperation
+    )
 
     assert not args.external_memory_system
 

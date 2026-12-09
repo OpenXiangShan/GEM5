@@ -20,6 +20,7 @@
 #include "mem/cache/prefetch/cmc.hh"
 #include "mem/cache/prefetch/ipcp.hh"
 #include "mem/cache/prefetch/lldp.hh"
+#include "mem/cache/prefetch/lldp_tp_cooperation.hh"
 #include "mem/cache/prefetch/opt.hh"
 #include "mem/cache/prefetch/queued.hh"
 #include "mem/cache/prefetch/signature_path.hh"
@@ -185,6 +186,8 @@ class XSCompositePrefetcher : public Queued
     // LLDP is a side-band component of the composite.  Forwarding these
     // callbacks keeps its hint attached to the original cache request while
     // all ordinary candidates continue through this composite's queue.
+    LldpTpCooperation *lldpTpCooperation() override
+    { return cooperation.get(); }
     lldp::Hint loadTrain(const PacketPtr &pkt, bool miss) override;
     void hintData(const lldp::Hint &hint, const PacketPtr &demand,
                   Addr addr_p, const uint8_t *data, unsigned size) override;
@@ -212,6 +215,7 @@ class XSCompositePrefetcher : public Queued
     Tick nextPrefetchReadyTime() const override;
 
   private:
+    std::unique_ptr<LldpTpCooperation> cooperation;
     const unsigned pfFilterSize{256};
     const unsigned pfPageFilterSize{16};
     boost::compute::detail::lru_cache<Addr, Addr> pfBlockLRUFilter;

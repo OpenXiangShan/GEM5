@@ -894,13 +894,18 @@ def build_xiangshan_system(args):
     return _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby)
 
 
-def xiangshan_system_init():
+def xiangshan_system_init(enable_lldp_tp_cooperation=False):
     _warn_if_deprecated_xiangshan_entrypoint()
     # Add args
     parser = argparse.ArgumentParser()
     Options.addCommonOptions(parser, configure_xiangshan=True)
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
+    if enable_lldp_tp_cooperation:
+        parser.add_argument(
+            "--l1d-disable-lldp-tp-cooperation", action="store_true",
+            help="Run enabled L1D LLDP and TP without cooperation",
+        )
     parser.add_argument(
         "--btb-tage-upper-bound",
         action="store_true",

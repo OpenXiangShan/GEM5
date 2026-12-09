@@ -324,6 +324,10 @@ struct Hint
     bool spatial{false};
     bool chained{false};
     unsigned chainDepth{0};
+    bool cooperativeReplay{false};
+    uint8_t cooperativeLane{0};
+    uint8_t cooperativeRow{0};
+    uint8_t cooperativeRef{0};
 };
 
 // A small binary tree PLRU, also used by the 4-way consumer subtable.

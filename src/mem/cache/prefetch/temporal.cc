@@ -2,6 +2,7 @@
 
 #include "cpu/base.hh"
 #include "debug/TemporalPrefetcher.hh"
+#include "mem/cache/prefetch/lldp_tp_cooperation.hh"
 #include "params/TemporalPrefetcher.hh"
 
 namespace gem5::prefetch
@@ -60,7 +61,9 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
       ADD_STAT(lifecycleKinds, statistics::units::Count::get(),
                "Queued/sent/timely/unused candidates by trigger type/role"),
       ADD_STAT(storageKinds, statistics::units::Count::get(),
-               "Installed/evicted records by scalar type/role")
+               "Installed/evicted records by scalar type/role"),
+      ADD_STAT(rolelessTraining, statistics::units::Count::get(),
+               "Cooperative TP training decisions for roleless hits")
 {
     const std::array<const char *, unsigned(FeedbackEvent::Count)> events = {
         "queued", "sent", "timely", "notReady", "permissionMiss",
@@ -126,6 +129,11 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
     trainingKinds.init(12);
     lifecycleKinds.init(48);
     storageKinds.init(36);
+    constexpr std::array<const char *, 5> decisions = {
+        "trials", "protected", "restored", "sampled", "skipped"};
+    rolelessTraining.init(decisions.size()).flags(statistics::nozero);
+    for (unsigned i = 0; i < decisions.size(); ++i)
+        rolelessTraining.subname(i, decisions[i]);
     for (unsigned kind = 0; kind < 3; ++kind)
         for (unsigned role = 0; role < 4; ++role) {
             const unsigned index = kind * 4 + role;
@@ -275,19 +283,26 @@ TemporalPrefetcher::regProbeListeners()
 lldp::Hint
 TemporalPrefetcher::loadTrain(const PacketPtr &pkt, bool miss)
 {
+    trainLoad(pkt, miss);
+    return {};
+}
+
+bool
+TemporalPrefetcher::trainLoad(const PacketPtr &pkt, bool miss)
+{
     if (!pkt->isRead() || !pkt->isDemand() || pkt->req->isPrefetch() ||
         pkt->req->isInstFetch() || pkt->req->isUncacheable() ||
         pkt->req->isCacheMaintenance() || !pkt->req->hasPC() ||
         !pkt->req->hasContextId())
-        return {};
+        return false;
     if (pkt->req->hasXsMetadata()) {
         const auto owner = pkt->req->getXsMetadata().instXsMetadata;
         if (owner) {
             if (owner->squashed)
-                return {};
+                return false;
             const auto identity = std::make_pair(pkt->req->contextId(), owner->seqNum);
             if (std::find(observedLoads.begin(), observedLoads.end(), identity) != observedLoads.end())
-                return {};
+                return false;
             observedLoads.push_back(identity);
             if (observedLoads.size() > 256)
                 observedLoads.pop_front();
@@ -303,11 +318,34 @@ TemporalPrefetcher::loadTrain(const PacketPtr &pkt, bool miss)
     stats.trainRoles[role]++;
     stats.trainingKinds[kind * 4 + role]++;
     const Addr line = pkt->req->getPaddr() / blkSize;
-    const auto record = engine.observe(pc, context, line, kind);
-    if (!record)
-        return {};
-    replay(pkt, pc, context, line, kind, *record, miss);
-    return {};
+    const bool joint = cooperation && LldpTpCooperation::eligible(pkt);
+    const auto record = engine.observe(pc, context, line, kind, joint && !miss);
+    if (record)
+        replay(pkt, pc, context, line, kind, *record, miss);
+    if (joint)
+        cooperation->observeEdge(pkt, pc, line, miss,
+                                 record ? &record->lines : nullptr);
+    return !miss && (role & 1);
+}
+
+uint64_t
+TemporalPrefetcher::queueCooperativeTarget(const PacketPtr &pkt, Addr pc,
+                                          Addr target)
+{
+    PrefetchInfo origin(pkt, pkt->getAddr(), true,
+                        Request::XsMetadata(PrefetchSourceType::TP));
+    PrefetchInfo candidate(origin, target * blkSize);
+    candidateId = (candidateId + 1) & ((1ULL << 48) - 1);
+    if (!candidateId)
+        ++candidateId;
+    const uint64_t id = (uint64_t(requestorId) << 48) | candidateId;
+    candidate.setXsMetadata(Request::XsMetadata(
+        PrefetchSourceType::TP, 0, temporal::hashPC(pc), 0, id));
+    AddrPriority command(target * blkSize, 0, PrefetchSourceType::TP);
+    command.isVA = false;
+    command.depth = 1;
+    return admitPfControlCandidate(PrefetchSourceType::TP) &&
+        insert(pkt, candidate, command) ? id : 0;
 }
 
 unsigned
@@ -408,6 +446,8 @@ void
 TemporalPrefetcher::prefetchDropped(const DeferredPacket &dpp)
 {
     const auto id = dpp.pfInfo.getXsMetadata().prefetchCandidateId;
+    if (cooperation)
+        cooperation->onDrop(id);
     finish(id, FeedbackEvent::Dropped);
     stats.dropped++;
 }
@@ -443,7 +483,8 @@ TemporalPrefetcher::notifyPrefetchSent(const PacketPtr &pkt)
         return;
     const auto &metadata = pkt->req->getXsMetadata();
     const auto id = metadata.prefetchCandidateId;
-    if (metadata.prefetchSource != PrefetchSourceType::TP || !owns(id))
+    if (metadata.prefetchSource != PrefetchSourceType::TP || !owns(id) ||
+        (cooperation && metadata.prefetchDepth == 1))
         return;
     const auto it = owners.find(id);
     if (it == owners.end()) {
@@ -624,6 +665,14 @@ TemporalPrefetcher::preDumpStats()
         c.samplerWriteSkips - lastDumpCounters.samplerWriteSkips};
     for (unsigned i = 0; i < policyDeltas.size(); ++i)
         stats.policyControl[i] += policyDeltas[i];
+    const std::array<uint64_t, 5> roleless = {
+        c.rolelessTrials - lastDumpCounters.rolelessTrials,
+        c.rolelessProtected - lastDumpCounters.rolelessProtected,
+        c.rolelessRestored - lastDumpCounters.rolelessRestored,
+        c.rolelessSampled - lastDumpCounters.rolelessSampled,
+        c.rolelessSkipped - lastDumpCounters.rolelessSkipped};
+    for (unsigned i = 0; i < roleless.size(); ++i)
+        stats.rolelessTraining[i] += roleless[i];
     lastDumpCounters = c;
     const std::array<statistics::Vector *, 6> vectors = {
         &stats.roleSets, &stats.filterSets, &stats.samplerSets,

@@ -16,6 +16,9 @@ namespace prefetch
 {
 class TemporalPrefetcher : public Queued
 {
+    friend class LldpTpCooperation;
+    friend class XSCompositePrefetcher;
+    LldpTpCooperation *cooperation = nullptr;
     temporal::Engine engine;
     temporal::Counters lastDumpCounters;
     std::array<uint64_t, 5> lastPoolCounters{};
@@ -72,6 +75,7 @@ class TemporalPrefetcher : public Queued
         statistics::Vector onlineRoleKinds, replacementControl;
         statistics::Vector policyControl, effectFeedback;
         statistics::Vector trainingKinds, lifecycleKinds, storageKinds;
+        statistics::Vector rolelessTraining;
     } stats;
     bool owns(uint64_t id) const;
     void event(FeedbackEvent kind, const Owner *owner = nullptr);
@@ -79,6 +83,9 @@ class TemporalPrefetcher : public Queued
                 std::optional<temporal::FeedbackKind> reward = std::nullopt);
     void invalidateRecord(unsigned slot);
     void outcome(uint64_t id, temporal::OutcomeEvent event);
+    bool trainLoad(const PacketPtr &pkt, bool miss);
+    uint64_t queueCooperativeTarget(const PacketPtr &pkt, Addr pc,
+                                   Addr target);
     unsigned replay(const PacketPtr &pkt, Addr pc, ContextID context,
         Addr line, uint8_t kind, const temporal::Replay &record, bool miss);
 

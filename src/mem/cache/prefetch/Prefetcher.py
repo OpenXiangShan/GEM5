@@ -1364,6 +1364,8 @@ class XSCompositePrefetcher(QueuedPrefetcher):
     enable_lldp = Param.Bool(False, "Enable LLDP component")
     tp = Param.TemporalPrefetcher(NULL, "Independent temporal prefetcher")
     enable_tp = Param.Bool(False, "Enable the independent TP queue")
+    enable_lldp_tp_cooperation = Param.Bool(False,
+        "Enable joint L1D LLDP and temporal prefetching")
 
 class MultiPrefetcher(BasePrefetcher):
     type = 'MultiPrefetcher'

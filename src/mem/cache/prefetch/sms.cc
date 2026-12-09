@@ -86,6 +86,11 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
     assert(learnedBOP);
     assert(lldp);
     fatal_if(enableTP && !tp, "XSComposite requires a TP object when enabled");
+    if (p.enable_lldp_tp_cooperation) {
+        fatal_if(!enableLLDP || !enableTP || p.block_size != 64,
+                 "LLDP-TP cooperation requires LLDP, TP and 64-byte lines");
+        cooperation = std::make_unique<LldpTpCooperation>(this, *lldp, *tp);
+    }
     assert(isPowerOf2(regionSize));
 
     setSharedFilterContextQualified(true);
@@ -931,9 +936,13 @@ XSCompositePrefetcher::nextPrefetchReadyTime() const
 lldp::Hint
 XSCompositePrefetcher::loadTrain(const PacketPtr &pkt, bool miss)
 {
-    if (enableTP)
-        tp->loadTrain(pkt, miss);
-    return enableLLDP ? lldp->loadTrain(pkt, miss) : lldp::Hint();
+    const bool producer = enableTP && tp->trainLoad(pkt, miss);
+    auto hint = enableLLDP ? lldp->loadTrain(pkt, miss) : lldp::Hint();
+    if (cooperation && miss && hint.valid)
+        cooperation->predictShortcut(pkt, hint);
+    if (hint.cooperativeReplay && !producer)
+        hint.valid = false;
+    return hint;
 }
 
 void
@@ -969,6 +978,8 @@ XSCompositePrefetcher::notifyPrefetchMerged(uint64_t candidate_id)
 void
 XSCompositePrefetcher::notifyPrefetchSent(const PacketPtr &pkt)
 {
+    if (cooperation)
+        cooperation->onSend(pkt);
     if (enableTP && pkt->req->hasXsMetadata() &&
         pkt->req->getXsMetadata().prefetchSource == PrefetchSourceType::TP)
         tp->notifyPrefetchSent(pkt);

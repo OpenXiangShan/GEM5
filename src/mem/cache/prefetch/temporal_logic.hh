@@ -236,6 +236,8 @@ struct Counters
     uint64_t rripAges{0}, replacementPromotions{0};
     uint64_t qualityReads{0};
     uint64_t bypassPairs{0}, samplerWriteSkips{0};
+    uint64_t rolelessTrials{0}, rolelessProtected{0}, rolelessRestored{0},
+        rolelessSampled{0}, rolelessSkipped{0};
     std::array<uint64_t, 12> installsByKind{}, evictionsByKind{}, probesByKind{};
 };
 
@@ -266,6 +268,7 @@ class Engine
     MetaTable<META_WAYS> meta;
     Table<Confidence, CONF_SETS, CONF_WAYS> confidence;
     unsigned issueProbe{0}, metaProbe{0};
+    uint8_t rolelessProbe{0};
     const unsigned maxLength;
     RecordPools pools;
     std::function<void(unsigned)> invalidateSlot;
@@ -653,12 +656,32 @@ class Engine
 
     // Line addresses in and out; byte offsets are irrelevant to TP.
     std::optional<Replay>
-    observe(uint64_t actualPC, int context, uint64_t line, uint8_t kind = 2)
+    observe(uint64_t actualPC, int context, uint64_t line,
+            uint8_t kind = 2, bool sampleRolelessHit = false)
     {
         const auto pc = hashPC(actualPC);
         const auto role = roles(actualPC, context);
         ++counters.trains;
         auto output = query(actualPC, context, line);
+        // This gate skips training only. Every access can replay Meta.
+        if (sampleRolelessHit && !role) {
+            ++counters.rolelessTrials;
+            const auto evidence = confidenceForHash(pc, context);
+            if (evidence && evidence->sentEvidence >= 8 &&
+                evidence->timeliness >= 40) {
+                ++counters.rolelessProtected;
+            } else if (evidence && evidence->sentEvidence >= 3 &&
+                       evidence->timeliness >= 34) {
+                ++counters.rolelessRestored;
+            } else {
+                rolelessProbe = (rolelessProbe + 1) & 7;
+                if (rolelessProbe) {
+                    ++counters.rolelessSkipped;
+                    return output;
+                }
+                ++counters.rolelessSampled;
+            }
+        }
         bool hit;
         const auto tag = indexTag<FILTER_SETS>(pc);
         auto &f = filter.access(placementPC(pc) & (FILTER_SETS - 1),

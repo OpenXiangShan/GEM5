@@ -588,6 +588,10 @@ def _add_l1_temporal(prefetcher, cpu, cache_level, options):
         # The composite forwards load training and cache callback feedback.
         composite.tp = temporal
         composite.enable_tp = True
+        composite.enable_lldp_tp_cooperation = (
+            composite is prefetcher and options.l1d_enable_lldp and
+            getattr(options, 'l1d_lldp_tp_cooperation', False)
+        )
         return prefetcher
     if isinstance(prefetcher, MultiPrefetcher):
         children = list(prefetcher.prefetchers) + [temporal]
