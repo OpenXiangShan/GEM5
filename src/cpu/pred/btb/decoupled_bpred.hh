@@ -65,7 +65,21 @@ class DecoupledBPUWithBTB : public BPredUnit
 
   public:
     typedef DecoupledBPUWithBTBParams Params;
-    using AlternateCheckpoint = TimedBaseBTBPredictor::SpeculativeCheckpoint;
+    class AlternateCheckpoint
+    {
+        friend class DecoupledBPUWithBTB;
+        const DecoupledBPUWithBTB *owner;
+        TimedBaseBTBPredictor::SpeculativeCheckpoint restore;
+
+        AlternateCheckpoint(const DecoupledBPUWithBTB *owner,
+            TimedBaseBTBPredictor::SpeculativeCheckpoint restore)
+            : owner(owner), restore(std::move(restore))
+        {}
+
+      public:
+        AlternateCheckpoint() : owner(nullptr) {}
+        explicit operator bool() const { return bool(restore); }
+    };
 
     DecoupledBPUWithBTB(const Params &params);
 
@@ -171,7 +185,8 @@ class DecoupledBPUWithBTB : public BPredUnit
     void classifyH2PBranches(FetchTarget &target, FullBTBPrediction &prediction);
     void trainH2P(const BranchOutcome &branch, const FetchTarget &target);
     AlternateCheckpoint checkpointAlternateState();
-    AlternateCheckpoint enterAlternate(const AlternateCheckpoint &state = {});
+    TimedBaseBTBPredictor::SpeculativeCheckpoint enterAlternate(
+        const AlternateCheckpoint &state = {});
 
     bool isThreadActive(ThreadID tid) const;
     bool canStartPrediction(ThreadID tid) const;
@@ -363,9 +378,12 @@ class DecoupledBPUWithBTB : public BPredUnit
     void tick();
 
     // A fork is query-local; trained tables and the live FTQ remain shared.
-    // An expired source returns an empty checkpoint. Use only with one thread
-    // and the standard MBTB/TAGE pair; no SMT or UpperBound shadow state.
+    // Retain the source's TAGE metadata when saving a request: an ID alone can
+    // be reused after squash. An expired source returns an empty checkpoint.
+    // Use only with one thread and the standard MBTB/TAGE pair;
+    // no SMT or UpperBound shadow state.
     AlternateCheckpoint startAlternate(FetchTargetId targetId,
+        const std::shared_ptr<void> &sourceTageMeta,
         const BranchInfo &branch, bool predictedTaken);
     FullBTBPrediction predictAlternate(const AlternateCheckpoint &state, Addr pc);
     void advanceAlternate(AlternateCheckpoint &state, FullBTBPrediction &prediction);

@@ -1535,36 +1535,41 @@ DecoupledBPUWithBTB::checkpointAlternateState()
             thread.s0PHistory),
         mbtb->saveSpeculativeState(0),
         tage->saveSpeculativeState(0)};
-    return [states] {
+    return {this, [states] {
         for (const auto &restore : states)
             restore();
-    };
+    }};
 }
 
-DecoupledBPUWithBTB::AlternateCheckpoint
+TimedBaseBTBPredictor::SpeculativeCheckpoint
 DecoupledBPUWithBTB::enterAlternate(const AlternateCheckpoint &state)
 {
+    panic_if(state && state.owner != this,
+             "Alternate checkpoint belongs to another BPU");
     auto restore = checkpointAlternateState();
     if (state)
-        state();
+        state.restore();
     alternateQuery = true;
     return [this, restore] {
-        restore();
+        restore.restore();
         alternateQuery = false;
     };
 }
 
 DecoupledBPUWithBTB::AlternateCheckpoint
 DecoupledBPUWithBTB::startAlternate(
-    FetchTargetId targetId, const BranchInfo &branch, bool predictedTaken)
+    FetchTargetId targetId, const std::shared_ptr<void> &sourceTageMeta,
+    const BranchInfo &branch, bool predictedTaken)
 {
     fatal_if(numThreads != 1 || !mbtb->isEnabled() || !tage->isEnabled() ||
              dynamic_cast<BTBTAGEUpperBound *>(tage),
              "Alternate prediction requires one thread, MBTB and standard TAGE");
-    if (!ftq.hasTarget(targetId, 0))
+    if (!sourceTageMeta || !ftq.hasTarget(targetId, 0))
+        return {};
+    const auto &target = ftq.get(targetId, 0);
+    if (target.predMetas[tage->getComponentIdx()] != sourceTageMeta)
         return {};
     auto restore = enterAlternate();
-    const auto &target = ftq.get(targetId, 0);
     const bool taken = !predictedTaken;
     const Addr next = taken ? branch.target : branch.pc + branch.size;
     PathHistoryUpdate phist;
@@ -1599,6 +1604,7 @@ DecoupledBPUWithBTB::predictAlternate(const AlternateCheckpoint &state,
         mbtb->predictShadow(pc, threads[0].s0History, pred);
     if (tage->isEnabled())
         tage->predictShadow(pc, threads[0].s0History, pred);
+    pred.valid = true;
     restore();
     return pred;
 }

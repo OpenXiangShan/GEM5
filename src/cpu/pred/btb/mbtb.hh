@@ -157,9 +157,9 @@ class MBTB : public TimedBaseBTBPredictor
     void predictShadow(Addr pc, const boost::dynamic_bitset<> &history,
                        FullBTBPrediction &pred)
     {
-        pred.btbEntries = getPredictedEntriesNoSideEffect(
-            pc, pred.tid, pred.asidHash);
         refreshPredictionMeta(pc, history, pred);
+        const auto &entries = threadMeta[pred.tid]->hit_entries;
+        pred.btbEntries.assign(entries.begin(), entries.end());
     }
 
     SpeculativeCheckpoint saveSpeculativeState(ThreadID tid)
