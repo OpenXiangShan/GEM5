@@ -68,6 +68,8 @@ class DecoupledBPUWithBTB : public BPredUnit
 
     DecoupledBPUWithBTB(const Params &params);
 
+    void finishWfi(ThreadID tid);
+
   private:
     CPU *cpu;
     ThreadID nextPredictTid = 0;
