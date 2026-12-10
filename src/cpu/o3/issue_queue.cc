@@ -9,6 +9,7 @@
 #include <queue>
 #include <stack>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/logging.hh"
@@ -2757,6 +2758,13 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
 uint32_t
 Scheduler::getOpLatency(const DynInstPtr& inst)
 {
+    // Match RTL FP ALU routing while retaining GEM5 compare latency.
+    if (inst->opClass() == FloatMiscOp) {
+        const std::string_view mnemonic = inst->staticInst->getMnemonic();
+        if (mnemonic == "fmax_d" || mnemonic == "fmin_d") {
+            return opExecTimeTable[FloatCmpOp];
+        }
+    }
     if (enableFpDivSqrtPipelining && !inst->isVector() &&
         (inst->opClass() == FloatDivOp || inst->opClass() == FloatSqrtOp)) {
         // Fixed pipeline timing also applies to special values and subnormals.
