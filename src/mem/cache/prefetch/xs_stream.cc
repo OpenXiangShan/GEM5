@@ -144,7 +144,7 @@ XsStreamPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::ve
         // Count generated prefetch
         prefetchStats.pfGenerated++;
 
-        Addr filter_key = sharedFilterKey(pfi, pf_addr);
+        Addr filter_key = sharedBlockFilterKey(pfi, pf_addr);
         if (filter->contains(filter_key)) {
             DPRINTF(XsStreamPrefetcher, "Skip recently prefetched: %lx\n", pf_addr);
             // Count filtered prefetch

@@ -288,7 +288,7 @@ BertiPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vecto
     // buffered prefetch
     InsertPFRequestToBuffer(AddrPriority(addr, prio, src, pfi.trigger_info));
 
-    Addr filter_key = sharedFilterKey(pfi, addr);
+    Addr filter_key = sharedBlockFilterKey(pfi, addr);
     if (filter->contains(filter_key)) {
         DPRINTF(BertiPrefetcher, "Skip recently prefetched: %lx\n", addr);
         return false;
