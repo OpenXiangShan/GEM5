@@ -617,6 +617,8 @@ def format ROp(code, *opt_flags) {{
 
 def format MopOp(code) {{
     iop = InstObjParams(name, Name, 'MopOp', code, ['IntAluOp'])
+    # MOP results are zero, so a writable destination can use move elimination.
+    iop.constructor += '\n\tflags[IsMov] = RD != 0;'
     header_output = BasicDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
