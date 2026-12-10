@@ -49,6 +49,8 @@ def setKmhV3Params(args, system):
         cpu.fetchQueueSize = 64
         predecode_enabled = not getattr(args, "enable_trace_mode", False)
         cpu.enablePredecode = predecode_enabled
+        cpu.enableFastFetch = predecode_enabled and not args.smt
+        cpu.enableFastFetchOnEmpty = cpu.enableFastFetch
 
         # decode
         cpu.fetchToDecodeDelay = 3
@@ -92,7 +94,7 @@ def setKmhV3Params(args, system):
             # intiq2
             cpu.scheduler.IQs[2].oports[0].rp = [IntRD(4, 0), IntRD(6, 0)]
             cpu.scheduler.IQs[2].oports[1].rp = [IntRD(4, 1), IntRD(6, 1)]
-            
+
             # intiq3
             cpu.scheduler.IQs[3].oports[0].rp = [IntRD(5, 0), IntRD(7, 0)]
             cpu.scheduler.IQs[3].oports[1].rp = [IntRD(5, 1), IntRD(7, 1)]

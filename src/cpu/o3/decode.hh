@@ -114,6 +114,13 @@ class Decode
     /** Sets pointer to time buffer coming from fetch. */
     void setFetchQueue(TimeBuffer<FetchStruct> *fq_ptr);
 
+    bool fastFetchBufferEmpty(ThreadID tid) const
+    {
+        return fixedbuffer[tid].empty() && stallBuffer[tid].empty();
+    }
+
+    bool canStartEmptyFastFetch(ThreadID tid) const;
+
     /** Sets pointer to list of active threads. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
 
@@ -195,6 +202,8 @@ class Decode
      * sorted by thread.
      */
     void moveInstsToBuffer();
+    void routeFastFetchPacket();
+    unsigned inFlightFetchGroups(ThreadID tid) const;
 
     void checkSquash();
 
@@ -266,6 +275,15 @@ class Decode
     /** Wire to get fetch's output from fetch queue. */
     TimeBuffer<FetchStruct>::wire fromFetch;
 
+    /** One-cycle-earlier fast-fetch view of the fetch time buffer. */
+    TimeBuffer<FetchStruct>::wire fromFastFetch;
+    bool fastFetchContinuing[MaxThreads]{};
+    uint64_t fastFetchEpoch[MaxThreads]{};
+    uint64_t fastFetchClosedEpoch[MaxThreads]{};
+    bool fastFetchNormalOnly[MaxThreads]{};
+    uint64_t fastFetchBlockId[MaxThreads]{};
+    unsigned fastFetchBlockInsts[MaxThreads]{};
+
     /** Queue of all instructions coming from fetch this cycle. */
     boost::circular_buffer<DynInstPtr> fixedbuffer[MaxThreads];
 
@@ -295,8 +313,10 @@ class Decode
     /** Fetch to decode delay. */
     Cycles fetchToDecodeDelay;
 
-    /** Decode to fetch feedback delay for stage backpressure. */
-    Cycles decodeToFetchDelay;
+    /** Whether the post-recovery fast path is enabled. */
+    const bool enableFastFetch;
+    /** Keep mask routing active for matched fast-disabled controls. */
+    const bool fastFetchRouting;
 
     /** The width of decode, in instructions. */
     unsigned decodeWidth;
@@ -358,7 +378,7 @@ class Decode
         statistics::Scalar mispredictedByPC;
         /** stat for total number of instructions that mispredicted due to npc. */
         statistics::Scalar mispredictedByNPC;
-        
+
         // Decode bubbles statistics (analogous to fetchBubbles)
         /** Unutilized decode pipeline slots while there is no backend-stall */
         statistics::Scalar decodeBubbles;

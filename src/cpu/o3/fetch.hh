@@ -385,6 +385,10 @@ class Fetch
      */
     void sendInstructionsToDecode();
 
+    void clearFastFetchState(ThreadID tid);
+    void startFastFetch(ThreadID tid, bool on_empty = false);
+    bool prepareFastFetchMask(const DynInstPtr &instruction);
+
     /**
      * update stall reasons based on fetch status
      * @param insts_to_decode number of instructions to send to decode stage
@@ -522,6 +526,11 @@ class Fetch
     const o3::TraceInstruction* getTraceInstMetadata(InstSeqNum seqNum) const;
     bool isTraceInstruction(InstSeqNum seqNum) const;
     void cleanupTraceMetadataOnCommit(InstSeqNum seqNum);
+
+    void recordFastFetchAccepted(const DynInstPtr &instruction);
+    uint64_t getFastFetchEpoch(ThreadID tid) const
+    { return fastFetchEpoch[tid]; }
+    void stopFastFetchEpoch(ThreadID tid, uint64_t epoch);
     uint64_t findTraceIndexForSeqNum(InstSeqNum seqNum) const;
     bool lookupTraceIndexForSeqNum(InstSeqNum seqNum, uint64_t &index) const;
     Addr getTracePCByIndex(uint64_t index);
@@ -729,6 +738,16 @@ class Fetch
     /** The width of decode in instructions. */
     unsigned decodeWidth;
 
+    /** Enable the post-recovery fast-fetch bypass. */
+    const bool enableFastFetch;
+    /** Use early mask routing only on the supported frontend pipeline. */
+    const bool fastFetchRouting;
+    const bool enableFastFetchOnEmpty;
+    const Cycles normalDeliveryDelay;
+
+    /** Maximum number of bytes covered by one fast-fetch candidate block. */
+    const unsigned fastFetchBytes;
+
     /** Is the cache blocked?  If so no threads can access it. */
     bool cacheBlocked = false;
     EventFunctionWrapper retryTagRead;
@@ -828,6 +847,15 @@ class Fetch
     // Used to explicitly notify the BPU when an entry is consumed (Phase5 prep).
     unsigned ftqEntryFetchedInsts[MaxThreads]{};
 
+    /** Fast-fetch state after a backend recovery. */
+    bool fastFetchPending[MaxThreads]{};
+    bool fastFetchEmptyEpoch[MaxThreads]{};
+    uint64_t fastFetchEpoch[MaxThreads]{};
+    unsigned fastFetchBlockInsts[MaxThreads]{};
+    bool fastFetchBlockValid[MaxThreads]{};
+    bool fastFetchBlockStopped[MaxThreads]{};
+    uint64_t fastFetchMaskBlockId[MaxThreads]{};
+
     /** fetch stall reasons */
     std::array<std::vector<StallReason>, MaxThreads> stallReason;
 
@@ -856,6 +884,10 @@ class Fetch
         statistics::Scalar predictedBranches;
         /** RISC-V predecode-owned recovery events. */
         statistics::Scalar predecodeRedirects;
+        statistics::Scalar fastFetchAcceptedInsts;
+        statistics::Scalar fastFetchEmptyAcceptedInsts;
+        statistics::Scalar fastFetchPredecodeChecked;
+        statistics::Scalar fastFetchPredecodeRedirects;
         /** Stat for total number of cycles spent fetching. */
         statistics::Scalar cycles;
         /** Stat for total number of cycles spent squashing. */

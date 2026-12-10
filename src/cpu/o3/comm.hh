@@ -43,6 +43,7 @@
 #define __CPU_O3_COMM_HH__
 
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <vector>
 
@@ -154,11 +155,23 @@ squashCauseToStallReason(SquashCause cause)
 }
 
 /** Struct that defines the information passed from fetch to decode. */
+enum class FastFetchStopReason
+{
+    None, InstructionLimit, ByteLimit, Safety, Fusion, Blocked,
+    OlderNormal, Stale
+};
+
 struct FetchStruct
 {
     int size;
 
     DynInstPtr insts[MaxWidth];
+    std::bitset<MaxWidth> fastFetchMask;
+    std::bitset<MaxWidth> normalFetchMask;
+    bool fastFetchRouted;
+    uint64_t fastFetchEpoch;
+    Cycles normalReadyCycle;
+    FastFetchStopReason fastFetchStopReason;
     Fault fetchFault;
     InstSeqNum fetchFaultSN;
     bool clearFetchFault;

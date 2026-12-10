@@ -166,6 +166,13 @@ class BaseO3CPU(BaseCPU):
                                     "per-thread")
     enablePredecode = Param.Bool(False,
         "Enable the RISC-V frontend predecode pipeline")
+    enableFastFetch = Param.Bool(False,
+        "Enable the IFU fast-fetch bypass")
+    enableFastFetchOnEmpty = Param.Bool(
+        False, "Start fast fetch when IBuffer and the normal link are empty"
+    )
+    fastFetchBytes = Param.Unsigned(64,
+        "Maximum fast-fetch byte window per FTQ block")
 
     renameToDecodeDelay = Param.Cycles(1, "Rename to decode delay")
     iewToDecodeDelay = Param.Cycles(1, "Issue/Execute/Writeback to decode "
