@@ -50,6 +50,7 @@
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "base/intmath.hh"
 #include "base/logging.hh"
@@ -57,6 +58,7 @@
 #include "debug/AddrRanges.hh"
 #include "debug/Checkpoint.hh"
 #include "mem/abstract_mem.hh"
+#include "mem/compressed_pager.hh"
 #include "mem/mem_util.hh"
 #include "mem/packet.hh"
 #include "sim/serialize.hh"
@@ -106,6 +108,16 @@ PhysicalMemory::PhysicalMemory(const std::string& _name,
     enableDedup(enable_mem_dedup),
     dedupMemManager(dedup_mem_manager)
 {
+    if (restoreFromXiangshanCpt && !mapToRawCpt) {
+        const int fd = open(xsCptPath.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            // Let the compressed pager create its backing store on demand.
+            if (mem_util::CompressedPager::hasMagic(fd))
+                mapToRawCpt = true;
+            close(fd);
+        }
+    }
+
     // Register cleanup callback if requested.
     if (auto_unlink_shared_backstore && !sharedBackstore.empty()) {
         registerExitCallback([=]() { shm_unlink(shared_backstore.c_str()); });
@@ -543,8 +555,21 @@ PhysicalMemory::unserializeStoreFrom(std::string filepath,
     // mmap memoryfile
     bool is_gz = hasGzipMagic(fd);
     bool is_zstd = hasZSTDMagic(fd);
+    bool is_compressed = mem_util::CompressedPager::hasMagic(fd);
     close(fd);
-    if (!is_gz && !is_zstd) {  // Restoring from memory image checkpoint
+    if (is_compressed) {
+        fatal_if(store_id != 0 || (range_size && range_size != size),
+                 "RTLCMPV2 requires one unchanged physical memory range");
+        dedupMemManager->initCompressedImage(filepath.c_str(), size);
+        backingStore[store_id].pmem = dedupMemManager->createCopyOnWriteBranch();
+        backingStore[store_id].isDedupManaged = true;
+        pmemStart = backingStore[store_id].pmem;
+        pmemSize = size;
+        overrideGCptRestorer(store_id);
+        for (const auto &m : memories)
+            m->setBackingStore(pmemStart);
+        return;
+    } else if (!is_gz && !is_zstd) {  // Restoring from memory image checkpoint
         fd = open(filepath.c_str(), O_RDONLY);
 
         assert(mapToRawCpt &&
@@ -730,7 +755,16 @@ PhysicalMemory::overrideGCptRestorer(unsigned store_id)
         }
 
         fseek(fp, 0, SEEK_SET);
-        file_len = fread(pmem, 1, restorer_size, fp);
+        if (dedupMemManager->compressedPager) {
+            // USER_MODE_ONLY faults need a userspace copy before publishing
+            // the override to future REF and golden-memory branches.
+            std::vector<uint8_t> data(restorer_size);
+            file_len = fread(data.data(), 1, restorer_size, fp);
+            memcpy(pmem, data.data(), file_len);
+            dedupMemManager->compressedPager->write(0, data.data(), file_len);
+        } else {
+            file_len = fread(pmem, 1, restorer_size, fp);
+        }
         if (file_len > 0) {
             warn("gcpt restore size: %u\n", restorer_size);
         }

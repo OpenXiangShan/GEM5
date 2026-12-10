@@ -17,6 +17,7 @@
 #include <boost/uuid/uuid_io.hpp>
 
 #include "base/logging.hh"
+#include "mem/compressed_pager.hh"
 #include "sim/core.hh"
 #include "sim/root.hh"
 
@@ -107,6 +108,12 @@ DedupMemory::initRootFromExistingFile(int fd, const char* file_path)
 uint8_t*
 DedupMemory::createCopyOnWriteBranch(size_t size)
 {
+    if (compressedPager) {
+        assert(size == memSize);
+        auto *pmem = static_cast<uint8_t *>(compressedPager->mapPrivateBranch());
+        branchPMems.push_back(pmem);
+        return pmem;
+    }
     if (rootPMem) {
         munmap(rootPMem, memSize);
         rootPMem = nullptr;
@@ -146,6 +153,7 @@ DedupMemory::~DedupMemory()
 void
 DedupMemory::releaseResources()
 {
+    compressedPager.reset();
     for (auto pmem : branchPMems) {
         munmap(pmem, memSize);
     }
@@ -169,6 +177,14 @@ void
 DedupMemory::syncRootUpdates()
 {
     msync(rootPMem, memSize, MS_SYNC | MS_INVALIDATE);
+}
+
+void
+DedupMemory::initCompressedImage(const char *path, std::size_t size)
+{
+    assert(rootPMem == nullptr && branchPMems.empty());
+    memSize = size;
+    compressedPager = std::make_unique<CompressedPager>(path, size);
 }
 
 } // namespace mem_util
