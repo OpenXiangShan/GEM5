@@ -305,6 +305,9 @@ def compute(manifest: Manifest) -> dict[str, Any]:
                 "e_i_a": _ratio(pair_a.ipc, full1.ipc, f"{thread.name}: E_i^A"),
                 "e_i_b": _ratio(pair_b.ipc, full1.ipc, f"{thread.name}: E_i^B"),
                 "p_i_b": _ratio(solo_b.ipc, full1.ipc, f"{thread.name}: P_i^B"),
+                "partition_cost_i": _ratio(
+                    solo_b.ipc, full1.ipc, f"{thread.name}: PartitionCost"
+                ),
                 "_pair_a_stats": pair_a_stats,
                 "_pair_b_stats": pair_b_stats,
             }
@@ -316,6 +319,8 @@ def compute(manifest: Manifest) -> dict[str, Any]:
     f_min_b = min(row["s_i_b"] for row in thread_rows)
     d_max_a = max(row["d_i_a"] for row in thread_rows)
     d_max_b = max(row["d_i_b"] for row in thread_rows)
+    u_a = _ratio(d_max_a, min(row["d_i_a"] for row in thread_rows), "PairA: U")
+    u_b = _ratio(d_max_b, min(row["d_i_b"] for row in thread_rows), "PairB: U")
 
     full1_ipc_sum = sum(row["full1_ipc"] for row in thread_rows)
     pair_a_ipc_sum = sum(row["pair_a_ipc"] for row in thread_rows)
@@ -334,12 +339,15 @@ def compute(manifest: Manifest) -> dict[str, Any]:
             "stp_a": stp_a,
             "f_min_a": f_min_a,
             "d_max_a": d_max_a,
+            "u_a": u_a,
             "stp_b": stp_b,
             "f_min_b": f_min_b,
             "d_max_b": d_max_b,
+            "u_b": u_b,
             "pair_a_full1_efficiency": _ratio(pair_a_ipc_sum, full1_ipc_sum, "PairA/Full1"),
             "pair_b_full1_efficiency": _ratio(pair_b_ipc_sum, full1_ipc_sum, "PairB/Full1"),
             "solo_b_full1_partition_cost": _ratio(solo_b_ipc_sum, full1_ipc_sum, "SoloB/Full1"),
+            "partition_cost_b": _ratio(solo_b_ipc_sum, full1_ipc_sum, "PartitionCost^B"),
         },
     }
 
@@ -376,14 +384,14 @@ def write_outputs(result: dict[str, Any], output_dir: Path) -> None:
         "## Per-thread metrics",
         "",
         "| Workload | Full1 IPC | SoloA IPC | SoloB IPC | PairA IPC | PairB IPC | "
-        "S_i^A | D_i^A | S_i^B | D_i^B | E_i^A | E_i^B | P_i^B |",
+        "S_i^A | D_i^A | S_i^B | D_i^B | E_i^A | E_i^B | PartitionCost |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in threads:
         lines.append(
             "| {workload} | {full1_ipc} | {solo_a_ipc} | {solo_b_ipc} | "
             "{pair_a_ipc} | {pair_b_ipc} | {s_i_a} | {d_i_a} | {s_i_b} | "
-            "{d_i_b} | {e_i_a} | {e_i_b} | {p_i_b} |".format(
+            "{d_i_b} | {e_i_a} | {e_i_b} | {partition_cost_i} |".format(
                 **{key: _fmt(value) if isinstance(value, float) else value for key, value in row.items()}
             )
         )
@@ -392,10 +400,12 @@ def write_outputs(result: dict[str, Any], output_dir: Path) -> None:
             "",
             "## Pair metrics",
             "",
-            "| Scenario | STP | F_min | D_max |",
-            "| --- | ---: | ---: | ---: |",
-            f"| PairA | {_fmt(summary['stp_a'])} | {_fmt(summary['f_min_a'])} | {_fmt(summary['d_max_a'])} |",
-            f"| PairB | {_fmt(summary['stp_b'])} | {_fmt(summary['f_min_b'])} | {_fmt(summary['d_max_b'])} |",
+            "| Scenario | STP | F_min | D_max | U |",
+            "| --- | ---: | ---: | ---: | ---: |",
+            f"| PairA | {_fmt(summary['stp_a'])} | {_fmt(summary['f_min_a'])} | "
+            f"{_fmt(summary['d_max_a'])} | {_fmt(summary['u_a'])} |",
+            f"| PairB | {_fmt(summary['stp_b'])} | {_fmt(summary['f_min_b'])} | "
+            f"{_fmt(summary['d_max_b'])} | {_fmt(summary['u_b'])} |",
             "",
             "## Absolute-efficiency rows",
             "",
@@ -407,7 +417,7 @@ def write_outputs(result: dict[str, Any], output_dir: Path) -> None:
             "",
             "`Pair*/Full1` aggregate values use the sum of per-thread IPC in the",
             "pair divided by the sum of the two corresponding Full1 IPC values.",
-            "Per-thread E_i and P_i^B are available in `pair_metrics.csv`.",
+            "Per-thread E_i and PartitionCost are available in `pair_metrics.csv`.",
             "",
         ]
     )

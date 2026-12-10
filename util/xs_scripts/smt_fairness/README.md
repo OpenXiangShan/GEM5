@@ -7,11 +7,23 @@ This tool implements only the currently approved SMT fairness framework rows:
 | Full1 | Per-thread full-core IPC |
 | SoloA | Per-thread dynamic-sharing solo IPC |
 | SoloB | Per-thread SpMT solo IPC |
-| PairA | `S_i^A`, `D_i^A`, `STP_A`, `F_min_A`, `D_max_A` |
-| PairB | `S_i^B`, `D_i^B`, `STP_B`, `F_min_B`, `D_max_B` |
+| PairA | `S_i^A`, `D_i^A`, `STP_A`, `F_min_A`, `D_max_A`, `U_A` |
+| PairB | `S_i^B`, `D_i^B`, `STP_B`, `F_min_B`, `D_max_B`, `U_B` |
 | PairA / Full1 | Per-thread `E_i^A` and aggregate efficiency |
 | PairB / Full1 | Per-thread `E_i^B` and aggregate efficiency |
-| SoloB / Full1 | Per-thread `P_i^B` and aggregate partition cost |
+| SoloB / Full1 | Per-thread `PartitionCost_i` and aggregate partition cost |
+
+`U` is the workbook maximum/minimum slowdown ratio:
+
+```text
+U = D_max / min(D_i)
+```
+
+`PartitionCost_i` is:
+
+```text
+PartitionCost_i = IPC_i^SoloB / IPC_i^Full1
+```
 
 It uses the existing gem5 per-thread committed instruction and CPU cycle
 statistics. It does not add or analyze resource shares, stalls, borrow/donor

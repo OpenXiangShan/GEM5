@@ -77,9 +77,19 @@ class AnalyzeTest(unittest.TestCase):
             self.assertAlmostEqual(result["summary"]["stp_a"], 150 / 180 + 90 / 160)
             self.assertAlmostEqual(result["summary"]["f_min_a"], 90 / 160)
             self.assertAlmostEqual(result["summary"]["d_max_a"], 160 / 90)
+            self.assertAlmostEqual(
+                result["summary"]["u_a"], (160 / 90) / (180 / 150)
+            )
+            self.assertAlmostEqual(
+                result["summary"]["u_b"], (150 / 80) / (170 / 160)
+            )
             self.assertAlmostEqual(result["summary"]["pair_a_full1_efficiency"], 240 / 400)
             self.assertAlmostEqual(result["summary"]["pair_b_full1_efficiency"], 240 / 400)
             self.assertAlmostEqual(result["summary"]["solo_b_full1_partition_cost"], 320 / 400)
+            self.assertAlmostEqual(result["summary"]["partition_cost_b"], 320 / 400)
+            self.assertAlmostEqual(
+                result["threads"][0]["partition_cost_i"], 170 / 200
+            )
 
     def test_missing_stat_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -103,6 +113,8 @@ class AnalyzeTest(unittest.TestCase):
             self.assertIn("PairA / Full1", report)
             self.assertIn("PairB / Full1", report)
             self.assertIn("SoloB / Full1", report)
+            self.assertIn("| Scenario | STP | F_min | D_max | U |", report)
+            self.assertIn("PartitionCost", report)
 
 
 if __name__ == "__main__":
