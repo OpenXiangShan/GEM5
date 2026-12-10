@@ -381,12 +381,6 @@ Base::observeAccess(const PacketPtr &pkt, bool miss) const
     if (pkt->req->isPrefetch() && !prefetchTrain) {
         return false;
     }
-    if (!miss) {
-        if (prefetchOnPfHit)
-            return hasEverBeenPrefetched(pkt->getAddr(), pkt->isSecure());
-        if (!prefetchOnAccess)
-            return false;
-    }
     if (pkt->req->isUncacheable()) return false;
     if (fetch && !onInst) return false;
     if (!fetch && !onData) return false;
@@ -394,6 +388,14 @@ Base::observeAccess(const PacketPtr &pkt, bool miss) const
     if (!fetch && !read && !onWrite) return false;
     if (!fetch && !read && inv) return false;
     if (pkt->cmd == MemCmd::CleanEvict) return false;
+
+    // Access type filters apply to hits on prefetched lines as well.
+    if (!miss) {
+        if (prefetchOnPfHit)
+            return hasEverBeenPrefetched(pkt->getAddr(), pkt->isSecure());
+        if (!prefetchOnAccess)
+            return false;
+    }
 
     if (onMiss) {
         return miss;
