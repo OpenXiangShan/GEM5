@@ -240,8 +240,10 @@ class Rename
     /** Rename and send the admitted group for this thread. */
     unsigned renameInsts(ThreadID tid, const RABGroup &group);
 
-    /** Check physical register space for this rename bundle. */
-    bool canRename(ThreadID tid, unsigned slots);
+    using RegDemand = std::array<unsigned, RMiscRegClass + 1>;
+    RegDemand regDemand(ThreadID tid, unsigned slots) const;
+    bool canRename(ThreadID tid, const RegDemand &demand) const;
+    void recordRegFull(ThreadID tid, const RegDemand &demand);
 
     /** Whether any non-squashed, buffered instruction for this thread still
      *  needs a new physical register this cycle. Used to decide whether the
