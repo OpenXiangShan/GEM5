@@ -70,14 +70,18 @@ VIPTSetAssoc::findBlock(Addr addr, bool is_secure) const
         Addr addrAlias = (addr & ~(((1 << indexingPolicy->getAliasBits()) - 1) << pageShift)) \
                          | (i << pageShift);
 
-        const std::vector<ReplaceableEntry*> entries =
-            indexingPolicy->getPossibleEntries(addrAlias);
+        const auto *view = indexingPolicy->getPossibleEntriesView(addrAlias);
+        std::vector<ReplaceableEntry*> owned;
+        const auto &entries = view ? *view :
+            (owned = indexingPolicy->getPossibleEntries(addrAlias));
 
         // Search for block
         for (const auto& location : entries) {
             CacheBlk* blk = static_cast<CacheBlk*>(location);
             int way = location->getWay();
-            if (blk->matchTag(tag, is_secure)) {
+            if (blk->TaggedEntry::isValid() &&
+                blk->TaggedEntry::getTag() == tag &&
+                blk->isSecure() == is_secure) {
                 if ((blk->getWay() != way) && (blk->getWay() != DEFAULTWAYPRE))
                     panic("Unexpected way %d\n", blk->getWay());
                 blk->setHitWay(way);
