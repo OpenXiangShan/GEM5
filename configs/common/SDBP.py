@@ -62,6 +62,12 @@ def add_sdbp_options(parser):
         action="store_true",
         help="Let Leeway bypass eligible predicted-dead fills to full sets",
     )
+    parser.add_argument(
+        "--leeway-l1-copy-protection",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip predicted-dead L2 lines that remain resident in L1",
+    )
 
 
 def configure_sdbp(args, system):
@@ -69,8 +75,14 @@ def configure_sdbp(args, system):
         if policy == "lru":
             cache.replacement_policy = LRURP()
         elif policy == "leeway":
+            cache.leeway_l1_caches = (
+                [cpu.icache, cpu.dcache]
+                if args.leeway_l1_copy_protection
+                else []
+            )
             cache.replacement_policy = LeewayRP(
                 enable_bypass=args.leeway_enable_bypass,
+                l1_copy_protection=args.leeway_l1_copy_protection,
             )
         elif policy == "sdbp":
             # Query only the owning core's resident L1I/L1D tags.
@@ -99,10 +111,18 @@ def configure_sdbp(args, system):
             raise ValueError("--l2-replacement-policy requires --l2cache")
         if (
             not args.caches
-            and args.l2_replacement_policy == "sdbp"
-            and args.sdbp_l1_copy_protection
+            and (
+                (
+                    args.l2_replacement_policy == "sdbp"
+                    and args.sdbp_l1_copy_protection
+                )
+                or (
+                    args.l2_replacement_policy == "leeway"
+                    and args.leeway_l1_copy_protection
+                )
+            )
         ):
-            raise ValueError("SDBP L1-copy protection requires --caches")
+            raise ValueError("L2 L1-copy protection requires --caches")
         if args.classic_l2:
             for cpu, cache in zip(system.cpu, system.l2_caches):
                 configure(cache, args.l2_replacement_policy, cpu)

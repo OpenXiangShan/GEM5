@@ -25,10 +25,18 @@ constexpr unsigned Seed = 15485863;
 } // anonymous namespace
 
 Leeway::Leeway(const Params &p)
-    : Base(p), enableBypass(p.enable_bypass), stats(this)
+    : Base(p), enableBypass(p.enable_bypass),
+      l1CopyProtection(p.l1_copy_protection), stats(this)
 {
     for (auto &rng : bypassRng)
         rng.seed(Seed);
+}
+
+void
+Leeway::setL1CopyProbe(L1CopyProbe probe)
+{
+    fatal_if(l1CopyProbe || !probe, "%s: invalid L1-copy probe binding", name());
+    l1CopyProbe = std::move(probe);
 }
 
 void
@@ -282,9 +290,7 @@ Leeway::getVictim(const ReplacementCandidates &candidates,
                   const PacketPtr pkt) const
 {
     assert(!candidates.empty());
-    ReplaceableEntry *dead = nullptr;
     ReplaceableEntry *oldest = nullptr;
-    int shortest = maxDistance;
     int oldest_age = -1;
     for (auto *candidate : candidates) {
         const auto &entry = *static_cast<const Entry *>(
@@ -295,20 +301,41 @@ Leeway::getVictim(const ReplacementCandidates &candidates,
             oldest = candidate;
             oldest_age = entry.age;
         }
-        if (entry.predicted < shortest && entry.age > entry.predicted) {
-            dead = candidate;
-            shortest = entry.predicted;
-        }
     }
 
     if (shouldBypass(sets[candidates.front()->getSet()], pkt)) {
         ++stats.bypasses;
         return nullptr;
     }
+
+    ReplaceableEntry *dead = nullptr;
+    int shortest = maxDistance;
+    bool protected_dead = false;
+    for (auto *candidate : candidates) {
+        const auto &entry = *static_cast<const Entry *>(
+            candidate->replacementData.get());
+        if (entry.predicted >= maxDistance || entry.age <= entry.predicted)
+            continue;
+        if (l1CopyProtection && l1CopyProbe) {
+            ++stats.l1CopyChecks;
+            if (l1CopyProbe(candidate)) {
+                ++stats.l1CopyProtectedDead;
+                protected_dead = true;
+                continue;
+            }
+        }
+        if (entry.predicted < shortest) {
+            dead = candidate;
+            shortest = entry.predicted;
+        }
+    }
+
     if (dead) {
         ++stats.deadVictims;
         return dead;
     }
+    if (protected_dead)
+        ++stats.l1CopyLruFallbacks;
     ++stats.lruVictims;
     return oldest;
 }
@@ -326,6 +353,11 @@ Leeway::LeewayStats::LeewayStats(statistics::Group *parent)
       ADD_STAT(trainings, "Live-distance updates from committed evictions"),
       ADD_STAT(deadVictims, "Victims selected by live-distance prediction"),
       ADD_STAT(lruVictims, "Victims selected by LRU fallback"),
+      ADD_STAT(l1CopyChecks, "Predicted-dead candidates checked against L1 tags"),
+      ADD_STAT(l1CopyProtectedDead,
+               "Predicted-dead candidates protected by resident L1 copies"),
+      ADD_STAT(l1CopyLruFallbacks,
+               "LRU fallbacks when every predicted-dead candidate has an L1 copy"),
       ADD_STAT(bypasses, "Full-set fill attempts bypassed by Leeway"),
       ADD_STAT(followerSwitches, "Changes to the follower-set policy")
 {

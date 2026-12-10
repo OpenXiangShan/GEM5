@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <random>
 #include <vector>
 
@@ -25,10 +26,12 @@ class Leeway : public Base
 {
   public:
     using Params = LeewayRPParams;
+    using L1CopyProbe = std::function<bool(const ReplaceableEntry *)>;
     explicit Leeway(const Params &p);
 
     void bindCache(unsigned num_sets, unsigned assoc);
     void bindEntry(ReplaceableEntry &entry);
+    void setL1CopyProbe(L1CopyProbe probe);
     void startup() override;
 
     void observe(const PacketPtr pkt, unsigned set, bool hit);
@@ -85,6 +88,8 @@ class Leeway : public Base
     };
 
     const bool enableBypass;
+    const bool l1CopyProtection;
+    L1CopyProbe l1CopyProbe;
     int maxDistance = 0;
     std::vector<Set> sets;
     std::vector<std::array<Prediction, NumPolicies>> table;
@@ -101,6 +106,9 @@ class Leeway : public Base
         statistics::Vector trainings;
         statistics::Scalar deadVictims;
         statistics::Scalar lruVictims;
+        statistics::Scalar l1CopyChecks;
+        statistics::Scalar l1CopyProtectedDead;
+        statistics::Scalar l1CopyLruFallbacks;
         statistics::Scalar bypasses;
         statistics::Scalar followerSwitches;
     };

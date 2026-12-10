@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import sys
 import unittest
 
-from m5.objects import Cache
+from m5.objects import Cache, LeewayRP
 
 
 MODULE_PATH = Path(__file__).resolve().parents[3] / "configs/common/SDBP.py"
@@ -126,6 +126,52 @@ class SDBPConfigTest(unittest.TestCase):
                                 list(cache.sdbp_l1_caches),
                                 [cpu.icache, cpu.dcache] if l1 else [],
                             )
+
+    def test_leeway_l1_copy_protection_reaches_all_slices(self):
+        for classic, enabled in itertools.product((False, True), repeat=2):
+            flags = ["--l2-replacement-policy=leeway"]
+            if not enabled:
+                flags.append("--no-leeway-l1-copy-protection")
+            args = self.parser().parse_args(flags)
+            args.l2cache = args.caches = True
+            args.classic_l2 = classic
+            cpus = [
+                SimpleNamespace(icache=Cache(), dcache=Cache())
+                for _ in range(2)
+            ]
+            groups = [
+                [
+                    Cache(size="256KiB", assoc=8)
+                    for _ in range(1 if classic else 4)
+                ]
+                for _ in cpus
+            ]
+            system = SimpleNamespace(
+                cpu=cpus,
+                cache_line_size=64,
+                l2_caches=[group[0] for group in groups],
+                l2_wrappers=[
+                    SimpleNamespace(
+                        slices=[
+                            SimpleNamespace(inner_cache=cache)
+                            for cache in group
+                        ]
+                    )
+                    for group in groups
+                ],
+            )
+            MODULE.configure_sdbp(args, system)
+            for cpu, group in zip(cpus, groups):
+                for cache in group:
+                    self.assertIsInstance(cache.replacement_policy, LeewayRP)
+                    self.assertEqual(
+                        bool(cache.replacement_policy.l1_copy_protection),
+                        enabled,
+                    )
+                    self.assertEqual(
+                        list(cache.leeway_l1_caches),
+                        [cpu.icache, cpu.dcache] if enabled else [],
+                    )
 
 
 if __name__ in ("__main__", "__m5_main__"):

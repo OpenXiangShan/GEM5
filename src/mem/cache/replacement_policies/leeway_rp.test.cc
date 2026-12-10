@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <functional>
 
 #include "mem/cache/replacement_policies/leeway_rp.hh"
 #include "params/LeewayRP.hh"
@@ -23,7 +24,17 @@ testParams()
     p.name = "leeway_test";
     p.eventq_index = 0;
     p.enable_bypass = false;
+    p.l1_copy_protection = true;
     return p;
+}
+
+double
+stat(const Leeway &policy, const std::string &name)
+{
+    const auto *info = dynamic_cast<const statistics::ScalarInfo *>(
+        policy.resolveStat(name));
+    EXPECT_NE(info, nullptr);
+    return info ? info->value() : -1;
 }
 
 class LeewayTest : public ::testing::Test
@@ -54,6 +65,17 @@ class LeewayTest : public ::testing::Test
                 candidates[set].push_back(&entry);
             }
         }
+    }
+
+    void trainNoReusePrefetchSignature(Leeway &policy)
+    {
+        auto &sample = entries[0][0].replacementData;
+        policy.reset(sample, prefetch.get());
+        policy.observeEviction(sample);
+        policy.invalidate(sample);
+
+        for (auto &entry : entries[1])
+            policy.reset(entry.replacementData, prefetch.get());
     }
 };
 
@@ -127,6 +149,42 @@ TEST_F(LeewayTest, MergedDemandDoesNotUseThePrefetchSignature)
     policy.invalidate(merged);
     policy.reset(merged, prefetch.get());
     EXPECT_EQ(policy.getVictim(candidates[1]), &entries[1][0]);
+}
+
+TEST_F(LeewayTest, L1ResidentDeadCandidateIsSkipped)
+{
+    Leeway policy(testParams());
+    bind(policy);
+    trainNoReusePrefetchSignature(policy);
+
+    unsigned probes = 0;
+    policy.setL1CopyProbe([&probes](const ReplaceableEntry *candidate) {
+        ++probes;
+        return candidate->getSet() == 1 && candidate->getWay() == 0;
+    });
+
+    EXPECT_EQ(policy.getVictim(candidates[1]), &entries[1][1]);
+    EXPECT_EQ(probes, NumWays);
+    EXPECT_EQ(stat(policy, "l1CopyChecks"), NumWays);
+    EXPECT_EQ(stat(policy, "l1CopyProtectedDead"), 1);
+    EXPECT_EQ(stat(policy, "deadVictims"), 1);
+    EXPECT_EQ(stat(policy, "l1CopyLruFallbacks"), 0);
+}
+
+TEST_F(LeewayTest, AllL1ResidentDeadCandidatesFallBackToLru)
+{
+    Leeway policy(testParams());
+    bind(policy);
+    trainNoReusePrefetchSignature(policy);
+    policy.setL1CopyProbe([](const ReplaceableEntry *candidate) {
+        return candidate->getSet() == 1;
+    });
+
+    EXPECT_EQ(policy.getVictim(candidates[1]), &entries[1][0]);
+    EXPECT_EQ(stat(policy, "l1CopyChecks"), NumWays);
+    EXPECT_EQ(stat(policy, "l1CopyProtectedDead"), NumWays);
+    EXPECT_EQ(stat(policy, "lruVictims"), 1);
+    EXPECT_EQ(stat(policy, "l1CopyLruFallbacks"), 1);
 }
 
 } // anonymous namespace

@@ -114,6 +114,9 @@ class LeewayRP(BaseReplacementPolicy):
     cxx_header = "mem/cache/replacement_policies/leeway_rp.hh"
 
     enable_bypass = Param.Bool(False, "Bypass eligible predicted-dead fills")
+    l1_copy_protection = Param.Bool(
+        True, "Skip predicted-dead lines that remain resident in L1"
+    )
 
 class LIPRP(BIPRP):
     btp = 0

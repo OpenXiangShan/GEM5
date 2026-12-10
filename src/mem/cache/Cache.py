@@ -114,6 +114,8 @@ class BaseCache(ClockedObject):
 
     sdbp_l1_caches = VectorParam.BaseCache(
         [], "L1 caches queried for resident copies before SDBP dead eviction")
+    leeway_l1_caches = VectorParam.BaseCache(
+        [], "L1 caches queried for resident copies before Leeway dead eviction")
 
     compressor = Param.BaseCacheCompressor(NULL, "Cache compressor.")
     replace_expansions = Param.Bool(True, "Apply replacement policy to " \
