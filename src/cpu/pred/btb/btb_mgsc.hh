@@ -375,6 +375,7 @@ class BTBMGSC : public TimedBaseBTBPredictor
 
     unsigned numCtrsPerLine;
     unsigned numCtrsPerLineBits;
+    unsigned blockSizeShift;
 
     // Test switches for SC tables
     bool forceUseSC;
