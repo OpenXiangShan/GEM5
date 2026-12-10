@@ -38,7 +38,7 @@ WorkerPrefetcher::rxHint(BaseMMU::Translation *dpp)
     // ignore if pfahead_host > itself level
     if ((ptr->pfahead ? (ptr->pfahead_host <= cache->level()) : true) &&
         (ptr->pfInfo.getXsMetadata().prefetchSource == PrefetchSourceType::SStream)) {
-        Addr filter_key = sharedFilterKey(ptr->pfInfo, ptr->pfInfo.getAddr());
+        Addr filter_key = sharedBlockFilterKey(ptr->pfInfo, ptr->pfInfo.getAddr());
         if (pfLRUFilter.contains(filter_key)) {
             DPRINTF(WorkerPref,
                     "Worker: offload: [%lx, %d] skip recently in "

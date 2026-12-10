@@ -127,7 +127,7 @@ XSStridePrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::ve
 {
     // Count generated prefetch
     prefetchStats.pfGenerated++;
-    Addr filter_key = sharedFilterKey(pfi, addr);
+    Addr filter_key = sharedBlockFilterKey(pfi, addr);
     pfi.setTriggerInfo_PFsrc(src);
     if (ahead_level > 1){
         stridestream_pfFilter_l2l3->Insert(regionAddress(addr), uint64_t(1) << regionOffset(addr),0,true,false,pfi.isSecure(),ahead_level, &pfi.trigger_info);

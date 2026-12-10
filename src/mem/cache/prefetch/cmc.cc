@@ -354,7 +354,7 @@ CMCPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<
     // Count generated prefetch
     prefetchStats.pfGenerated++;
 
-    Addr filter_key = sharedFilterKey(pfi, addr);
+    Addr filter_key = sharedBlockFilterKey(pfi, addr);
     if (filter->contains(filter_key)) {
         DPRINTF(CMCPrefetcher, "Skip recently prefetched: %lx\n", addr);
         // Count filtered prefetch
