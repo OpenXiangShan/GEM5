@@ -112,7 +112,7 @@ checkITTAGE(bool partitioned)
     }
     if (!partitioned) {
         // Thread 0 predicted its own provider before thread 1 replaced the row.
-        train(predictor, 0, BaseTarget + 0x100, false);
+        // Two mismatches would drain the replacement's initial counter of 2.
         train(predictor, 0, BaseTarget, false);
         train(predictor, 0, BaseTarget, false);
     }

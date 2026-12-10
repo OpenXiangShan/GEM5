@@ -51,7 +51,9 @@ jobs:
       - name: Run unit tests
         if: github.event_name == 'pull_request'
         run: |
-          CC=gcc CXX=g++ scons build/RISCV/unittests.opt -j100 --unit-test
+          smt_tags=build/RISCV/cpu/pred/btb/test/smt_tags.test.opt
+          CC=gcc CXX=g++ scons build/RISCV/unittests.opt "$smt_tags" -j100 --unit-test
+          "$smt_tags"
 
       - name: Select SPEC IPC checks
         if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
