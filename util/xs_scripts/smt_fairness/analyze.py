@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Compute the SMT fairness framework's baseline and efficiency rows.
+
+This first implementation intentionally covers only the eight scenario and
+comparison rows requested for the SMT fairness framework:
+
+    Full1
+    SoloA
+    SoloB
+    PairA
+    PairB
+    PairA / Full1
+    PairB / Full1
+    SoloB / Full1
+
+Resource-share, stall, borrow/donor, queue-occupancy, no-progress and tail
+statistics are not part of this tool yet.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+
+class FairnessError(ValueError):
+    """Raised when an input or required statistic is invalid."""
+
+
+COMMITTED_STATS = (
+    "system.cpu.commit.instsCommitted",
+    "system.cpu.committedInsts",
+)
+CYCLE_STATS = (
+    "system.cpu.numCycles",
+    "system.cpu.baseStats.numCycles",
+)
+IPC_STATS = (
+    "system.cpu.ipc",
+)
+
+
+@dataclass(frozen=True)
+class ScenarioRef:
+    stats: Path
+    tid: int
+
+
+@dataclass(frozen=True)
+class ThreadInput:
+    id: int
+    name: str
+    full1: ScenarioRef
+    solo_a: ScenarioRef
+    solo_b: ScenarioRef
+
+
+@dataclass(frozen=True)
+class PairInput:
+    stats: Path
+    tids: tuple[int, int]
+
+
+@dataclass(frozen=True)
+class Manifest:
+    pair: str
+    threads: tuple[ThreadInput, ThreadInput]
+    pair_a: PairInput
+    pair_b: PairInput
+
+
+@dataclass(frozen=True)
+class ThreadMeasurement:
+    workload: str
+    tid: int
+    committed_insts: float | None
+    cycles: float | None
+    ipc: float
+    ipc_source: str
+
+
+def _parse_number(value: str, *, where: str) -> float:
+    try:
+        result = float(value)
+    except ValueError as exc:
+        raise FairnessError(f"invalid statistic value at {where}: {value!r}") from exc
+    if not math.isfinite(result):
+        raise FairnessError(f"non-finite statistic value at {where}: {value!r}")
+    return result
+
+
+def read_stats(path: Path) -> dict[str, float]:
+    if not path.is_file():
+        raise FairnessError(f"stats file does not exist: {path}")
+    values: dict[str, float] = {}
+    for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("---"):
+            continue
+        fields = line.split(maxsplit=2)
+        if len(fields) < 2:
+            continue
+        name, value = fields[0], fields[1]
+        if not re.match(r"^[-+]?(?:nan|inf|(?:\d|\.))", value, re.IGNORECASE):
+            continue
+        try:
+            values[name] = _parse_number(value, where=f"{path}:{line_number}")
+        except FairnessError:
+            # gem5 stats descriptions occasionally include non-numeric columns.
+            continue
+    if not values:
+        raise FairnessError(f"no statistics parsed from {path}")
+    return values
+
+
+def _lookup_vector(
+    stats: dict[str, float],
+    bases: Iterable[str],
+    tid: int,
+    *,
+    scalar_any_tid: bool = False,
+) -> tuple[float, str] | None:
+    if tid < 0:
+        raise FairnessError(f"thread index must be non-negative, got {tid}")
+    for base in bases:
+        vector_name = f"{base}::{tid}"
+        if vector_name in stats:
+            return stats[vector_name], vector_name
+    if tid == 0 or scalar_any_tid:
+        for base in bases:
+            if base in stats:
+                return stats[base], base
+    return None
+
+
+def measure(stats_path: Path, tid: int, workload: str) -> ThreadMeasurement:
+    stats = read_stats(stats_path)
+    committed = _lookup_vector(stats, COMMITTED_STATS, tid)
+    # CPU cycles are a core-wide measurement, not a separate per-thread
+    # counter. The scalar cycle statistic therefore applies to every tid.
+    cycles = _lookup_vector(stats, CYCLE_STATS, tid, scalar_any_tid=True)
+
+    if committed and cycles and cycles[0] > 0:
+        ipc = committed[0] / cycles[0]
+        return ThreadMeasurement(
+            workload=workload,
+            tid=tid,
+            committed_insts=committed[0],
+            cycles=cycles[0],
+            ipc=ipc,
+            ipc_source=f"{committed[1]}/{cycles[1]}",
+        )
+
+    reported_ipc = _lookup_vector(stats, IPC_STATS, tid)
+    if reported_ipc:
+        return ThreadMeasurement(
+            workload=workload,
+            tid=tid,
+            committed_insts=committed[0] if committed else None,
+            cycles=cycles[0] if cycles else None,
+            ipc=reported_ipc[0],
+            ipc_source=reported_ipc[1],
+        )
+
+    expected = ", ".join(f"{name}::{tid}" for name in (*COMMITTED_STATS, *IPC_STATS))
+    raise FairnessError(
+        f"cannot determine IPC for tid {tid} in {stats_path}; expected one of: {expected}"
+    )
+
+
+def _scenario_ref(value: Any, field: str, base_dir: Path) -> ScenarioRef:
+    if not isinstance(value, dict):
+        raise FairnessError(f"{field} must be an object with stats and tid")
+    stats = value.get("stats")
+    tid = value.get("tid", 0)
+    if not isinstance(stats, str) or not stats:
+        raise FairnessError(f"{field}.stats must be a non-empty path")
+    if not isinstance(tid, int) or isinstance(tid, bool) or tid < 0:
+        raise FairnessError(f"{field}.tid must be a non-negative integer")
+    path = Path(stats).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    return ScenarioRef(path.resolve(), tid)
+
+
+def _pair_input(value: Any, field: str, base_dir: Path) -> PairInput:
+    if not isinstance(value, dict):
+        raise FairnessError(f"{field} must be an object with stats and tids")
+    stats = value.get("stats")
+    tids = value.get("tids")
+    if not isinstance(stats, str) or not stats:
+        raise FairnessError(f"{field}.stats must be a non-empty path")
+    if (
+        not isinstance(tids, list)
+        or len(tids) != 2
+        or any(not isinstance(tid, int) or isinstance(tid, bool) or tid < 0 for tid in tids)
+    ):
+        raise FairnessError(f"{field}.tids must contain two non-negative integers")
+    if tids[0] == tids[1]:
+        raise FairnessError(f"{field}.tids must identify two distinct threads")
+    path = Path(stats).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    return PairInput(path.resolve(), (tids[0], tids[1]))
+
+
+def load_manifest(path: Path) -> Manifest:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise FairnessError(f"cannot read manifest {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise FairnessError("manifest root must be an object")
+    pair = payload.get("pair")
+    if not isinstance(pair, str) or not pair:
+        raise FairnessError("manifest.pair must be a non-empty string")
+    raw_threads = payload.get("threads")
+    if not isinstance(raw_threads, list) or len(raw_threads) != 2:
+        raise FairnessError("manifest.threads must contain exactly two entries")
+
+    base_dir = path.parent.resolve()
+    threads: list[ThreadInput] = []
+    for index, raw in enumerate(raw_threads):
+        if not isinstance(raw, dict):
+            raise FairnessError(f"threads[{index}] must be an object")
+        thread_id = raw.get("id", index)
+        name = raw.get("name")
+        if not isinstance(thread_id, int) or isinstance(thread_id, bool) or thread_id < 0:
+            raise FairnessError(f"threads[{index}].id must be a non-negative integer")
+        if not isinstance(name, str) or not name:
+            raise FairnessError(f"threads[{index}].name must be a non-empty string")
+        threads.append(
+            ThreadInput(
+                id=thread_id,
+                name=name,
+                full1=_scenario_ref(raw.get("full1"), f"threads[{index}].full1", base_dir),
+                solo_a=_scenario_ref(raw.get("solo_a"), f"threads[{index}].solo_a", base_dir),
+                solo_b=_scenario_ref(raw.get("solo_b"), f"threads[{index}].solo_b", base_dir),
+            )
+        )
+    if threads[0].id == threads[1].id:
+        raise FairnessError("thread ids must be distinct")
+    return Manifest(
+        pair=pair,
+        threads=(threads[0], threads[1]),
+        pair_a=_pair_input(payload.get("pair_a"), "pair_a", base_dir),
+        pair_b=_pair_input(payload.get("pair_b"), "pair_b", base_dir),
+    )
+
+
+def _ratio(numerator: float, denominator: float, label: str) -> float:
+    if denominator <= 0:
+        raise FairnessError(f"{label}: denominator must be positive, got {denominator}")
+    if numerator < 0:
+        raise FairnessError(f"{label}: numerator must be non-negative, got {numerator}")
+    return numerator / denominator
+
+
+def _pair_metrics(values: Iterable[float], name: str) -> dict[str, float]:
+    items = tuple(values)
+    if len(items) != 2:
+        raise FairnessError(f"{name}: expected two per-thread values")
+    slowdowns = tuple(1.0 / value if value > 0 else math.inf for value in items)
+    return {
+        f"stp_{name}": sum(items),
+        f"f_min_{name}": min(items),
+        f"d_max_{name}": max(slowdowns),
+    }
+
+
+def compute(manifest: Manifest) -> dict[str, Any]:
+    pair_a_stats = read_stats(manifest.pair_a.stats)
+    pair_b_stats = read_stats(manifest.pair_b.stats)
+
+    thread_rows: list[dict[str, Any]] = []
+    for index, thread in enumerate(manifest.threads):
+        full1 = measure(thread.full1.stats, thread.full1.tid, thread.name)
+        solo_a = measure(thread.solo_a.stats, thread.solo_a.tid, thread.name)
+        solo_b = measure(thread.solo_b.stats, thread.solo_b.tid, thread.name)
+        pair_a = measure(manifest.pair_a.stats, manifest.pair_a.tids[index], thread.name)
+        pair_b = measure(manifest.pair_b.stats, manifest.pair_b.tids[index], thread.name)
+
+        s_i_a = _ratio(pair_a.ipc, solo_a.ipc, f"{thread.name}: S_i^A")
+        s_i_b = _ratio(pair_b.ipc, solo_b.ipc, f"{thread.name}: S_i^B")
+        thread_rows.append(
+            {
+                "pair": manifest.pair,
+                "thread_id": thread.id,
+                "workload": thread.name,
+                "full1_ipc": full1.ipc,
+                "solo_a_ipc": solo_a.ipc,
+                "solo_b_ipc": solo_b.ipc,
+                "pair_a_ipc": pair_a.ipc,
+                "pair_b_ipc": pair_b.ipc,
+                "s_i_a": s_i_a,
+                "d_i_a": 1.0 / s_i_a,
+                "s_i_b": s_i_b,
+                "d_i_b": 1.0 / s_i_b,
+                "e_i_a": _ratio(pair_a.ipc, full1.ipc, f"{thread.name}: E_i^A"),
+                "e_i_b": _ratio(pair_b.ipc, full1.ipc, f"{thread.name}: E_i^B"),
+                "p_i_b": _ratio(solo_b.ipc, full1.ipc, f"{thread.name}: P_i^B"),
+                "_pair_a_stats": pair_a_stats,
+                "_pair_b_stats": pair_b_stats,
+            }
+        )
+
+    stp_a = sum(row["s_i_a"] for row in thread_rows)
+    stp_b = sum(row["s_i_b"] for row in thread_rows)
+    f_min_a = min(row["s_i_a"] for row in thread_rows)
+    f_min_b = min(row["s_i_b"] for row in thread_rows)
+    d_max_a = max(row["d_i_a"] for row in thread_rows)
+    d_max_b = max(row["d_i_b"] for row in thread_rows)
+
+    full1_ipc_sum = sum(row["full1_ipc"] for row in thread_rows)
+    pair_a_ipc_sum = sum(row["pair_a_ipc"] for row in thread_rows)
+    pair_b_ipc_sum = sum(row["pair_b_ipc"] for row in thread_rows)
+    solo_b_ipc_sum = sum(row["solo_b_ipc"] for row in thread_rows)
+
+    for row in thread_rows:
+        row.pop("_pair_a_stats", None)
+        row.pop("_pair_b_stats", None)
+
+    return {
+        "pair": manifest.pair,
+        "threads": thread_rows,
+        "summary": {
+            "pair": manifest.pair,
+            "stp_a": stp_a,
+            "f_min_a": f_min_a,
+            "d_max_a": d_max_a,
+            "stp_b": stp_b,
+            "f_min_b": f_min_b,
+            "d_max_b": d_max_b,
+            "pair_a_full1_efficiency": _ratio(pair_a_ipc_sum, full1_ipc_sum, "PairA/Full1"),
+            "pair_b_full1_efficiency": _ratio(pair_b_ipc_sum, full1_ipc_sum, "PairB/Full1"),
+            "solo_b_full1_partition_cost": _ratio(solo_b_ipc_sum, full1_ipc_sum, "SoloB/Full1"),
+        },
+    }
+
+
+def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        raise FairnessError("cannot write an empty CSV")
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _fmt(value: float) -> str:
+    return f"{value:.6f}"
+
+
+def write_outputs(result: dict[str, Any], output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    threads = result["threads"]
+    summary = result["summary"]
+    _write_csv(output_dir / "pair_metrics.csv", threads)
+    _write_csv(output_dir / "summary.csv", [summary])
+    (output_dir / "results.json").write_text(
+        json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    lines = [
+        f"# SMT Fairness Summary: {result['pair']}",
+        "",
+        "This report implements only the requested Full1, SoloA, SoloB, PairA,",
+        "PairB, PairA / Full1, PairB / Full1, and SoloB / Full1 rows.",
+        "",
+        "## Per-thread metrics",
+        "",
+        "| Workload | Full1 IPC | SoloA IPC | SoloB IPC | PairA IPC | PairB IPC | "
+        "S_i^A | D_i^A | S_i^B | D_i^B | E_i^A | E_i^B | P_i^B |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in threads:
+        lines.append(
+            "| {workload} | {full1_ipc} | {solo_a_ipc} | {solo_b_ipc} | "
+            "{pair_a_ipc} | {pair_b_ipc} | {s_i_a} | {d_i_a} | {s_i_b} | "
+            "{d_i_b} | {e_i_a} | {e_i_b} | {p_i_b} |".format(
+                **{key: _fmt(value) if isinstance(value, float) else value for key, value in row.items()}
+            )
+        )
+    lines.extend(
+        [
+            "",
+            "## Pair metrics",
+            "",
+            "| Scenario | STP | F_min | D_max |",
+            "| --- | ---: | ---: | ---: |",
+            f"| PairA | {_fmt(summary['stp_a'])} | {_fmt(summary['f_min_a'])} | {_fmt(summary['d_max_a'])} |",
+            f"| PairB | {_fmt(summary['stp_b'])} | {_fmt(summary['f_min_b'])} | {_fmt(summary['d_max_b'])} |",
+            "",
+            "## Absolute-efficiency rows",
+            "",
+            "| Comparison | Aggregate value |",
+            "| --- | ---: |",
+            f"| PairA / Full1 | {_fmt(summary['pair_a_full1_efficiency'])} |",
+            f"| PairB / Full1 | {_fmt(summary['pair_b_full1_efficiency'])} |",
+            f"| SoloB / Full1 | {_fmt(summary['solo_b_full1_partition_cost'])} |",
+            "",
+            "`Pair*/Full1` aggregate values use the sum of per-thread IPC in the",
+            "pair divided by the sum of the two corresponding Full1 IPC values.",
+            "Per-thread E_i and P_i^B are available in `pair_metrics.csv`.",
+            "",
+        ]
+    )
+    (output_dir / "fairness_report.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path, help="pair experiment manifest JSON")
+    parser.add_argument("--output-dir", type=Path, default=Path("smt-fairness-results"))
+    args = parser.parse_args(argv)
+    try:
+        manifest = load_manifest(args.manifest.resolve())
+        result = compute(manifest)
+        write_outputs(result, args.output_dir.resolve())
+    except FairnessError as exc:
+        parser.error(str(exc))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
