@@ -96,6 +96,14 @@ class TraceReader : public statistics::Group
     virtual bool softSeekToInstruction(uint64_t instrIndex);
     void resetHistory();
     bool isEOF() const { return eofReached && instrBuffer.empty(); }
+    bool
+    hasPendingReplay() const
+    {
+        return replayActive && !historyWindow.empty() &&
+            replayIndex >= historyStartIndex &&
+            replayIndex <= historyStartIndex + historyWindow.size() - 1;
+    }
+
     size_t getBufferSize() const { return instrBuffer.size(); }
     const std::string& name() const { return readerName; }
     virtual bool reset() = 0;

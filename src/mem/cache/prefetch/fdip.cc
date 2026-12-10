@@ -8,6 +8,7 @@
 #include "mem/cache/prefetch/fdip.hh"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "cpu/thread_context.hh"
@@ -213,7 +214,10 @@ FDIPPrefetcher::enqueueTranslatedLine(Addr vaddr, Addr paddr, Addr pc,
                 vaddr, paddr);
         return false;
     }
-    if (!system->isMemAddr(paddr) || attr_req->isUncacheable() ||
+    if (!system->isMemAddr(paddr) ||
+        paddr > std::numeric_limits<Addr>::max() - (blkSize - 1) ||
+        !system->isMemAddr(paddr + (blkSize - 1)) ||
+        attr_req->isUncacheable() ||
         attr_req->isStrictlyOrdered() || attr_req->isLocalAccess()) {
         DPRINTF(FDIP, "S1 drop non-cacheable/invalid vaddr=%#lx paddr=%#lx\n",
                 vaddr, paddr);
