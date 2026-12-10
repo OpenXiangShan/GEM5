@@ -601,8 +601,18 @@ class RunnerTest(unittest.TestCase):
                     "--smt",
                     {"GCBV_REF_SO": str(ref)},
                 ),
-                ("h-spec06-0.3c", config.name, "", {"GCBH_REF_SO": str(ref)}),
-                ("h-spec06-1.0c", config.name, "", {"GCBH_REF_SO": str(ref)}),
+                (
+                    "spec06-gcc16-rv64gcb-h-0.3c",
+                    config.name,
+                    "",
+                    {"GCBH_REF_SO": str(ref)},
+                ),
+                (
+                    "spec06-gcc16-rv64gcb-h-1.0c",
+                    config.name,
+                    "",
+                    {"GCBH_REF_SO": str(ref)},
+                ),
                 ("gcc12-spec06-smt-0.3c", config.name, "", multi),
                 ("gcc12-spec06-1.0c", "smt_idealkmhv3.py", "", multi),
             ]:

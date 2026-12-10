@@ -176,7 +176,11 @@ workflow 的并行 runner 传递。
 #### 3. `gem5-align-btb-0.3c.yml` - Align 性能测试
 默认跑 `spec06-rva23-novec-gcc16-0.3c`，在 `xs-dev`、`*-align` 分支和 PR `perf-align` 标签上自动触发
 
-#### 4. 其他测试
+#### 4. `gem5-h-spec06-0.3c.yml` - H SPEC06 性能测试
+使用 `kmhv3.py` 跑 `spec06-gcc16-rv64gcb-h-0.3c` 并自动算分。`xs-dev` push、同仓库且目标为 `xs-dev` 的 PR 加 `h-pref-align` 标签，或手动触发。
+Tier 2 的 `Running h test checkpoints` 使用 10 个代表性或历史故障切片做 Difftest。
+
+#### 5. 其他测试
 - `gem5-vector.yml` - RVV 扩展测试
 - `gem5-ideal-btb-perf-weekly.yml` - 定时任务（每周四），全部 13 个性能任务使用默认共享池，包括 GCC16/XSCC SPEC06、SPEC17 和 SPEC26 的 align 与 ideal 回归、SPEC06/SPEC17 SMT 回归、GCC12 动态预取回归，以及 Google/CBP trace 回归。每个任务沿用模板的每节点 32 个并发。
 

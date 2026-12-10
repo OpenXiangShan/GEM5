@@ -137,13 +137,13 @@ CATALOG = {
             archive_subdir=f"custom/{SPEC17_SMT.name}",
         ),
         BenchmarkProfile(
-            "h-spec06-0.3c",
+            "spec06-gcc16-rv64gcb-h-0.3c",
             H / "checkpoint",
             H / "json/checkpoints_cov0.3.json",
             mode="h",
         ),
         BenchmarkProfile(
-            "h-spec06-1.0c",
+            "spec06-gcc16-rv64gcb-h-1.0c",
             H / "checkpoint",
             H / "json/checkpoints_all.json",
             mode="h",
