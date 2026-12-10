@@ -580,19 +580,10 @@ class BaseCache : public ClockedObject, public CacheAccessor
     virtual bool access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
                         PacketList &writebacks);
 
-    /**
-     * @brief Checks MSHR arbiter and allocates a slot for the current cycle.
-     *
-     * This function implements the one-miss-per-cycle arbitration logic.
-     * It checks if an MSHR slot has already been used in the current cycle.
-     * If not, it allocates the slot by updating lastMSHRAllocCycle and
-     * returns true. If the slot is already in use, it sets the MSHR
-     * arbitration failure flag on the packet, corrects statistics, and
-     * returns false.
-     *
-     * @param pkt The memory request packet that requires an MSHR.
-     * @return True if arbitration succeeds, false otherwise.
-     */
+    /** Claims one MSHR arbitration grant for the current cycle. */
+    bool tryAcquireMSHRCycle();
+
+    /** Claims a grant and handles timing request accounting on failure. */
     bool checkAndAllocateMSHRCycle(PacketPtr pkt);
 
     /*
@@ -670,7 +661,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     virtual void sendHintViaMSHRTargets(MSHR *mshr, const PacketPtr pkt) = 0;
 
     bool dcacheMainPipeEffectiveMSHRFull() const;
-    bool dcacheMainPipeCanPrefetch() const;
+    bool hasMSHRCapacityForPrefetch(int extra_allocated = 0) const;
     void registerDcacheMainPipeLSQ(o3::LSQ *lsq);
 
     /** Notify sibling harts when a successful L1 write changes their data. */
@@ -1355,7 +1346,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
         /** Number of demand hits that accessed squashed inst blocks. */
         statistics::Scalar squashedDemandHits;
 
-        /** Number of load Tag read fail because of prefetcher. */
+        /** Number of L1 reads refused by the tag budget. */
         statistics::Scalar loadTagReadFails;
 
         /**
@@ -1373,9 +1364,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
         statistics::Scalar MSHRAliasFails;
 
         statistics::Scalar FindHitInWriteBuffer;
-
-        /** Number of prefetch req Tag read fail because of load. */
-        mutable statistics::Scalar prefetchTagReadFails;
 
         /** Number of data expansions. */
         statistics::Scalar dataExpansions;
@@ -1583,22 +1571,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
         }
     }
 
-    Tick nextPrefetchReadyTime() const
-    {
-        Tick rdy_time = prefetcher->nextPrefetchReadyTime();
-        if (cacheLevel == 1) {
-            if (curTick() >= rdy_time && freeTagLoadReadPorts == 0) {
-                // no free tag read ports for prefetcher this cycle, try in next cycle.
-                stats.prefetchTagReadFails++;
-                return nextCycle();
-            } else {
-                return rdy_time;
-            }
-        } else {
-            return rdy_time;
-        }
-    }
-
     bool tagAccessCheck()
     {
         Cycles currentCycle = curCycle();
@@ -1674,6 +1646,13 @@ class BaseCache : public ClockedObject, public CacheAccessor
     const bool forceHit;
     const bool simulateDcacheRefill;
     o3::LSQ *dcacheMainPipeLSQ = nullptr;
+    bool usesDcachePrefetchMainPipe() const
+    {
+        return cacheLevel == 1 && !isReadOnly;
+    }
+    void onMSHRCapacityReleased(bool was_full);
+    // Takes ownership of pkt. hit reports a local cache hit.
+    MSHR *handlePrefetch(PacketPtr pkt, bool &hit);
 
 public:
     /**
