@@ -679,7 +679,7 @@ Scheduler::fpCancel(const DynInstPtr& inst, bool recovering)
         // before clearing Scheduled, including ordinary dependent attempts.
         if (!released && victim->isScheduled() && victim->issueportid >= 0 &&
             !opPipelined[victim->opClass()])
-            victim->issueQue->clearBusy(victim->issueportid);
+            victim->issueQue->clearBusy(victim);
         if (!released && !victim->isSquashed()) {
             victim->clearScheduled();
             victim->clearArbFailed();

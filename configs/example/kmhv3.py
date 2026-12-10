@@ -74,6 +74,9 @@ def setKmhV3Params(args, system):
             cpu.scheduler = KMHV3SpMTScheduler()
         else:
             cpu.scheduler = KMHV3Scheduler()
+            for iq in cpu.scheduler.IQs:
+                if iq.name in ("fpIQ1", "fpIQ2"):
+                    iq.trackFpDividerSeparately = True
 
         cpu.scheduler.disableAllRegArb()
         for iq in cpu.scheduler.IQs:

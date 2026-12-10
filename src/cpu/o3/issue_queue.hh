@@ -187,6 +187,14 @@ class IssueQue : public SimObject
 #endif
 
     std::vector<int64_t> portBusy;
+    const bool trackFpDividerSeparately;
+    struct FpDividerReservation
+    {
+        InstSeqNum owner = 0;
+        Tick writebackTick = 0;
+    };
+    std::vector<FpDividerReservation> fpDividers;
+    bool usesSeparateFpDivider(const DynInstPtr& inst) const;
 
     // TX dynamic port optimization control
     bool enableMainRdpOpt = false;
@@ -287,7 +295,8 @@ class IssueQue : public SimObject
     bool issueHasOlderInsts(const DynInstPtr& replay_inst) const;
 
   public:
-    inline void clearBusy(uint32_t pi) { portBusy.at(pi) = 0; }
+    void clearBusy(const DynInstPtr& inst);
+    void recordFpDividerWriteback(const DynInstPtr& inst, uint32_t latency);
 
     IssueQue(const IssueQueParams& params);
     void setIQID(int id) { IQID = id; }
