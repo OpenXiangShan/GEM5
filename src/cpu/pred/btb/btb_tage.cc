@@ -645,11 +645,17 @@ BTBTAGE::updatePredictorStateAndCheckAllocation(const BranchInfo &entry,
         // Update prediction counter
         updateCounter(actual_taken, 3, way.counter);
 
-        // Match RTL behavior: useful only increases when the provider proves
-        // itself against the alternative prediction. There is no local
-        // decrement/reset path tied to weak counters or "humility" cases.
-        bool main_is_correct = main_info.taken() == actual_taken;
-        if (main_info.taken() != alt_taken && main_is_correct) {
+        const bool correct = main_info.taken() == actual_taken;
+        const bool differs = main_info.taken() != alt_taken;
+        if (numPredictors == 8) {
+            const bool weak = main_info.entry.counter == 0 ||
+                              main_info.entry.counter == -1;
+            if (correct && differs && way.useful < 3) {
+                ++way.useful;
+            } else if (!correct && (differs || weak) && way.useful > 0) {
+                --way.useful;
+            }
+        } else if (correct && differs) {
             way.useful = 1;
         }
         DPRINTF(TAGE, "useful bit is now %d\n", way.useful);

@@ -66,14 +66,14 @@ class BTBTAGE : public TimedBaseBTBPredictor
             bool valid;      // Whether this entry is valid
             Addr tag;       // Tag for matching
             short counter;  // Prediction counter (-4 to 3), 3bits， 0 and -1 are weak
-            bool useful;    // 1-bit usefulness counter; true means useful
+            uint8_t useful; // Native eight-table TAGE uses a two-bit counter.
             Addr pc;        // branch pc, like branch position, for btb entry pc check
             unsigned lruCounter; // Counter for LRU replacement policy
 
-            TageEntry() : valid(false), tag(0), counter(0), useful(false), pc(0), lruCounter(0) {}
+            TageEntry() : valid(false), tag(0), counter(0), useful(0), pc(0), lruCounter(0) {}
 
             TageEntry(Addr tag, short counter, Addr pc) :
-                      valid(true), tag(tag), counter(counter), useful(false), pc(pc), lruCounter(0) {}
+                      valid(true), tag(tag), counter(counter), useful(0), pc(pc), lruCounter(0) {}
             bool taken() const {
                 return counter >= 0;
             }

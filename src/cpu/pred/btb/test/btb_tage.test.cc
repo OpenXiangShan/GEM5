@@ -840,6 +840,34 @@ TEST_F(BTBTAGETest, UsefulBitIgnoresWeakCounterTransition) {
         << "Useful bit should not be cleared only because the provider becomes weak";
 }
 
+TEST_F(BTBTAGETest, NativeUsefulCounterSaturates)
+{
+    const Addr pc = 0x1000;
+    auto train = [&](int initial, short ctr, short altCtr, bool actual) {
+        BTBTAGE native(8, 2, 128, 4);
+        auto entry = createBTBEntry(pc);
+        setupTageEntry(&native, pc, 7, ctr);
+        setupTageEntry(&native, pc, 1, altCtr);
+        const Addr idx = native.getTageIndex(pc, 7);
+        auto &provider = native.tageTable[7][idx][0];
+        provider.useful = initial;
+        predictTAGE(&native, pc, {entry}, history, stagePreds);
+        auto stream = createStream(pc, entry, native.getPredictionMeta());
+        native.update(PredictionUpdateContext(stream),
+                      createPreparedUpdate(stream, entry, actual));
+        return provider.useful;
+    };
+    EXPECT_EQ(train(2, 2, -2, true), 3);
+    EXPECT_EQ(train(3, 2, -2, true), 3);
+    EXPECT_EQ(train(0, 0, -2, false), 0);
+    EXPECT_EQ(train(3, 0, -2, false), 2);
+    EXPECT_EQ(train(1, 0, -2, false), 0);
+    EXPECT_EQ(train(0, 0, -2, true), 1);
+    EXPECT_EQ(train(3, 0, 2, false), 2);
+    EXPECT_EQ(train(3, 3, 2, false), 3);
+    EXPECT_EQ(train(3, 3, -2, false), 2);
+}
+
 // Test entry allocation mechanism
 TEST_F(BTBTAGETest, EntryAllocationAndReplacement) {
     // Instead of creating two different PCs, we'll create two entries with the same PC
