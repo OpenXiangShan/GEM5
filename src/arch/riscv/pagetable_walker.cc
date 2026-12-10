@@ -533,6 +533,12 @@ Walker::recvTimingResp(PacketPtr pkt)
         delete senderWalk;
         for (auto &requestor : staleRequestors) {
             if (!requestor.fromForwardPreReq && !requestor.fromBackPreReq) {
+                if (requestor.translation &&
+                    requestor.translation->squashed()) {
+                    requestor.translation->finish(
+                        NoFault, requestor.req, requestor.tc, retryMode);
+                    continue;
+                }
                 source->retryTimingPtwMiss(requestor.tc, requestor.translation,
                                            requestor.req, retryMode, true);
             }
@@ -846,6 +852,12 @@ Walker::dol2TLBHit()
                                           dol2TLBHitrequestors.tc,
                                           dol2TLBHitrequestors.req,
                                           dol2TLBHitrequestors.mode)) {
+            if (dol2TLBHitrequestors.translation->squashed()) {
+                dol2TLBHitrequestors.translation->finish(
+                    NoFault, dol2TLBHitrequestors.req,
+                    dol2TLBHitrequestors.tc, dol2TLBHitrequestors.mode);
+                continue;
+            }
             DPRINTF(PageTableWalker2,
                     "stale delayed L2 hit for vaddr %#lx, retranslate\n",
                     dol2TLBHitrequestors.req->getVaddr());
@@ -2561,30 +2573,31 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
-                    // do pmp check if any checking condition is met.
-                    // mainFault will be NoFault if pmp checks are
-                    // passed, otherwise an address fault will be returned.
-                    mainFault =
+                    // Check PMP per requestor so a single fault cannot taint
+                    // sibling requestors or leak the completed walker state.
+                    Fault requestFault =
                         walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
-                    if (mainFault != NoFault) {
-                        // Prefetched assert is ignored
+                    if (requestFault != NoFault) {
                         if (entry.fromForwardPreReq || entry.fromBackPreReq) {
-                            // TLB are not finished to prevent memory leaks
                             warn("tlb-req paddr overflow "
                                 "vaddr: %lx paddr: %lx\n", vaddr, paddr);
-                            return true;
                         } else {
                             warn("paddr overflow "
                                 "vaddr: %lx paddr: %lx\n", vaddr, paddr);
-                            r.translation->finish(mainFault, r.req, r.tc, mode);
-                            return false;
                         }
+                        if (r.translation != nullptr) {
+                            r.translation->finish(
+                                requestFault, r.req, r.tc, mode);
+                        }
+                        continue;
                     }
                     // Let the CPU continue.
                     DPRINTF(PageTableWalker,
                             "Finished walk for %#lx (pc=%#lx) Paddr %#x\n",
                             r.req->getVaddr(), r.req->getPC(), paddr);
-                    r.translation->finish(mainFault, r.req, r.tc, mode);
+                    if (r.translation != nullptr) {
+                        r.translation->finish(NoFault, r.req, r.tc, mode);
+                    }
                 } else {
                     // There was a fault during the walk. Let the CPU know.
                     DPRINTF(PageTableWalker,
@@ -2637,20 +2650,20 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
-                    // do pmp check if any checking condition is met.
-                    // mainFault will be NoFault if pmp checks are
-                    // passed, otherwise an address fault will be returned.
-                    mainFault =
+                    // Check PMP per requestor and propagate faults cleanly
+                    // even when nextline pre-read is active (e.g. wrong-path
+                    // FDIP prefetch to a PMP-denied physical range).
+                    Fault requestFault =
                         walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
-                    assert(mainFault == NoFault);
 
                     // Let the CPU continue.
                     DPRINTF(PageTableWalker,
-
                             "Finished walk for %#lx (pc=%#lx), requestors size: %lu, ws: %p\n",
                             r.req->getVaddr(), r.req->getPC(), requestors.size(), this);
 
-                    r.translation->finish(mainFault, r.req, r.tc, mode);
+                    if (r.translation != nullptr) {
+                        r.translation->finish(requestFault, r.req, r.tc, mode);
+                    }
                 } else {
                     // There was a fault during the walk. Let the CPU know.
                     DPRINTF(PageTableWalker,

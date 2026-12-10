@@ -86,6 +86,8 @@ using enums::StoreStream;
 using enums::CDP;
 using enums::SOpt;
 using enums::DespacitoStream;
+using enums::LLDP;
+using enums::FDIP;
 
 static constexpr unsigned NUM_PF_SOURCES = enums::Num_PrefetchSourceType;
 
@@ -394,36 +396,48 @@ class Request
         o3::XsDynInstMetaPtr instXsMetadata;
         PrefetchSourceType prefetchSource;
         int prefetchDepth;
+        ThreadID fdipTid;
+        uint64_t fdipGeneration;
 
         XsMetadata() :
             validXsMetadata(false),
             instXsMetadata(nullptr),
             prefetchSource(PF_NONE),
-            prefetchDepth(0) {}
+            prefetchDepth(0),
+            fdipTid(0),
+            fdipGeneration(0) {}
 
         XsMetadata(o3::XsDynInstMetaPtr instMeta) :
             validXsMetadata(true),
             instXsMetadata(instMeta),
             prefetchSource(PF_NONE) ,
-            prefetchDepth(0) {}
+            prefetchDepth(0),
+            fdipTid(0),
+            fdipGeneration(0) {}
 
         XsMetadata(PrefetchSourceType pfSource) :
             validXsMetadata(true),
             instXsMetadata(nullptr),
             prefetchSource(pfSource) ,
-            prefetchDepth(0) {}
+            prefetchDepth(0),
+            fdipTid(0),
+            fdipGeneration(0) {}
 
         XsMetadata(PrefetchSourceType pfSource,int pfDepth) :
             validXsMetadata(true),
             instXsMetadata(nullptr),
             prefetchSource(pfSource) ,
-            prefetchDepth(pfDepth) {}
+            prefetchDepth(pfDepth),
+            fdipTid(0),
+            fdipGeneration(0) {}
 
         void invalidate() {
             validXsMetadata = false;
             instXsMetadata = nullptr;
             prefetchSource = PF_NONE;
             prefetchDepth = 0;
+            fdipTid = 0;
+            fdipGeneration = 0;
         }
     } XsMetadata;
 

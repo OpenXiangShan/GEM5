@@ -67,6 +67,7 @@
 #include "debug/Quiesce.hh"
 #include "debug/ValueCommit.hh"
 #include "enums/MemoryMode.hh"
+#include "mem/cache/prefetch/fdip.hh"
 #include "sim/async.hh"
 #include "sim/cur_tick.hh"
 #include "sim/full_system.hh"
@@ -1978,6 +1979,19 @@ CPU::getOldestInFlightSeqNum() const
     }
     // No in-flight instructions: return a large value so cleanup can proceed.
     return std::numeric_limits<InstSeqNum>::max();
+}
+
+void
+CPU::addFDIPPrefetcher(gem5::prefetch::Base *prefetcher)
+{
+    if (prefetcher == nullptr) {
+        fdipPrefetcher = nullptr;
+        return;
+    }
+    auto *fdip = dynamic_cast<gem5::prefetch::FDIPPrefetcher *>(prefetcher);
+    fatal_if(!fdip, "%s: addFDIPPrefetcher expected FDIPPrefetcher, got %s\n",
+             name(), prefetcher->name());
+    fdipPrefetcher = fdip;
 }
 
 } // namespace o3

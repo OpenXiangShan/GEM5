@@ -104,6 +104,12 @@ struct CuteRequest;
 } // namespace matrix
 
 #endif
+
+namespace prefetch
+{
+class FDIPPrefetcher;
+}
+
 namespace o3
 {
 
@@ -135,6 +141,8 @@ class CPU : public BaseCPU
     {
         return hintDownStream != nullptr;
     }
+    gem5::prefetch::FDIPPrefetcher *fdipPrefetcher{nullptr};
+    void addFDIPPrefetcher(gem5::prefetch::Base *prefetcher);
     enum Status
     {
         Running,

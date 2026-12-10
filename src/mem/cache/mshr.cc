@@ -63,6 +63,7 @@ namespace gem5
 MSHR::MSHR(const std::string &name)
     :   QueueEntry(name),
         downstreamPending(false),
+        allocationOwner(AllocationOwner::Unallocated),
         pendingModified(false),
         postInvalidate(false), postDowngrade(false),
         wasWholeLineWrite(false), isForward(false),
@@ -76,6 +77,7 @@ MSHR::TargetList::TargetList(const std::string &name)
         needsWritable(false), hasUpgrade(false),
         allocOnFill(false), hasFromCache(false),
         hasFromPref(false), hasFromCPU(false),
+        hasFromDemand(false),
         pfSource(PF_NONE), pfDepth(0),
         blkAddr(0), blkSize(0),
         canMergeWrites(true), writesBitmap(0)
@@ -118,6 +120,7 @@ MSHR::TargetList::updateFlags(PacketPtr pkt, Target::Source source,
 
         if (source == Target::FromCPU) {
             hasFromCPU = true;
+            hasFromDemand = hasFromDemand || !pkt->cmd.isSWPrefetch();
         }
     }
 }
@@ -340,6 +343,10 @@ MSHR::allocate(Addr blk_addr, unsigned blk_size, PacketPtr target,
     _isUncacheable = target->req->isUncacheable();
     inService = false;
     downstreamPending = false;
+    const bool is_inst_prefetch =
+        target->cmd == MemCmd::HardPFReq && target->req->isInstFetch();
+    allocationOwner = is_inst_prefetch ? AllocationOwner::InstPrefetch :
+                                         AllocationOwner::Demand;
 
     targets.init(blkAddr, blkSize);
     deferredTargets.init(blkAddr, blkSize);
@@ -394,6 +401,7 @@ MSHR::deallocate()
     targets.resetFlags();
     assert(deferredTargets.isReset());
     inService = false;
+    allocationOwner = AllocationOwner::Unallocated;
 }
 
 bool

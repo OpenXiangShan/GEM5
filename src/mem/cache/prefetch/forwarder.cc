@@ -139,6 +139,28 @@ PrefetcherForwarder::recvPrefetchFromCache(const PacketPtr &pkt)
     prefetch_queue.push(pkt);
 }
 
+bool
+PrefetcherForwarder::shouldDropStaleFill(const PacketPtr &pkt) const
+{
+    return real_pf ? real_pf->shouldDropStaleFill(pkt) : false;
+}
+
+void
+PrefetcherForwarder::notifyStaleFillDropped()
+{
+    if (real_pf) {
+        real_pf->notifyStaleFillDropped();
+    }
+}
+
+void
+PrefetcherForwarder::notifyStaleMshrCanceled()
+{
+    if (real_pf) {
+        real_pf->notifyStaleMshrCanceled();
+    }
+}
+
 PacketPtr
 PrefetcherForwarder::getPacket()
 {

@@ -200,18 +200,16 @@ SnoopFilter::lookupRequest(SnoopState<Bits> &state, const Packet *cpkt, const Re
         }
     } else { // if (!cpkt->needsResponse())
         assert(cpkt->isEviction());
-        // make sure that the sender actually had the line
-        panic_if((sf_item.holder & req_port).none(),
-                 "requestor %x is not a "
-                 "holder :( SF value %x.%x\n",
-                 traceMask(req_port), traceMask(sf_item.requested), traceMask(sf_item.holder));
-        // CleanEvicts and Writebacks -> the sender and all caches above
-        // it may not have the line anymore.
-        if (!cpkt->isBlockCached()) {
-            sf_item.holder &= ~req_port;
-            DPRINTF(SnoopFilter, "%s:   new SF value %x.%x\n", __func__, traceMask(sf_item.requested),
-                    traceMask(sf_item.holder));
-        }
+        // A discarded prefetch eviction may race with an invalidation that
+        // already cleared the holder. Ordinary evictions still require a
+        // registered holder.
+        const bool retired = sf_item.retireHolder(
+            req_port, cpkt->isBlockCached(), cpkt->isPrefetchDiscardEvict());
+        panic_if(!retired, "requestor %x is not a holder :( SF value %x.%x\n",
+                 traceMask(req_port), traceMask(sf_item.requested),
+                 traceMask(sf_item.holder));
+        DPRINTF(SnoopFilter, "%s:   new SF value %x.%x\n", __func__,
+                traceMask(sf_item.requested), traceMask(sf_item.holder));
     }
 
     return snoopSelected(maskToPortList(interested & ~req_port), lookupLatency);

@@ -326,6 +326,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
         bool mustSendRetry;
 
         void processSendRetry();
+        void scheduleRetryNextCycle();
 
         EventFunctionWrapper sendRetryEvent;
 
@@ -488,7 +489,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
         bool wasFull = dcacheMainPipeEffectiveMSHRFull();
         mshrQueue.markInService(mshr, pending_modified_resp);
 
-        if (wasFull && !dcacheMainPipeEffectiveMSHRFull()) {
+        if (!hasPartitionedL1IMSHRs() &&
+            wasFull && !dcacheMainPipeEffectiveMSHRFull()) {
             clearBlocked(Blocked_NoMSHRs);
         }
     }
@@ -671,6 +673,37 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     bool dcacheMainPipeEffectiveMSHRFull() const;
     bool dcacheMainPipeCanPrefetch() const;
+    bool isL1I() const { return cacheLevel == 1 && isReadOnly; }
+    bool hasPartitionedL1IMSHRs() const
+    {
+        return isL1I() && (demandFetchMSHRs != 0 || instPrefetchMSHRs != 0);
+    }
+    bool isInstPrefetchPkt(const PacketPtr pkt) const
+    {
+        return pkt && pkt->cmd == MemCmd::HardPFReq && pkt->req &&
+               pkt->req->isInstFetch();
+    }
+    bool canAllocateL1IMSHR(const PacketPtr pkt) const
+    {
+        if (!hasPartitionedL1IMSHRs() || pkt == nullptr) {
+            return true;
+        }
+        const auto owner = isInstPrefetchPkt(pkt) ?
+            MSHR::AllocationOwner::InstPrefetch :
+            MSHR::AllocationOwner::Demand;
+        return mshrQueue.canAllocate(owner, demandFetchMSHRs,
+                                     instPrefetchMSHRs);
+    }
+    bool isPrefetchIssueBlocked() const
+    {
+        if (!hasPartitionedL1IMSHRs()) {
+            return isBlocked();
+        }
+        const uint8_t demand_pool_flag = 1 << Blocked_NoMSHRs;
+        return (blocked & ~demand_pool_flag) || !canPrefetch();
+    }
+    void deferMshrAllocation(PacketPtr pkt);
+    void rollbackDeferredMiss(PacketPtr pkt);
     void registerDcacheMainPipeLSQ(o3::LSQ *lsq);
 
     /** Notify sibling harts when a successful L1 write changes their data. */
@@ -759,6 +792,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
      * for prioritizing among those sources on the fly.
      */
     QueueEntry* getNextQueueEntry();
+    void admitPartitionedL1IPrefetch();
 
     bool hasHintsWaiting();
 
@@ -1375,7 +1409,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
         statistics::Scalar FindHitInWriteBuffer;
 
         /** Number of prefetch req Tag read fail because of load. */
-        mutable statistics::Scalar prefetchTagReadFails;
+        statistics::Scalar prefetchTagReadFails;
 
         /** Number of data expansions. */
         statistics::Scalar dataExpansions;
@@ -1429,7 +1463,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
                                         pkt, time, order++,
                                         allocOnFill(pkt->cmd));
 
-        if (dcacheMainPipeEffectiveMSHRFull()) {
+        if (!hasPartitionedL1IMSHRs() && dcacheMainPipeEffectiveMSHRFull()) {
             setBlocked((BlockedCause)MSHRQueue_MSHRs);
         }
 
@@ -1587,9 +1621,13 @@ class BaseCache : public ClockedObject, public CacheAccessor
     {
         Tick rdy_time = prefetcher->nextPrefetchReadyTime();
         if (cacheLevel == 1) {
-            if (curTick() >= rdy_time && freeTagLoadReadPorts == 0) {
-                // no free tag read ports for prefetcher this cycle, try in next cycle.
-                stats.prefetchTagReadFails++;
+            const bool no_free_ports =
+                (tagLoadReadPorts == 0) ||
+                (curCycle() == lastTagAccessCheckCycle &&
+                 freeTagLoadReadPorts == 0);
+            if (curTick() >= rdy_time && no_free_ports) {
+                // No free tag read ports for prefetcher this cycle; retry
+                // next cycle without double-counting prefetchTagReadFails.
                 return nextCycle();
             } else {
                 return rdy_time;
@@ -1661,6 +1699,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
     std::unordered_set<PacketPtr> outstandingUncacheableWrites;
 
     const unsigned cacheLevel{0};
+    const unsigned demandFetchMSHRs{0};
+    const unsigned instPrefetchMSHRs{0};
 
     //const unsigned maxCacheLevel;
 
@@ -1743,6 +1783,17 @@ public:
     }
 
     bool coalesce() const override;
+
+    bool canPrefetch() const override
+    {
+        if (hasPartitionedL1IMSHRs()) {
+            return mshrQueue.canAllocate(
+                MSHR::AllocationOwner::InstPrefetch,
+                demandFetchMSHRs, instPrefetchMSHRs);
+        }
+        return mshrQueue.canPrefetchWithExtraAllocated(
+            dcacheMainPipeHeldMSHRCredits);
+    }
 
     double getMshrAvgEntryNum() const;
 

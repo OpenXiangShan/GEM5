@@ -260,6 +260,30 @@ class LLDPrefetcher(QueuedPrefetcher):
     immediate_threshold = Param.Unsigned(3, "Load immediate stability threshold")
 
 
+class FDIPPrefetcher(BasePrefetcher):
+    type = 'FDIPPrefetcher'
+    cxx_class = 'gem5::prefetch::FDIPPrefetcher'
+    cxx_header = "mem/cache/prefetch/fdip.hh"
+
+    use_virtual_addresses = True
+    prefetch_on_access = False
+    prefetch_on_pf_hit = False
+    on_read = False
+    on_write = False
+    on_data = False
+    on_inst = False
+    # Total S0->S2 pipeline latency is 1 cycle (next-cycle S1 ITLB) + latency.
+    latency = Param.Unsigned(1, "Cycles from S1 ITLB completion to S2 issue")
+    queue_size = Param.Unsigned(32, "Maximum number of queued FDIP lines")
+    max_prefetch_requests_with_pending_translation = Param.Unsigned(
+        32, "Maximum number of FDIP entries awaiting ITLB translation")
+    # Match KMHv3 RTL PrefetchDepth = 32 FTQ entries ahead of demand fetch.
+    lookahead_entries = Param.Unsigned(32,
+        "Maximum FTQ entries FDIP may run ahead of demand fetch")
+    drop_stale_refill = Param.Bool(True,
+        "Drop returned pure-FDIP fills from squashed generations")
+
+
 class XSStridePrefetcher(QueuedPrefetcher):
     type = 'XSStridePrefetcher'
     cxx_class = 'gem5::prefetch::XSStridePrefetcher'
