@@ -773,7 +773,6 @@ class LSQ
     class SingleDataRequest : public LSQRequest
     {
       public:
-        static std::list<SingleDataRequest*> singleList;
         SingleDataRequest(LSQUnit* port, const DynInstPtr& inst,
                 bool isLoad, const Addr& addr, const uint32_t& size,
                 const Request::Flags& flags_, PacketDataPtr data=nullptr,
