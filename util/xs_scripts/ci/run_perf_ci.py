@@ -29,6 +29,9 @@ def run(args):
         profile = replace(profile, listing=args.workload_list)
     selected = list(workloads(profile, args.specific_benchmarks))
     cmd, extra, env, ref = prepare_command(repo, profile, args)
+    if args.report_simulator_speed:
+        # The last argument is the gem5 configuration script.
+        cmd.insert(-1, str(Path(__file__).resolve().with_name("perf_stat.py")))
     if min(args.distributed_jobs_per_server, args.local_jobs) < 1:
         raise ValueError("parallelism must be positive")
     servers = args.distributed_servers.strip()
@@ -176,6 +179,7 @@ def main():
     )
     parser.add_argument("--archive-root", type=Path, default=ARCHIVES)
     parser.add_argument("--build-type", default="fast")
+    parser.add_argument("--report-simulator-speed", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.set_defaults(**json.loads(os.getenv("PERF_INPUTS", "{}")))
     return run(parser.parse_args())

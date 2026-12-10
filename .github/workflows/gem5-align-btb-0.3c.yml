@@ -24,4 +24,5 @@ jobs:
     with:
       config_path: configs/example/kmhv3.py
       benchmark_type: "spec06-rva23-novec-gcc16-0.3c"
+      report_simulator_speed: ${{ github.event_name == 'push' && github.ref == 'refs/heads/xs-dev' }}
       pr_sha: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}

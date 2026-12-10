@@ -16,6 +16,10 @@ on:
         required: true
         type: string
         description: "Benchmark type registered in util/xs_scripts/ci/benchmarks.py"
+      report_simulator_speed:
+        type: boolean
+        default: false
+        description: "Report host user-space instructions per simulated instruction across warmup and measurement."
       checkpoint_path:
         required: false
         type: string
@@ -106,6 +110,44 @@ jobs:
         env:
           PERF_INPUTS: ${{ toJSON(inputs) }}
         run: python3 -m util.xs_scripts.ci.run_perf_ci --repo "$GITHUB_WORKSPACE"
+
+      - name: Report host instructions per simulated instruction
+        if: inputs.report_simulator_speed
+        continue-on-error: true
+        working-directory: ${{ steps.perf.outputs.archive }}
+        env:
+          STATS_FILE: ${{ steps.perf.outputs.trace_format && 'stats.txt' || 'm5out/stats.txt' }}
+        shell: bash
+        run: |
+          python3 - <<'PY' | tee -a metadata.txt >> "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          import os
+          import re
+
+          slices = Path("passed.lst").read_text().splitlines()
+          insts = 0
+          host_insts = []
+          hosts = set()
+          for name in slices:
+              directory = Path("spec_all", name)
+              # Retries append a host line for each attempt.
+              log = (directory / "log.txt").read_bytes()
+              hosts.add(re.findall(rb"^host: (\S+)", log, re.M)[-1].decode())
+              path = directory / os.environ["STATS_FILE"]
+              _, warmup, measurement = path.read_bytes().split(b"Begin Simulation Statistics")
+              for phase in (warmup, measurement):
+                  insts += int(re.search(rb"^simInsts\s+(\d+)", phase, re.M)[1])
+              perf = directory / "perf.csv"
+              if perf.is_file():
+                  counts = re.findall(r"^([^;\n]+);;instructions:u;", perf.read_text(), re.M)
+                  if len(counts) >= 2 and all(n.isdecimal() and int(n) > 0 for n in counts):
+                      host_insts.append(sum(map(int, counts)))
+          location = f"on {hosts.pop()}" if len(hosts) == 1 else f"across {len(hosts)} nodes"
+          if len(host_insts) == len(slices):
+              print(f"Host user instructions per simulated instruction: {sum(host_insts) / insts:,.2f} {location} (warmup + measurement)")
+          else:
+              print(f"Host instruction count unavailable {location} ({len(host_insts)}/{len(slices)} slices counted).")
+          PY
 
       - name: Score performance test
         id: score
