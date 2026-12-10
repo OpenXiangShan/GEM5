@@ -178,7 +178,6 @@ workflow 的并行 runner 传递。
 
 #### 4. `gem5-h-spec06-0.3c.yml` - H SPEC06 性能测试
 使用 `kmhv3.py` 跑 `spec06-gcc16-rv64gcb-h-0.3c` 并自动算分。`xs-dev` push、同仓库且目标为 `xs-dev` 的 PR 加 `h-pref-align` 标签，或手动触发。
-Tier 2 的 `Running h test checkpoints` 使用 10 个代表性或历史故障切片做 Difftest。
 
 #### 5. 其他测试
 - `gem5-vector.yml` - RVV 扩展测试
