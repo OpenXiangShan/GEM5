@@ -3,6 +3,9 @@ name: gem5 Matrix Operator Test (Tier 2 - Post-Merge)
 on:
   push:
     branches: [ xs-dev ]
+    paths-ignore:
+      - '**/README.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:

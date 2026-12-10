@@ -35,7 +35,8 @@ a 1544-byte register layout.
 What CI checks
 --------------
 
-gem5-matrix.yml runs on pushes to xs-dev and on manual dispatch. It builds
+gem5-matrix.yml skips pushes to xs-dev that only change README.md files or
+files under docs/. For other pushes to xs-dev and for manual runs, it builds
 GEM5 once and runs all six cases in parallel, with a 30-minute timeout per
 case. It uploads the logs and summary as matrix-correctness-results.
 
