@@ -45,9 +45,9 @@ action(AllocateTBE_Request, desc="") {
     // reserve a slot for this request
     storTBEs.incrementReserved();
 
-    // Move request to rdy queue
     peek(reqInPort, CHIRequestMsg) {
-      enqueue(reqRdyOutPort, CHIRequestMsg, allocation_latency) {
+      Cycles delay := requestAdmissionDelay(in_msg);
+      enqueue(reqRdyOutPort, CHIRequestMsg, delay) {
         assert(in_msg.addr == address);
         assert(in_msg.is_local_pf == false);
         out_msg := in_msg;
@@ -77,7 +77,8 @@ action(AllocateTBE_Request_WithCredit, desc="") {
   // Move request to rdy queue
   peek(reqInPort, CHIRequestMsg) {
     assert(in_msg.allowRetry == false);
-    enqueue(reqRdyOutPort, CHIRequestMsg, allocation_latency) {
+    Cycles delay := requestAdmissionDelay(in_msg);
+    enqueue(reqRdyOutPort, CHIRequestMsg, delay) {
       assert(in_msg.addr == address);
       out_msg := in_msg;
     }
@@ -266,7 +267,7 @@ action(Initiate_Request, desc="") {
     was_retried := in_msg.allowRetry == false;
   }
   DirEntry dir_entry := getDirEntry(address);
-  copyCacheAndDir(cache_entry, dir_entry, tbe, initial);
+  copyCacheAndDir(cache_entry, dir_entry, tbe, initial, true);
 
   tbe.use_DMT := is_HN && enable_DMT;
   tbe.use_DCT := enable_DCT;
@@ -304,7 +305,7 @@ action(Initiate_Request_Stale, desc="") {
     set_tbe(allocateRequestTBE(address, in_msg));
     was_retried := in_msg.allowRetry == false;
   }
-  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial);
+  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial, false);
 
   // usually we consider data locally invalid on RU states even if we
   // have a copy; so it override it to valid so we can comeback to UD_RU/UC_RU
@@ -324,7 +325,7 @@ action(Initiate_Snoop, desc="") {
   peek(snpRdyPort, CHIRequestMsg) {
     set_tbe(allocateSnoopTBE(address, in_msg));
   }
-  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial);
+  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial, false);
 
   // if we end up with valid data drop it if no entry allocated
   tbe.dataToBeInvalid := is_invalid(cache_entry);
@@ -408,7 +409,7 @@ action(Initiate_Replacement, desc="") {
     set_tbe(allocateReplacementTBE(address));
     DPRINTF(RubySlicc, "Allocated replacement TBE on new slot %d\n", tbe.storSlot);
   }
-  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial);
+  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial, false);
 
   // UD_RU line needs to be written back because the upstream may be in UC state.
   if (initial == State:UD_RU) {
@@ -3450,7 +3451,9 @@ action(CheckCacheFill, desc="") {
 
   } else if (need_fill && cache.cacheAvail(address)) {
     // don't have a cache block, but there is space to allocate one
-    set_cache_entry(cache.allocate(address, new CacheEntry));
+    set_cache_entry(cache.allocate(address, new CacheEntry, tbe.is_req_tbe,
+                                   isRelease(tbe.reqType),
+                                   tbe.is_local_pf || tbe.is_remote_pf));
     tbe.actions.pushFront(Event:DataArrayWriteOnFill);
     tbe.actions.pushFront(Event:FillPipe);
 

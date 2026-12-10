@@ -25,13 +25,19 @@ XSDRRIP::XSDRRIP(const Params &p)
     mode(static_cast<Mode>(p.mode)),
     numSets(p.num_sets),
     numWays(p.num_ways),
-    pselCounter(PSEL_WIDTH, PSEL_THRESHOLD),
+    numSlices(p.num_slices),
+    pselCounters(numSlices, SatCounter32(PSEL_WIDTH, PSEL_THRESHOLD)),
     entryCount(0),
     duelingStats(this)
 {
+    fatal_if(!isPowerOf2(numSlices) || numWays == 0,
+             "XSDRRIP requires a power-of-two slice count and nonzero ways");
     // DRRIP mode requires Set Dueling parameters
     if (mode == DRRIP_MODE) {
         fatal_if(numSets < 4, "DRRIP mode requires at least 4 sets for proper set dueling");
+
+        fatal_if(numSlices > 1 && numSets < 8,
+                 "Sliced DRRIP requires at least 8 sets per slice");
 
         setBits = floorLog2(numSets);
         halfSetBits = setBits - setBits / 2 - 1;
@@ -57,7 +63,7 @@ XSDRRIP::useBRRIP(const std::shared_ptr<ReplacementData>& replacement_data) cons
 
     // Follower set in DRRIP mode → decide based on PSEL counter value
     // When PSEL >= threshold, BRRIP performs better; otherwise SRRIP performs better
-    bool use_brrip = (pselCounter >= PSEL_THRESHOLD);
+    bool use_brrip = (pselCounters[casted_data->slice] >= PSEL_THRESHOLD);
     if (use_brrip) {
         duelingStats.followerUseBrrip++;
     } else {
@@ -66,64 +72,30 @@ XSDRRIP::useBRRIP(const std::shared_ptr<ReplacementData>& replacement_data) cons
     return use_brrip;
 }
 
-uint8_t
-XSDRRIP::getRRPV(const PacketPtr pkt,
-                 const std::shared_ptr<ReplacementData>& replacement_data,
-                 bool use_brrip) const
+XSDRRIP::Access
+XSDRRIP::classify(bool release, bool prefetch)
 {
-    // Extract access characteristics from packet
-    // These correspond to the 4-bit req_type encoding in XiangShan RTL
-    bool is_reuse = false;
-    bool is_release = false;
-    bool is_prefetch = false;
-    bool is_refill = false;
+    if (prefetch)
+        return release ? Access::PrefetchRelease : Access::Prefetch;
+    return release ? Access::Release : Access::Demand;
+}
 
-    if (pkt) {
-        std::shared_ptr<XSDRRIPReplData> casted_replacement_data =
-            std::static_pointer_cast<XSDRRIPReplData>(replacement_data);
+static XSDRRIP::Access
+packetAccess(PacketPtr pkt)
+{
+    return pkt ? XSDRRIP::classify(pkt->isWrite() || pkt->isEviction(),
+                                   pkt->req->isPrefetch())
+               : XSDRRIP::Access::Unknown;
+}
 
-        // Reuse: block has been accessed before (originBit=1)
-        is_reuse = casted_replacement_data->originBit;
-
-        // Release: write or eviction operation
-        is_release = pkt->isWrite() || pkt->isEviction();
-
-        // Prefetch: request from prefetcher
-        is_prefetch = pkt->req->isPrefetch();
-
-        // Refill: newly inserted block (originBit=0)
-        // NOTE: originBit=0 indicates this is a refill operation
-        is_refill = !casted_replacement_data->originBit;
-    }
-
-    bool is_non_prefetch = !is_prefetch;
-
-    // Determine RRPV based on access pattern
-    // Case 1: non-prefetch hit OR non-prefetch refill OR non-prefetch release reuse → RRPV=0
-    // These are high-priority accesses, same for both SRRIP and BRRIP
-    if ((is_non_prefetch && is_reuse) ||
-        (is_non_prefetch && is_refill && !is_release) ||
-        (is_non_prefetch && is_release && is_reuse)) {
+uint8_t
+XSDRRIP::getRRPV(Access access, bool reuse, bool use_brrip) const
+{
+    if (access == Access::Demand || (access == Access::Release && reuse))
         return 0;
-    }
-
-    // Case 2: prefetch refill → RRPV=1
-    // Prefetched data gets medium-high priority, same for both SRRIP and BRRIP
-    if (!is_non_prefetch && is_refill) {
+    if (!reuse && (access == Access::Prefetch ||
+                   access == Access::PrefetchRelease))
         return 1;
-    }
-
-    // Case 3: non-prefetch release first-use OR prefetch release
-    // The only difference between SRRIP and BRRIP:
-    // - SRRIP returns 2 (medium priority, "give it a chance")
-    // - BRRIP returns 3 (low priority, more pessimistic)
-    if ((is_non_prefetch && is_release && !is_reuse) ||
-        (!is_non_prefetch && is_release)) {
-        return use_brrip ? 3 : 2;
-    }
-
-    // Default case: other access patterns
-    // SRRIP returns 2, BRRIP returns 3
     return use_brrip ? 3 : 2;
 }
 
@@ -142,6 +114,14 @@ void
 XSDRRIP::touch(const std::shared_ptr<ReplacementData>& replacement_data,
                const PacketPtr pkt)
 {
+    touch(replacement_data, packetAccess(pkt));
+}
+
+void
+XSDRRIP::touch(const std::shared_ptr<ReplacementData>& replacement_data,
+              Access access)
+{
+    ++duelingStats.hitsByAccess[static_cast<unsigned>(access)];
     std::shared_ptr<XSDRRIPReplData> casted_replacement_data =
         std::static_pointer_cast<XSDRRIPReplData>(replacement_data);
 
@@ -149,7 +129,7 @@ XSDRRIP::touch(const std::shared_ptr<ReplacementData>& replacement_data,
     bool use_brrip = useBRRIP(replacement_data);
 
     // Determine RRPV based on access characteristics and mode
-    casted_replacement_data->rrpv = SatCounter8(2, getRRPV(pkt, replacement_data, use_brrip));
+    casted_replacement_data->rrpv = SatCounter8(2, getRRPV(access, casted_replacement_data->originBit, use_brrip));
 
     // Update originBit: mark this block as accessed
     casted_replacement_data->originBit = true;
@@ -169,11 +149,20 @@ void
 XSDRRIP::reset(const std::shared_ptr<ReplacementData>& replacement_data,
                const PacketPtr pkt)
 {
+    reset(replacement_data, packetAccess(pkt));
+}
+
+void
+XSDRRIP::reset(const std::shared_ptr<ReplacementData>& replacement_data,
+              Access access)
+{
+    ++duelingStats.fillsByAccess[static_cast<unsigned>(access)];
     std::shared_ptr<XSDRRIPReplData> casted_replacement_data =
         std::static_pointer_cast<XSDRRIPReplData>(replacement_data);
 
     // DRRIP mode: update PSEL counter (only in leader sets)
     if (mode == DRRIP_MODE) {
+        auto &pselCounter = pselCounters[casted_replacement_data->slice];
         unsigned set_type = casted_replacement_data->setType;
 
         if (set_type == 0) {
@@ -197,7 +186,7 @@ XSDRRIP::reset(const std::shared_ptr<ReplacementData>& replacement_data,
     bool use_brrip = useBRRIP(replacement_data);
 
     // Determine RRPV based on access characteristics and mode
-    casted_replacement_data->rrpv = SatCounter8(2, getRRPV(pkt, replacement_data, use_brrip));
+    casted_replacement_data->rrpv = SatCounter8(2, getRRPV(access, casted_replacement_data->originBit, use_brrip));
 
     casted_replacement_data->valid = true;
 }
@@ -271,13 +260,14 @@ XSDRRIP::instantiateEntry()
 
     // Allocate set ID
     // entryCount / numWays = set index
-    repl_data->setId = entryCount / numWays;
+    const unsigned physicalSet = entryCount / numWays;
+    repl_data->slice = physicalSet % numSlices;
     entryCount++;
 
     // Pre-compute set type for DRRIP mode (optimization: compute once, use many times)
     // This avoids repeated bit-pattern matching in the hot path (touch/reset)
     if (mode == DRRIP_MODE) {
-        unsigned set_id = repl_data->setId;
+        unsigned set_id = physicalSet / numSlices;
 
         bool match_srrip = (set_id >> halfSetBits) == (set_id & setMask);
         bool match_brrip = (set_id >> halfSetBits) == ((~set_id) & setMask);
@@ -301,8 +291,17 @@ XSDRRIP::XSDRRIPStats::XSDRRIPStats(statistics::Group* parent)
     ADD_STAT(brripMisses, "Number of misses in BRRIP leader sets"),
     ADD_STAT(followerUseSrrip, "Number of times follower sets used SRRIP"),
     ADD_STAT(followerUseBrrip, "Number of times follower sets used BRRIP"),
-    ADD_STAT(pselValue, "Current PSEL counter value")
+    ADD_STAT(pselValue, "PSEL value of the last slice trained or consulted on fill"),
+    ADD_STAT(hitsByAccess, "Replacement touches by transaction type"),
+    ADD_STAT(fillsByAccess, "Replacement insertions by transaction type")
 {
+    for (auto *stat : {&hitsByAccess, &fillsByAccess}) {
+        stat->init(static_cast<unsigned>(Access::Unknown) + 1);
+        unsigned i = 0;
+        for (const char *label : {"demand", "release", "prefetch",
+                                  "prefetchRelease", "unknown"})
+            stat->subname(i++, label);
+    }
 }
 
 } // namespace replacement_policy

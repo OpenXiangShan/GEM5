@@ -150,6 +150,7 @@ for (i, cpu) in enumerate(cpus):
 
 root = Root( full_system = False, system = system )
 root.system.mem_mode = 'timing'
+root.apply_config(args.param)
 
 # Resolve the sub-nanosecond XS clocks in the CHI test.
 m5.ticks.setGlobalFrequency('1ps' if buildEnv["PROTOCOL"] == "CHI" else '1ns')
