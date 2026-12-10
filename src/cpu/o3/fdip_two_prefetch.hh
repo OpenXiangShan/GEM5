@@ -59,7 +59,7 @@ fdipTargetLines(uint64_t ftq_id, Addr start_pc, Addr demand_end_pc,
 inline bool
 fdipTraceRefillCrossesLine(
     const branch_prediction::btb_pred::FetchBlockPrediction &pred,
-    unsigned line_size, unsigned buffer_capacity)
+    unsigned line_size, unsigned buffer_capacity, unsigned initial_bytes)
 {
     if (!pred.taken || pred.controlPC < pred.startPC ||
         pred.controlPC >= pred.endPC || pred.controlBytes == 0 ||
@@ -77,21 +77,30 @@ fdipTraceRefillCrossesLine(
         RiscvISA::PageBytes) {
         return false;
     }
-    if ((pred.controlPC & line_mask) > first_line) {
-        return true;
-    }
 
     // Evaluate the trace refill footprint from controlPC so a smaller
     // fetchBufferSize does not clip the branch's metadata refill relative to
-    // pred.startPC.
+    // pred.startPC, while skipping refill coverage when the initial fetch
+    // already supplies every required metadata byte.
     const unsigned span = traceMetadataFetchBytes(
         pred.controlPC, pred.controlBytes, buffer_capacity);
     if (span == 0) {
         return false;
     }
+    const Addr offset = pred.controlPC - pred.startPC;
+    if (offset < initial_bytes && span <= initial_bytes - offset) {
+        return false;
+    }
+    if ((pred.controlPC & line_mask) > first_line) {
+        return true;
+    }
+
     const Addr last_byte = pred.controlPC + (span - 1);
     if ((last_byte & line_mask) > first_line) {
         return true;
+    }
+    if (offset < initial_bytes && span <= buffer_capacity - offset) {
+        return false;
     }
 
     const auto refill = demandFetchRange(
@@ -103,11 +112,14 @@ inline FdipTargetLines
 fdipTargetLines(const branch_prediction::btb_pred::FetchBlockPrediction &pred,
                 unsigned line_size, unsigned buffer_capacity, bool trace_mode)
 {
-    auto target = fdipTargetLines(
-        pred.ftqId, pred.startPC, pred.demandEndPC(),
-        line_size, buffer_capacity);
+    const auto range = demandFetchRange(
+        pred.startPC, pred.demandEndPC(), line_size, buffer_capacity);
+    const Addr line_mask = ~(Addr(line_size) - 1);
+    FdipTargetLines target{
+        pred.ftqId, pred.startPC, pred.startPC & line_mask, range[1] > 0};
     if (trace_mode && !target.crossLine &&
-        fdipTraceRefillCrossesLine(pred, line_size, buffer_capacity)) {
+        fdipTraceRefillCrossesLine(pred, line_size, buffer_capacity,
+                                   range[0] + range[1])) {
         target.crossLine = true;
     }
     return target;

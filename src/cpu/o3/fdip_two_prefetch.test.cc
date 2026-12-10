@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include <utility>
+
 #include "cpu/o3/fdip_two_prefetch.hh"
 
 namespace gem5::o3
@@ -249,6 +251,26 @@ TEST(FdipTwoPrefetchTest, TraceRefillBeyondInitialBufferWindow)
                                      0x80001044, 0, 4};
     EXPECT_FALSE(fdipTargetLines(line1, 64, 4, false).crossLine);
     EXPECT_TRUE(fdipTargetLines(line1, 64, 4, true).crossLine);
+
+    // Initial {64, 0} fetch already buffers a 1B return at 0x103e/0x103f or
+    // a 3B branch at 0x103d; ensureInstructionBytes() does not refill.
+    for (const auto &[ctrl_pc, bytes] :
+         {std::pair<Addr, unsigned>{0x8000103eu, 1u},
+          std::pair<Addr, unsigned>{0x8000103fu, 1u},
+          std::pair<Addr, unsigned>{0x8000103du, 3u}}) {
+        const FetchBlockPrediction buffered{88, 0x80001000, 0x80001040, true,
+                                            ctrl_pc, 0, bytes};
+        EXPECT_FALSE(fdipTargetLines(buffered, 64, 64, true).crossLine);
+    }
+    // A 3B branch at 0x103e crosses 0x1040 and must still trigger a refill.
+    const FetchBlockPrediction cross3{89, 0x80001000, 0x80001040, true,
+                                      0x8000103e, 0, 3};
+    EXPECT_TRUE(fdipTargetLines(cross3, 64, 64, true).crossLine);
+
+    // Under a 4B buffer, a 1B return at 0x103e is already inside [0x103b,0x103f).
+    const FetchBlockPrediction buf4_buffered{90, 0x8000103b, 0x80001040, true,
+                                             0x8000103e, 0, 1};
+    EXPECT_FALSE(fdipTargetLines(buf4_buffered, 64, 4, true).crossLine);
 }
 
 TEST(FdipTwoPrefetchTest, TraceTakenBranchSaturatesAtMaxAddr)
