@@ -367,6 +367,11 @@ def fork(simout="%(parent)s.f%(fork_seq)i"):
     if not _m5.core.listenersDisabled():
         raise RuntimeError("Can not fork a simulator with listeners enabled")
 
+    if _instantiated:
+        for obj in objects.Root.getInstance().descendants():
+            if isinstance(obj, objects.System) and obj.hasCompressedPager():
+                raise RuntimeError("Cannot fork with an active RTLCMPV2 pager")
+
     drain()
 
     # Terminate helper threads that service parallel event queues.
