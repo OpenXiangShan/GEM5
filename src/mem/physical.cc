@@ -108,13 +108,18 @@ PhysicalMemory::PhysicalMemory(const std::string& _name,
     enableDedup(enable_mem_dedup),
     dedupMemManager(dedup_mem_manager)
 {
-    if (restoreFromXiangshanCpt && !mapToRawCpt) {
+    if (restoreFromXiangshanCpt &&
+        (!mapToRawCpt || !sharedBackstore.empty())) {
         const int fd = open(xsCptPath.c_str(), O_RDONLY);
         if (fd >= 0) {
-            // Let the compressed pager create its backing store on demand.
-            if (mem_util::CompressedPager::hasMagic(fd))
-                mapToRawCpt = true;
+            const bool is_compressed = mem_util::CompressedPager::hasMagic(fd);
             close(fd);
+            if (is_compressed) {
+                fatal_if(!sharedBackstore.empty(),
+                         "RTLCMPV2 is incompatible with shared_backstore");
+                // Let the compressed pager create its backing store on demand.
+                mapToRawCpt = true;
+            }
         }
     }
 
@@ -558,6 +563,8 @@ PhysicalMemory::unserializeStoreFrom(std::string filepath,
     bool is_compressed = mem_util::CompressedPager::hasMagic(fd);
     close(fd);
     if (is_compressed) {
+        fatal_if(!sharedBackstore.empty(),
+                 "RTLCMPV2 is incompatible with shared_backstore");
         fatal_if(store_id != 0 || backingStore.size() != 1 ||
                  backingStore.front().range.size() != size ||
                  (range_size && static_cast<uint64_t>(range_size) != size),
