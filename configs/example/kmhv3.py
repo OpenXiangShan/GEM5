@@ -158,6 +158,8 @@ def setKmhV3Params(args, system):
             if args.btb_tage_upper_bound:
                 cpu.branchPred.tage = BTBTAGEUpperBound(
                     usePathHashHistory=True)
+            else:
+                cpu.branchPred.tage.histLengths = [6, 13, 21, 30, 45, 76, 140, 340]
 
             cpu.branchPred.mbtb.trainingStage = "Resolve"
             cpu.branchPred.tage.trainingStage = "Resolve"
