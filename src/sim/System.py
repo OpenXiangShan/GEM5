@@ -58,6 +58,7 @@ class System(SimObject):
     cxx_exports = [
         PyBindMethod("getMemoryMode"),
         PyBindMethod("setMemoryMode"),
+        PyBindMethod("hasCompressedPager"),
     ]
 
     memories = VectorParam.AbstractMemory(Self.all,

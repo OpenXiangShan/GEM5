@@ -37,10 +37,15 @@ CompressedPager::hasMagic(int fd)
 } // namespace mem_util
 } // namespace gem5
 
-#if defined(__linux__) && !defined(NO_ZSTD_COMPRESSION)
+#if defined(__linux__) && !defined(NO_ZSTD_COMPRESSION) && \
+    __has_include(<linux/userfaultfd.h>)
+#include <linux/userfaultfd.h>
+#endif
+
+#if defined(UFFD_USER_MODE_ONLY) && defined(UFFD_FEATURE_MINOR_SHMEM) && \
+    defined(UFFDIO_REGISTER_MODE_MINOR) && defined(UFFDIO_CONTINUE)
 #include <fcntl.h>
 #include <linux/memfd.h>
-#include <linux/userfaultfd.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>

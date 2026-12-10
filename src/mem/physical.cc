@@ -558,7 +558,9 @@ PhysicalMemory::unserializeStoreFrom(std::string filepath,
     bool is_compressed = mem_util::CompressedPager::hasMagic(fd);
     close(fd);
     if (is_compressed) {
-        fatal_if(store_id != 0 || (range_size && range_size != size),
+        fatal_if(store_id != 0 || backingStore.size() != 1 ||
+                 backingStore.front().range.size() != size ||
+                 (range_size && static_cast<uint64_t>(range_size) != size),
                  "RTLCMPV2 requires one unchanged physical memory range");
         dedupMemManager->initCompressedImage(filepath.c_str(), size);
         backingStore[store_id].pmem = dedupMemManager->createCopyOnWriteBranch();
