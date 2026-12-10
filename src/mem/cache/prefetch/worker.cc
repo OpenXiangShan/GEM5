@@ -74,12 +74,13 @@ WorkerPrefetcher::transfer()
             }
         };
         if (queueFilter) {
-            if (alreadyInQueue(pfq, dpp_it->pfInfo, dpp_it->priority)) {
+            const int host = dpp_it->pfahead ? dpp_it->pfahead_host : 0;
+            if (alreadyInQueue(pfq, dpp_it->pfInfo, dpp_it->priority, host)) {
                 drop_local_packet();
                 DPRINTF(WorkerPref, "Worker: [%lx, %d] was already in pfq\n", dpp_it->pfInfo.getAddr(),
                         dpp_it->pfahead_host);
             } else if (alreadyInQueue(pfqMissingTranslation, dpp_it->pfInfo,
-                                      dpp_it->priority)) {
+                                      dpp_it->priority, host)) {
                 drop_local_packet();
                 DPRINTF(WorkerPref, "Worker: [%lx, %d] was already in pfq\n", dpp_it->pfInfo.getAddr(),
                         dpp_it->pfahead_host);

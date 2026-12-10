@@ -105,6 +105,8 @@ BOP::BOP(const BOPPrefetcherParams &p)
       issueConfThreshold(p.issue_conf_threshold),
       issueConfidence(0),
       enableStudentCover(p.enable_student_cover),
+      enableStudentL3Ahead(p.enable_student_cover && p.enable_student_l3_ahead),
+      studentL3BufferSize(p.student_l3_buffer_size),
       studentPoolSize(p.student_pool_size),
       studentConfAlpha(p.student_conf_alpha),
       studentCovThreshold(p.student_cov_threshold),
@@ -1112,7 +1114,8 @@ BOP::bestOffsetLearning(Addr x, bool late, const PrefetchInfo &pfi)
 
 void
 BOP::calculatePrefetch(const PrefetchInfo &pfi,
-        std::vector<AddrPriority> &addresses, bool late)
+        std::vector<AddrPriority> &addresses, bool late,
+        std::vector<AddrPriority> *direct_l3)
 {
     Addr addr = blockAddress(pfi.getAddr());
     Addr tag_x = tag(addr);
@@ -1135,16 +1138,18 @@ BOP::calculatePrefetch(const PrefetchInfo &pfi,
         studentOnTeacherPhaseEnd(bestOffset);
     }
 
-    // This prefetcher is a degree 1 prefetch, so it will only generate one
-    // prefetch at most per access
-    bool student_issue = studentShouldIssue();
-    int64_t issue_offset = studentSelectIssueOffset(bestOffset);
-    bool do_issue = (issuePrefetchRequests || student_issue) && issue_gate;
-    Addr prefetch_addr = addr + (issue_offset * (1ULL << lBlkSize));
+    const bool student_issue = studentShouldIssue();
+    const int64_t issue_offset = studentSelectIssueOffset(bestOffset);
+    const bool do_issue = (issuePrefetchRequests || student_issue) && issue_gate;
+    const Addr delta = issue_offset * (Addr{1} << lBlkSize);
+    const Addr prefetch_addr = addr + delta;
 
     if (do_issue) {
         stats.issuedOffsetDist.sample(issue_offset);
         sendPFWithFilter(pfi, prefetch_addr, addresses, 32, PrefetchSourceType::HWP_BOP);
+        if (enableStudentL3Ahead && hasHintDownStream() && cache->level() == 2) {
+            generateL3Ahead(pfi, prefetch_addr + delta, issue_offset, direct_l3);
+        }
         DPRINTF(BOPPrefetcher,
                 "Generated prefetch %#lx offset: %ld student %d "
                 "teacher_issue %d gate %d conf %u\n",
@@ -1199,6 +1204,40 @@ BOP::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriori
 }
 
 void
+BOP::generateL3Ahead(const PrefetchInfo &pfi, Addr addr, int64_t offset,
+                     std::vector<AddrPriority> *direct)
+{
+    stats.studentL3Generated++;
+    if (!crossPage && !samePage(pfi.getAddr(), addr)) {
+        stats.studentL3PageDrops++;
+        return;
+    }
+    if (!direct && l3PFRequestBuffer.size() >= studentL3BufferSize) {
+        stats.studentL3BufferFullDrops++;
+        return;
+    }
+
+    // L3 candidates do not reserve a line in the shared L2 BOP/CDP filter.
+    const auto src = PrefetchSourceType::HWP_BOP;
+    auto &request = direct ? direct->emplace_back(addr, 32, src) :
+        l3PFRequestBuffer.emplace_back(addr, 32, src, pfi.trigger_info);
+    request.pfahead = true;
+    request.pfahead_host = 3;
+    DPRINTF(BOPPrefetcher, "L3 candidate trigger %#x offset %d addr %#x "
+            "buffered %d\n", blockAddress(pfi.getAddr()), offset, addr, !direct);
+}
+
+void
+BOP::dequeueL3Request(std::vector<AddrPriority> &addresses)
+{
+    assert(hasL3Request());
+    addresses.push_back(l3PFRequestBuffer.front());
+    l3PFRequestBuffer.pop_front();
+    stats.studentL3BufferDequeued++;
+    DPRINTF(BOPPrefetcher, "Dequeue L3 candidate %#x\n", addresses.back().addr);
+}
+
+void
 BOP::notifyFill(const PacketPtr& pkt)
 {
 
@@ -1238,6 +1277,14 @@ BOP::BopStats::BopStats(statistics::Group *parent, unsigned student_pool_size,
           "Number of student delayed-coverage entries drained into the filter"),
       ADD_STAT(studentDelayQueueFullDropCount, statistics::units::Count::get(),
           "Number of student delayed-coverage entries dropped because the queue was full"),
+      ADD_STAT(studentL3Generated, statistics::units::Count::get(),
+          "L3 candidates generated before page and capacity checks"),
+      ADD_STAT(studentL3PageDrops, statistics::units::Count::get(),
+          "L3 candidates dropped by this BOP's page boundary check"),
+      ADD_STAT(studentL3BufferFullDrops, statistics::units::Count::get(),
+          "L3 candidates dropped because this BOP's L3 FIFO was full"),
+      ADD_STAT(studentL3BufferDequeued, statistics::units::Count::get(),
+          "L3 candidates selected from this BOP's FIFO by the L2 arbiter"),
       ADD_STAT(throttledCount, statistics::units::Count::get(), "Number of throttled prefetches")
 {
     issuedOffsetDist.init(-256, 257, 1).prereq(issuedOffsetDist);

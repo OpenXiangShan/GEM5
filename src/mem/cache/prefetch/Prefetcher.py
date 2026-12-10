@@ -849,6 +849,10 @@ class BOPPrefetcher(QueuedPrefetcher):
     victimOffsetsListSize = Param.Int(10, "The size of victimOffsetsList")
     restoreCycle = Param.Int(250000, "Cycles which Restore one offset from victimOffsetsList")
     enable_student_cover = Param.Bool(False, "Enable teacher-student coverage learner")
+    enable_student_l3_ahead = Param.Bool(
+        False, "Also prefetch twice the selected L2 BOP offset into L3 when student coverage is enabled")
+    student_l3_buffer_size = Param.Unsigned(
+        8, "Entries in this BOP's L3 candidate FIFO when prefetch buffering is enabled")
     student_teacher_top_n = Param.Unsigned(1, "Number of teacher winners injected into the student pool")
     student_pool_size = Param.Unsigned(4, "Maximum number of offsets retained by the student pool")
     student_conf_alpha = Param.Float(0.0, "Rolling confidence smoothing factor for student offsets")

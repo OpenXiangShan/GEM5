@@ -34,11 +34,7 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
 
     void addToQueue(std::list<DeferredPacket> &queue, DeferredPacket &dpp) override;
 
-    void addHintDownStream(Base *down_stream) override
-    {
-        hintDownStream = down_stream;
-        cdp->addHintDownStream(down_stream);
-    }
+    void addHintDownStream(Base *down_stream) override;
     void rxHint(BaseMMU::Translation *dpp) override;
     void pfHitNotify(float accuracy, PrefetchSourceType pf_source, const PacketPtr &pkt) override;
 
@@ -68,6 +64,7 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     DespacitoStreamPrefetcher* despacitoStream;
 
     const bool enableBOP;
+    bool preferLargeBopL3{true};
     const bool enableCDP;
     const bool enableCMC;
     const bool enableDespacitoStream;

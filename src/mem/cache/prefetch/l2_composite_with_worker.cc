@@ -69,6 +69,17 @@ L2CompositeWithWorkerPrefetcher::addToQueue(std::list<DeferredPacket> &queue, De
 }
 
 void
+L2CompositeWithWorkerPrefetcher::addHintDownStream(Base *down_stream)
+{
+    CompositeWithWorkerPrefetcher::addHintDownStream(down_stream);
+    cdp->addHintDownStream(down_stream);
+    largeBOP->addHintDownStream(down_stream);
+    smallBOP->addHintDownStream(down_stream);
+    filterByTargetLevel = down_stream && enableBOP &&
+        (largeBOP->studentL3AheadEnabled() || smallBOP->studentL3AheadEnabled());
+}
+
+void
 L2CompositeWithWorkerPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses,
                                                    bool late, PrefetchSourceType pf_source, bool miss_repeat)
 {
@@ -78,13 +89,19 @@ L2CompositeWithWorkerPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std:
     if (enableCDP) {
         cdp->calculatePrefetch(pfi, addresses);
     }
+    std::vector<AddrPriority> direct_l3;
     if (enableBOP) {
-        largeBOP->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::HWP_BOP);
-        smallBOP->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::HWP_BOP);
+        const bool bop_late = late && pf_source == PrefetchSourceType::HWP_BOP;
+        auto *direct = usePFBuffer ? nullptr : &direct_l3;
+        largeBOP->calculatePrefetch(pfi, addresses, bop_late, direct);
+        smallBOP->calculatePrefetch(pfi, addresses, bop_late, direct);
     }
     if (enableDespacitoStream) {
         despacitoStream->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::DespacitoStream);
     }
+    // Local candidates retain priority if direct issue is throttled.
+    for (const auto &request : direct_l3)
+        addresses.push_back(request);
 }
 
 void
@@ -238,46 +255,36 @@ L2CompositeWithWorkerPrefetcher::notifyFill(const PacketPtr &pkt)
     }
     addressGenBuffer.clear();
 }
-bool 
-L2CompositeWithWorkerPrefetcher::GetPFRequestsFromBuffer(std::vector<AddrPriority> &addresses) 
+bool
+L2CompositeWithWorkerPrefetcher::GetPFRequestsFromBuffer(std::vector<AddrPriority> &addresses)
 {
-    //here we decide which to send for this cycle
-    //L1 Streamstride>berti>SMS>CMC
-    //L2 Streamstride>SMS>vBOP>pbop>TP
-    if(pfq.size() == queueSize) {
-        return false;
+    const bool sent_l2 = pfq.size() < queueSize &&
+        (ticksToCycles(latestTransferTick) == ticksToCycles(curTick()) ||
+         largeBOP->GetPFRequestsFromBuffer(addresses) ||
+         smallBOP->GetPFRequestsFromBuffer(addresses) ||
+         despacitoStream->GetPFRequestsFromBuffer(addresses) ||
+         cdp->GetPFRequestsFromBuffer(addresses) ||
+         cmc->GetPFRequestsFromBuffer(addresses));
+
+    // Both BOPs can enqueue in one cycle. They share one L3 hint slot.
+    const bool large_ready = largeBOP->hasL3Request();
+    const bool small_ready = smallBOP->hasL3Request();
+    if (large_ready || small_ready) {
+        const bool take_large = large_ready && (preferLargeBopL3 || !small_ready);
+        (take_large ? largeBOP : smallBOP)->dequeueL3Request(addresses);
+        preferLargeBopL3 = !take_large;
+        return true;
     }
-    bool L2PFsent = false;
-    L2PFsent = ticksToCycles(latestTransferTick) == ticksToCycles(curTick());
-    if (!L2PFsent && largeBOP->hasPFRequestsInBuffer()){
-        L2PFsent = largeBOP->GetPFRequestsFromBuffer(addresses);
-    }
-    if (!L2PFsent && smallBOP->hasPFRequestsInBuffer()){
-        L2PFsent = smallBOP->GetPFRequestsFromBuffer(addresses);
-    }
-    if (!L2PFsent && despacitoStream->hasPFRequestsInBuffer()){
-        L2PFsent = despacitoStream->GetPFRequestsFromBuffer(addresses);
-    }
-    if (!L2PFsent && cdp->hasPFRequestsInBuffer()){
-        L2PFsent = cdp->GetPFRequestsFromBuffer(addresses);
-    }
-    if (!L2PFsent && cmc->hasPFRequestsInBuffer()){
-        L2PFsent = cmc->GetPFRequestsFromBuffer(addresses);
-    }
-    // For now we dont have L3PF
-    // bool L3PFsent = false;
-    // L3PFsent = stridestream_pfFilter_l2l3.GetPFAddrL3(addresses);
-    // if (!L3PFsent){
-    //     L3PFsent = sms_pfFilter.GetPFAddrL3(addresses);
-    // }
-    return L2PFsent;
+    return sent_l2;
 }
-bool L2CompositeWithWorkerPrefetcher::hasPFRequestsInBuffer() {
-    return  largeBOP->hasPFRequestsInBuffer() ||
-            smallBOP->hasPFRequestsInBuffer() ||
-            cmc->hasPFRequestsInBuffer() ||
-            cdp->hasPFRequestsInBuffer() ||
-            despacitoStream->hasPFRequestsInBuffer();
-        }
+
+bool
+L2CompositeWithWorkerPrefetcher::hasPFRequestsInBuffer()
+{
+    return largeBOP->hasPFRequestsInBuffer() || smallBOP->hasPFRequestsInBuffer() ||
+        cmc->hasPFRequestsInBuffer() || cdp->hasPFRequestsInBuffer() ||
+        despacitoStream->hasPFRequestsInBuffer() ||
+        largeBOP->hasL3Request() || smallBOP->hasL3Request();
+}
 }  // namespace prefetch
 }  // namespace gem5

@@ -1391,12 +1391,22 @@ Queued::translationComplete(DeferredPacket *dp, bool failed)
 
 bool
 Queued::alreadyInQueue(std::list<DeferredPacket> &queue,
-                                 const PrefetchInfo &pfi, int32_t priority)
+                       const PrefetchInfo &pfi, int32_t priority, int ahead_host)
 {
     bool found = false;
     iterator it;
-    for (it = queue.begin(); it != queue.end() && !found; it++) {
-        found = it->pfInfo.sameAddr(pfi);
+    if (filterByTargetLevel) {
+        const int local_level = cache->level();
+        const int target = std::max(local_level, ahead_host);
+        it = std::find_if(queue.begin(), queue.end(), [&](const DeferredPacket &entry) {
+            const int host = entry.pfahead ? entry.pfahead_host : 0;
+            return entry.pfInfo.sameAddr(pfi) && std::max(local_level, host) == target;
+        });
+        found = it != queue.end();
+    } else {
+        for (it = queue.begin(); it != queue.end() && !found; it++) {
+            found = it->pfInfo.sameAddr(pfi);
+        }
     }
 
     /* If the address is already in the queue, update priority and leave */
@@ -1472,10 +1482,11 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
 {
     int32_t priority = addr_prio.priority;
     if (queueFilter) {
-        if (alreadyInQueue(pfq, new_pfi, priority)) {
+        const int host = addr_prio.pfahead ? addr_prio.pfahead_host : 0;
+        if (alreadyInQueue(pfq, new_pfi, priority, host)) {
             return;
         }
-        if (alreadyInQueue(pfqMissingTranslation, new_pfi, priority)) {
+        if (alreadyInQueue(pfqMissingTranslation, new_pfi, priority, host)) {
             return;
         }
     }

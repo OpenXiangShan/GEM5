@@ -206,6 +206,8 @@ class Queued : public Base
 
     /** Filter prefetches if already queued */
     const bool queueFilter;
+    /** Include the destination in queue lookups when issuing to two levels. */
+    bool filterByTargetLevel{false};
 
     /** Snoop the cache before generating prefetch (cheating basically) */
     const bool cacheSnoop;
@@ -429,10 +431,11 @@ class Queued : public Base
      * @param queue selected queue to check
      * @param pfi information of the prefetch request to be added
      * @param priority priority of the prefetch request to be added
+     * @param ahead_host destination of an ahead request, or zero for local issue
      * @return True if the prefetch request was found in the queue
      */
     bool alreadyInQueue(std::list<DeferredPacket> &queue,
-                        const PrefetchInfo &pfi, int32_t priority);
+                        const PrefetchInfo &pfi, int32_t priority, int ahead_host);
     bool alreadyInQueue(std::list<DeferredPacket> &queue,
                                     Addr addr, bool isSecure, int32_t priority);
 

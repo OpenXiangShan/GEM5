@@ -190,6 +190,9 @@ class BOP : public Queued
 
         /** Teacher-student coverage learner parameters */
         const bool enableStudentCover;
+        const bool enableStudentL3Ahead;
+        const unsigned studentL3BufferSize;
+        std::deque<AddrPriority> l3PFRequestBuffer;
         const unsigned studentPoolSize;
         const double studentConfAlpha;
         const double studentCovThreshold;
@@ -302,6 +305,8 @@ class BOP : public Queued
 
         bool sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriority> &addresses, int prio,
                               PrefetchSourceType src);
+        void generateL3Ahead(const PrefetchInfo &pfi, Addr addr,
+                             int64_t offset, std::vector<AddrPriority> *direct);
 
         struct BopStats : public statistics::Group
         {
@@ -323,6 +328,10 @@ class BOP : public Queued
             statistics::Scalar studentDelayQueueInsertCount;
             statistics::Scalar studentDelayQueueDrainCount;
             statistics::Scalar studentDelayQueueFullDropCount;
+            statistics::Scalar studentL3Generated;
+            statistics::Scalar studentL3PageDrops;
+            statistics::Scalar studentL3BufferFullDrops;
+            statistics::Scalar studentL3BufferDequeued;
             statistics::Scalar throttledCount;
         } stats;
 
@@ -343,8 +352,13 @@ class BOP : public Queued
 
         using Queued::calculatePrefetch;
 
-        void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, bool late);
-        
+        void calculatePrefetch(const PrefetchInfo &pfi,
+                               std::vector<AddrPriority> &addresses, bool late,
+                               std::vector<AddrPriority> *direct_l3 = nullptr);
+        bool studentL3AheadEnabled() const { return enableStudentL3Ahead; }
+        bool hasL3Request() const { return !l3PFRequestBuffer.empty(); }
+        void dequeueL3Request(std::vector<AddrPriority> &addresses);
+
         bool tryAddOffset(int64_t offset, bool late = false);
 };
 
