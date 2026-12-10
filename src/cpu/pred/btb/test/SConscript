@@ -79,3 +79,7 @@ env.Append(UNITTESTS=['uras.test',
         'jump_ahead.test',
         'fetch_target_queue.test',
         'decoupled_bpred.test'])
+
+# Exercise real SimObjects with generated parameters and statistics.
+Executable('smt_tags.test', 'smt_tags.test.cc', '../../../../base/date.cc',
+           with_tag('gem5 lib'))

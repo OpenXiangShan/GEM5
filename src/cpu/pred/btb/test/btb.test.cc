@@ -280,7 +280,7 @@ TEST_F(BTBTest, NextPageCandidateDoesNotReachStageConsumers)
     EXPECT_EQ(s3.getTarget(64), next_page);
     EXPECT_EQ(s3.getGHistUpdate().shamt, 0);
     EXPECT_TRUE(predictions.front().match(s3, 64).first);
-    EXPECT_TRUE(mbtb->getPredictedEntriesNoSideEffect(start_pc, 0, 0).empty());
+    EXPECT_TRUE(mbtb->getPredictedEntriesNoSideEffect(start_pc, 0).empty());
 }
 
 TEST(FullBTBPredictionTest, AbsentStageCannotMatchValidFallthrough)
@@ -381,7 +381,7 @@ TEST_F(BTBTest, PrivateVictimCachesKeepSamePcTargetsIndependent)
 
     for (ThreadID tid = 0; tid < 2; ++tid) {
         const auto entries = btb.getPredictedEntriesNoSideEffect(
-            startPC, tid, 0);
+            startPC, tid);
         std::vector<FullBTBPrediction> predictions(4);
         for (auto &prediction : predictions) {
             prediction.tid = tid;
@@ -425,7 +425,7 @@ TEST_F(BTBTest, PrivateVictimCacheReplacementDoesNotEvictOtherThread)
         for (unsigned i = first; i < first + residentEntries; ++i) {
             const Addr pc = 0x1000 + i * 64;
             const auto entries = btb.getPredictedEntriesNoSideEffect(
-                pc, tid, 0);
+                pc, tid);
             ASSERT_EQ(entries.size(), 1) << "tid=" << tid << " i=" << i;
             EXPECT_EQ(entries[0].branch.pc, pc);
             EXPECT_EQ(entries[0].branch.target,
@@ -448,7 +448,7 @@ TEST_F(BTBTest, DisabledVictimCacheSupportsTidPartitionedStorage)
                 &btb, startPC, branch, true,
                 boost::dynamic_bitset<>(8, 0), tid);
         }
-        EXPECT_EQ(btb.getPredictedEntriesNoSideEffect(startPC, tid, 0).size(),
+        EXPECT_EQ(btb.getPredictedEntriesNoSideEffect(startPC, tid).size(),
                   4);
     }
     EXPECT_EQ(btb.btbStats.victimCacheHit, 0);

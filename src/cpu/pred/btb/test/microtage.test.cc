@@ -49,7 +49,6 @@ makeStagePred(Addr start_pc, const std::vector<BTBEntry> &entries,
 {
     FullBTBPrediction pred;
     pred.tid = 0;
-    pred.asidHash = 0;
     pred.bbStart = start_pc;
     pred.btbEntries.assign(entries.begin(), entries.end());
     for (auto &entry : pred.btbEntries) {
@@ -84,10 +83,11 @@ class MicroTAGES3UpdateTest : public ::testing::Test
     }
 
     bool
-    predictTaken(MicroTAGE *predictor, Addr start_pc, const BTBEntry &entry)
+    predictTaken(MicroTAGE *predictor, Addr start_pc, const BTBEntry &entry,
+                 ThreadID tid = 0)
     {
         std::vector<FullBTBPrediction> stage_preds(1);
-        stage_preds[0].tid = 0;
+        stage_preds[0].tid = tid;
         stage_preds[0].bbStart = start_pc;
         stage_preds[0].btbEntries = {entry};
         predictor->putPCHistory(start_pc, boost::dynamic_bitset<>(64), stage_preds);
@@ -127,6 +127,18 @@ TEST_F(MicroTAGES3UpdateTest, LearnsFromS3TeacherDirection)
     bool after = predictTaken(tage.get(), 0x1000, entry);
     EXPECT_FALSE(before);
     EXPECT_TRUE(after);
+}
+
+TEST_F(MicroTAGES3UpdateTest, SharedTableTeacherTrainsOnlyItsThread)
+{
+    const Addr start = 0x1000;
+    const auto entry = makeCondEntry(start + 4, -1);
+    auto teacher = makeStagePred(start, {entry}, {{entry.branch.pc, true}});
+    teacher.tid = 1;
+    primePrediction(tage.get(), teacher);
+    tage->updateUsingS3Pred(teacher);
+    EXPECT_TRUE(predictTaken(tage.get(), start, entry, 1));
+    EXPECT_FALSE(predictTaken(tage.get(), start, entry, 0));
 }
 
 TEST_F(MicroTAGES3UpdateTest, S3NoHitStatsMirrorPredictionAccounting)
@@ -181,7 +193,7 @@ TEST_F(MicroTAGES3UpdateTest, S3AllocationCountersStaySplitFromNormalUpdateCount
     uint64_t allocated_index = 0;
     uint64_t allocated_way = 0;
     bool allocated = tage->handleNewEntryAllocation(
-        seed.bbStart, entry, true, 0, meta, seed.asidHash,
+        seed.bbStart, entry, true, 0, meta,
         MicroTAGE::TrainingMode::S3Update,
         allocated_table, allocated_index, allocated_way);
 
@@ -201,8 +213,7 @@ TEST_F(MicroTAGES3UpdateTest, S3AllocationFailureAndResetCountersStaySplit)
 
     const unsigned blocked_table = tage->numPredictors - 1;
     Addr blocked_index = tage->getTageIndex(
-        seed.bbStart, blocked_table, meta->indexFoldedHist[blocked_table].get(),
-        seed.asidHash);
+        seed.bbStart, blocked_table, meta->indexFoldedHist[blocked_table].get(), 0);
     auto &blocked_way = tage->tageTable[blocked_table][blocked_index][0];
     blocked_way = MicroTAGE::TageEntry(0x55, 3, entry.branch.pc);
     blocked_way.useful = true;
@@ -213,7 +224,7 @@ TEST_F(MicroTAGES3UpdateTest, S3AllocationFailureAndResetCountersStaySplit)
     uint64_t allocated_index = 0;
     uint64_t allocated_way = 0;
     bool allocated = tage->handleNewEntryAllocation(
-        seed.bbStart, entry, true, blocked_table, meta, seed.asidHash,
+        seed.bbStart, entry, true, blocked_table, meta,
         MicroTAGE::TrainingMode::S3Update,
         allocated_table, allocated_index, allocated_way);
 

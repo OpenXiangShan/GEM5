@@ -92,29 +92,13 @@ flowchart TD
 
 ## 4. 分支预测与前端命名空间
 
-FS-SMT 中，不同线程可能运行在相同或不同地址空间。PC 本身不足以同时表达 control-flow history 和地址空间身份。
+每个硬件线程按 `tid` 维护预测历史和 RAS 状态。预测结果、FTQ entry 和训练 stream 携带同一个 `tid`，使 lookup、resolve 和 update 都能找到对应线程的状态。
 
-预测路径因此采用两层区分：
+共享 tagged 表时，uBTB、aBTB、mBTB、MicroTAGE、TAGE 和 ITTAGE 将 `tid` 异或进 tag。两个线程在相同 PC、相同历史下访问同一行，得到不同的 tag，仍可互相替换。mBTB 将被替换的条目送回原线程的 victim cache。开启 `smtTidPartitioned` 时，线程各自使用独立的存储分区，tag 只取原有的 PC 和历史输入。单线程使用 `tid = 0`，异或保持原 tag。
 
-1. `BTBTAGE`、`ITTAGE`、`MicroTAGE`、`MGSC` 和 `RAS` 等历史或状态按 `tid` 保存。
-2. BTB/TAGE 类结构的 tag 或 index 注入从 `satp` 提取并折叠得到的 ASID hash。
+MGSC 主表没有 tag。块起始 PC 与各表使用的历史或 bias 输入决定逻辑行，branch PC 选择行内计数器。分区模式将逻辑行映射到所属线程的半表。weight 表和可选的 PC threshold 表在两种模式下均由两个线程共享，按块起始 PC 读写。同一硬件线程切换地址空间后会继续使用已有的预测器条目。
 
-per-thread history 避免两个线程互相改写控制流上下文。ASID hash 用于降低不同地址空间中相同 PC 的结构 alias，但 hash 不是完整 ASID，不能把它理解为绝对隔离。
-
-预测结果、FTQ entry 和训练 stream 都继续携带 `tid` 与 `asidHash`。这样 lookup、发布和 update 使用同一命名上下文。
-
-关键不变量：
-
-- history 的 owner 是 thread
-- BTB 命名空间至少包含 PC 和折叠后的地址空间信息
-- prediction、resolve 和 update 不能在传播中丢失 `tid` 或 `asidHash`
-
-主要代码入口：
-
-- `src/cpu/pred/btb/decoupled_bpred.cc`：提取 ASID hash，并把它放入预测与训练路径
-- `src/cpu/pred/btb/common.hh`：ASID hash folding、tag injection 和 index xor
-- `src/cpu/pred/btb/btb_tage.cc`、`btb_ittage.cc`、`microtage.cc`、`btb_mgsc.cc`：per-thread state 与 ASID-aware lookup/update
-- `src/cpu/pred/btb/ras.cc`：per-thread RAS 状态
+存储分区与 tag 计算见 `src/cpu/pred/btb/timed_base_pred.hh`，MGSC 行与计数器的选择见 `src/cpu/pred/btb/btb_mgsc.cc`。
 
 ## 5. Fetch：线程本地状态与压力反馈
 
@@ -276,7 +260,7 @@ gem5 与 reference 的 store 可见时点可能存在短窗口差异。实现保
 
 当前设计仍包含明确取舍：
 
-- ASID 使用折叠 hash，降低 alias 而非完全消除 alias。
+- 共享 tagged 表允许线程间替换，MGSC 的共享计数器也可能受到另一线程的训练影响。
 - Dynamic 策略提高利用率，但可能增加线程间干扰。
 - Partitioned 策略改善隔离，但会留下暂时不可复用的容量。
 - DynamicBorrowing 依赖 donor 判定和 hold/reserve 参数，公平性与利用率需要用统计数据验证。
@@ -292,5 +276,5 @@ gem5 与 reference 的 store 可见时点可能存在短窗口差异。实现保
 4. `src/cpu/o3/fetch.cc`、`iew.cc`、`commit.cc`：周期级线程仲裁和压力传播。
 5. `src/cpu/o3/rob.cc`、`issue_queue.cc`：共享后端结构的 ownership 与容量规则。
 6. `src/cpu/o3/lsq.cc`、`lsq_unit.cc`：容量、ordering、visibility 和 request lifetime。
-7. `src/cpu/pred/btb/`：per-thread predictor state 与 ASID-aware 命名空间。
+7. `src/cpu/pred/btb/`：per-thread predictor state、共享 tag 与存储分区。
 8. `configs/common/FSConfig.py`、`src/dev/riscv/hart_ctrl.cc`、`src/cpu/base.cc`：FS bring-up 与验证闭环。
