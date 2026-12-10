@@ -569,8 +569,9 @@ BTBMGSC::lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEnt
             const auto &info =
                 tage_info != tageInfoForMgscs.end() ? tage_info->second : missing_tage_info;
             auto pred = generateSinglePrediction(btb_entry, startPC, info, tid, asidHash);
-            threadMeta[tid]->preds[btb_entry.branch.pc] = pred;
             btb_entry.taken = pred.taken;
+            threadMeta[tid]->preds.insert_or_assign(
+                btb_entry.branch.pc, std::move(pred));
         }
     }
 }
@@ -684,7 +685,7 @@ BTBMGSC::refreshPredictionMeta(Addr startAddr,
  */
 void
 BTBMGSC::updatePredTable(std::vector<std::vector<std::vector<int16_t>>> &table,
-                         const std::vector<unsigned> &tableIndices, unsigned numTables, Addr pc, bool actual_taken)
+                         const PredictionIndices &tableIndices, unsigned numTables, Addr pc, bool actual_taken)
 {
     for (unsigned int i = 0; i < numTables; ++i) {
         auto [idx1, idx2] = posHash(pc, tableIndices[i]);
@@ -892,7 +893,7 @@ BTBMGSC::updateSinglePredictor(
         auto effective_gate = pred.tage_conf_high ? (total_thres / 2)
             : (pred.tage_conf_mid ? (total_thres / 4) : (total_thres / 8));
         auto margin = std::abs(total_sum) - effective_gate;
-        auto indexAt = [](const std::vector<unsigned> &indices, size_t idx) -> uint64_t {
+        auto indexAt = [](const PredictionIndices &indices, size_t idx) -> uint64_t {
             return idx < indices.size() ? indices[idx] : 0;
         };
         MgscTrace t;
