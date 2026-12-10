@@ -77,6 +77,15 @@ class BertiPrefetcher : public Queued
             }
         }
 
+        void resetLearningState()
+        {
+            counter = 0;
+            for (auto &info : deltas) {
+                info = DeltaInfo{};
+            }
+            bestDelta = DeltaInfo{};
+        }
+
         void updateStatus()
         {
             uint8_t max_cov = 0;

@@ -133,7 +133,8 @@ BertiPrefetcher::updateHistoryTable(const PrefetchInfo &pfi)
                 statsBerti.entryEvicts++;
                 evictedDeltas[blk_delta] = evictedDeltas.count(blk_delta) ? evictedDeltas[blk_delta] + 1 : 1;
             }
-            // only when hysteresis is false
+            entry->resetLearningState();
+            entry->hysteresis = false;
             entry->pc = pfi.getPC();
             entry->contextId = context_id;
             entry->history.clear();
