@@ -189,7 +189,6 @@ TEST(FdipTwoPrefetchTest, TraceTakenBranchLengths)
     for (const unsigned bytes : {1u, 2u, 3u, 5u, 6u, 15u}) {
         SCOPED_TRACE(bytes);
         pred.controlBytes = bytes;
-        EXPECT_EQ(fdipDemandEndPC(pred, 66, false), pred.demandEndPC());
         EXPECT_FALSE(fdipTargetLines(pred, 64, 66, false).crossLine);
 
         const auto lines = fdipTargetLines(pred, 64, 66, true);
@@ -204,7 +203,6 @@ TEST(FdipTwoPrefetchTest, TraceTakenBranchClipsAtPageTail)
 {
     const FetchBlockPrediction pred{81, 0x80001fc0, 0x80002000, true,
                                     0x80001ff8, 0, 15};
-    EXPECT_EQ(fdipDemandEndPC(pred, 66, true), 0x80002000u);
     const auto lines = fdipTargetLines(pred, 64, 66, true);
     EXPECT_EQ(lines.firstLine, 0x80001fc0u);
     EXPECT_FALSE(lines.crossLine);
@@ -214,7 +212,6 @@ TEST(FdipTwoPrefetchTest, TraceOneByteReturnKeepsDemandFootprint)
 {
     const FetchBlockPrediction pred{82, 0x80001021, 0x80001060, true,
                                     0x8000103f, 0, 1};
-    EXPECT_EQ(fdipDemandEndPC(pred, 66, true), pred.demandEndPC());
     EXPECT_TRUE(fdipTargetLines(pred, 64, 66, true).crossLine);
 }
 
@@ -222,19 +219,51 @@ TEST(FdipTwoPrefetchTest, TraceTakenBranchRespectsTinyBuffer)
 {
     const FetchBlockPrediction pred{83, 0x8000103b, 0x80001060, true,
                                     0x8000103b, 0, 7};
-    EXPECT_EQ(fdipDemandEndPC(pred, 4, true), 0x8000103fu);
     EXPECT_FALSE(fdipTargetLines(pred, 64, 4, true).crossLine);
     EXPECT_TRUE(fdipTargetLines(pred, 64, 66, true).crossLine);
 }
 
+TEST(FdipTwoPrefetchTest, TraceRefillBeyondInitialBufferWindow)
+{
+    // 64B fetch buffer: initial fetch from 0x1000 stops at 0x1040, but the
+    // 7B branch at 0x103c refills from controlPC and crosses into 0x1040.
+    const FetchBlockPrediction buf64{84, 0x80001000, 0x80001040, true,
+                                     0x8000103c, 0, 7};
+    EXPECT_FALSE(fdipTargetLines(buf64, 64, 64, false).crossLine);
+    EXPECT_TRUE(fdipTargetLines(buf64, 64, 64, true).crossLine);
+
+    // 4B fetch buffer: initial fetch from 0x103b stops at 0x103f, while the
+    // refill at controlPC=0x103f crosses into line 0x1040.
+    const FetchBlockPrediction buf4{85, 0x8000103b, 0x80001040, true,
+                                    0x8000103f, 0, 4};
+    EXPECT_FALSE(fdipTargetLines(buf4, 64, 4, false).crossLine);
+    EXPECT_TRUE(fdipTargetLines(buf4, 64, 4, true).crossLine);
+
+    // 1B return at line tail under 4B buffer also refills across 0x1040.
+    const FetchBlockPrediction ret1{86, 0x8000103b, 0x80001040, true,
+                                    0x8000103f, 0, 1};
+    EXPECT_TRUE(fdipTargetLines(ret1, 64, 4, true).crossLine);
+
+    // Taken branch already on the second line under a small buffer.
+    const FetchBlockPrediction line1{87, 0x80001000, 0x80001060, true,
+                                     0x80001044, 0, 4};
+    EXPECT_FALSE(fdipTargetLines(line1, 64, 4, false).crossLine);
+    EXPECT_TRUE(fdipTargetLines(line1, 64, 4, true).crossLine);
+}
+
 TEST(FdipTwoPrefetchTest, TraceTakenBranchSaturatesAtMaxAddr)
 {
-    const FetchBlockPrediction pred{84, MaxAddr - 63, MaxAddr, true,
+    const FetchBlockPrediction pred{88, MaxAddr - 63, MaxAddr, true,
                                     MaxAddr - 3, 0, 15};
-    EXPECT_EQ(fdipDemandEndPC(pred, 66, true), MaxAddr);
     const auto lines = fdipTargetLines(pred, 64, 66, true);
     EXPECT_EQ(lines.firstLine, MaxAddr - 63);
     EXPECT_FALSE(lines.crossLine);
+
+    const FetchBlockPrediction prev_line{89, MaxAddr - 127, MaxAddr, true,
+                                         MaxAddr - 67, 0, 15};
+    const auto prev = fdipTargetLines(prev_line, 64, 64, true);
+    EXPECT_EQ(prev.firstLine, MaxAddr - 127);
+    EXPECT_TRUE(prev.crossLine);
 }
 
 } // namespace

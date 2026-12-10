@@ -6,10 +6,8 @@
 #ifndef __CPU_O3_FDIP_TWO_PREFETCH_HH__
 #define __CPU_O3_FDIP_TWO_PREFETCH_HH__
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
-#include <limits>
 
 #include "arch/riscv/page_size.hh"
 #include "base/types.hh"
@@ -58,33 +56,61 @@ fdipTargetLines(uint64_t ftq_id, Addr start_pc, Addr demand_end_pc,
     return {ftq_id, start_pc, start_pc & line_mask, range[1] > 0};
 }
 
-inline Addr
-fdipDemandEndPC(const branch_prediction::btb_pred::FetchBlockPrediction &pred,
-                unsigned buffer_capacity, bool trace_mode)
+inline bool
+fdipTraceRefillCrossesLine(
+    const branch_prediction::btb_pred::FetchBlockPrediction &pred,
+    unsigned line_size, unsigned buffer_capacity)
 {
-    const Addr base_end = pred.demandEndPC();
-    if (!trace_mode || !pred.taken || pred.controlPC < pred.startPC ||
-        pred.controlPC >= pred.endPC || pred.controlBytes == 0) {
-        return base_end;
+    if (!pred.taken || pred.controlPC < pred.startPC ||
+        pred.controlPC >= pred.endPC || pred.controlBytes == 0 ||
+        buffer_capacity == 0) {
+        return false;
+    }
+    if (pred.controlPC / RiscvISA::PageBytes !=
+        pred.startPC / RiscvISA::PageBytes) {
+        return false;
     }
 
-    // Cover both the initial fetch and any trace metadata byte refill.
-    const Addr span = traceMetadataFetchBytes(
+    const Addr line_mask = ~(Addr(line_size) - 1);
+    const Addr first_line = pred.startPC & line_mask;
+    if (first_line % RiscvISA::PageBytes + line_size >=
+        RiscvISA::PageBytes) {
+        return false;
+    }
+    if ((pred.controlPC & line_mask) > first_line) {
+        return true;
+    }
+
+    // Evaluate the trace refill footprint from controlPC so a smaller
+    // fetchBufferSize does not clip the branch's metadata refill relative to
+    // pred.startPC.
+    const unsigned span = traceMetadataFetchBytes(
         pred.controlPC, pred.controlBytes, buffer_capacity);
-    constexpr Addr max_addr = std::numeric_limits<Addr>::max();
-    const Addr trace_end = span > max_addr - pred.controlPC
-        ? max_addr : pred.controlPC + span;
-    return std::max(base_end, trace_end);
+    if (span == 0) {
+        return false;
+    }
+    const Addr last_byte = pred.controlPC + (span - 1);
+    if ((last_byte & line_mask) > first_line) {
+        return true;
+    }
+
+    const auto refill = demandFetchRange(
+        pred.controlPC, pred.demandEndPC(), line_size, buffer_capacity);
+    return refill[1] > 0;
 }
 
 inline FdipTargetLines
 fdipTargetLines(const branch_prediction::btb_pred::FetchBlockPrediction &pred,
                 unsigned line_size, unsigned buffer_capacity, bool trace_mode)
 {
-    return fdipTargetLines(
-        pred.ftqId, pred.startPC,
-        fdipDemandEndPC(pred, buffer_capacity, trace_mode),
+    auto target = fdipTargetLines(
+        pred.ftqId, pred.startPC, pred.demandEndPC(),
         line_size, buffer_capacity);
+    if (trace_mode && !target.crossLine &&
+        fdipTraceRefillCrossesLine(pred, line_size, buffer_capacity)) {
+        target.crossLine = true;
+    }
+    return target;
 }
 
 /**
