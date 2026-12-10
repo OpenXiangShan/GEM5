@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import random
@@ -51,6 +52,7 @@ IPC_STATS = (
 class ScenarioRef:
     stats: Path
     tid: int
+    config: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,7 @@ class ThreadInput:
 class PairInput:
     stats: Path
     tids: tuple[int, int]
+    config: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -188,7 +191,17 @@ def _scenario_ref(value: Any, field: str, base_dir: Path) -> ScenarioRef:
     path = Path(stats).expanduser()
     if not path.is_absolute():
         path = base_dir / path
-    return ScenarioRef(path.resolve(), tid)
+    path = path.resolve()
+    config = value.get("config")
+    if config is None:
+        config_path = path.parent / "config.ini"
+    elif not isinstance(config, str) or not config:
+        raise FairnessError(f"{field}.config must be a non-empty path")
+    else:
+        config_path = Path(config).expanduser()
+        if not config_path.is_absolute():
+            config_path = base_dir / config_path
+    return ScenarioRef(path, tid, config_path.resolve())
 
 
 def _pair_input(value: Any, field: str, base_dir: Path) -> PairInput:
@@ -209,7 +222,17 @@ def _pair_input(value: Any, field: str, base_dir: Path) -> PairInput:
     path = Path(stats).expanduser()
     if not path.is_absolute():
         path = base_dir / path
-    return PairInput(path.resolve(), (tids[0], tids[1]))
+    path = path.resolve()
+    config = value.get("config")
+    if config is None:
+        config_path = path.parent / "config.ini"
+    elif not isinstance(config, str) or not config:
+        raise FairnessError(f"{field}.config must be a non-empty path")
+    else:
+        config_path = Path(config).expanduser()
+        if not config_path.is_absolute():
+            config_path = base_dir / config_path
+    return PairInput(path, (tids[0], tids[1]), config_path.resolve())
 
 
 def _manifest_from_payload(payload: Any, base_dir: Path, label: str) -> Manifest:
@@ -318,6 +341,111 @@ def _ratio(numerator: float, denominator: float, label: str) -> float:
     if numerator < 0:
         raise FairnessError(f"{label}: numerator must be non-negative, got {numerator}")
     return numerator / denominator
+
+
+CONFIG_COMMON_KEYS = (
+    "numROBEntries",
+    "LQEntries",
+    "SQEntries",
+    "RARQEntries",
+    "RAWQEntries",
+    "SbufferEntries",
+    "decodeWidth",
+    "renameWidth",
+    "commitWidth",
+    "fetchWidth",
+    "numPhysIntRegs",
+    "numPhysFloatRegs",
+    "numPhysVecRegs",
+    "numPhysVecPredRegs",
+    "smtFTQMode",
+    "smtFTQPolicy",
+)
+
+CONFIG_EXPECTED_MODES = {
+    "Dynamic": {
+        "enableSpMT": "false",
+        "smtROBPolicy": "DynamicBorrowing",
+        "smtLSQMode": "Shared",
+        "smtLSQPolicy": "DynamicBorrowing",
+    },
+    "SpMT": {
+        "enableSpMT": "true",
+        "smtROBPolicy": "Partitioned",
+        "smtLSQMode": "Independent",
+        "smtLSQPolicy": "Partitioned",
+        "smtPregPolicy": "Partitioned",
+    },
+}
+
+
+def _read_config(path: Path) -> tuple[dict[str, str], str]:
+    if not path.is_file():
+        raise FairnessError(f"config file does not exist: {path}")
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("[") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return values, digest
+
+
+def audit_pair_configs(manifest: Manifest) -> dict[str, Any]:
+    configs: list[tuple[str, Path, str]] = [
+        ("PairA", manifest.pair_a.config, "Dynamic"),
+        ("PairB", manifest.pair_b.config, "SpMT"),
+    ]
+    for thread_index, thread in enumerate(manifest.threads):
+        configs.append(
+            (f"SoloA.thread{thread_index}", thread.solo_a.config, "Dynamic")
+        )
+        configs.append(
+            (f"SoloB.thread{thread_index}", thread.solo_b.config, "SpMT")
+        )
+
+    parsed: list[tuple[str, Path, str, dict[str, str], str]] = []
+    for scenario, path, mode in configs:
+        if path is None:
+            raise FairnessError(f"{scenario}: config path is missing")
+        values, digest = _read_config(path)
+        for key, expected in CONFIG_EXPECTED_MODES[mode].items():
+            actual = values.get(key)
+            if actual != expected:
+                raise FairnessError(
+                    f"{scenario}: {key}={actual!r}, expected {expected!r} "
+                    f"for {mode} mode ({path})"
+                )
+        parsed.append((scenario, path, mode, values, digest))
+
+    reference = parsed[0][3]
+    for key in CONFIG_COMMON_KEYS:
+        expected = reference.get(key)
+        if expected is None:
+            raise FairnessError(f"PairA config is missing common field {key}")
+        for scenario, path, _, values, _ in parsed[1:]:
+            actual = values.get(key)
+            if actual != expected:
+                raise FairnessError(
+                    f"configuration mismatch for {key}: PairA={expected!r}, "
+                    f"{scenario}={actual!r} ({path})"
+                )
+
+    return {
+        "status": "pass",
+        "configs": [
+            {
+                "scenario": scenario,
+                "mode": mode,
+                "path": str(path),
+                "sha256": digest,
+            }
+            for scenario, path, mode, _, digest in parsed
+        ],
+        "common_fields": {key: reference[key] for key in CONFIG_COMMON_KEYS},
+    }
 
 
 def _pair_metrics(values: Iterable[float], name: str) -> dict[str, float]:
@@ -506,6 +634,7 @@ def causal_attribution(manifest: Manifest) -> dict[str, Any]:
 
 
 def compute(manifest: Manifest) -> dict[str, Any]:
+    config_audit = audit_pair_configs(manifest)
     pair_a_stats = read_stats(manifest.pair_a.stats)
     pair_b_stats = read_stats(manifest.pair_b.stats)
 
@@ -584,6 +713,7 @@ def compute(manifest: Manifest) -> dict[str, Any]:
 
     return {
         "pair": manifest.pair,
+        "config_audit": config_audit,
         "measurement": manifest.measurement,
         "threads": thread_rows,
         "summary": {
@@ -790,6 +920,14 @@ def write_batch_outputs(results: list[dict[str, Any]], output_dir: Path) -> None
                     "",
                 ]
             )
+    lines.extend(
+        [
+            "Pair configuration audit: passed. PairA/PairB/SoloA/SoloB share",
+            "the same production microarchitecture fields; only the expected",
+            "Dynamic SMT and SpMT policy fields differ.",
+            "",
+        ]
+    )
     lines.extend([
         "## Pair metrics",
         "",

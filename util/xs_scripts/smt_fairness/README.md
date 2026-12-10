@@ -33,6 +33,8 @@ causal attribution.
 ## Manifest
 
 Paths may be absolute or relative to the manifest file.
+Each scenario may specify `config`; when omitted, `config.ini` beside the
+stats file is used.
 
 ```json
 {
@@ -83,6 +85,12 @@ The CPU exports these per-thread no-progress statistics used by the report:
 - `system.cpu.noProgressCycles`
 - `system.cpu.noProgressMaxCycles`
 - `system.cpu.noProgressCurrentCycles`
+
+Before computing metrics, the analyzer audits the PairA/PairB/SoloA/SoloB
+configurations. Dynamic SMT must use dynamic ROB/LSQ policies, SpMT must use
+partitioned ROB/LSQ policies, and both must share the same production
+microarchitecture fields such as ROB, LSQ, width, and physical-register sizes.
+Legacy SpMT data with shared LSQ policies is rejected.
 
 ## Usage
 

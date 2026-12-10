@@ -33,6 +33,34 @@ def write_stats(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def write_config(path: Path, mode: str, *, old_spmt: bool = False) -> None:
+    dynamic = mode == "dynamic"
+    lines = [
+        f"enableSpMT={'false' if dynamic else 'true'}",
+        f"smtROBPolicy={'DynamicBorrowing' if dynamic else 'Partitioned'}",
+        f"smtLSQMode={'Shared' if dynamic or old_spmt else 'Independent'}",
+        f"smtLSQPolicy={'DynamicBorrowing' if dynamic or old_spmt else 'Partitioned'}",
+        f"smtPregPolicy={'Dynamic' if dynamic else 'Partitioned'}",
+        "numROBEntries=352",
+        "LQEntries=120",
+        "SQEntries=64",
+        "RARQEntries=72",
+        "RAWQEntries=32",
+        "SbufferEntries=16",
+        "decodeWidth=5",
+        "renameWidth=5",
+        "commitWidth=8",
+        "fetchWidth=32",
+        "numPhysIntRegs=224",
+        "numPhysFloatRegs=256",
+        "numPhysVecRegs=256",
+        "numPhysVecPredRegs=32",
+        "smtFTQMode=Shared",
+        "smtFTQPolicy=Partitioned",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 class AnalyzeTest(unittest.TestCase):
     def make_manifest(self, root: Path) -> Path:
         paths = {}
@@ -68,6 +96,10 @@ class AnalyzeTest(unittest.TestCase):
         )
         write_stats(paths["pa"], tid0=150, tid1=90, extra_lines=pair_extra)
         write_stats(paths["pb"], tid0=160, tid1=80, extra_lines=pair_extra)
+        config_a = root / "config_a.ini"
+        config_b = root / "config_b.ini"
+        write_config(config_a, "dynamic")
+        write_config(config_b, "spmt")
         payload = {
             "pair": "test-pair",
             "threads": [
@@ -75,19 +107,19 @@ class AnalyzeTest(unittest.TestCase):
                     "id": 0,
                     "name": "work0",
                     "full1": {"stats": "f0.txt", "tid": 0},
-                    "solo_a": {"stats": "sa0.txt", "tid": 0},
-                    "solo_b": {"stats": "sb0.txt", "tid": 0},
+                    "solo_a": {"stats": "sa0.txt", "tid": 0, "config": str(config_a)},
+                    "solo_b": {"stats": "sb0.txt", "tid": 0, "config": str(config_b)},
                 },
                 {
                     "id": 1,
                     "name": "work1",
                     "full1": {"stats": "f1.txt", "tid": 0},
-                    "solo_a": {"stats": "sa1.txt", "tid": 0},
-                    "solo_b": {"stats": "sb1.txt", "tid": 0},
+                    "solo_a": {"stats": "sa1.txt", "tid": 0, "config": str(config_a)},
+                    "solo_b": {"stats": "sb1.txt", "tid": 0, "config": str(config_b)},
                 },
             ],
-            "pair_a": {"stats": "pa.txt", "tids": [0, 1]},
-            "pair_b": {"stats": "pb.txt", "tids": [0, 1]},
+            "pair_a": {"stats": "pa.txt", "tids": [0, 1], "config": str(config_a)},
+            "pair_b": {"stats": "pb.txt", "tids": [0, 1], "config": str(config_b)},
             "measurement": {"mode": "fixed_work", "target_insts": 400000},
         }
         manifest = root / "manifest.json"
@@ -133,6 +165,7 @@ class AnalyzeTest(unittest.TestCase):
             self.assertEqual(result["threads"][0]["no_progress_max_cycles_a"], 23)
             self.assertEqual(result["summary"]["max_no_progress_b"], 29)
             self.assertEqual(result["measurement"]["mode"], "fixed_work")
+            self.assertEqual(result["config_audit"]["status"], "pass")
             causal = result["causal"]["rows"][0]
             self.assertAlmostEqual(causal["rename_share"], 300 / 400)
             self.assertEqual(causal["iq_insts"], 30)
@@ -169,6 +202,7 @@ class AnalyzeTest(unittest.TestCase):
             self.assertIn("Long-tail summary", report)
             self.assertIn("Per-thread causal attribution", report)
             self.assertIn("Measurement: mode=fixed_work", report)
+            self.assertIn("Pair configuration audit: passed", report)
 
     def test_multi_pair_aggregate(self) -> None:
         def result(name: str, stp: float, f_min: float, efficiency: float) -> dict:
@@ -213,6 +247,14 @@ class AnalyzeTest(unittest.TestCase):
                 [item.pair for item in load_manifests(manifest)],
                 ["test-pair", "test-pair-2"],
             )
+
+    def test_rejects_legacy_spmt_config(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            manifest_path = self.make_manifest(root)
+            write_config(root / "config_b.ini", "spmt", old_spmt=True)
+            with self.assertRaises(FairnessError):
+                compute(load_manifest(manifest_path))
 
 
 if __name__ == "__main__":
