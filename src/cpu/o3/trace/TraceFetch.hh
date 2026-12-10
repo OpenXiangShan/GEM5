@@ -29,6 +29,7 @@
 #ifndef __CPU_O3_TRACE_TRACE_FETCH_HH__
 #define __CPU_O3_TRACE_TRACE_FETCH_HH__
 
+#include <cassert>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -77,6 +78,15 @@ class TraceFetch
 
     bool enabled() const { return traceMode; }
     bool isEOF() const { return traceMode && traceReader && traceReader->isEOF(); }
+    bool
+    isInputExhausted(ThreadID tid) const
+    {
+        assert(tid >= 0 && tid < MaxThreads);
+        return traceMode && !(traceEnableWrongPath && traceWrongPathActive) &&
+            isEOF() && !traceReader->hasPendingReplay() &&
+            traceExpectedStream[tid].empty();
+    }
+
     bool allowDecoupledFrontend() const { return traceDecoupledFrontend; }
 
     /** Trace-mode helper: initialize reader, set initial PC, prime frontend. */

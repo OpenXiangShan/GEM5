@@ -411,6 +411,7 @@ TraceFetch::initTraceMode()
 
         assert(fetch.dbpbtb);
         fetch.dbpbtb->resetPC(firstInstr.getPC());
+        fetch.squashIcachePrefetchHints(0);
     }
 
     return true;

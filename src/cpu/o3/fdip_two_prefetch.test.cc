@@ -14,6 +14,7 @@ namespace
 {
 
 using Case = prefetch::FDIPTwoPrefetchCase;
+using branch_prediction::btb_pred::FetchBlockPrediction;
 
 TEST(FdipTwoPrefetchTest, SameLineSingleAndCrossLine)
 {
@@ -123,6 +124,117 @@ TEST(FdipTwoPrefetchTest, LookaheadIncludesExactRtlDepthBoundary)
     EXPECT_TRUE(fdipWithinLookahead(demand + 32, demand, 32));
     EXPECT_FALSE(fdipWithinLookahead(demand + 33, demand, 32));
     EXPECT_FALSE(fdipWithinLookahead(demand + 1, demand, 0));
+}
+
+TEST(FdipTwoPrefetchTest, OddLineTailBundles)
+{
+    const auto single = fdipTargetLines(60, 0x8000103f, 0x80001040, 64, 66);
+    const auto cross = fdipTargetLines(61, 0x8000103f, 0x80001041, 64, 66);
+    const auto same = fdipTargetLines(61, 0x80001021, 0x80001029, 64, 66);
+    const auto next = fdipTargetLines(62, 0x80001041, 0x80001049, 64, 66);
+    const auto conflict = fdipTargetLines(62, 0x80001081, 0x80001089, 64, 66);
+    EXPECT_EQ(single.firstLine, 0x80001000u);
+    EXPECT_EQ(cross.firstLine, 0x80001000u);
+    EXPECT_FALSE(single.crossLine);
+    EXPECT_TRUE(cross.crossLine);
+
+    const struct
+    {
+        FdipTargetLines first;
+        FdipTargetLines second;
+        Case twoCase;
+        unsigned advance;
+        unsigned lineCount;
+    } cases[] = {
+        {single, same, Case::SameLine, 2, 1},
+        {single, cross, Case::SameLine, 2, 2},
+        {cross, next, Case::Overlap1, 2, 2},
+        {next, cross, Case::Overlap2, 2, 2},
+        {single, next, Case::Interleave, 2, 2},
+        {single, conflict, Case::Conflict, 1, 1},
+    };
+    for (const auto &test : cases) {
+        SCOPED_TRACE(static_cast<unsigned>(test.twoCase));
+        const auto plan = planFdipBundle(test.first, &test.second, 64);
+        EXPECT_EQ(plan.twoCase, test.twoCase);
+        EXPECT_EQ(plan.advance, test.advance);
+        ASSERT_EQ(plan.lineCount, test.lineCount);
+        EXPECT_EQ(plan.lines[0].vaddr, 0x80001000u);
+        if (test.lineCount == 2) {
+            EXPECT_EQ(plan.lines[1].vaddr, 0x80001040u);
+        }
+    }
+}
+
+TEST(FdipTwoPrefetchTest, OddPageTailStaysOnPage)
+{
+    const auto next = fdipTargetLines(71, 0x80002001, 0x80002009, 64, 66);
+    for (const Addr pc : {0x80001fffu, 0x80001ffdu}) {
+        SCOPED_TRACE(pc);
+        const auto tail = fdipTargetLines(70, pc, pc + 15, 64, 66);
+        EXPECT_EQ(tail.firstLine, 0x80001fc0u);
+        EXPECT_FALSE(tail.crossLine);
+        const auto plan = planFdipBundle(tail, &next, 64);
+        EXPECT_EQ(plan.twoCase, Case::Conflict);
+        EXPECT_EQ(plan.advance, 1u);
+        ASSERT_EQ(plan.lineCount, 1u);
+        EXPECT_EQ(plan.lines[0].vaddr, 0x80001fc0u);
+    }
+}
+
+TEST(FdipTwoPrefetchTest, TraceTakenBranchLengths)
+{
+    FetchBlockPrediction pred{80, 0x80001020, 0x80001060, true,
+                              0x8000103c, 0, 0};
+    for (const unsigned bytes : {1u, 2u, 3u, 5u, 6u, 15u}) {
+        SCOPED_TRACE(bytes);
+        pred.controlBytes = bytes;
+        EXPECT_EQ(fdipDemandEndPC(pred, 66, false), pred.demandEndPC());
+        EXPECT_FALSE(fdipTargetLines(pred, 64, 66, false).crossLine);
+
+        const auto lines = fdipTargetLines(pred, 64, 66, true);
+        EXPECT_EQ(lines.ftqId, pred.ftqId);
+        EXPECT_EQ(lines.startPC, pred.startPC);
+        EXPECT_EQ(lines.firstLine, 0x80001000u);
+        EXPECT_EQ(lines.crossLine, bytes > 4);
+    }
+}
+
+TEST(FdipTwoPrefetchTest, TraceTakenBranchClipsAtPageTail)
+{
+    const FetchBlockPrediction pred{81, 0x80001fc0, 0x80002000, true,
+                                    0x80001ff8, 0, 15};
+    EXPECT_EQ(fdipDemandEndPC(pred, 66, true), 0x80002000u);
+    const auto lines = fdipTargetLines(pred, 64, 66, true);
+    EXPECT_EQ(lines.firstLine, 0x80001fc0u);
+    EXPECT_FALSE(lines.crossLine);
+}
+
+TEST(FdipTwoPrefetchTest, TraceOneByteReturnKeepsDemandFootprint)
+{
+    const FetchBlockPrediction pred{82, 0x80001021, 0x80001060, true,
+                                    0x8000103f, 0, 1};
+    EXPECT_EQ(fdipDemandEndPC(pred, 66, true), pred.demandEndPC());
+    EXPECT_TRUE(fdipTargetLines(pred, 64, 66, true).crossLine);
+}
+
+TEST(FdipTwoPrefetchTest, TraceTakenBranchRespectsTinyBuffer)
+{
+    const FetchBlockPrediction pred{83, 0x8000103b, 0x80001060, true,
+                                    0x8000103b, 0, 7};
+    EXPECT_EQ(fdipDemandEndPC(pred, 4, true), 0x8000103fu);
+    EXPECT_FALSE(fdipTargetLines(pred, 64, 4, true).crossLine);
+    EXPECT_TRUE(fdipTargetLines(pred, 64, 66, true).crossLine);
+}
+
+TEST(FdipTwoPrefetchTest, TraceTakenBranchSaturatesAtMaxAddr)
+{
+    const FetchBlockPrediction pred{84, MaxAddr - 63, MaxAddr, true,
+                                    MaxAddr - 3, 0, 15};
+    EXPECT_EQ(fdipDemandEndPC(pred, 66, true), MaxAddr);
+    const auto lines = fdipTargetLines(pred, 64, 66, true);
+    EXPECT_EQ(lines.firstLine, MaxAddr - 63);
+    EXPECT_FALSE(lines.crossLine);
 }
 
 } // namespace
