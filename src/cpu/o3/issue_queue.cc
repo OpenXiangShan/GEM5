@@ -920,8 +920,12 @@ IssueQue::issueToFu()
 
     bool incTagRefillBlockStats = false;
 
-    for (; !replayQ.empty() && replayed < outports; replayed++) {
+    while (!replayQ.empty() && replayed < outports) {
         auto& inst = replayQ.front();
+        if (inst->isSquashed()) {
+            replayQ.pop();
+            continue;
+        }
 
         // Do not let replay requests starve the older issuing requests
         if (issueHasOlderInsts(inst)) {
@@ -953,12 +957,13 @@ IssueQue::issueToFu()
         scheduler->addToFU(inst);
         DPRINTF(Schedule, "[sn:%llu] replayed to FU\n", inst->seqNum);
         replayQ.pop();
+        replayed++;
         issued++;
     }
 
     for (int i = 0; i < size; i++) {
         auto inst = toFu->pop();
-        if (!inst) {
+        if (!inst || inst->isSquashed()) {
             continue;
         }
         // Loads selected here enter loadpipe S0 next cycle, so block on
@@ -1048,7 +1053,7 @@ IssueQue::issueHasOlderInsts(const DynInstPtr& replay_inst) const
 
     for (int i = 0; i < toFu->size; ++i) {
         const auto &selected = toFu->insts[i];
-        if (selected &&
+        if (selected && !selected->isSquashed() &&
             selected->threadNumber == replay_inst->threadNumber &&
             selected->seqNum < replay_inst->seqNum) {
             return true;
@@ -1368,8 +1373,8 @@ IssueQue::scheduleInst()
             inst->clearArbFailed();
             continue;
         }
-        if (inst->canceled()) {
-            DPRINTF(Schedule, "[sn:%llu] was canceled\n", inst->seqNum);
+        if (inst->canceled() || inst->isSquashed()) {
+            DPRINTF(Schedule, "[sn:%llu] was canceled or squashed\n", inst->seqNum);
         } else if (inst->arbFailed()) {
             DPRINTF(Schedule, "[sn:%llu] arbitration failed, retry\n", inst->seqNum);
             iqstats->arbFailed++;
@@ -2715,17 +2720,30 @@ Scheduler::writebackWakeup(const DynInstPtr& inst)
 }
 
 /**
- * Release execution resources and mark bypass destinations ready.
- * For unsquashed eligible loads, report the actual value and verify any
- * speculative prediction, notifying IEW on a mismatch.
+ * Release the issue port and publish bypass readiness for live instructions.
+ * For eligible loads, verify any value prediction and report mismatches to IEW.
  */
 void
 Scheduler::bypassWriteback(const DynInstPtr& inst)
 {
-    if (!opPipelined[inst->opClass()] && inst->issueportid >= 0) {
+    if (inst->isScheduled() && inst->issueportid >= 0 &&
+        !opPipelined[inst->opClass()]) {
         inst->issueQue->portBusy[inst->issueportid] = 0;
+        inst->issueportid = -1;
     }
     cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtBypassVal);
+
+    if (inst->isSquashed()) {
+        // Rename may already have reassigned the destination registers.
+        if (inst->canLVP()) {
+            DPRINTF(EgDiff,
+                    "[EgDiff][value-skip-squashed] tid=%u seq=%llu "
+                    "pc=%#lx\n",
+                    inst->threadNumber, inst->seqNum, inst->pcState().instAddr());
+        }
+        return;
+    }
+
     DPRINTF(Schedule, "[sn:%llu] bypass write\n", inst->seqNum);
     for (int i = 0; i < inst->numDestRegs(); i++) {
         auto dst = inst->renamedDestIdx(i);
@@ -2735,7 +2753,7 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
         bypassScoreboard[dst->flatIndex()] = true;
         DPRINTF(Schedule, "p%lu in bypassNetwork ready\n", dst->flatIndex());
     }
-    if (inst->canLVP() && !inst->isSquashed()) {
+    if (inst->canLVP()) {
         RegVal actualValue = cpu->getReg(inst->extRenamedDestIdx(0));
         inst->actualValue = actualValue;
         iew->notifyValueAvailable(inst, actualValue);
@@ -2757,12 +2775,6 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
                 inst->vpApplied,
                 static_cast<unsigned long long>(inst->vpResult.value),
                 inst->vpMisprediction);
-    } else if (inst->canLVP()) {
-        DPRINTF(EgDiff,
-                "[EgDiff][value-skip-squashed] tid=%u seq=%llu "
-                "pc=%#lx\n",
-                inst->threadNumber, inst->seqNum,
-                inst->pcState().instAddr());
     }
 }
 

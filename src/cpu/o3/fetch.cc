@@ -846,6 +846,9 @@ Fetch::resetStage()
         postSquashFetchBatchSize[tid] = 0;
         waitForVsetvl[tid] = false;
 
+        decoder[tid]->as<RiscvISA::Decoder>().setVtype(
+            cpu->readMiscRegNoEffect(RiscvISA::MISCREG_VTYPE, tid));
+
         // Startup and CPU takeover begin without any old in-flight MLP
         // boundary. Match clearStates() so stale policy latches cannot block
         // the new instruction stream. Keep learned predictor state intact.
@@ -1335,16 +1338,18 @@ Fetch::doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqN
                 tid, squashInst->pcState(), squashInst->seqNum);
     }
 
-    // restore vtype
-    uint8_t restored_vtype = cpu->readMiscReg(RiscvISA::MISCREG_VTYPE, tid);
-    for (auto& it : cpu->instList) {
-        if (!it->isSquashed() &&
-            it->seqNum <= seqNum &&
-            it->staticInst->isVectorConfig()) {
-            auto vset = static_cast<RiscvISA::VConfOp*>(it->staticInst.get());
-            if (vset->vtypeIsImm) {
+    // The CSR includes retired vsetvl results. Surviving immediate vsets
+    // may have changed the decode VTYPE since the last commit.
+    RiscvISA::VTYPE restored_vtype =
+        cpu->readMiscRegNoEffect(RiscvISA::MISCREG_VTYPE, tid);
+    for (const auto &inst : cpu->instList) {
+        if (inst->threadNumber == tid && inst->seqNum <= seqNum &&
+            !inst->isCommitted() && !inst->isSquashed() &&
+            inst->staticInst->isVectorConfig()) {
+            auto *vset = static_cast<RiscvISA::VConfOp *>(
+                inst->staticInst.get());
+            if (vset->vtypeIsImm)
                 restored_vtype = vset->earlyVtype;
-            }
         }
     }
     decoder[tid]->as<RiscvISA::Decoder>().setVtype(restored_vtype);
