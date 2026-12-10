@@ -32,7 +32,7 @@ metadata for training; a candidate does not carry a BTB counter or tag.
 
 ## Stage Composition
 
-`requestNewPrediction(tid)` clears stage results, assigns their thread, ASID hash
+`requestNewPrediction(tid)` clears stage results, assigns their thread
 and block PC, and calls the enabled components' `putPCHistory()` in this order:
 
 ```text

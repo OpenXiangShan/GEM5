@@ -5,7 +5,6 @@
 #include <cassert>
 #include <utility>
 
-#include "arch/riscv/regs/misc.hh"
 #include "cpu/o3/bpu_update.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
@@ -24,19 +23,6 @@ namespace branch_prediction
 {
 namespace btb_pred
 {
-
-uint8_t
-DecoupledBPUWithBTB::getThreadAsidHash(ThreadID tid) const
-{
-    if (!cpu) {
-        return 0;
-    }
-
-    const RegVal satp =
-        cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_SATP, tid);
-    const uint16_t asid = (satp >> 44) & mask(16);
-    return foldAsidHash16To4(asid);
-}
 
 void
 DecoupledBPUWithBTB::consumeFetchTarget(unsigned fetched_inst_num, ThreadID tid)
@@ -384,7 +370,6 @@ DecoupledBPUWithBTB::requestNewPrediction(ThreadID tid)
 {
     auto& thread = threads[tid];
     auto& predsOfEachStage = threads[tid].predsOfEachStage;
-    const uint8_t asid_hash = getThreadAsidHash(tid);
 
     DPRINTF(Override, "Requesting new prediction for PC %#lx\n", thread.s0PC);
 
@@ -392,7 +377,6 @@ DecoupledBPUWithBTB::requestNewPrediction(ThreadID tid)
     clearPreds(tid);
     for (int i = 0; i < numStages; i++) {
         predsOfEachStage[i].tid = tid;
-        predsOfEachStage[i].asidHash = asid_hash;
         predsOfEachStage[i].bbStart = thread.s0PC;
         predsOfEachStage[i].predSource = i;
     }
@@ -639,7 +623,6 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
 
     FullBTBPrediction secondPred;
     secondPred.tid = tid;
-    secondPred.asidHash = thread.finalPred.asidHash;
     secondPred.bbStart = thread.s0PC;
     secondPred.predTick = thread.finalPred.predTick;
     secondPred.predSource = 0;
@@ -1188,7 +1171,6 @@ DecoupledBPUWithBTB::createFetchTargetEntry(
     // Create a new fetch target entry
     FetchTarget entry;
     entry.tid = tid;
-    entry.asidHash = pred.asidHash;
     entry.startPC = startPC;
 
     // Extract branch prediction information
@@ -1399,8 +1381,7 @@ DecoupledBPUWithBTB::updateHistoryForPrediction(FetchTarget &entry,
     // Update local history
     const Addr localHistoryIndex =
         mgsc->getPcIndex(pred.bbStart,
-                         log2(mgsc->getNumEntriesFirstLocalHistories()),
-                         pred.asidHash);
+                         log2(mgsc->getNumEntriesFirstLocalHistories()));
     histShiftIn(ghist_update.shamt, ghist_update.taken,
         s0LHistory[localHistoryIndex]);
 
@@ -1470,8 +1451,7 @@ DecoupledBPUWithBTB::recoverHistoryForSquash(
     // Update local history with actual outcome
     const Addr localHistoryIndex =
         mgsc->getPcIndex(context.startPC,
-                         log2(mgsc->getNumEntriesFirstLocalHistories()),
-                         context.asidHash);
+                         log2(mgsc->getNumEntriesFirstLocalHistories()));
     histShiftIn(ghistUpdate.shamt, ghistUpdate.taken,
                 s0LHistory[localHistoryIndex]);
 

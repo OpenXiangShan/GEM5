@@ -30,50 +30,6 @@ predictionBlockEnd(Addr start, Addr width)
     return start + std::min(end - start, in_page);
 }
 
-inline uint8_t
-foldAsidHash16To4(uint16_t asid)
-{
-    return (asid & 0xf) ^ ((asid >> 4) & 0xf) ^
-           ((asid >> 8) & 0xf) ^ ((asid >> 12) & 0xf);
-}
-
-inline Addr
-expandAsidHash(uint8_t asid_hash, unsigned bits)
-{
-    if (bits == 0) {
-        return 0;
-    }
-
-    Addr expanded = 0;
-    for (unsigned shift = 0; shift < bits; shift += 4) {
-        expanded |= static_cast<Addr>(asid_hash) << shift;
-    }
-    return expanded & mask(bits);
-}
-
-inline Addr
-injectAsidHashIntoTag(Addr base_tag, unsigned tag_bits, uint8_t asid_hash)
-{
-    if (tag_bits == 0) {
-        return 0;
-    }
-
-    const unsigned hash_bits = std::min<unsigned>(4, tag_bits);
-    const Addr hash_mask = mask(hash_bits);
-    return (base_tag ^ (static_cast<Addr>(asid_hash) & hash_mask)) &
-           mask(tag_bits);
-}
-
-inline Addr
-xorAsidHashIntoIndex(Addr base_index, unsigned index_bits, uint8_t asid_hash)
-{
-    if (index_bits == 0) {
-        return 0;
-    }
-
-    return (base_index ^ expandAsidHash(asid_hash, index_bits)) & mask(index_bits);
-}
-
 enum EndType
 {
     END_CALL=0,
@@ -255,7 +211,6 @@ enum class TwoTakenBlockKind : uint8_t
 struct FetchTarget
 {
     ThreadID tid;
-    uint8_t asidHash;
     Addr startPC;       // start pc of the stream
     bool predTaken;     // whether the FetchTarget has taken branch
     Addr predEndPC;     // predicted stream end pc (fall through pc)
@@ -297,7 +252,6 @@ struct FetchTarget
 
    FetchTarget()
        : tid(0),
-         asidHash(0),
          startPC(0),
          predTaken(false),
          predEndPC(0),
@@ -399,7 +353,6 @@ struct FetchBlockPrediction
 struct HistoryRecoveryContext
 {
     ThreadID tid;
-    uint8_t asidHash;
     Addr startPC;
 
     const std::array<std::shared_ptr<void>, 9> &predMetas;
@@ -410,7 +363,6 @@ struct HistoryRecoveryContext
 
     explicit HistoryRecoveryContext(const FetchTarget &target)
         : tid(target.tid),
-          asidHash(target.asidHash),
           startPC(target.startPC),
           predMetas(target.predMetas),
           history(target.history),
@@ -430,7 +382,6 @@ struct HistoryRecoveryContext
 struct PredictionUpdateContext
 {
     ThreadID tid;
-    uint8_t asidHash;
     Addr startPC;
     Tick predTick;
 
@@ -440,7 +391,6 @@ struct PredictionUpdateContext
 
     explicit PredictionUpdateContext(const FetchTarget &target)
         : tid(target.tid),
-          asidHash(target.asidHash),
           startPC(target.startPC),
           predTick(target.predTick),
           predMetas(target.predMetas),
@@ -521,7 +471,6 @@ struct FullBTBPrediction
     // A completed prediction may be valid even with no branch candidates.
     bool valid{false};
     ThreadID tid;
-    uint8_t asidHash;
     Addr bbStart;
     std::vector<BranchPrediction> btbEntries; // for BTB, only assigned when hit, sorted by inst order
     std::unordered_map<Addr, TageInfoForMGSC> tageInfoForMgscs;
@@ -535,7 +484,6 @@ struct FullBTBPrediction
     int s3Source;
     FullBTBPrediction() :
         tid(0),
-        asidHash(0),
         bbStart(0),
         btbEntries(),
         tageInfoForMgscs(),

@@ -368,6 +368,47 @@ TEST(BTBMGSCTest, CanConstructAndCreateMetaOnEmptyInput)
     EXPECT_TRUE(stage_preds[1].btbEntries.empty());
 }
 
+TEST(BTBMGSCTest, MainRowsFollowPartitionWhileBlockThresholdStaysShared)
+{
+    constexpr Addr start = 0x1020;
+    const auto entry = makeCondBTBEntry(start + 12);
+    for (bool partitioned : {false, true}) {
+        MgscHarness h;
+        auto &mgsc = h.mgsc;
+        mgsc.setSmtTidPartitioned(partitioned);
+        h.setOnlyGTable();
+        BTBMGSC::TestAccess::enablePCThreshold(mgsc) = true;
+        auto &thresholds = BTBMGSC::TestAccess::pUpdateThreshold(mgsc);
+        const auto index = mgsc.getPcIndex(start, floorLog2(thresholds.size()));
+        thresholds[index] = 17;
+        auto predict = [&](ThreadID tid) {
+            for (auto &stage : h.stage_preds) {
+                stage.tid = tid;
+                stage.bbStart = start;
+                stage.btbEntries = {entry};
+                stage.tageInfoForMgscs[entry.branch.pc] = {};
+            }
+            mgsc.putPCHistory(start, h.ghr, h.stage_preds);
+            return BTBMGSC::TestAccess::preds(mgsc, tid).at(entry.branch.pc);
+        };
+        const auto first = predict(0);
+        const auto second = predict(1);
+        EXPECT_EQ(first.gIndex == second.gIndex, !partitioned);
+        EXPECT_EQ(first.total_thres, second.total_thres);
+        EXPECT_EQ(second.total_thres,
+                  BTBMGSC::TestAccess::updateThreshold(mgsc) / 8 + 17);
+        FetchTarget stream;
+        stream.tid = 1;
+        stream.startPC = start;
+        stream.predMetas[0] = mgsc.getPredictionMeta(1);
+        mgsc.update(PredictionUpdateContext(stream),
+            PreparedUpdate({makeBranchOutcome(entry, !second.taken, true)}));
+        EXPECT_EQ(thresholds[index], 18);
+        EXPECT_EQ(predict(0).total_thres,
+                  BTBMGSC::TestAccess::updateThreshold(mgsc) / 8 + 18);
+    }
+}
+
 TEST(BTBMGSCTest, GateHighConfUsesSCWhenStrong)
 {
     BTBMGSC mgsc;
