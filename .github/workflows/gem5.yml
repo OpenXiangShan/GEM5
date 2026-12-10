@@ -228,6 +228,50 @@ jobs:
           "$GEM5_HOME/build/RISCV_CHI/gem5.opt" "$GEM5_HOME/configs/example/kmhv2.py" \
             --ruby --num-cpus=2 --mem-type=DDR4_2400_8x8 --generic-rv-cpt=/nfs/home/share/gem5_ci/checkpoints/multi_core_test.gz --mem-size=16GB --disable-tea --disable-dip
 
+      - name: Run Ruby CHI MemTest regressions
+        shell: bash
+        timeout-minutes: 3
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          repo="$PWD"
+          TMPDIR="$(mktemp -d "$RUNNER_TEMP/chi-memtest.XXXXXXXX")"
+          export TMPDIR
+          cd "$TMPDIR"
+          python3 "$repo/tests/main.py" run --skip-build \
+            --base-dir "$repo" --build-dir "$repo/build" \
+            --isa RISCV --variant opt --host x86_64 -t 2 \
+            "$repo/tests/gem5/memory/chi"
+
+      - name: Smoke test KMHV3 Ruby with CoreMark
+        shell: bash
+        timeout-minutes: 3
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d "$RUNNER_TEMP/kmhv3-ruby.XXXXXXXX")"
+          GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py normal)"
+          export GCBV_REF_SO
+
+          run_smoke() {
+            local mode="$1"
+            shift
+            ./build/RISCV_CHI/gem5.opt --listener-mode=off -d "$out/$mode" \
+              configs/example/kmhv3.py --ruby --mem-type=DDR4_2400_8x8 \
+              --raw-cpt --generic-rv-cpt=/nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin \
+              --enable-difftest --maxinsts=100000 "$@" | tee "$out/$mode.log"
+            grep -Eq '^Exiting @ tick [0-9]+ because a thread reached the max instruction count$' \
+              "$out/$mode.log"
+          }
+
+          run_smoke default
+          run_smoke timing --no-pf --chi-kmhv3-timing=baseline --topology=CustomMesh \
+            --network=simple --ruby-clock=3GHz \
+            --chi-config=configs/example/noc_config/kmhv3_private.py \
+            --chi-l2-adapter=issue --chi-l1d-refill-hint
+
   new_sim_script_test_gcbh:
     if: |
       (github.event_name != 'workflow_dispatch' ||
