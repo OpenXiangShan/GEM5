@@ -244,8 +244,8 @@ jobs:
         with:
           ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
       - uses: ./.github/actions/build-dramsim
-      - name: Build GEM5 opt
-        run: CC=gcc CXX=g++ scons build/RISCV/gem5.opt --linker=gold -j64
+      - name: Build GEM5 fast
+        run: CC=gcc CXX=g++ scons build/RISCV/gem5.fast --linker=gold -j64
       - name: XS-GEM5 - Test xiangshan.py simulation scripts
         run: |
           GCBH_REF_SO="$(python3 util/nemu_ref/resolve.py h)"
@@ -254,8 +254,9 @@ jobs:
           export GEM5_HOME=$(pwd)
           mkdir -p $GEM5_HOME/util/xs_scripts/test_h
           cd $GEM5_HOME/util/xs_scripts/test_h
-          "$GEM5_HOME/build/RISCV/gem5.opt" "$GEM5_HOME/configs/example/kmhv2.py" \
-            --restore-rvh-cpt --generic-rv-cpt=/nfs/home/share/gem5_ci/checkpoints/gcbh_test.zstd
+          "$GEM5_HOME/build/RISCV/gem5.fast" "$GEM5_HOME/configs/example/kmhv3.py" \
+            --restore-rvh-cpt --generic-rv-cpt=/nfs/home/share/gem5_ci/checkpoints/gcbh_test.zstd \
+            --disable-dip --disable-tea
 
   trace_micro_corpus_test:
     if: |
