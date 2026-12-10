@@ -169,6 +169,7 @@ class LSQ
         InstSeqNum seqNum = 0;
         Addr blockVaddr;
         Addr blockPaddr;
+        Addr storePC;
         std::vector<uint8_t> blockDatas;
         std::vector<bool> validMask;
         bool sending;
@@ -189,7 +190,8 @@ class LSQ
             validMask.resize(size, false);
         }
 
-        void reset(ThreadID tid, InstSeqNum seq_num, uint64_t block_vaddr,
+        void reset(ThreadID tid, InstSeqNum seq_num, Addr store_pc,
+                   uint64_t block_vaddr,
                    uint64_t block_paddr, uint64_t offset, uint8_t *datas,
                    uint64_t size, const std::vector<bool> &mask);
 
@@ -1380,6 +1382,10 @@ class LSQ
     RequestPort &getDataPort() { return dcachePort; }
 
     bool enableLdMissReplay() const { return _enableLdMissReplay; }
+    bool enableLdHitUnderCacheBlock() const
+    {
+        return _enableLdHitUnderCacheBlock;
+    }
     bool enablePipeNukeCheck() const { return _enablePipeNukeCheck; }
     bool enableReplayBasedMDP() const { return _enableReplayBasedMDP; }
     int storeWbStage() const { return _storeWbStage; }
@@ -1562,6 +1568,7 @@ class LSQ
     const unsigned dcacheSetBankBits;
 
     bool _enableLdMissReplay;
+    bool _enableLdHitUnderCacheBlock;
     bool _enablePipeNukeCheck;
     bool _enableReplayBasedMDP;
 

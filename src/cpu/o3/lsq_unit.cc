@@ -2531,7 +2531,8 @@ LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_f
                 assert(offset + req->getSize() <= storeWBIt->size());
                 bool success = insertStoreBuffer(
                     vaddr, paddr, (uint8_t *)storeWBIt->data() + offset,
-                    req->getSize(), req->getByteEnable(), inst->seqNum);
+                    req->getSize(), req->getByteEnable(), inst->seqNum,
+                    inst->pcState().instAddr());
                 if (success) {
                     request->_numOutstandingPackets++;
                 } else {
@@ -2562,7 +2563,8 @@ LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_f
             }
             bool success = insertStoreBuffer(
                 vaddr, paddr, data, request->_size,
-                request->mainReq()->getByteEnable(), inst->seqNum);
+                request->mainReq()->getByteEnable(), inst->seqNum,
+                inst->pcState().instAddr());
             if (!success) {
                 offload_fail[lsqID] = true;
                 break;
@@ -2578,7 +2580,7 @@ LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_f
 bool
 LSQUnit::insertStoreBuffer(Addr vaddr, Addr paddr, uint8_t* datas,
                            uint64_t size, const std::vector<bool>& mask,
-                           InstSeqNum store_seq)
+                           InstSeqNum store_seq, Addr store_pc)
 {
     auto &storeBuffer = lsq->getStoreBuffer();
     // access range must in a cache block
@@ -2609,8 +2611,8 @@ LSQUnit::insertStoreBuffer(Addr vaddr, Addr paddr, uint8_t* datas,
                 stats.sbufferNewline++;
                 stats.sbufferCreateVice++;
                 auto vice = storeBuffer.createVice(entry);
-                vice->reset(lsqID, store_seq, blockVaddr, blockPaddr, offset,
-                            datas, size, mask);
+                vice->reset(lsqID, store_seq, store_pc, blockVaddr, blockPaddr,
+                            offset, datas, size, mask);
                 DPRINTF(StoreBuffer, "Create new vice entry[%#x] for addr %#x\n",
                         blockPaddr, paddr);
             }
@@ -2634,8 +2636,8 @@ LSQUnit::insertStoreBuffer(Addr vaddr, Addr paddr, uint8_t* datas,
         // insert
         stats.sbufferNewline++;
         auto entry = storeBuffer.getEmpty();
-        entry->reset(lsqID, store_seq, blockVaddr, blockPaddr, offset, datas,
-                     size, mask);
+        entry->reset(lsqID, store_seq, store_pc, blockVaddr, blockPaddr, offset,
+                     datas, size, mask);
         storeBuffer.insert(entry);
         DPRINTF(StoreBuffer, "Create new entry[%#x] for addr %#x\n",
                 blockPaddr, paddr);
@@ -3161,7 +3163,10 @@ LSQUnit::trySendPacket(bool isLoad, PacketPtr data_pkt, bool &bank_conflict, boo
         }
     }
 
-    if (!lsq->cacheBlocked() && lsq->cachePortAvailable(isLoad)) {
+    const bool retry_load_hit_while_cache_blocked =
+        isLoad && lsq->enableLdHitUnderCacheBlock();
+    if ((!lsq->cacheBlocked() || retry_load_hit_while_cache_blocked) &&
+        lsq->cachePortAvailable(isLoad)) {
         if (bank_conflict) {
             ++stats.bankConflictTimes;
             if (!isLoad) {
