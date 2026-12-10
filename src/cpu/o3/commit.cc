@@ -2463,6 +2463,9 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
             head_inst->vpRecord->predictedValue : 0;
         feedback.wouldHaveBeenCorrect = feedback.applied &&
             !head_inst->vpMisprediction;
+        feedback.overallPredictionMade = head_inst->vpApplied;
+        feedback.overallPredictionCorrect = head_inst->vpApplied &&
+            !head_inst->vpMisprediction;
 
         valuePred->update(updateInfo, head_inst->vpRecord.get(), feedback);
         valuePred->stats.VPsupported++;
