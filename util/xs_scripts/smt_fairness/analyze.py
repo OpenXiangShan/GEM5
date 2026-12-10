@@ -23,6 +23,7 @@ import argparse
 import csv
 import json
 import math
+import random
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,6 +74,7 @@ class Manifest:
     threads: tuple[ThreadInput, ThreadInput]
     pair_a: PairInput
     pair_b: PairInput
+    measurement: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -210,48 +212,104 @@ def _pair_input(value: Any, field: str, base_dir: Path) -> PairInput:
     return PairInput(path.resolve(), (tids[0], tids[1]))
 
 
-def load_manifest(path: Path) -> Manifest:
+def _manifest_from_payload(payload: Any, base_dir: Path, label: str) -> Manifest:
+    if not isinstance(payload, dict):
+        raise FairnessError(f"{label} must be an object")
+    pair = payload.get("pair")
+    if not isinstance(pair, str) or not pair:
+        raise FairnessError(f"{label}.pair must be a non-empty string")
+    raw_threads = payload.get("threads")
+    if not isinstance(raw_threads, list) or len(raw_threads) != 2:
+        raise FairnessError(f"{label}.threads must contain exactly two entries")
+
+    threads: list[ThreadInput] = []
+    for index, raw in enumerate(raw_threads):
+        if not isinstance(raw, dict):
+            raise FairnessError(f"{label}.threads[{index}] must be an object")
+        thread_id = raw.get("id", index)
+        name = raw.get("name")
+        if not isinstance(thread_id, int) or isinstance(thread_id, bool) or thread_id < 0:
+            raise FairnessError(
+                f"{label}.threads[{index}].id must be a non-negative integer"
+            )
+        if not isinstance(name, str) or not name:
+            raise FairnessError(
+                f"{label}.threads[{index}].name must be a non-empty string"
+            )
+        threads.append(
+            ThreadInput(
+                id=thread_id,
+                name=name,
+                full1=_scenario_ref(
+                    raw.get("full1"),
+                    f"{label}.threads[{index}].full1",
+                    base_dir,
+                ),
+                solo_a=_scenario_ref(
+                    raw.get("solo_a"),
+                    f"{label}.threads[{index}].solo_a",
+                    base_dir,
+                ),
+                solo_b=_scenario_ref(
+                    raw.get("solo_b"),
+                    f"{label}.threads[{index}].solo_b",
+                    base_dir,
+                ),
+            )
+        )
+    if threads[0].id == threads[1].id:
+        raise FairnessError("thread ids must be distinct")
+    measurement = payload.get("measurement")
+    if measurement is not None:
+        if not isinstance(measurement, dict):
+            raise FairnessError(f"{label}.measurement must be an object")
+        mode = measurement.get("mode")
+        if mode not in (None, "fixed_work", "fixed_cycle"):
+            raise FairnessError(
+                f"{label}.measurement.mode must be fixed_work or fixed_cycle"
+            )
+        target_insts = measurement.get("target_insts")
+        if target_insts is not None and (
+            not isinstance(target_insts, int)
+            or isinstance(target_insts, bool)
+            or target_insts <= 0
+        ):
+            raise FairnessError(
+                f"{label}.measurement.target_insts must be a positive integer"
+            )
+    return Manifest(
+        pair=pair,
+        threads=(threads[0], threads[1]),
+        pair_a=_pair_input(payload.get("pair_a"), f"{label}.pair_a", base_dir),
+        pair_b=_pair_input(payload.get("pair_b"), f"{label}.pair_b", base_dir),
+        measurement=measurement,
+    )
+
+
+def load_manifests(path: Path) -> list[Manifest]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise FairnessError(f"cannot read manifest {path}: {exc}") from exc
     if not isinstance(payload, dict):
         raise FairnessError("manifest root must be an object")
-    pair = payload.get("pair")
-    if not isinstance(pair, str) or not pair:
-        raise FairnessError("manifest.pair must be a non-empty string")
-    raw_threads = payload.get("threads")
-    if not isinstance(raw_threads, list) or len(raw_threads) != 2:
-        raise FairnessError("manifest.threads must contain exactly two entries")
-
     base_dir = path.parent.resolve()
-    threads: list[ThreadInput] = []
-    for index, raw in enumerate(raw_threads):
-        if not isinstance(raw, dict):
-            raise FairnessError(f"threads[{index}] must be an object")
-        thread_id = raw.get("id", index)
-        name = raw.get("name")
-        if not isinstance(thread_id, int) or isinstance(thread_id, bool) or thread_id < 0:
-            raise FairnessError(f"threads[{index}].id must be a non-negative integer")
-        if not isinstance(name, str) or not name:
-            raise FairnessError(f"threads[{index}].name must be a non-empty string")
-        threads.append(
-            ThreadInput(
-                id=thread_id,
-                name=name,
-                full1=_scenario_ref(raw.get("full1"), f"threads[{index}].full1", base_dir),
-                solo_a=_scenario_ref(raw.get("solo_a"), f"threads[{index}].solo_a", base_dir),
-                solo_b=_scenario_ref(raw.get("solo_b"), f"threads[{index}].solo_b", base_dir),
-            )
-        )
-    if threads[0].id == threads[1].id:
-        raise FairnessError("thread ids must be distinct")
-    return Manifest(
-        pair=pair,
-        threads=(threads[0], threads[1]),
-        pair_a=_pair_input(payload.get("pair_a"), "pair_a", base_dir),
-        pair_b=_pair_input(payload.get("pair_b"), "pair_b", base_dir),
-    )
+    if "pairs" not in payload:
+        return [_manifest_from_payload(payload, base_dir, "manifest")]
+    raw_pairs = payload["pairs"]
+    if not isinstance(raw_pairs, list) or not raw_pairs:
+        raise FairnessError("manifest.pairs must be a non-empty list")
+    return [
+        _manifest_from_payload(item, base_dir, f"pairs[{index}]")
+        for index, item in enumerate(raw_pairs)
+    ]
+
+
+def load_manifest(path: Path) -> Manifest:
+    manifests = load_manifests(path)
+    if len(manifests) != 1:
+        raise FairnessError("load_manifest expects exactly one pair")
+    return manifests[0]
 
 
 def _ratio(numerator: float, denominator: float, label: str) -> float:
@@ -274,6 +332,179 @@ def _pair_metrics(values: Iterable[float], name: str) -> dict[str, float]:
     }
 
 
+def _thread_stat(
+    stats: dict[str, float], bases: Iterable[str], tid: int
+) -> float | None:
+    for base in bases:
+        for name in (f"{base}::{tid}", f"{base}::thread{tid}"):
+            if name in stats:
+                return stats[name]
+    if tid == 0:
+        for base in bases:
+            if base in stats:
+                return stats[base]
+    return None
+
+
+def _share(value: float | None, total: float | None) -> float | None:
+    if value is None or total is None or total <= 0:
+        return None
+    return value / total
+
+
+def _causal_thread_row(
+    stats: dict[str, float],
+    *,
+    pair: str,
+    scenario: str,
+    tid: int,
+    workload: str,
+    total_renamed: float,
+    total_dispatched: float,
+    total_committed: float,
+    total_iq: float,
+) -> dict[str, Any]:
+    renamed = _thread_stat(stats, ("system.cpu.rename.renamedInsts",), tid)
+    dispatched = _thread_stat(stats, ("system.cpu.iew.dispatchedInsts",), tid)
+    committed = _thread_stat(stats, COMMITTED_STATS, tid)
+    iq_insts = sum(
+        value
+        for name, value in stats.items()
+        if name.startswith("system.cpu.scheduler.")
+        and ".instsNum::" in name
+        and name.endswith(f"::{tid}")
+    )
+
+    stall_events: dict[str, float] = {}
+    for prefix, source in (
+        ("system.cpu.rename.smtStallEvents_", "rename"),
+        ("system.cpu.iew.smtStallEvents_", "iew"),
+    ):
+        suffix = f"::{tid}"
+        for name, value in stats.items():
+            if not name.startswith(prefix) or not name.endswith(suffix):
+                continue
+            reason = name[len(prefix):-len(suffix)]
+            stall_events[f"{source}.{reason}"] = value
+
+    dominant_source = ""
+    dominant_reason = ""
+    dominant_events = 0.0
+    if stall_events:
+        dominant_key, dominant_events = max(stall_events.items(), key=lambda item: item[1])
+        dominant_source, dominant_reason = dominant_key.split(".", 1)
+
+    return {
+        "pair": pair,
+        "scenario": scenario,
+        "thread_id": tid,
+        "workload": workload,
+        "renamed_insts": renamed,
+        "dispatch_insts": dispatched,
+        "commit_insts": committed,
+        "iq_insts": iq_insts,
+        "rename_share": _share(renamed, total_renamed),
+        "dispatch_share": _share(dispatched, total_dispatched),
+        "commit_share": _share(committed, total_committed),
+        "iq_share": _share(iq_insts, total_iq),
+        "rob_full_cycles": _thread_stat(
+            stats, ("system.cpu.commit.ROBFull",), tid
+        ),
+        "lq_full_cycles": _thread_stat(
+            stats, ("system.cpu.lsq.lqFullCycles",), tid
+        ),
+        "sq_full_cycles": _thread_stat(
+            stats, ("system.cpu.lsq.sqFullCycles",), tid
+        ),
+        "lsq_full_cycles": _thread_stat(
+            stats, ("system.cpu.lsq.lsqFullCycles",), tid
+        ),
+        "sbuffer_full_cycles": _thread_stat(
+            stats, ("system.cpu.lsq.sbufferFullCycles",), tid
+        ),
+        "rob_borrow_changes": _thread_stat(
+            stats, ("system.cpu.commit.ROBBorrowingStateChange",), tid
+        ),
+        "lq_borrow_changes": _thread_stat(
+            stats, ("system.cpu.lsq.lqBorrowingStateChange",), tid
+        ),
+        "sq_borrow_changes": _thread_stat(
+            stats, ("system.cpu.lsq.sqBorrowingStateChange",), tid
+        ),
+        "preg_donor_cycles": _thread_stat(
+            stats, ("system.cpu.rename.pregDonorCycles",), tid
+        ),
+        "no_progress_max_cycles": _thread_stat(
+            stats, ("system.cpu.noProgressMaxCycles",), tid
+        ),
+        "dominant_stall_source": dominant_source,
+        "dominant_stall_reason": dominant_reason,
+        "dominant_stall_events": dominant_events,
+        "all_stall_events": stall_events,
+    }
+
+
+def causal_attribution(manifest: Manifest) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    metadata = {}
+    for scenario, pair_input in (("PairA", manifest.pair_a), ("PairB", manifest.pair_b)):
+        stats = read_stats(pair_input.stats)
+        totals = {
+            "rename": sum(
+                _thread_stat(stats, ("system.cpu.rename.renamedInsts",), tid) or 0
+                for tid in pair_input.tids
+            ),
+            "dispatch": sum(
+                _thread_stat(stats, ("system.cpu.iew.dispatchedInsts",), tid) or 0
+                for tid in pair_input.tids
+            ),
+            "commit": sum(
+                _thread_stat(stats, COMMITTED_STATS, tid) or 0
+                for tid in pair_input.tids
+            ),
+            "iq": sum(
+                value
+                for name, value in stats.items()
+                if name.startswith("system.cpu.scheduler.")
+                and ".instsNum::" in name
+            ),
+        }
+        metadata[scenario] = {
+            "lq_avg_entries_all_threads": stats.get("system.cpu.lsq.lqAvgEntryNum"),
+            "sq_avg_entries_all_threads": stats.get("system.cpu.lsq.sqAvgEntryNum"),
+            "sbuffer_avg_entries_all_threads": stats.get(
+                "system.cpu.lsq.sbufferAvgEntryNum"
+            ),
+        }
+        for index, tid in enumerate(pair_input.tids):
+            row = _causal_thread_row(
+                stats,
+                pair=manifest.pair,
+                scenario=scenario,
+                tid=tid,
+                workload=manifest.threads[index].name,
+                total_renamed=totals["rename"],
+                total_dispatched=totals["dispatch"],
+                total_committed=totals["commit"],
+                total_iq=totals["iq"],
+            )
+            row.update(
+                {
+                    "lq_avg_entries_all_threads": metadata[scenario][
+                        "lq_avg_entries_all_threads"
+                    ],
+                    "sq_avg_entries_all_threads": metadata[scenario][
+                        "sq_avg_entries_all_threads"
+                    ],
+                    "sbuffer_avg_entries_all_threads": metadata[scenario][
+                        "sbuffer_avg_entries_all_threads"
+                    ],
+                }
+            )
+            rows.append(row)
+    return {"pair": manifest.pair, "rows": rows, "metadata": metadata}
+
+
 def compute(manifest: Manifest) -> dict[str, Any]:
     pair_a_stats = read_stats(manifest.pair_a.stats)
     pair_b_stats = read_stats(manifest.pair_b.stats)
@@ -285,6 +516,14 @@ def compute(manifest: Manifest) -> dict[str, Any]:
         solo_b = measure(thread.solo_b.stats, thread.solo_b.tid, thread.name)
         pair_a = measure(manifest.pair_a.stats, manifest.pair_a.tids[index], thread.name)
         pair_b = measure(manifest.pair_b.stats, manifest.pair_b.tids[index], thread.name)
+        no_progress_a = _thread_stat(
+            pair_a_stats, ("system.cpu.noProgressMaxCycles",),
+            manifest.pair_a.tids[index],
+        )
+        no_progress_b = _thread_stat(
+            pair_b_stats, ("system.cpu.noProgressMaxCycles",),
+            manifest.pair_b.tids[index],
+        )
 
         s_i_a = _ratio(pair_a.ipc, solo_a.ipc, f"{thread.name}: S_i^A")
         s_i_b = _ratio(pair_b.ipc, solo_b.ipc, f"{thread.name}: S_i^B")
@@ -308,6 +547,8 @@ def compute(manifest: Manifest) -> dict[str, Any]:
                 "partition_cost_i": _ratio(
                     solo_b.ipc, full1.ipc, f"{thread.name}: PartitionCost"
                 ),
+                "no_progress_max_cycles_a": no_progress_a,
+                "no_progress_max_cycles_b": no_progress_b,
                 "_pair_a_stats": pair_a_stats,
                 "_pair_b_stats": pair_b_stats,
             }
@@ -321,6 +562,16 @@ def compute(manifest: Manifest) -> dict[str, Any]:
     d_max_b = max(row["d_i_b"] for row in thread_rows)
     u_a = _ratio(d_max_a, min(row["d_i_a"] for row in thread_rows), "PairA: U")
     u_b = _ratio(d_max_b, min(row["d_i_b"] for row in thread_rows), "PairB: U")
+    no_progress_values_a = [
+        row["no_progress_max_cycles_a"]
+        for row in thread_rows
+        if row["no_progress_max_cycles_a"] is not None
+    ]
+    no_progress_values_b = [
+        row["no_progress_max_cycles_b"]
+        for row in thread_rows
+        if row["no_progress_max_cycles_b"] is not None
+    ]
 
     full1_ipc_sum = sum(row["full1_ipc"] for row in thread_rows)
     pair_a_ipc_sum = sum(row["pair_a_ipc"] for row in thread_rows)
@@ -333,6 +584,7 @@ def compute(manifest: Manifest) -> dict[str, Any]:
 
     return {
         "pair": manifest.pair,
+        "measurement": manifest.measurement,
         "threads": thread_rows,
         "summary": {
             "pair": manifest.pair,
@@ -344,12 +596,142 @@ def compute(manifest: Manifest) -> dict[str, Any]:
             "f_min_b": f_min_b,
             "d_max_b": d_max_b,
             "u_b": u_b,
+            "max_no_progress_a": (
+                max(no_progress_values_a) if no_progress_values_a else None
+            ),
+            "max_no_progress_b": (
+                max(no_progress_values_b) if no_progress_values_b else None
+            ),
             "pair_a_full1_efficiency": _ratio(pair_a_ipc_sum, full1_ipc_sum, "PairA/Full1"),
             "pair_b_full1_efficiency": _ratio(pair_b_ipc_sum, full1_ipc_sum, "PairB/Full1"),
             "solo_b_full1_partition_cost": _ratio(solo_b_ipc_sum, full1_ipc_sum, "SoloB/Full1"),
             "partition_cost_b": _ratio(solo_b_ipc_sum, full1_ipc_sum, "PartitionCost^B"),
         },
+        "causal": causal_attribution(manifest),
     }
+
+
+def _percentile(values: list[float], quantile: float) -> float:
+    if not values:
+        raise FairnessError("percentile requires at least one value")
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (len(ordered) - 1) * quantile
+    lower = math.floor(rank)
+    upper = math.ceil(rank)
+    if lower == upper:
+        return ordered[lower]
+    fraction = rank - lower
+    return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
+
+
+def _bootstrap_mean_ci(values: list[float], seed: int) -> tuple[float, float]:
+    if not values:
+        raise FairnessError("bootstrap interval requires at least one value")
+    if len(values) == 1:
+        return values[0], values[0]
+    rng = random.Random(seed)
+    means = []
+    for _ in range(1000):
+        sample = [values[rng.randrange(len(values))] for _ in values]
+        means.append(sum(sample) / len(sample))
+    return _percentile(means, 0.025), _percentile(means, 0.975)
+
+
+def _pareto_frontier(summaries: list[dict[str, Any]]) -> set[str]:
+    frontier = set()
+    for candidate in summaries:
+        dominated = False
+        for other in summaries:
+            if other["pair"] == candidate["pair"]:
+                continue
+            no_worse = (
+                other["stp_a"] >= candidate["stp_a"]
+                and other["f_min_a"] >= candidate["f_min_a"]
+                and other["pair_a_full1_efficiency"]
+                >= candidate["pair_a_full1_efficiency"]
+            )
+            strictly_better = (
+                other["stp_a"] > candidate["stp_a"]
+                or other["f_min_a"] > candidate["f_min_a"]
+                or other["pair_a_full1_efficiency"]
+                > candidate["pair_a_full1_efficiency"]
+            )
+            if no_worse and strictly_better:
+                dominated = True
+                break
+        if not dominated:
+            frontier.add(candidate["pair"])
+    return frontier
+
+
+LONG_TAIL_METRICS = (
+    ("stp_a", "PairA STP", "higher", 1),
+    ("f_min_a", "PairA F_min", "higher", 2),
+    ("d_max_a", "PairA D_max", "lower", 3),
+    ("u_a", "PairA U", "lower", 4),
+    ("max_no_progress_a", "PairA max no-progress cycles", "lower", 5),
+    ("pair_a_full1_efficiency", "PairA / Full1 efficiency", "higher", 6),
+    ("stp_b", "PairB STP", "higher", 7),
+    ("f_min_b", "PairB F_min", "higher", 8),
+    ("d_max_b", "PairB D_max", "lower", 9),
+    ("u_b", "PairB U", "lower", 10),
+    ("max_no_progress_b", "PairB max no-progress cycles", "lower", 11),
+    ("pair_b_full1_efficiency", "PairB / Full1 efficiency", "higher", 12),
+    ("partition_cost_b", "SpMT PartitionCost", "higher", 13),
+)
+
+
+def aggregate_results(results: list[dict[str, Any]]) -> dict[str, Any]:
+    if not results:
+        raise FairnessError("no pair results to aggregate")
+    summaries = [result["summary"] for result in results]
+    frontier = _pareto_frontier(summaries)
+    for summary in summaries:
+        summary["pareto_frontier"] = summary["pair"] in frontier
+
+    long_tail = []
+    for key, label, direction, seed in LONG_TAIL_METRICS:
+        entries = [
+            (summary["pair"], summary[key])
+            for summary in summaries
+            if summary.get(key) is not None
+        ]
+        if not entries:
+            long_tail.append(
+                {
+                    "metric": key,
+                    "label": label,
+                    "mean": None,
+                    "p95": None,
+                    "p99": None,
+                    "ci_low": None,
+                    "ci_high": None,
+                    "worst_pair": "",
+                    "samples": 0,
+                }
+            )
+            continue
+        values = [value for _, value in entries]
+        worst = min(entries, key=lambda item: item[1]) if direction == "higher" else max(
+            entries, key=lambda item: item[1]
+        )
+        ci_low, ci_high = _bootstrap_mean_ci(values, seed)
+        long_tail.append(
+            {
+                "metric": key,
+                "label": label,
+                "mean": sum(values) / len(values),
+                "p95": _percentile(values, 0.95),
+                "p99": _percentile(values, 0.99),
+                "ci_low": ci_low,
+                "ci_high": ci_high,
+                "worst_pair": worst[0],
+                "samples": len(values),
+            }
+        )
+    return {"pairs": results, "long_tail": long_tail}
 
 
 def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -365,63 +747,126 @@ def _fmt(value: float) -> str:
     return f"{value:.6f}"
 
 
-def write_outputs(result: dict[str, Any], output_dir: Path) -> None:
+def _fmt_optional(value: Any) -> str:
+    return _fmt(value) if isinstance(value, float) else "N/A"
+
+
+def write_batch_outputs(results: list[dict[str, Any]], output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
-    threads = result["threads"]
-    summary = result["summary"]
+    aggregate = aggregate_results(results)
+    threads = [row for result in results for row in result["threads"]]
+    summaries = [result["summary"] for result in results]
+    causal_rows = [row for result in results for row in result["causal"]["rows"]]
     _write_csv(output_dir / "pair_metrics.csv", threads)
-    _write_csv(output_dir / "summary.csv", [summary])
+    _write_csv(output_dir / "summary.csv", summaries)
+    _write_csv(output_dir / "long_tail.csv", aggregate["long_tail"])
+    _write_csv(output_dir / "causal_metrics.csv", causal_rows)
     (output_dir / "results.json").write_text(
-        json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        json.dumps(aggregate, indent=2, ensure_ascii=False, default=str) + "\n",
+        encoding="utf-8",
     )
 
     lines = [
-        f"# SMT Fairness Summary: {result['pair']}",
+        "# SMT Fairness Summary",
         "",
-        "This report implements only the requested Full1, SoloA, SoloB, PairA,",
-        "PairB, PairA / Full1, PairB / Full1, and SoloB / Full1 rows.",
+        "This report includes the requested scenario rows, pair metrics,",
+        "long-tail statistics, Pareto flags, no-progress intervals, and",
+        "per-thread causal attribution.",
         "",
-        "## Per-thread metrics",
-        "",
-        "| Workload | Full1 IPC | SoloA IPC | SoloB IPC | PairA IPC | PairB IPC | "
-        "S_i^A | D_i^A | S_i^B | D_i^B | E_i^A | E_i^B | PartitionCost |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for row in threads:
-        lines.append(
-            "| {workload} | {full1_ipc} | {solo_a_ipc} | {solo_b_ipc} | "
-            "{pair_a_ipc} | {pair_b_ipc} | {s_i_a} | {d_i_a} | {s_i_b} | "
-            "{d_i_b} | {e_i_a} | {e_i_b} | {partition_cost_i} |".format(
-                **{key: _fmt(value) if isinstance(value, float) else value for key, value in row.items()}
+    measurement_specs = {
+        json.dumps(result.get("measurement"), sort_keys=True, ensure_ascii=False)
+        for result in results
+    }
+    if len(measurement_specs) == 1:
+        measurement = results[0].get("measurement")
+        if measurement:
+            lines.extend(
+                [
+                    "Measurement: mode={mode}, target_insts={target}".format(
+                        mode=measurement.get("mode", "unspecified"),
+                        target=measurement.get("target_insts", "unspecified"),
+                    ),
+                    "",
+                ]
             )
+    lines.extend([
+        "## Pair metrics",
+        "",
+        "| Pair | STP_A | F_min_A | D_max_A | U_A | STP_B | F_min_B | "
+        "D_max_B | U_B | PairA/Full1 | PairB/Full1 | PartitionCost | Pareto |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ])
+    for summary in summaries:
+        lines.append(
+            f"| {summary['pair']} | {_fmt(summary['stp_a'])} | "
+            f"{_fmt(summary['f_min_a'])} | {_fmt(summary['d_max_a'])} | "
+            f"{_fmt(summary['u_a'])} | {_fmt(summary['stp_b'])} | "
+            f"{_fmt(summary['f_min_b'])} | {_fmt(summary['d_max_b'])} | "
+            f"{_fmt(summary['u_b'])} | "
+            f"{_fmt(summary['pair_a_full1_efficiency'])} | "
+            f"{_fmt(summary['pair_b_full1_efficiency'])} | "
+            f"{_fmt(summary['partition_cost_b'])} | "
+            f"{'yes' if summary['pareto_frontier'] else 'no'} |"
         )
+
     lines.extend(
         [
             "",
-            "## Pair metrics",
+            "## Long-tail summary",
             "",
-            "| Scenario | STP | F_min | D_max | U |",
-            "| --- | ---: | ---: | ---: | ---: |",
-            f"| PairA | {_fmt(summary['stp_a'])} | {_fmt(summary['f_min_a'])} | "
-            f"{_fmt(summary['d_max_a'])} | {_fmt(summary['u_a'])} |",
-            f"| PairB | {_fmt(summary['stp_b'])} | {_fmt(summary['f_min_b'])} | "
-            f"{_fmt(summary['d_max_b'])} | {_fmt(summary['u_b'])} |",
+            "| Metric | Mean | p95 | p99 | 95% CI | Worst pair |",
+            "| --- | ---: | ---: | ---: | ---: | --- |",
+        ]
+    )
+    for row in aggregate["long_tail"]:
+        lines.append(
+            f"| {row['label']} | {_fmt_optional(row['mean'])} | "
+            f"{_fmt_optional(row['p95'])} | {_fmt_optional(row['p99'])} | "
+            f"[{_fmt_optional(row['ci_low'])}, {_fmt_optional(row['ci_high'])}] | "
+            f"{row['worst_pair'] or 'N/A'} |"
+        )
+
+    lines.extend(
+        [
             "",
-            "## Absolute-efficiency rows",
+            "## Per-thread causal attribution",
             "",
-            "| Comparison | Aggregate value |",
-            "| --- | ---: |",
-            f"| PairA / Full1 | {_fmt(summary['pair_a_full1_efficiency'])} |",
-            f"| PairB / Full1 | {_fmt(summary['pair_b_full1_efficiency'])} |",
-            f"| SoloB / Full1 | {_fmt(summary['solo_b_full1_partition_cost'])} |",
+            "| Pair | Scenario | Thread | Commit share | Dispatch share | "
+            "IQ share | ROB full | LQ full | Max no-progress | Dominant stall |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        ]
+    )
+    for row in causal_rows:
+        dominant = row["dominant_stall_reason"]
+        if row["dominant_stall_source"]:
+            dominant = f"{row['dominant_stall_source']}.{dominant}"
+        lines.append(
+            f"| {row['pair']} | {row['scenario']} | {row['thread_id']} | "
+            f"{_fmt_optional(row['commit_share'])} | "
+            f"{_fmt_optional(row['dispatch_share'])} | "
+            f"{_fmt_optional(row['iq_share'])} | "
+            f"{_fmt_optional(row['rob_full_cycles'])} | "
+            f"{_fmt_optional(row['lsq_full_cycles'])} | "
+            f"{_fmt_optional(row['no_progress_max_cycles'])} | "
+            f"{dominant or 'N/A'} |"
+        )
+
+    lines.extend(
+        [
             "",
-            "`Pair*/Full1` aggregate values use the sum of per-thread IPC in the",
-            "pair divided by the sum of the two corresponding Full1 IPC values.",
-            "Per-thread E_i and PartitionCost are available in `pair_metrics.csv`.",
+            "Queue activity uses per-tid scheduler `instsNum`; residual pressure",
+            "uses per-tid ROB/LSQ full cycles. LQ/SQ/SBuffer average occupancy",
+            "is included in `causal_metrics.csv` as all-thread metadata, not as",
+            "a per-thread result.",
             "",
         ]
     )
     (output_dir / "fairness_report.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def write_outputs(result: dict[str, Any], output_dir: Path) -> None:
+    write_batch_outputs([result], output_dir)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -430,9 +875,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=Path("smt-fairness-results"))
     args = parser.parse_args(argv)
     try:
-        manifest = load_manifest(args.manifest.resolve())
-        result = compute(manifest)
-        write_outputs(result, args.output_dir.resolve())
+        manifests = load_manifests(args.manifest.resolve())
+        results = [compute(manifest) for manifest in manifests]
+        write_batch_outputs(results, args.output_dir.resolve())
     except FairnessError as exc:
         parser.error(str(exc))
     return 0

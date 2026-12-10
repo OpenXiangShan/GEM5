@@ -43,6 +43,7 @@
 #ifndef __CPU_O3_CPU_HH__
 #define __CPU_O3_CPU_HH__
 
+#include <array>
 #include <iostream>
 #include <list>
 #include <queue>
@@ -524,6 +525,11 @@ class CPU : public BaseCPU
     /** Active Threads List */
     std::list<ThreadID> activeThreads;
 
+    /** Per-thread progress state for SMT no-progress statistics. */
+    std::array<double, MaxThreads> lastCommittedInsts{};
+    std::array<uint64_t, MaxThreads> noProgressCurrentCycles{};
+    std::array<bool, MaxThreads> noProgressInitialized{};
+
     /**
      *  This is a list of threads that are trying to exit. Each thread id
      *  is mapped to a boolean value denoting whether the thread is ready
@@ -687,6 +693,7 @@ class CPU : public BaseCPU
     {
         CPUStats(CPU *cpu);
         void preDumpStats() override;
+        void resetStats() override;
 
         CPU &owner;
 
@@ -762,6 +769,12 @@ class CPU : public BaseCPU
         statistics::Scalar miscRegfileReads;
         statistics::Scalar miscRegfileWrites;
         statistics::Scalar lastCommitTick;
+        /** Per-thread cumulative cycles without a committed instruction. */
+        statistics::Vector noProgressCycles;
+        /** Per-thread longest observed consecutive no-progress interval. */
+        statistics::Vector noProgressMaxCycles;
+        /** Per-thread current consecutive no-progress interval at dump time. */
+        statistics::Vector noProgressCurrentCycles;
     } cpuStats;
 
   public:

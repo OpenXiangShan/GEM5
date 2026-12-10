@@ -464,7 +464,13 @@ CPU::CPUStats::CPUStats(CPU *cpu)
       ADD_STAT(miscRegfileWrites, statistics::units::Count::get(),
                "number of misc regfile writes"),
       ADD_STAT(lastCommitTick, statistics::units::Count::get(),
-               "The last tick to commit an instruction")
+               "The last tick to commit an instruction"),
+      ADD_STAT(noProgressCycles, statistics::units::Cycle::get(),
+               "Cycles without a committed instruction per thread"),
+      ADD_STAT(noProgressMaxCycles, statistics::units::Cycle::get(),
+               "Longest consecutive no-commit interval per thread"),
+      ADD_STAT(noProgressCurrentCycles, statistics::units::Cycle::get(),
+               "Current consecutive no-commit interval per thread")
 {
     // Register any of the O3CPU's stats here.
     timesIdled
@@ -487,6 +493,12 @@ CPU::CPUStats::CPUStats(CPU *cpu)
     committedOps
         .init(cpu->numThreads)
         .flags(statistics::total);
+
+    noProgressCycles
+        .init(cpu->numThreads)
+        .flags(statistics::total);
+    noProgressMaxCycles.init(cpu->numThreads);
+    noProgressCurrentCycles.init(cpu->numThreads);
 
     cpi
         .precision(6);
@@ -597,6 +609,17 @@ CPU::CPUStats::CPUStats(CPU *cpu)
 }
 
 void
+CPU::CPUStats::resetStats()
+{
+    statistics::Group::resetStats();
+    for (ThreadID tid = 0; tid < owner.numThreads; ++tid) {
+        owner.lastCommittedInsts[tid] = 0.0;
+        owner.noProgressCurrentCycles[tid] = 0;
+        owner.noProgressInitialized[tid] = false;
+    }
+}
+
+void
 CPU::CPUStats::preDumpStats()
 {
     statistics::Group::preDumpStats();
@@ -647,6 +670,11 @@ CPU::tick()
         dip->beginCycle();
     }
 
+    std::array<double, MaxThreads> committed_before{};
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        committed_before[tid] = cpuStats.committedInsts[tid].value();
+    }
+
     //Tick each of the stages
 
     commit.tick();
@@ -654,6 +682,32 @@ CPU::tick()
     rename.tick();
     decode.tick();
     fetch.tick();
+
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        if (std::find(activeThreads.begin(), activeThreads.end(), tid) ==
+            activeThreads.end()) {
+            noProgressInitialized[tid] = false;
+            noProgressCurrentCycles[tid] = 0;
+            continue;
+        }
+
+        const double committed_now = cpuStats.committedInsts[tid].value();
+        if (!noProgressInitialized[tid]) {
+            noProgressInitialized[tid] = true;
+            noProgressCurrentCycles[tid] = 0;
+        } else if (committed_now > committed_before[tid]) {
+            noProgressCurrentCycles[tid] = 0;
+        } else {
+            ++noProgressCurrentCycles[tid];
+            cpuStats.noProgressCycles[tid]++;
+            cpuStats.noProgressMaxCycles[tid] = std::max<uint64_t>(
+                cpuStats.noProgressMaxCycles[tid].value(),
+                noProgressCurrentCycles[tid]);
+        }
+        lastCommittedInsts[tid] = committed_now;
+        cpuStats.noProgressCurrentCycles[tid] =
+            noProgressCurrentCycles[tid];
+    }
 
     fetchTimebuffer.advance();
     decodeTimebuffer.advance();

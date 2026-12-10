@@ -26,9 +26,9 @@ PartitionCost_i = IPC_i^SoloB / IPC_i^Full1
 ```
 
 It uses the existing gem5 per-thread committed instruction and CPU cycle
-statistics. It does not add or analyze resource shares, stalls, borrow/donor
-state, queue occupancy, no-progress intervals, tail percentiles, or the other
-metrics in the spreadsheet's metric dictionary.
+statistics. It also consumes the CPU's per-thread no-progress counters and
+available ROB/LSQ, stall, borrow/donor, and queue-pressure statistics for
+causal attribution.
 
 ## Manifest
 
@@ -54,13 +54,35 @@ Paths may be absolute or relative to the manifest file.
     }
   ],
   "pair_a": {"stats": "runs/pairA/stats.txt", "tids": [0, 1]},
-  "pair_b": {"stats": "runs/pairB/stats.txt", "tids": [0, 1]}
+  "pair_b": {"stats": "runs/pairB/stats.txt", "tids": [0, 1]},
+  "measurement": {"mode": "fixed_work", "target_insts": 400000}
 }
 ```
 
 `tids` maps the two workloads to the hardware-thread indices in each pair
 stats file. This supports both thread orderings and any Solo target-thread
 placement.
+
+For long-tail analysis, pass multiple pair objects in one manifest:
+
+```json
+{
+  "pairs": [
+    {"pair": "pair-1", "threads": ["..."], "pair_a": {}, "pair_b": {}},
+    {"pair": "pair-2", "threads": ["..."], "pair_a": {}, "pair_b": {}}
+  ]
+}
+```
+
+The per-pair object has the same schema shown above. Percentiles and 95%
+bootstrap confidence intervals are computed over the supplied pair metrics.
+Pareto flags compare PairA STP, F_min, and PairA/Full1 efficiency.
+
+The CPU exports these per-thread no-progress statistics used by the report:
+
+- `system.cpu.noProgressCycles`
+- `system.cpu.noProgressMaxCycles`
+- `system.cpu.noProgressCurrentCycles`
 
 ## Usage
 
@@ -73,8 +95,12 @@ The tool writes:
 
 - `pair_metrics.csv`: per-thread baseline, pair, slowdown and efficiency data.
 - `summary.csv`: PairA/PairB STP, F_min, D_max and aggregate efficiency rows.
+- `long_tail.csv`: mean, p95, p99, bootstrap interval and worst pair by metric.
+- `causal_metrics.csv`: per-thread activity shares, ROB/LSQ pressure, stall,
+  borrow/donor, no-progress and queue metadata.
 - `results.json`: machine-readable complete result.
-- `fairness_report.md`: review-oriented tables.
+- `fairness_report.md`: pair metrics, Pareto flags, long-tail results and causal
+  attribution tables.
 
 ## Tests
 
