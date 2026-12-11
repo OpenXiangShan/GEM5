@@ -323,6 +323,10 @@ class CPU : public BaseCPU
     {
         return wfiState[tid] == WfiState::Waiting;
     }
+    bool isWfiCleaning(ThreadID tid) const
+    {
+        return wfiState[tid] == WfiState::Cleaning;
+    }
     void beginWfi(ThreadID tid, Addr pc);
 
     /** Is the CPU draining? */

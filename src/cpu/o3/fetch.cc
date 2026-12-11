@@ -1043,6 +1043,12 @@ Fetch::isDrained() const
      * drain other components).
      */
     for (ThreadID i = 0; i < numThreads; ++i) {
+        // The WFI squash travels over the commit-to-fetch time buffer. Do not
+        // flush that buffer until fetch has observed the squash.
+        if (cpu->isWfiCleaning(i) && !wfiSquashSeen[i]) {
+            return false;
+        }
+
         // Verify fetch queues are drained
         if (!fetchQueue[i].empty())
             return false;

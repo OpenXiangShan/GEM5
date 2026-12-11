@@ -1369,6 +1369,10 @@ CPU::takeOverFrom(BaseCPU *oldCPU)
     assert(!tickEvent.scheduled());
 
     auto *oldO3CPU = dynamic_cast<CPU *>(oldCPU);
+    // A non-O3 source has no WFI state to transfer.
+    wfiState.fill(WfiState::Running);
+    wfiQuietCycles.fill(0);
+    wfiWakePending.fill(false);
     if (oldO3CPU) {
         globalSeqNum = oldO3CPU->globalSeqNum;
         wfiWakePending = oldO3CPU->wfiWakePending;
@@ -1882,8 +1886,10 @@ CPU::wakeup(ThreadID tid)
         wfiWakePending[tid] = wfiWakePending[tid] ||
             wfiInterruptPending(tid);
         if (wfiWakePending[tid]) {
-            activityThisCycle();
+            // Schedule the tick before recording activity. wakeCPU() treats
+            // an active recorder as evidence that a tick is already running.
             wakeCPU();
+            activityThisCycle();
         }
         return;
     }
