@@ -57,11 +57,10 @@
 #include "cpu/o3/issue_queue.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/lsq.hh"
+#include "cpu/o3/mdp/oracle_mdp.hh"
 #include "cpu/o3/replay_events.hh"
 #include "cpu/o3/trace/TraceInstruction.hh"
 #include "cpu/utils.hh"
-#include "cpu/valuepred/oracle_mdp.hh"
-#include "cpu/valuepred/oracle_mdp_helpers.hh"
 #include "debug/Activity.hh"
 #include "debug/Diff.hh"
 #include "debug/Hint.hh"
@@ -491,66 +490,13 @@ LSQUnit::LSQUnit(uint32_t lqEntries, uint32_t sqEntries,
 }
 
 void
-LSQUnit::processOracleBypass()
-{
-    for (auto &entry : loadQueue) {
-        const auto &inst = entry.instruction();
-        if (!inst || inst->isSquashed() || inst->isExecuted())
-            continue;
-        auto *record = dynamic_cast<valuepred::OracleRecord *>(inst->vpRecord.get());
-        if (!record || !record->producer)
-            continue;
-        const auto &producer = record->producer;
-        if (inst->vpApplied || !record->fullCover)
-            continue;
-        if (producer->isSquashed() ||
-            size_t(producer->sqIdx) < storeQueue.head() ||
-            size_t(producer->sqIdx) >= storeQueue.end().idx())
-            continue;
-        auto store = storeQueue.getIterator(producer->sqIdx);
-        auto *stRecord = dynamic_cast<valuepred::OracleRecord *>(producer->vpRecord.get());
-        const auto &source = stRecord->dataSource;
-        const bool prfReady = !producer->isCommitted() && source.PhyReg() &&
-            iewStage->getScheduler()->regValueReady(source.PhyReg());
-        if (!prfReady && !store->dataReady())
-            continue;
-        const std::string op = inst->staticInst->getName();
-        const bool supported = op == "lb" || op == "lbu" || op == "lh" ||
-            op == "lhu" || op == "lw" || op == "lwu" || op == "ld" ||
-            op == "flw" || op == "fld" || op == "c_lw" || op == "c_ld" ||
-            op == "c_lwsp" || op == "c_ldsp" || op == "c_fld" || op == "c_fldsp";
-        if (!supported || inst->numDestRegs() != 1 || !inst->vpSupported)
-            continue;
-        const unsigned offset = record->address - stRecord->address;
-        uint64_t data = 0;
-        if (prfReady)
-            data = cpu->getReg(source) >> (8 * offset);
-        else
-            std::memcpy(&data, store->data() + offset, record->bytes);
-        record->predictedValue = valuepred::oracleLoadValue(data, record->bytes,
-            op == "lbu" || op == "lhu" || op == "lwu", inst->destRegIdx(0).isFloatReg());
-        record->offeredPrediction = record->valueReady = true;
-        if (iewStage->tryLateValuePrediction(inst)) {
-            record->appliedCycle = uint64_t(cpu->curCycle());
-            ++oracle->oracleStats.bypasses;
-            if (prfReady)
-                ++oracle->oracleStats.registerBypasses;
-            else
-                ++oracle->oracleStats.sqBypasses;
-            if (!inst->effAddrValid() || !store->addrReady())
-                ++oracle->oracleStats.preAddressBypasses;
-        }
-    }
-}
-
-void
 LSQUnit::tick()
 {
     countedStLdViolationThisCycle = false;
     loadPipe.advance();
     storePipe.advance();
-    if (oracle && oracle->mode == "oracle_smb")
-        processOracleBypass();
+    if (oracle)
+        oracle->tick(*this);
 }
 
 void
@@ -560,7 +506,7 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
     lsqID = id;
 
     cpu = cpu_ptr;
-    oracle = dynamic_cast<valuepred::OracleMDP *>(params.valuePred);
+    oracle = cpu->getMdpOracle();
     iewStage = iew_ptr;
 
     lsq = lsq_ptr;
@@ -922,12 +868,8 @@ LSQUnit::insertStore(const DynInstPtr& store_inst)
     store_inst->lqIt = loadQueue.end();
 
     storeQueue.back().set(store_inst);
-    if (oracle && oracle->mode == "oracle_smb" &&
-        store_inst->numSrcRegs() == 2 && !store_inst->isVector() &&
-        !store_inst->isAtomic() && !store_inst->isStoreConditional()) {
-        if (auto *record = dynamic_cast<valuepred::OracleRecord *>(store_inst->vpRecord.get()))
-            record->dataSource = store_inst->extRenamedSrcIdx(1);
-    }
+    if (oracle)
+        oracle->insertStore(store_inst);
 }
 
 LSQUnit::LSQRequest *
@@ -1266,17 +1208,8 @@ LSQUnit::checkViolations(typename LoadQueue::iterator& loadIt,
                             countedStLdViolationThisCycle = true;
                         }
                         ++stats.rawMemOrderViolation;
-                        if (oracle) {
-                            ++oracle->oracleStats.rawViolations;
-                            const auto *ld = dynamic_cast<const valuepred::OracleRecord *>(ld_inst->vpRecord.get());
-                            const auto *st = dynamic_cast<const valuepred::OracleRecord *>(inst->vpRecord.get());
-                            if (ld && st && ld->dependencyKnown && st->known &&
-                                ld->address == ld_inst->physEffAddr &&
-                                st->address == inst->physEffAddr)
-                                ++oracle->oracleStats.knownRawViolations;
-                            else
-                                ++oracle->oracleStats.uncoveredRawViolations;
-                        }
+                        if (oracle)
+                            oracle->notifyViolation(ld_inst, inst);
                         if (ld_inst->mdpPredStrictWait) {
                             ++stats.rawViolationMdpStrict;
                         } else if (ld_inst->mdpProducingStores.empty()) {
@@ -3627,33 +3560,7 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
             "");
 
     if (oracle)
-        oracle->validateAddress(load_inst);
-    if (oracle && oracle->mode == "ss_oracle_filter" && request->isNormalLd()) {
-        auto *record = dynamic_cast<valuepred::OracleRecord *>(load_inst->vpRecord.get());
-        if (record && !record->nativeStores.empty()) {
-            bool wouldBlock = false;
-            for (auto &store : storeQueue) {
-                if (store.valid() && !store.addrReady() &&
-                    std::find(record->nativeStores.begin(), record->nativeStores.end(),
-                              store.instruction()->seqNum) != record->nativeStores.end())
-                    wouldBlock = true;
-            }
-            const auto truth = oracle->relation(load_inst);
-            if (wouldBlock) {
-                ++oracle->oracleStats.ssBlocks;
-                if (!truth.known)
-                    ++oracle->oracleStats.ssUnknownBlocks;
-                else if (truth.producer)
-                    ++oracle->oracleStats.ssTrueBlocks;
-                else
-                    ++oracle->oracleStats.ssFalseBlocks;
-            }
-            if (truth.known && !truth.producer) {
-                load_inst->mdpProducingStores.clear();
-                load_inst->mdpPredStrictWait = false;
-            }
-        }
-    }
+        oracle->prepareLoad(load_inst, request->isNormalLd());
 
     // Replay-based MDP gates a load before any forwarding/cache access when
     // the predictor says it must wait for older store addresses.  A replay
@@ -3671,7 +3578,7 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
                         "Load[sn:%llu] MDP strict wait, storeCompletedIdx=%lu, required>=%lu\n",
                         load_inst->seqNum, storeCompletedIdx, required);
                 if (oracle)
-                    ++oracle->oracleStats.mdpReplays;
+                    oracle->recordReplay();
                 load_inst->setMdpAddrReplay();
                 loadSetReplay(load_inst, request, true);
                 iewStage->mdpAddrReplayRegisterStrict(load_inst, required);
@@ -3729,9 +3636,8 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
             }
 
             if (!wait_stores.empty()) {
-                if (oracle) {
-                    ++oracle->oracleStats.mdpReplays;
-                }
+                if (oracle)
+                    oracle->recordReplay();
                 DPRINTF(LoadPipeline,
                         "Load[sn:%llu] MDP wait %lu store addrs (replay)\n",
                         load_inst->seqNum, wait_stores.size());

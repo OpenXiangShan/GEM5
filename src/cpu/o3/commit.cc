@@ -64,12 +64,12 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/mdp/oracle_mdp.hh"
 #include "cpu/o3/thread_state.hh"
 #include "cpu/thread_context.hh"
 #include "cpu/timebuf.hh"
 #include "cpu/valuepred/es_metadata.hh"
 #include "cpu/valuepred/example_value_predictor_metadata.hh"
-#include "cpu/valuepred/oracle_mdp.hh"
 #include "debug/Activity.hh"
 #include "debug/Commit.hh"
 #include "debug/CommitRate.hh"
@@ -2477,7 +2477,7 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
     }
 
     if (valuePred) {
-        if (auto *oracle = dynamic_cast<valuepred::OracleMDP *>(valuePred))
+        if (auto *oracle = cpu->getMdpOracle())
             oracle->retire(head_inst);
         valuepred::VPCommitInfo commit_info;
         commit_info.seqNo = head_inst->seqNum;

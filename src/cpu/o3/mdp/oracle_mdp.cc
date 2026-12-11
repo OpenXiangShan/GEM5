@@ -1,18 +1,52 @@
-#include "cpu/valuepred/oracle_mdp.hh"
+#include "cpu/o3/mdp/oracle_mdp.hh"
 
+#include <dlfcn.h>
+#include <sys/mman.h>
+
+#include <algorithm>
 #include <array>
 #include <cstring>
-#include <dlfcn.h>
 #include <iterator>
-#include <sys/mman.h>
 
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
-#include "cpu/valuepred/oracle_mdp_helpers.hh"
+#include "cpu/o3/issue_queue.hh"
+#include "cpu/o3/lsq_unit.hh"
 #include "params/BaseO3CPU.hh"
 
-namespace gem5::valuepred
+namespace gem5::o3
 {
+
+namespace
+{
+
+bool
+oracleOverlap(uint64_t a, unsigned an, uint64_t b, unsigned bn)
+{
+    return an && bn && (a <= b ? b - a < an : a - b < bn);
+}
+
+bool
+oracleCovers(uint64_t store, unsigned sn, uint64_t load, unsigned ln)
+{
+    return ln && store <= load && load - store <= sn &&
+        ln <= sn - (load - store);
+}
+
+uint64_t
+oracleLoadValue(uint64_t data, unsigned bytes, bool unsignedLoad, bool fp)
+{
+    if (bytes == 8)
+        return data;
+    const unsigned bits = bytes * 8;
+    const uint64_t mask = (uint64_t(1) << bits) - 1;
+    data &= mask;
+    if (fp || (!unsignedLoad && (data & (uint64_t(1) << (bits - 1)))))
+        data |= ~mask;
+    return data;
+}
+
+} // anonymous namespace
 
 class OracleNemu final : public NemuProxy
 {
@@ -38,7 +72,7 @@ OracleMDP::~OracleMDP()
 }
 
 bool
-OracleMDP::initialize(o3::CPU *owner)
+OracleMDP::initialize(CPU *owner)
 {
     cpu = owner;
     auto [enabled, states] = cpu->getDiffAllStates();
@@ -133,7 +167,7 @@ OracleMDP::translate(Addr va, const riscv64_CPU_regfile &state, Addr &pa)
 }
 
 void
-OracleMDP::annotate(const o3::DynInstPtr &inst, o3::CPU *owner)
+OracleMDP::annotate(const DynInstPtr &inst, CPU *owner)
 {
     if (inst->isMicroop() && !inst->isFirstMicroop())
         return;
@@ -151,7 +185,7 @@ OracleMDP::annotate(const o3::DynInstPtr &inst, o3::CPU *owner)
         attach(inst);
     }
     if (inst->isLoad()) {
-        auto *record = dynamic_cast<OracleRecord *>(inst->vpRecord.get());
+        auto *record = dynamic_cast<Record *>(inst->vpRecord.get());
         if (record && record->known)
             ++oracleStats.knownAddressLoads;
         else if (suspended)
@@ -160,7 +194,7 @@ OracleMDP::annotate(const o3::DynInstPtr &inst, o3::CPU *owner)
 }
 
 void
-OracleMDP::attach(const o3::DynInstPtr &inst)
+OracleMDP::attach(const DynInstPtr &inst)
 {
     if (inst->isMicroop() && !inst->isFirstMicroop())
         return;
@@ -195,7 +229,7 @@ OracleMDP::attach(const o3::DynInstPtr &inst)
     const auto &t = trace[cursor - traceBase];
     positions[inst->seqNum] = ++cursor;
     if ((inst->isLoad() || inst->isStore()) && !inst->vpRecord) {
-        auto record = std::make_unique<OracleRecord>();
+        auto record = std::make_unique<Record>();
         record->bytes = inst->staticInst->operWid() / 8;
         record->address = t.address;
         record->known = t.translated && t.load == inst->isLoad() &&
@@ -229,11 +263,175 @@ OracleMDP::squash(ThreadID, uint64_t seq)
     suspended = false;
 }
 
+void
+OracleMDP::tick(LSQUnit &lsq)
+{
+    if (mode != MDPOracleMode::oracle_smb)
+        return;
+    auto &storeQueue = lsq.storeQueue;
+    auto *iewStage = lsq.iewStage;
+    for (auto &entry : lsq.loadQueue) {
+        const auto &inst = entry.instruction();
+        if (!inst || inst->isSquashed() || inst->isExecuted())
+            continue;
+        auto *record = dynamic_cast<Record *>(inst->vpRecord.get());
+        if (!record || !record->producer)
+            continue;
+        const auto &producer = record->producer;
+        if (inst->vpApplied || !record->fullCover)
+            continue;
+        if (producer->isSquashed() ||
+            size_t(producer->sqIdx) < storeQueue.head() ||
+            size_t(producer->sqIdx) >= storeQueue.end().idx())
+            continue;
+        auto store = storeQueue.getIterator(producer->sqIdx);
+        auto *stRecord = dynamic_cast<Record *>(producer->vpRecord.get());
+        const auto &source = stRecord->dataSource;
+        const bool prfReady = !producer->isCommitted() && source.PhyReg() &&
+            iewStage->getScheduler()->regValueReady(source.PhyReg());
+        if (!prfReady && !store->dataReady())
+            continue;
+        const std::string op = inst->staticInst->getName();
+        const bool supported = op == "lb" || op == "lbu" || op == "lh" ||
+            op == "lhu" || op == "lw" || op == "lwu" || op == "ld" ||
+            op == "flw" || op == "fld" || op == "c_lw" || op == "c_ld" ||
+            op == "c_lwsp" || op == "c_ldsp" || op == "c_fld" || op == "c_fldsp";
+        if (!supported || inst->numDestRegs() != 1 || !inst->vpSupported)
+            continue;
+        const unsigned offset = record->address - stRecord->address;
+        uint64_t data = 0;
+        if (prfReady)
+            data = cpu->getReg(source) >> (8 * offset);
+        else
+            std::memcpy(&data, store->data() + offset, record->bytes);
+        record->predictedValue = oracleLoadValue(data, record->bytes,
+            op == "lbu" || op == "lhu" || op == "lwu", inst->destRegIdx(0).isFloatReg());
+        record->offeredPrediction = record->valueReady = true;
+        if (iewStage->tryLateValuePrediction(inst)) {
+            record->appliedCycle = uint64_t(cpu->curCycle());
+            ++oracleStats.bypasses;
+            if (prfReady)
+                ++oracleStats.registerBypasses;
+            else
+                ++oracleStats.sqBypasses;
+            if (!inst->effAddrValid() || !store->addrReady())
+                ++oracleStats.preAddressBypasses;
+        }
+    }
+}
+
+void
+OracleMDP::adjustPrediction(const DynInstPtr &inst, bool loadBarrier,
+                            std::vector<InstSeqNum> &producingStores,
+                            bool &strictWait, bool &predicted)
+{
+    if (!inst->vpRecord)
+        inst->vpRecord = std::make_unique<Record>();
+    auto *record = dynamic_cast<Record *>(inst->vpRecord.get());
+    record->nativeStores = producingStores;
+    const auto truth = relation(inst, true);
+    if (!producingStores.empty()) {
+        ++oracleStats.ssPredictions;
+        if (!truth.known)
+            ++oracleStats.ssUnknown;
+        else if (truth.producer)
+            ++oracleStats.ssTrue;
+        else
+            ++oracleStats.ssFalse;
+    }
+    // Barriers retain their native semantics in every mode.
+    if (!loadBarrier) {
+        if (mode == MDPOracleMode::no_mdp) {
+            if (!producingStores.empty())
+                ++oracleStats.disabledPredictions;
+            producingStores.clear();
+            strictWait = false;
+        } else if (truth.known) {
+            if (mode == MDPOracleMode::ss_oracle_filter) {
+                if (!truth.producer && !producingStores.empty()) {
+                    ++oracleStats.suppressed;
+                    producingStores.clear();
+                    strictWait = false;
+                }
+            } else {
+                producingStores.clear();
+                strictWait = false;
+                if (truth.producer) {
+                    producingStores.push_back(truth.producer->seqNum);
+                    ++oracleStats.exactWaits;
+                    record->producer = truth.producer;
+                    record->fullCover = truth.fullCover;
+                }
+                predicted = true;
+            }
+        }
+    }
+}
+
+void
+OracleMDP::insertStore(const DynInstPtr &store_inst)
+{
+    if (mode == MDPOracleMode::oracle_smb &&
+        store_inst->numSrcRegs() == 2 && !store_inst->isVector() &&
+        !store_inst->isAtomic() && !store_inst->isStoreConditional()) {
+        if (auto *record = dynamic_cast<Record *>(store_inst->vpRecord.get()))
+            record->dataSource = store_inst->extRenamedSrcIdx(1);
+    }
+}
+
+void
+OracleMDP::prepareLoad(const DynInstPtr &load_inst, bool normalLoad)
+{
+    validateAddress(load_inst);
+    if (mode == MDPOracleMode::ss_oracle_filter && normalLoad) {
+        auto *record = dynamic_cast<Record *>(load_inst->vpRecord.get());
+        if (record && !record->nativeStores.empty()) {
+            auto &storeQueue = *load_inst->sqIt._cq;
+            bool wouldBlock = false;
+            for (auto &store : storeQueue) {
+                if (store.valid() && !store.addrReady() &&
+                    std::find(record->nativeStores.begin(), record->nativeStores.end(),
+                              store.instruction()->seqNum) != record->nativeStores.end())
+                    wouldBlock = true;
+            }
+            const auto truth = relation(load_inst);
+            if (wouldBlock) {
+                ++oracleStats.ssBlocks;
+                if (!truth.known)
+                    ++oracleStats.ssUnknownBlocks;
+                else if (truth.producer)
+                    ++oracleStats.ssTrueBlocks;
+                else
+                    ++oracleStats.ssFalseBlocks;
+            }
+            if (truth.known && !truth.producer) {
+                load_inst->mdpProducingStores.clear();
+                load_inst->mdpPredStrictWait = false;
+            }
+        }
+    }
+}
+
+void
+OracleMDP::notifyViolation(const DynInstPtr &ld_inst,
+                           const DynInstPtr &inst)
+{
+    ++oracleStats.rawViolations;
+    const auto *ld = dynamic_cast<const Record *>(ld_inst->vpRecord.get());
+    const auto *st = dynamic_cast<const Record *>(inst->vpRecord.get());
+    if (ld && st && ld->dependencyKnown && st->known &&
+        ld->address == ld_inst->physEffAddr &&
+        st->address == inst->physEffAddr)
+        ++oracleStats.knownRawViolations;
+    else
+        ++oracleStats.uncoveredRawViolations;
+}
+
 OracleMDP::Relation
-OracleMDP::relation(const o3::DynInstPtr &load, bool count)
+OracleMDP::relation(const DynInstPtr &load, bool count)
 {
     Relation result;
-    auto *ld = dynamic_cast<OracleRecord *>(load->vpRecord.get());
+    auto *ld = dynamic_cast<Record *>(load->vpRecord.get());
     result.known = ld && ld->known;
     if (result.known) {
         for (auto st = load->sqIt._cq->begin();
@@ -243,7 +441,7 @@ OracleMDP::relation(const o3::DynInstPtr &load, bool count)
             const auto &inst = st->instruction();
             if (inst->seqNum >= load->seqNum || inst->isSquashed())
                 continue;
-            auto *record = dynamic_cast<OracleRecord *>(inst->vpRecord.get());
+            auto *record = dynamic_cast<Record *>(inst->vpRecord.get());
             if (!record || !record->known) {
                 result.known = false;
                 continue;
@@ -268,8 +466,7 @@ OracleMDP::relation(const o3::DynInstPtr &load, bool count)
                 ++oracleStats.unknownLoadAddress;
             else
                 ++oracleStats.unknownOlderStoreAddress;
-        }
-        else {
+        } else {
             ++oracleStats.known;
             if (result.producer)
                 ++oracleStats.raw;
@@ -280,20 +477,20 @@ OracleMDP::relation(const o3::DynInstPtr &load, bool count)
     return result;
 }
 
-VPPredictionCandidate
-OracleMDP::latePredict(const VPLatePredictRequest &, VPPredictionRecord *base)
+valuepred::VPPredictionCandidate
+OracleMDP::latePredict(const valuepred::VPLatePredictRequest &, valuepred::VPPredictionRecord *base)
 {
-    auto *record = dynamic_cast<OracleRecord *>(base);
-    VPPredictionCandidate result;
-    if (mode == "oracle_smb" && record && record->valueReady)
+    auto *record = dynamic_cast<Record *>(base);
+    valuepred::VPPredictionCandidate result;
+    if (mode == MDPOracleMode::oracle_smb && record && record->valueReady)
         result.result = {true, record->predictedValue};
     return result;
 }
 
 void
-OracleMDP::validateAddress(const o3::DynInstPtr &inst, bool committed)
+OracleMDP::validateAddress(const DynInstPtr &inst, bool committed)
 {
-    auto *record = dynamic_cast<OracleRecord *>(inst->vpRecord.get());
+    auto *record = dynamic_cast<Record *>(inst->vpRecord.get());
     if (!record || !record->known || inst->getFault() != NoFault)
         return;
     if (inst->effAddrValid() && inst->physEffAddr != record->address) {
@@ -310,7 +507,7 @@ OracleMDP::validateAddress(const o3::DynInstPtr &inst, bool committed)
 }
 
 void
-OracleMDP::retire(const o3::DynInstPtr &inst)
+OracleMDP::retire(const DynInstPtr &inst)
 {
     validateAddress(inst, true);
     if (shadow && (!inst->isMicroop() || inst->isFirstMicroop()) &&
@@ -321,11 +518,11 @@ OracleMDP::retire(const o3::DynInstPtr &inst)
 }
 
 void
-OracleMDP::update(const VPUpdateInfo &, const VPPredictionRecord *base,
-                  const VPFeedback &feedback)
+OracleMDP::update(const valuepred::VPUpdateInfo &, const valuepred::VPPredictionRecord *base,
+                  const valuepred::VPFeedback &feedback)
 {
     ++oracleStats.committedLoads;
-    const auto *record = dynamic_cast<const OracleRecord *>(base);
+    const auto *record = dynamic_cast<const Record *>(base);
     if (record && record->known)
         ++oracleStats.committedKnownAddress;
     if (record && record->dependencyKnown)
@@ -340,10 +537,10 @@ OracleMDP::update(const VPUpdateInfo &, const VPPredictionRecord *base,
 }
 
 void
-OracleMDP::verify(const o3::DynInstPtr &inst, RegVal actual)
+OracleMDP::verify(const DynInstPtr &inst, RegVal actual)
 {
     validateAddress(inst);
-    auto *record = dynamic_cast<OracleRecord *>(inst->vpRecord.get());
+    auto *record = dynamic_cast<Record *>(inst->vpRecord.get());
     if (!record || !record->known || inst->getFault() != NoFault)
         return;
     if (inst->vpApplied) {
@@ -403,4 +600,4 @@ OracleMDP::Stats::Stats(statistics::Group *parent)
 #undef OSTAT
 {}
 
-} // namespace gem5::valuepred
+} // namespace gem5::o3

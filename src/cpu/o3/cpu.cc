@@ -54,6 +54,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/issue_queue.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/mdp/oracle_mdp.hh"
 #include "cpu/o3/thread_context.hh"
 #include "cpu/o3/trace/TraceReader.hh"
 #include "cpu/reg_class.hh"
@@ -92,6 +93,7 @@ CPU::CPU(const BaseO3CPUParams &params)
       instcount(0),
 #endif
       removeInstsThisCycle(false),
+      mdpOracle(dynamic_cast<OracleMDP *>(params.valuePred)),
       fetch(this, params),
       decode(this, params),
       rename(this, params),

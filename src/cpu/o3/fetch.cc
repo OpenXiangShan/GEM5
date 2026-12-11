@@ -60,10 +60,10 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/mdp/oracle_mdp.hh"
 #include "cpu/o3/trace/TraceFetch.hh"
 #include "cpu/pred/btb/decoupled_bpred.hh"
 #include "cpu/valuepred/example_value_predictor_metadata.hh"
-#include "cpu/valuepred/oracle_mdp.hh"
 #include "debug/Activity.hh"
 #include "debug/Drain.hh"
 #include "debug/Fetch.hh"
@@ -3569,10 +3569,8 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
             valuePred->valuePredict(predictRequest, instruction->vpRecord);
     }
 
-    if (valuePred) {
-        if (auto *oracle = dynamic_cast<valuepred::OracleMDP *>(valuePred))
-            oracle->annotate(instruction, cpu);
-    }
+    if (auto *oracle = cpu->getMdpOracle())
+        oracle->annotate(instruction, cpu);
 
     if (predecodeEnabled(tid, staticInst, curMacroop) &&
         !false_hit) {

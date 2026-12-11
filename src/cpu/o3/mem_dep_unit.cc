@@ -40,7 +40,7 @@
 #include "cpu/o3/inst_queue.hh"
 #include "cpu/o3/issue_queue.hh"
 #include "cpu/o3/limits.hh"
-#include "cpu/valuepred/oracle_mdp.hh"
+#include "cpu/o3/mdp/oracle_mdp.hh"
 #include "debug/MemDepUnit.hh"
 #include "params/BaseO3CPU.hh"
 
@@ -104,7 +104,7 @@ MemDepUnit::init(const BaseO3CPUParams &params, ThreadID tid, CPU *cpu)
 
     _name = csprintf("%s.memDep%d", params.name, tid);
     id = tid;
-    oracle = dynamic_cast<valuepred::OracleMDP *>(params.valuePred);
+    oracle = cpu->getMdpOracle();
 
     depPred.init(params.store_set_clear_period, params.store_set_clear_thres, params.SSITSize,
             params.LFSTSize, params.LFSTEntrySize);
@@ -330,49 +330,9 @@ MemDepUnit::insert(const DynInstPtr &inst, const BranchHistory &branchHistory)
         }
     }
 
-    if (inst->isLoad() && oracle) {
-        if (!inst->vpRecord)
-            inst->vpRecord = std::make_unique<valuepred::OracleRecord>();
-        auto *record = dynamic_cast<valuepred::OracleRecord *>(inst->vpRecord.get());
-        record->nativeStores = producing_stores;
-        const auto relation = oracle->relation(inst, true);
-        if (!producing_stores.empty()) {
-            ++oracle->oracleStats.ssPredictions;
-            if (!relation.known)
-                ++oracle->oracleStats.ssUnknown;
-            else if (relation.producer)
-                ++oracle->oracleStats.ssTrue;
-            else
-                ++oracle->oracleStats.ssFalse;
-        }
-        // Barriers retain their native semantics in every mode.
-        if (!hasLoadBarrier()) {
-            if (oracle->mode == "no_mdp") {
-                if (!producing_stores.empty())
-                    ++oracle->oracleStats.disabledPredictions;
-                producing_stores.clear();
-                strict_wait = false;
-            } else if (relation.known) {
-                if (oracle->mode == "ss_oracle_filter") {
-                    if (!relation.producer && !producing_stores.empty()) {
-                        ++oracle->oracleStats.suppressed;
-                        producing_stores.clear();
-                        strict_wait = false;
-                    }
-                } else {
-                    producing_stores.clear();
-                    strict_wait = false;
-                    if (relation.producer) {
-                        producing_stores.push_back(relation.producer->seqNum);
-                        ++oracle->oracleStats.exactWaits;
-                        record->producer = relation.producer;
-                        record->fullCover = relation.fullCover;
-                    }
-                    mdp_pred = true;
-                }
-            }
-        }
-    }
+    if (inst->isLoad() && oracle)
+        oracle->adjustPrediction(inst, hasLoadBarrier(), producing_stores,
+                                 strict_wait, mdp_pred);
 
     if (enableReplayBasedMDP && inst->isLoad()) {
         if (mdp_pred) {

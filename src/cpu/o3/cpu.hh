@@ -95,6 +95,7 @@ namespace o3
 
 class ThreadContext;
 class TraceInstruction;
+class OracleMDP;
 
 /**
  * O3CPU class, has each of the stages (fetch through commit)
@@ -486,6 +487,9 @@ class CPU : public BaseCPU
      */
     bool removeInstsThisCycle;
 
+  private:
+    OracleMDP *const mdpOracle;
+
   protected:
     /** The fetch stage. */
     Fetch fetch;
@@ -777,6 +781,8 @@ class CPU : public BaseCPU
     valuepred::VPUnit *valuePred;
 
   public:
+    OracleMDP *getMdpOracle() const { return mdpOracle; }
+
     bool isValuePredictorEnabled() const { return valuePred != nullptr; }
 
     valuepred::VPUnit *getValuePredictor() const { return valuePred; }

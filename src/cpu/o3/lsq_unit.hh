@@ -79,10 +79,10 @@ namespace gem5
 
 struct BaseO3CPUParams;
 
-namespace valuepred { class OracleMDP; }
-
 namespace o3
 {
+
+class OracleMDP;
 
 enum class SplitStoreStatus
 {
@@ -113,8 +113,8 @@ class LSQUnit
 
     using LSQRequest = LSQ::LSQRequest;
   private:
-    valuepred::OracleMDP *oracle = nullptr;
-    void processOracleBypass();
+    OracleMDP *oracle = nullptr;
+    friend class OracleMDP;
     class LSQEntry
     {
       private:
