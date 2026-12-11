@@ -7,7 +7,6 @@ from typing import Any
 from util.xs_scripts.ci.benchmarks import CATALOG
 
 CUSTOM_BIN_BENCHMARK_TYPE = "custom_bin"
-H_PROFILE_BENCHMARK_PREFIX = "h-spec06-"
 SUPPORTED_SOLVER_CONFIG_BASENAMES = (
     "kmhv2.py",
     "kmhv3.py",
@@ -45,7 +44,7 @@ def validate_solver_benchmark_type(benchmark_type: str) -> None:
     profile = CATALOG.get(benchmark_type)
     if profile and profile.mode == "single-32g":
         raise ValueError("The solver does not configure the XSCC 32 GiB REF")
-    if benchmark_type.startswith(H_PROFILE_BENCHMARK_PREFIX):
+    if profile and profile.mode == "h":
         raise ValueError(
             f"H-profile benchmark_type {benchmark_type!r} is not supported "
             "by the solver runtime yet"
