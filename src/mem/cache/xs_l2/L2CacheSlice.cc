@@ -270,13 +270,21 @@ L2CacheSlice::trySendFromBuffer()
 bool
 L2CacheSlice::innerCpuPortSendTimingReq(PacketPtr pkt, TaskSource source)
 {
+    const bool sideband = BaseCache::isSidebandMetadataRequest(pkt);
+    const auto resources = sideband ?
+        mainPipe.getPipelineResources(pkt, source) : PipelineResources::Free;
     if (reqArb.arbitrate(source, curCycle()) &&
-        mainPipe.isTaskAvailable(pkt, source))
+        (sideband ? mainPipe.isTaskAvailable(pkt, source, resources) :
+                    mainPipe.isTaskAvailable(pkt, source)))
     {
         DPRINTF(L2CacheSlice, "Request arbitration succeeded, sending request to inner cache\n");
         bool success = CacheWrapper::cpuSidePortRecvTimingReq(pkt);
         if (success) {
-            mainPipe.buildTask(pkt, source);
+            if (sideband) {
+                mainPipe.buildTask(pkt, source, resources);
+            } else {
+                mainPipe.buildTask(pkt, source);
+            }
             scheduleTickMainPipe();
         }
         return success;

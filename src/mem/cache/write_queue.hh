@@ -96,6 +96,13 @@ class WriteQueue : public Queue<WriteQueueEntry>
      * @param entry The entry to mark in service.
      */
     void markInService(WriteQueueEntry *entry);
+
+    size_t
+    freeEntriesAboveReserve() const
+    {
+        const int shared = numEntries - numReserve;
+        return allocated < shared ? shared - allocated : 0;
+    }
 };
 
 } // namespace gem5
