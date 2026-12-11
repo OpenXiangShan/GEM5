@@ -29,7 +29,6 @@
 #include "mem/cache/replacement_policies/fifo_rp.hh"
 
 #include <cassert>
-#include <memory>
 
 #include "params/FIFORP.hh"
 #include "sim/cur_tick.hh"
@@ -47,24 +46,24 @@ FIFO::FIFO(const Params &p)
 }
 
 void
-FIFO::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+FIFO::invalidate(ReplacementData *replacement_data)
 {
     // Reset insertion tick
-    std::static_pointer_cast<FIFOReplData>(
+    static_cast<FIFOReplData*>(
         replacement_data)->tickInserted = Tick(0);
 }
 
 void
-FIFO::touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+FIFO::touch(ReplacementData *replacement_data) const
 {
     // A touch does not modify the insertion tick
 }
 
 void
-FIFO::reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+FIFO::reset(ReplacementData *replacement_data) const
 {
     // Set insertion tick
-    std::static_pointer_cast<FIFOReplData>(
+    static_cast<FIFOReplData*>(
         replacement_data)->tickInserted = curTick();
 }
 
@@ -78,9 +77,9 @@ FIFO::getVictim(const ReplacementCandidates& candidates) const
     ReplaceableEntry* victim = candidates[0];
     for (const auto& candidate : candidates) {
         // Update victim entry if necessary
-        if (std::static_pointer_cast<FIFOReplData>(
+        if (static_cast<FIFOReplData*>(
                     candidate->replacementData)->tickInserted <
-                std::static_pointer_cast<FIFOReplData>(
+                static_cast<FIFOReplData*>(
                     victim->replacementData)->tickInserted) {
             victim = candidate;
         }
@@ -89,10 +88,10 @@ FIFO::getVictim(const ReplacementCandidates& candidates) const
     return victim;
 }
 
-std::shared_ptr<ReplacementData>
+ReplacementData *
 FIFO::instantiateEntry()
 {
-    return std::shared_ptr<ReplacementData>(new FIFOReplData());
+    return allocateEntry<FIFOReplData>();
 }
 
 } // namespace replacement_policy

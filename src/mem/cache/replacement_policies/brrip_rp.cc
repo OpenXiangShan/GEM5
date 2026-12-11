@@ -29,7 +29,6 @@
 #include "mem/cache/replacement_policies/brrip_rp.hh"
 
 #include <cassert>
-#include <memory>
 
 #include "base/logging.hh" // For fatal_if
 #include "base/random.hh"
@@ -50,20 +49,20 @@ BRRIP::BRRIP(const Params &p)
 }
 
 void
-BRRIP::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+BRRIP::invalidate(ReplacementData *replacement_data)
 {
-    std::shared_ptr<BRRIPReplData> casted_replacement_data =
-        std::static_pointer_cast<BRRIPReplData>(replacement_data);
+    BRRIPReplData *casted_replacement_data =
+        static_cast<BRRIPReplData*>(replacement_data);
 
     // Invalidate entry
     casted_replacement_data->valid = false;
 }
 
 void
-BRRIP::touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+BRRIP::touch(ReplacementData *replacement_data) const
 {
-    std::shared_ptr<BRRIPReplData> casted_replacement_data =
-        std::static_pointer_cast<BRRIPReplData>(replacement_data);
+    BRRIPReplData *casted_replacement_data =
+        static_cast<BRRIPReplData*>(replacement_data);
 
     // Update RRPV if not 0 yet
     // Every hit in HP mode makes the entry the last to be evicted, while
@@ -76,10 +75,10 @@ BRRIP::touch(const std::shared_ptr<ReplacementData>& replacement_data) const
 }
 
 void
-BRRIP::reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+BRRIP::reset(ReplacementData *replacement_data) const
 {
-    std::shared_ptr<BRRIPReplData> casted_replacement_data =
-        std::static_pointer_cast<BRRIPReplData>(replacement_data);
+    BRRIPReplData *casted_replacement_data =
+        static_cast<BRRIPReplData*>(replacement_data);
 
     // Reset RRPV
     // Replacement data is inserted as "long re-reference" if lower than btp,
@@ -103,13 +102,13 @@ BRRIP::getVictim(const ReplacementCandidates& candidates) const
     ReplaceableEntry* victim = candidates[0];
 
     // Store victim->rrpv in a variable to improve code readability
-    int victim_RRPV = std::static_pointer_cast<BRRIPReplData>(
+    int victim_RRPV = static_cast<BRRIPReplData*>(
                         victim->replacementData)->rrpv;
 
     // Visit all candidates to find victim
     for (const auto& candidate : candidates) {
-        std::shared_ptr<BRRIPReplData> candidate_repl_data =
-            std::static_pointer_cast<BRRIPReplData>(
+        BRRIPReplData *candidate_repl_data =
+            static_cast<BRRIPReplData*>(
                 candidate->replacementData);
 
         // Stop searching for victims if an invalid entry is found
@@ -127,14 +126,14 @@ BRRIP::getVictim(const ReplacementCandidates& candidates) const
 
     // Get difference of victim's RRPV to the highest possible RRPV in
     // order to update the RRPV of all the other entries accordingly
-    int diff = std::static_pointer_cast<BRRIPReplData>(
+    int diff = static_cast<BRRIPReplData*>(
         victim->replacementData)->rrpv.saturate();
 
     // No need to update RRPV if there is no difference
     if (diff > 0){
         // Update RRPV of all candidates
         for (const auto& candidate : candidates) {
-            std::static_pointer_cast<BRRIPReplData>(
+            static_cast<BRRIPReplData*>(
                 candidate->replacementData)->rrpv += diff;
         }
     }
@@ -142,10 +141,10 @@ BRRIP::getVictim(const ReplacementCandidates& candidates) const
     return victim;
 }
 
-std::shared_ptr<ReplacementData>
+ReplacementData *
 BRRIP::instantiateEntry()
 {
-    return std::make_shared<BRRIPReplData>(numRRPVBits);
+    return allocateEntry<BRRIPReplData>(numRRPVBits);
 }
 
 } // namespace replacement_policy

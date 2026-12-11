@@ -76,10 +76,10 @@ SHiP::SHiP(const Params &p)
 }
 
 void
-SHiP::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+SHiP::invalidate(ReplacementData *replacement_data)
 {
-    std::shared_ptr<SHiPReplData> casted_replacement_data =
-        std::static_pointer_cast<SHiPReplData>(replacement_data);
+    SHiPReplData *casted_replacement_data =
+        static_cast<SHiPReplData*>(replacement_data);
 
     // The predictor is detrained when an entry that has not been re-
     // referenced since insertion is invalidated
@@ -91,11 +91,11 @@ SHiP::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
 }
 
 void
-SHiP::touch(const std::shared_ptr<ReplacementData>& replacement_data,
+SHiP::touch(ReplacementData *replacement_data,
     const PacketPtr pkt)
 {
-    std::shared_ptr<SHiPReplData> casted_replacement_data =
-        std::static_pointer_cast<SHiPReplData>(replacement_data);
+    SHiPReplData *casted_replacement_data =
+        static_cast<SHiPReplData*>(replacement_data);
 
     // When a hit happens the SHCT entry indexed by the signature is
     // incremented
@@ -107,18 +107,18 @@ SHiP::touch(const std::shared_ptr<ReplacementData>& replacement_data,
 }
 
 void
-SHiP::touch(const std::shared_ptr<ReplacementData>& replacement_data)
+SHiP::touch(ReplacementData *replacement_data)
     const
 {
     panic("Cant train SHiP's predictor without access information.");
 }
 
 void
-SHiP::reset(const std::shared_ptr<ReplacementData>& replacement_data,
+SHiP::reset(ReplacementData *replacement_data,
     const PacketPtr pkt)
 {
-    std::shared_ptr<SHiPReplData> casted_replacement_data =
-        std::static_pointer_cast<SHiPReplData>(replacement_data);
+    SHiPReplData *casted_replacement_data =
+        static_cast<SHiPReplData*>(replacement_data);
 
     // Get signature
     const SignatureType signature = getSignature(pkt);
@@ -135,16 +135,16 @@ SHiP::reset(const std::shared_ptr<ReplacementData>& replacement_data,
 }
 
 void
-SHiP::reset(const std::shared_ptr<ReplacementData>& replacement_data)
+SHiP::reset(ReplacementData *replacement_data)
     const
 {
     panic("Cant train SHiP's predictor without access information.");
 }
 
-std::shared_ptr<ReplacementData>
+ReplacementData *
 SHiP::instantiateEntry()
 {
-    return std::shared_ptr<ReplacementData>(new SHiPReplData(numRRPVBits));
+    return allocateEntry<SHiPReplData>(numRRPVBits);
 }
 
 SHiPMem::SHiPMem(const SHiPMemRPParams &p) : SHiP(p) {}
