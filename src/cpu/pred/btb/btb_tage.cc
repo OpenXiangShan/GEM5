@@ -322,9 +322,9 @@ BTBTAGE::generateSinglePrediction(const BranchInfo &btb_entry,
         // Calculate index and tag: use snapshot if provided, otherwise use current folded history
         // Tag includes position XOR (like RTL: tag = tempTag ^ cfiPosition)
         Addr index = predMeta ? getTageIndex(
-            startPC, i, predMeta->indexFoldedHist[i].get(), asidHash, tid)
+            startPC, i, predMeta->indexFoldedHist[i].get(), tid)
                               : getTageIndex(
-            startPC, i, state.indexFoldedHist[i].get(), asidHash, tid);
+            startPC, i, state.indexFoldedHist[i].get(), tid);
         Addr tag = predMeta ? getTageTag(startPC, i,
                             predMeta->tagFoldedHist[i].get(), predMeta->altTagFoldedHist[i].get(),
                             position, asidHash)
@@ -735,6 +735,15 @@ BTBTAGE::updatePredictorStateAndCheckAllocation(const BranchInfo &entry,
     return true;
 }
 
+bool
+BTBTAGE::AllocationState::sampleCorrection()
+{
+    sample ^= sample << 13;
+    sample ^= sample >> 17;
+    sample ^= sample << 5;
+    return (sample & 31) == 0;
+}
+
 /**
  * @brief Handle allocation of new entries
  * 
@@ -743,7 +752,7 @@ BTBTAGE::updatePredictorStateAndCheckAllocation(const BranchInfo &entry,
  * @param actual_taken The actual outcome of the branch
  * @param start_table The starting table for allocation
  * @param meta The metadata of the predictor
- * @param asidHash The ASID hash used in TAGE index/tag calculation
+ * @param asidHash The ASID hash used in TAGE tag calculation
  * @return true if allocation is successful
  */
 bool
@@ -755,6 +764,12 @@ BTBTAGE::handleNewEntryAllocation(const Addr &startPC,
                                  uint8_t asidHash,
                                  ThreadID tid,
                                  AllocationTraceInfo &allocInfo) {
+    const bool adaptive = numPredictors == 8;
+    auto &state = allocation[usesTidPartitionedStorage() ? tid : 0];
+    // Only installations consume allocation writes, at most two per miss.
+    const unsigned budget = adaptive && state.pressure < 16 ? 2 : 1;
+    unsigned installed = 0;
+    unsigned blocked = 0;
     int &resetCnt = usesTidPartitionedStorage() ?
         usefulResetCntByThread[tid] : usefulResetCnt;
     // Match RTL victim priority:
@@ -767,7 +782,7 @@ BTBTAGE::handleNewEntryAllocation(const Addr &startPC,
 
     for (unsigned ti = start_table; ti < numPredictors; ++ti) {
         Addr newIndex = getTageIndex(
-            startPC, ti, meta->indexFoldedHist[ti].get(), asidHash, tid);
+            startPC, ti, meta->indexFoldedHist[ti].get(), tid);
         Addr newTag = getTageTag(startPC, ti,
             meta->tagFoldedHist[ti].get(), meta->altTagFoldedHist[ti].get(), position, asidHash);
 
@@ -804,10 +819,11 @@ BTBTAGE::handleNewEntryAllocation(const Addr &startPC,
         }
 
         if (selected_way != -1) {
-            short newCounter = actual_taken ? 0 : -1;
             auto &victim = set[selected_way];
+            short newCounter = actual_taken ? 0 : -1;
             DPRINTF(TAGE, "allocating entry in table %d[%lu][%u], tag %lu (with pos %u), counter %d, pc %#lx\n",
                     ti, newIndex, selected_way, newTag, position, newCounter, entry.pc);
+            // The single-slot trace records the last installed entry.
             allocInfo.success = true;
             allocInfo.table = ti;
             allocInfo.index = newIndex;
@@ -821,10 +837,22 @@ BTBTAGE::handleNewEntryAllocation(const Addr &startPC,
             set[selected_way] = TageEntry(newTag, newCounter, entry.pc); // u = 0 default
             tageStats.updateAllocSuccess++;
             resetCnt = resetCnt <= 0 ? 0 : resetCnt - 1;
-            return true;
+            if (++installed == budget)
+                break;
+        } else {
+            tageStats.updateAllocFailure++;
+            ++resetCnt;
+            ++blocked;
         }
-        tageStats.updateAllocFailure++;
-        resetCnt++;
+    }
+
+    if (adaptive)
+        state.pressure = std::clamp(state.pressure + int(blocked) -
+                                    2 * int(installed), 0, 31);
+    if (installed) {
+        if (installed > 1)
+            ++tageStats.allocMultiple;
+        return true;
     }
 
     if (resetCnt >= 256) {
@@ -960,6 +988,22 @@ BTBTAGE::update(
         // Update predictor state and check if need to allocate new entry
         bool need_allocate = updatePredictorStateAndCheckAllocation(
             btb_entry, actual_taken, recomputed, branch.mispredicted);
+
+        if (numPredictors == 8 && recomputed.taken != actual_taken &&
+            (!recomputed.mainInfo.found ||
+             recomputed.mainInfo.table + 1 < numPredictors)) {
+            if (const auto final = stream.finalDirection(btb_entry.pc)) {
+                need_allocate = *final != actual_taken;
+                if (!need_allocate) {
+                    ++tageStats.allocCorrected;
+                    const auto owner = usesTidPartitionedStorage() ? stream.tid : 0;
+                    auto &state = allocation[owner];
+                    need_allocate = state.sampleCorrection();
+                    if (need_allocate)
+                        ++tageStats.allocSampled;
+                }
+            }
+        }
 
         // Handle new entry allocation if needed
         AllocationTraceInfo allocInfo;
@@ -1116,8 +1160,7 @@ BTBTAGE::getTageTag(Addr pc, int t, Addr position, uint8_t asidHash) const
 }
 
 Addr
-BTBTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist,
-                      uint8_t asidHash, ThreadID tid) const
+BTBTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist, ThreadID tid) const
 {
     const unsigned localIndexBits = partitionIndexBits(tableIndexBits[t]);
     Addr mask = (1ULL << localIndexBits) - 1;
@@ -1126,16 +1169,14 @@ BTBTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist,
     Addr pcBits = (pc >> pcShift) & mask;
     Addr foldedBits = foldedHist & mask;
 
-    Addr localIndex = xorAsidHashIntoIndex(
-        pcBits ^ foldedBits, localIndexBits, asidHash);
+    const Addr localIndex = pcBits ^ foldedBits;
     return partitionIndex(localIndex, tableSizes[t], tid);
 }
 
 Addr
-BTBTAGE::getTageIndex(Addr pc, int t, uint8_t asidHash, ThreadID tid) const
+BTBTAGE::getTageIndex(Addr pc, int t) const
 {
-    return getTageIndex(pc, t, historyState(tid).indexFoldedHist[t].get(),
-                        asidHash, tid);
+    return getTageIndex(pc, t, historyState(0).indexFoldedHist[t].get(), 0);
 }
 
 bool
@@ -1368,6 +1409,9 @@ BTBTAGE::TageStats::TageStats(statistics::Group* parent, int numPredictors, int 
     ADD_STAT(updateAllocFailure, statistics::units::Count::get(), "alloc failure when update"),
     ADD_STAT(updateAllocFailureNoValidTable, statistics::units::Count::get(), "alloc failure no valid table when update"),
     ADD_STAT(updateAllocSuccess, statistics::units::Count::get(), "alloc success when update"),
+    ADD_STAT(allocMultiple, statistics::units::Count::get(), "requests installing multiple entries"),
+    ADD_STAT(allocCorrected, statistics::units::Count::get(), "raw errors corrected by final prediction"),
+    ADD_STAT(allocSampled, statistics::units::Count::get(), "corrected errors sampled for allocation"),
     ADD_STAT(updateMispred, statistics::units::Count::get(), "mispred when update"),
     ADD_STAT(updateResetU, statistics::units::Count::get(), "reset u when update"),
     ADD_STAT(resolveBranchHasProvider, statistics::units::Count::get(),

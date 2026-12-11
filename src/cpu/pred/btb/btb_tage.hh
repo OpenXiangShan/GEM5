@@ -202,12 +202,10 @@ class BTBTAGE : public TimedBaseBTBPredictor
                     std::unordered_map<Addr, TageInfoForMGSC> &tageInfoForMgscs, ThreadID tid, uint8_t asidHash);
 
     // Calculate TAGE index for a given PC and table
-    Addr getTageIndex(Addr pc, int table, uint8_t asidHash = 0,
-                      ThreadID tid = 0) const;
+    Addr getTageIndex(Addr pc, int table) const;
 
     // Calculate TAGE index with folded history (uint64_t version for performance)
-    Addr getTageIndex(Addr pc, int table, uint64_t foldedHist,
-                      uint8_t asidHash = 0, ThreadID tid = 0) const;
+    Addr getTageIndex(Addr pc, int table, uint64_t foldedHist, ThreadID tid = 0) const;
 
     // Calculate TAGE tag for a given PC and table
     // position: branch position within the block (xored into tag like RTL)
@@ -291,6 +289,15 @@ class BTBTAGE : public TimedBaseBTBPredictor
     std::vector<short> useAlt;
 
     // useful bit reset counter, when cnt >= 256, reset useful bit of all entries
+    // The native eight-table policy tracks pressure independently across
+    // physically partitioned SMT tables and shares it for shared storage.
+    struct AllocationState
+    {
+        int pressure = 0;
+        uint32_t sample = 0x6d2b79f5;
+        bool sampleCorrection();
+    };
+    std::array<AllocationState, MaxThreads> allocation{};
     int usefulResetCnt{0};
     std::array<int, MaxThreads> usefulResetCntByThread{};
 
@@ -377,6 +384,9 @@ class BTBTAGE : public TimedBaseBTBPredictor
         Scalar updateAllocFailure;
         Scalar updateAllocFailureNoValidTable;
         Scalar updateAllocSuccess;
+        Scalar allocMultiple{};
+        Scalar allocCorrected{};
+        Scalar allocSampled{};
         Scalar updateMispred;
         Scalar updateResetU;
         Scalar resolveBranchHasProvider;

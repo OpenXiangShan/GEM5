@@ -605,6 +605,59 @@ protected:
     std::vector<FullBTBPrediction> stagePreds;
 };
 
+TEST_F(BTBTAGETest, AsidChangesTagWithinSameRow)
+{
+    BTBTAGE native(8);
+    const Addr start = 0x1000;
+    const int table = 3;
+    auto branch = createBTBEntry(start, true, true, -1);
+    const auto index = native.getTageIndex(start, table);
+    auto &row = native.tageTable[table][index];
+    for (unsigned way = 0; way < 2; ++way) {
+        row[way].valid = true;
+        row[way].tag = native.getTageTag(start, table, 0, 0, 0, way);
+        row[way].counter = way ? 3 : -4;
+    }
+
+    for (unsigned asid = 0; asid < 2; ++asid) {
+        for (auto &stage : stagePreds)
+            stage.asidHash = asid;
+        EXPECT_EQ(predictTAGE(&native, start, {branch}, history, stagePreds),
+                  asid != 0);
+    }
+}
+
+TEST_F(BTBTAGETest, NativeAllocationUsesFinalDirection)
+{
+    BTBTAGE native(8);
+    const Addr start = 0x1000;
+    // All eight candidate rows contain strong, replaceable non-matches.
+    for (unsigned t = 0; t < native.tageTable.size(); ++t) {
+        const Addr tag = native.getTageTag(start, t, 0, 0, 0, 0) ^ 1;
+        for (auto &way : native.tageTable[t][native.getTageIndex(start, t)])
+            way = BTBTAGE::TageEntry(tag, 3, start + 4);
+    }
+    auto entry = createBTBEntry(start, true, true, 1);
+    ASSERT_TRUE(predictTAGE(&native, start, {entry}, history, stagePreds));
+    auto stream = createStream(start, entry, native.getPredictionMeta());
+    // The final predictor corrected the raw taken prediction.
+    stream.predTaken = false;
+    const auto packet = createPreparedUpdate(stream, entry, false, false);
+    native.update(PredictionUpdateContext(stream), packet);
+    EXPECT_EQ(native.tageStats.allocCorrected, 1u);
+    EXPECT_EQ(native.tageStats.updateAllocSuccess, 0u);
+    stream.predTaken = true;
+    native.update(PredictionUpdateContext(stream), packet);
+    EXPECT_EQ(native.tageStats.updateAllocSuccess, 2u);
+    EXPECT_EQ(native.tageStats.allocMultiple, 1u);
+    unsigned changed = 0;
+    for (unsigned t = 0; t < native.tageTable.size(); ++t) {
+        for (const auto &way : native.tageTable[t][native.getTageIndex(start, t)])
+            changed += way.counter != 3;
+    }
+    EXPECT_EQ(changed, 2u);
+}
+
 // Test basic prediction functionality
 TEST_F(BTBTAGETest, BasicPrediction) {
     // Create a conditional branch entry biased towards taken
