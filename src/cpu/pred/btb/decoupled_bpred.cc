@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <optional>
 #include <utility>
 
 #include "arch/riscv/regs/misc.hh"
@@ -11,6 +12,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/trace/TraceBranchTruth.hh"
 #include "cpu/pred/btb/folded_hist.hh"
+#include "cpu/pred/btb/prefetch/btb_prefetch_host.hh"
 #include "cpu/thread_context.hh"
 #include "debug/BTB.hh"
 #include "debug/DecoupleBPHist.hh"
@@ -24,6 +26,35 @@ namespace branch_prediction
 {
 namespace btb_pred
 {
+
+DecoupledBPUWithBTB::~DecoupledBPUWithBTB() = default;
+
+void
+DecoupledBPUWithBTB::init()
+{
+    BPredUnit::init();
+    if (btbPrefetchHost) {
+        btbPrefetchHost->init(predictWidth);
+    }
+}
+
+uint16_t
+DecoupledBPUWithBTB::getThreadFullAsid(ThreadID tid) const
+{
+    if (!cpu || cpu->isTraceMode()) {
+        return 0;
+    }
+    const RegVal satp =
+        cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_SATP, tid);
+    return (satp >> 44) & mask(16);
+}
+
+bool
+DecoupledBPUWithBTB::isBlockingBpuForProbe(ThreadID tid) const
+{
+    return btbPrefetchHost &&
+           btbPrefetchHost->plugin.isBlockingBpuForProbe(tid);
+}
 
 uint8_t
 DecoupledBPUWithBTB::getThreadAsidHash(ThreadID tid) const
@@ -108,6 +139,10 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
 
     if (bpDBSwitches.size() > 0) {
         initDB();
+    }
+    if (p.btbPrefetcher) {
+        btbPrefetchHost = std::make_unique<BtbPrefetchHost>(
+            *this, *p.btbPrefetcher);
     }
     bpType = DecoupledBTBType;
     // Only add enabled components to the list
@@ -287,7 +322,7 @@ DecoupledBPUWithBTB::scheduleThreads()
     for (ThreadID offset = 0; offset < numThreads; ++offset) {
         const ThreadID tid = (nextPredictTid + offset) % numThreads;
 
-        if (!isThreadActive(tid)) {
+        if (!isThreadActive(tid) || isBlockingBpuForProbe(tid)) {
             continue;
         }
 
@@ -370,6 +405,14 @@ DecoupledBPUWithBTB::tick()
         }
     }
 
+    if (btbPrefetchHost) {
+        for (ThreadID tid = 0; tid < numThreads; ++tid) {
+            if (isThreadActive(tid)) {
+                btbPrefetchHost->tick(tid);
+            }
+        }
+    }
+
     DPRINTF(Override, "Prediction cycle complete\n");
 }
 
@@ -405,7 +448,11 @@ DecoupledBPUWithBTB::requestNewPrediction(ThreadID tid)
         components[i]->putPCHistory(thread.s0PC, thread.s0History, predsOfEachStage);  //s0History not used
     }
 
-    generateFinalPredAndCreateBubbles(tid);
+    if (!generateFinalPredAndCreateBubbles(tid)) {
+        thread.validprediction = false;
+        thread.numOverrideBubbles = 0;
+        return;
+    }
 
     DPRINTF(Override, "Generating final prediction for PC %#lx\n", thread.s0PC);
 
@@ -413,7 +460,7 @@ DecoupledBPUWithBTB::requestNewPrediction(ThreadID tid)
 }
 
 // Select a stage prediction and account for overrides of earlier stages.
-void
+bool
 DecoupledBPUWithBTB::generateFinalPredAndCreateBubbles(ThreadID tid)
 {
     DPRINTF(Override, "In generateFinalPredAndCreateBubbles().\n");
@@ -459,6 +506,14 @@ DecoupledBPUWithBTB::generateFinalPredAndCreateBubbles(ThreadID tid)
         overrideReason = reason;
     }
 
+    if (btbPrefetchHost) {
+        const uint64_t rescue_gen = threads[tid].ftqRescueGen;
+        btbPrefetchHost->predictionFinalized(tid, predsOfEachStage.back());
+        if (threads[tid].ftqRescueGen != rescue_gen ||
+            btbPrefetchHost->plugin.retryPredictionAfterProbe(tid)) {
+            return false;
+        }
+    }
     fastTrainPredictors(tid);
 
     // 4. Record override bubbles and update statistics
@@ -484,6 +539,7 @@ DecoupledBPUWithBTB::generateFinalPredAndCreateBubbles(ThreadID tid)
 
     DPRINTF(Override, "Prediction complete: override bubbles=%d\n", first_hit_stage);
     threads[tid].numOverrideBubbles = first_hit_stage;
+    return true;
 }
 
 void
@@ -548,15 +604,22 @@ DecoupledBPUWithBTB::fastTrainPredictors(ThreadID tid)
         return;
     }
 
+    bool bypassBtb = false;
+    if (btbPrefetchHost &&
+        btbPrefetchHost->plugin.shouldBypassEarlyFastTrain()) {
+        const auto winner = s3Pred.getTakenEntry();
+        bypassBtb = winner.fromPrefetchSideBuffer;
+    }
+
     // Match RTL fastTrain: every valid S3 prediction is broadcast to the S1
     // predictors, even when the final result is fallthrough.
-    if (ubtb->isEnabled()) {
+    if (!bypassBtb && ubtb->isEnabled()) {
         ubtb->updateUsingS3Pred(s3Pred);
     }
-    if (abtb->isEnabled() && !ftq.empty(tid)) {
+    if (!bypassBtb && abtb->isEnabled() && !ftq.empty(tid)) {
         auto previous_block_startpc = ftq.back(tid).startPC;
         abtb->updateUsingS3Pred(s3Pred, previous_block_startpc);
-    } else if (abtb->isEnabled()) {
+    } else if (!bypassBtb && abtb->isEnabled()) {
         abtb->updateUsingS3Pred(s3Pred, 0);
     }
     if (microtage->isEnabled()) {
@@ -573,7 +636,7 @@ DecoupledBPUWithBTB::processNewPrediction(ThreadID tid)
 {
 
     // Check if a prediction is available to enqueue
-    if (!threads[tid].validprediction) {
+    if (isBlockingBpuForProbe(tid) || !threads[tid].validprediction) {
         DPRINTF(Override, "No prediction available to enqueue into FTQ\n");
         return;
     }
@@ -723,6 +786,10 @@ DecoupledBPUWithBTB::handleSquash(ThreadID tid, unsigned target_id,
     threads[tid].squashing = true;
     threads[tid].redirectPending = false;
 
+    if (btbPrefetchHost) {
+        btbPrefetchHost->squash(tid, target_id, redirect_pc);
+    }
+
     // Find the target being squashed
     if (!ftq.hasTarget(target_id, tid)) {
         DPRINTF(DecoupleBP,
@@ -815,6 +882,30 @@ DecoupledBPUWithBTB::controlSquash(unsigned target_id,
         return;
     }
     auto &target = ftq.get(target_id, tid);
+    std::optional<uint16_t> demandMissAsid;
+    if (btbPrefetchHost) {
+        const Addr pc = control_pc.instAddr();
+        const Addr predicted = target.predBranchInfo.pc;
+        if (fromPredecode && target.predTaken) {
+            if (predicted > pc && predicted - pc < control_inst_size) {
+                btbPrefetchHost->invalidate(tid, target.asidHash, predicted,
+                                            true);
+            } else if (predicted == pc && static_inst &&
+                       static_inst->isDirectCtrl() && actually_taken &&
+                       corr_target.instAddr() !=
+                           target.predBranchInfo.target) {
+                btbPrefetchHost->invalidate(tid, target.asidHash, predicted,
+                                            false);
+            }
+        }
+        if (actually_taken &&
+            (!mbtb->isEnabled() || !mbtb->hadNativeHit(target, pc)) &&
+            (!ubtb->isEnabled() || !ubtb->hadNativeHit(target, pc)) &&
+            !(target.predTaken && predicted == pc)) {
+            auto ctx = btbPrefetchHost->context(tid, target_id);
+            demandMissAsid = ctx ? ctx->fullAsid : getThreadFullAsid(tid);
+        }
+    }
     if (pairtage->isEnabled()) {
         pairtage->handleControlSquash(target);
     }
@@ -841,6 +932,91 @@ DecoupledBPUWithBTB::controlSquash(unsigned target_id,
     handleSquash(tid, target_id, SQUASH_CTRL, control_pc,
                 real_target, is_conditional, actually_taken,
                 static_inst ? &squashBranchInfo : nullptr);
+    if (demandMissAsid) {
+        // The branch that caused recovery belongs to the surviving path.
+        btbPrefetchHost->plugin.onDemandBranchMiss(
+            tid, target_id, *demandMissAsid, control_pc.instAddr());
+    }
+}
+
+bool
+DecoupledBPUWithBTB::tryEarlyFtqRescue(ThreadID tid, FetchTargetId id,
+                                      const BTBEntry &entry)
+{
+    if (!cpu || tid < 0 || static_cast<unsigned>(tid) >= numThreads ||
+        threads[tid].squashing ||
+        threads[tid].redirectPending || !ftq.hasTarget(id, tid) ||
+        id <= ftq.fetchId(tid) || cpu->isFtqReferencedByFetch(tid, id)) {
+        return false;
+    }
+    auto &target = ftq.get(id, tid);
+    auto branch = entry.branch;
+    if (!entry.valid || !branch.size || branch.pc < target.startPC ||
+        branch.pc >= target.predEndPC ||
+        (target.predTaken && branch.pc >= target.predBranchInfo.pc) ||
+        std::find(target.predictedBranchPCs.begin(),
+                  target.predictedBranchPCs.end(),
+                  branch.pc) != target.predictedBranchPCs.end()) {
+        return false;
+    }
+    for (auto *component : components) {
+        if (!target.predMetas[component->getComponentIdx()]) {
+            return false;
+        }
+    }
+    if (ras->isEnabled()) {
+        const auto meta = std::static_pointer_cast<BTBRAS::RASMeta>(
+            target.predMetas[ras->getComponentIdx()]);
+        if (!ras->canRecoverState(meta.get(), tid)) {
+            return false;
+        }
+    }
+    if (branch.isReturn) {
+        if (!ras->isEnabled()) {
+            return false;
+        }
+        branch.target = ras->getTopAddrFromMetas(target);
+    }
+    if (!branch.target || (branch.target & 1)) {
+        return false;
+    }
+
+    const auto ghist = target.getGHistUpdateDuringSquash(
+        branch.pc, branch.isCond, true);
+    const auto bwhist = target.getBwHistUpdateDuringSquash(
+        branch.pc, branch.isCond, true, branch.target);
+    PathHistoryUpdate phist;
+    phist.taken = true;
+    phist.pc = branch.pc;
+    phist.target = branch.target;
+    const HistoryRecoveryContext recovery(target);
+
+    traceFetchBlocks(tid, id + 1, ftq.backId(tid), true);
+    ftq.truncateAfterInFlight(id, tid);
+    recoverHistoryForSquash(recovery, id, ghist, bwhist, phist, branch, true,
+                            SQUASH_CTRL);
+
+    const auto trim = [&](std::vector<Addr> &pcs) {
+        pcs.erase(std::remove_if(pcs.begin(), pcs.end(),
+            [&](Addr pc) { return pc >= branch.pc; }), pcs.end());
+    };
+    trim(target.predictedBranchPCs);
+    target.predictedBranchPCs.push_back(branch.pc);
+    trim(target.h2pBranchPCs);
+    trim(target.h2pAllocateBranchPCs);
+    target.isHit = true;
+    target.predTaken = true;
+    target.predBranchInfo = branch;
+
+    ++threads[tid].ftqRescueGen;
+    clearPreds(tid);
+    threads[tid].validprediction = false;
+    threads[tid].numOverrideBubbles = 0;
+    threads[tid].s0PC = branch.target;
+
+    cpu->squashAfterFtqRescue(tid, id);
+    btbPrefetchHost->squash(tid, id, branch.target);
+    return true;
 }
 
 void
@@ -848,8 +1024,17 @@ DecoupledBPUWithBTB::nonControlSquash(unsigned target_id,
                                     const PCStateBase &inst_pc,
                                     Addr redirect_pc, const InstSeqNum seq,
                                     ThreadID tid,
-                                    const unsigned &currentLoopIter)
+                                    const unsigned &currentLoopIter,
+                                    bool is_false_predecode_hit)
 {
+    if (btbPrefetchHost && is_false_predecode_hit &&
+        ftq.hasTarget(target_id, tid)) {
+        const auto &target = ftq.get(target_id, tid);
+        if (target.predTaken) {
+            btbPrefetchHost->invalidate(
+                tid, target.asidHash, target.predBranchInfo.pc, true);
+        }
+    }
     dbpBtbStats.nonControlSquash++;
     DPRINTF(DecoupleBP,
             "non control squash: target id: %d, inst_pc: %#lx, "
@@ -1029,6 +1214,9 @@ DecoupledBPUWithBTB::commit(
             // Training and retirement share a completion fact, not success.
             updateStatistics(target, update);
             updatePredictorComponents(context, update);
+            if (btbPrefetchHost) {
+                btbPrefetchHost->onCommitBlock(block, target);
+            }
             block_idx++;
         }
 
@@ -1083,6 +1271,9 @@ DecoupledBPUWithBTB::resolveUpdate(const std::vector<BranchOutcome> &events)
     // Phase 2: all clear, perform updates once
     for (int i = 0; i < numComponents; ++i) {
         if (components[i]->trainsAtResolve()) {
+            if (btbPrefetchHost && components[i] == mbtb) {
+                btbPrefetchHost->noteMbtbAccess(tid);
+            }
             components[i]->doResolveUpdate(context, update);
         }
     }
@@ -1125,6 +1316,10 @@ DecoupledBPUWithBTB::updatePredictorComponents(
 {
     for (int i = 0; i < numComponents; ++i) {
         if (components[i]->trainsAtCommit()) {
+            if (btbPrefetchHost && components[i] == mbtb &&
+                !update.branches.empty()) {
+                btbPrefetchHost->noteMbtbAccess(context.tid);
+            }
             components[i]->update(context, update);
         }
     }
@@ -1174,6 +1369,9 @@ DecoupledBPUWithBTB::enqueuePrediction(ThreadID tid, FullBTBPrediction &pred)
     }
 
     ftq.insert(std::move(entry));
+    if (btbPrefetchHost) {
+        btbPrefetchHost->enqueue(tid, ftq.backId(tid), ftq.back(tid), pred);
+    }
 }
 
 FetchTarget
