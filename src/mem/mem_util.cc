@@ -89,14 +89,13 @@ DedupMemory::createSharedReadOnlyRoot(size_t size)
 void
 DedupMemory::initRootFromExistingFile(int fd, const char* file_path)
 {
-    panic("This fucntion has not been tested yet\n");
     assert(backedFilePath.empty() && rootPMem == nullptr);
     // tell file size
     auto file_size = lseek(fd, 0, SEEK_END);
     memSize = file_size;
     warn("Memory size set to the same as file size = %lu\n", file_size);
 
-    rootPMem = (uint8_t *)mmap(nullptr,file_size, PROT_WRITE, MAP_SHARED, fd, 0);
+    rootPMem = (uint8_t *)mmap(nullptr, file_size, PROT_READ, MAP_SHARED, fd, 0);
 
     assert(rootPMem != MAP_FAILED);
     backedFilePath = file_path;
@@ -116,7 +115,7 @@ DedupMemory::createCopyOnWriteBranch(size_t size)
     if (!backedFilePath.empty() && shmFd == -1) {
         warn("Reopen shared memory object: %s\n", backedFilePath.c_str());
         if (fromExistingFile) {
-            shmFd = open(backedFilePath.c_str(), O_RDWR);
+            shmFd = open(backedFilePath.c_str(), O_RDONLY);
         } else if (namedShmObject) {
             shmFd = shm_open(backedFilePath.c_str(), O_RDWR, 0);
         } else {

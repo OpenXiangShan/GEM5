@@ -83,6 +83,9 @@ namespace gem5
 namespace memory
 {
 
+static bool hasGzipMagic(int fd);
+static bool hasZSTDMagic(int fd);
+
 PhysicalMemory::PhysicalMemory(const std::string& _name,
                                const std::vector<AbstractMemory*>& _memories,
                                bool mmap_using_noreserve,
@@ -106,6 +109,13 @@ PhysicalMemory::PhysicalMemory(const std::string& _name,
     enableDedup(enable_mem_dedup),
     dedupMemManager(dedup_mem_manager)
 {
+    if (restoreFromXiangshanCpt && !mapToRawCpt) {
+        const int fd = open(xsCptPath.c_str(), O_RDONLY);
+        fatal_if(fd < 0, "Failed to open checkpoint %s", xsCptPath);
+        mapToRawCpt = !hasGzipMagic(fd) && !hasZSTDMagic(fd);
+        close(fd);
+    }
+
     // Register cleanup callback if requested.
     if (auto_unlink_shared_backstore && !sharedBackstore.empty()) {
         registerExitCallback([=]() { shm_unlink(shared_backstore.c_str()); });
