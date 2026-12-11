@@ -57,6 +57,7 @@
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "mem/cache/cache_probe_arg.hh"
+#include "mem/cache/l1i_btb_observer.hh"
 #include "mem/cache/prefetch/context_key.hh"
 #include "mem/packet.hh"
 #include "mem/request.hh"
@@ -1078,6 +1079,13 @@ class Base : public ClockedObject
     }
 
     /** Record that the parent cache dropped a stale prefetch fill. */
+    virtual void notifyPrefetchAdmitResult(PacketPtr, PrefetchAdmitStatus) {}
+    virtual void notifyStaleFillDropped(Addr, bool)
+    { notifyStaleFillDropped(); }
+    virtual void notifyStaleMshrCanceled(Addr, bool)
+    { notifyStaleMshrCanceled(); }
+    virtual void notifyPrefetchFailed(Addr, bool) {}
+
     virtual void notifyStaleFillDropped() {}
 
     /** Record that the parent cache canceled an unissued stale prefetch MSHR. */

@@ -393,6 +393,9 @@ class Request
     typedef struct XsMetadata
     {
         bool validXsMetadata;
+        bool fdipTrackedPrefetch = false;
+        bool isSidebandMetadata = false;
+        bool sidebandMiss = false;
         o3::XsDynInstMetaPtr instXsMetadata;
         PrefetchSourceType prefetchSource;
         int prefetchDepth;
@@ -433,6 +436,9 @@ class Request
 
         void invalidate() {
             validXsMetadata = false;
+            fdipTrackedPrefetch = false;
+            isSidebandMetadata = false;
+            sidebandMiss = false;
             instXsMetadata = nullptr;
             prefetchSource = PF_NONE;
             prefetchDepth = 0;
@@ -1231,6 +1237,18 @@ class Request
     hasXsMetadata() const
     {
         return privateFlags.isSet(VALID_XS_METADATA);
+    }
+
+    bool isSidebandMetadata() const
+    {
+        return hasXsMetadata() && _xsMetadata.isSidebandMetadata;
+    }
+
+    bool
+    isSidebandMiss() const
+    {
+        assert(hasXsMetadata());
+        return _xsMetadata.sidebandMiss;
     }
 
     XsMetadata

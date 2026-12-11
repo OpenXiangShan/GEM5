@@ -32,6 +32,11 @@ struct BranchOutcome
     InstSeqNum seqNum = 0;
     bool taken = false;
     bool mispredicted = false;
+    uint16_t fullAsid = 0;
+    bool tageTakenBias = false;
+    bool nativeMbtbHit = false;
+    bool nativeUbtbHit = false;
+    bool sideBufferSelected = false;
 
     BranchOutcome() = default;
     BranchOutcome(ThreadID tid, FetchTargetId ftqId, InstSeqNum seqNum,

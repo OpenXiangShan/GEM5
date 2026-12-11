@@ -483,13 +483,17 @@ def _set_prefetch_tlb(prefetcher, ptb):
         for child in prefetcher.prefetchers:
             _set_prefetch_tlb(child, ptb)
 
-def _register_prefetcher_tlb(prefetcher, cpu, cache_level):
+def _register_prefetcher_tlb(prefetcher, cpu, cache_level, options):
     if cpu == NULL:
         return
 
     mmu = cpu.mmu
     if cache_level == 'l1i' and isinstance(prefetcher, FDIPPrefetcher):
-        prefetcher.registerTLB(mmu.itb, mmu.functional)
+        if (
+            getattr(options, "btb_prefetcher", "disabled") == "disabled" or
+            isinstance(cpu, BaseO3CPU)
+        ):
+            prefetcher.registerTLB(mmu.itb, mmu.functional)
         return
 
     prefetcher.registerTLB(mmu.dtb, mmu.functional)
@@ -683,7 +687,7 @@ def create_prefetcher(cpu, cache_level, options):
             lldp.training_cpu = training_cpu
             prefetcher.prefetchers = list(prefetcher.prefetchers) + [lldp]
 
-    _register_prefetcher_tlb(prefetcher, cpu, cache_level)
+    _register_prefetcher_tlb(prefetcher, cpu, cache_level, options)
 
     if prefetcher_name == 'FDIPPrefetcher':
         if cache_level != 'l1i':

@@ -71,6 +71,7 @@ FDIPPrefetcher::FDIPStats::FDIPStats(statistics::Group *parent)
 
 FDIPPrefetcher::FDIPPrefetcher(const FDIPPrefetcherParams &p)
     : Base(p),
+      enableFtq(p.enable_fdip_ftq),
       latency(p.latency),
       queueSize(p.queue_size),
       pendingTranslationQueueSize(
@@ -90,8 +91,14 @@ void
 FDIPPrefetcher::addTLB(BaseTLB *t, bool functional)
 {
     Base::addTLB(t, functional);
-    if (t != nullptr) {
-        t->addInvalidationCallback([this]() { onTlbInvalidation(); });
+    if (t && std::find(subscribedTlbs.begin(), subscribedTlbs.end(), t) ==
+             subscribedTlbs.end()) {
+        subscribedTlbs.push_back(t);
+        t->addInvalidationCallback([this, t] {
+            if (!filterActiveTlb || tlb == t) {
+                onTlbInvalidation();
+            }
+        });
     }
 }
 
@@ -121,27 +128,87 @@ FDIPPrefetcher::onTlbInvalidation()
 {
     advanceGlobalGeneration();
     stats.hintsCanceled += squashEntries(std::nullopt, globalGeneration);
+    cancelExternal(std::nullopt, std::nullopt);
+    inflightWaiters.clear();
 }
 
 bool
 FDIPPrefetcher::isQueued(const FDIPPrefetchHint &hint) const
 {
-    const bool in_ready = std::any_of(
-        readyQueue.begin(), readyQueue.end(), [&hint](const ReadyEntry &e) {
-            return e.tid == hint.tid && e.generation == hint.generation &&
-                e.vaddr == hint.vaddr;
-        });
-    if (in_ready) {
+    const auto matches = [&hint](const FDIPPrefetchHint &meta) {
+        return !meta.externalId && meta.tid == hint.tid &&
+               meta.generation == hint.generation && meta.vaddr == hint.vaddr;
+    };
+    return std::any_of(readyQueue.begin(), readyQueue.end(),
+        [&](const ReadyEntry &entry) { return matches(entry.meta); }) ||
+        std::any_of(pendingTranslations.begin(), pendingTranslations.end(),
+        [&](const PendingTranslation &entry) {
+            return !entry.isSquashed &&
+                ((entry.primaryLive && matches(entry.primaryMeta)) ||
+                 (entry.companionMeta && matches(*entry.companionMeta)));
+        }) ||
+        std::any_of(inflightWaiters.begin(), inflightWaiters.end(),
+        [&](const InflightLine &entry) { return matches(entry.meta); });
+}
+
+bool
+FDIPPrefetcher::attachContexts(const FDIPPrefetchHint &hint)
+{
+    const auto attach = [&hint](FDIPPrefetchHint &meta) {
+        if (meta.externalId || meta.tid != hint.tid ||
+            meta.generation != hint.generation || meta.vaddr != hint.vaddr) {
+            return false;
+        }
+        for (const auto &context : hint.contexts) {
+            auto &contexts = meta.contexts;
+            auto duplicate = std::find_if(contexts.begin(), contexts.end(),
+                [&](const auto &c) { return c.pathSeq == context.pathSeq; });
+            if (duplicate == contexts.end()) {
+                contexts.push_back(context);
+            }
+        }
         return true;
+    };
+    for (auto &entry : pendingTranslations) {
+        if (!entry.isSquashed &&
+            ((entry.primaryLive && attach(entry.primaryMeta)) ||
+             (entry.companionMeta && attach(*entry.companionMeta)))) {
+            return true;
+        }
     }
-    return std::any_of(
-        pendingTranslations.begin(), pendingTranslations.end(),
-        [&hint](const PendingTranslation &e) {
-            return !e.isSquashed && e.tid == hint.tid &&
-                e.generation == hint.generation &&
-                (e.vaddr == hint.vaddr ||
-                 (e.hasCompanion && e.companionVaddr == hint.vaddr));
-        });
+    for (auto &entry : readyQueue) {
+        if (attach(entry.meta)) {
+            return true;
+        }
+    }
+    for (auto &entry : inflightWaiters) {
+        if (attach(entry.meta)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t
+FDIPPrefetcher::ordinaryReadyCount() const
+{
+    if (!lineObserver && externalWaiters.empty()) {
+        return readyQueue.size();
+    }
+    return std::count_if(readyQueue.begin(), readyQueue.end(),
+        [](const ReadyEntry &entry) { return !entry.meta.highPriorityProbe; });
+}
+
+bool
+FDIPPrefetcher::isLive(const FDIPPrefetchHint &meta) const
+{
+    if (meta.externalId) {
+        const auto it = externalWaiters.find(meta.externalId);
+        const auto epoch = externalAlgoEpoch.find(meta.tid);
+        return it != externalWaiters.end() && epoch != externalAlgoEpoch.end()
+            && it->second.epoch == epoch->second;
+    }
+    return meta.generation >= currentGeneration(meta.tid);
 }
 
 size_t
@@ -149,8 +216,8 @@ FDIPPrefetcher::activePendingTranslationLineCount() const
 {
     size_t lines = 0;
     for (const auto &entry : pendingTranslations) {
-        if (!entry.isSquashed) {
-            lines += entry.hasCompanion ? 2 : 1;
+        if (!entry.isSquashed && !entry.primaryMeta.highPriorityProbe) {
+            lines += entry.primaryLive + entry.companionMeta.has_value();
         }
     }
     return lines;
@@ -201,25 +268,36 @@ FDIPPrefetcher::processPendingTranslations()
 }
 
 bool
-FDIPPrefetcher::enqueueTranslatedLine(Addr vaddr, Addr paddr, Addr pc,
-                                      ContextID context_id, ThreadID tid,
-                                      uint64_t generation,
+FDIPPrefetcher::enqueueTranslatedLine(FDIPPrefetchHint meta, Addr paddr,
                                       const RequestPtr &attr_req)
 {
     const bool secure = attr_req->isSecure();
-    if (inCache(paddr, secure) || inMissQueue(paddr, secure)) {
+    const bool tracked = meta.externalId || !meta.contexts.empty();
+    const bool cached = inCache(paddr, secure);
+    const bool pending = inMissQueue(paddr, secure);
+    if (!tracked && (cached || pending)) {
         stats.pfInCache++;
-        DPRINTF(FDIP, "S1 drop already in cache/MSHR vaddr=%#lx paddr=%#lx\n",
-                vaddr, paddr);
         return false;
     }
-    if (!system->isMemAddr(paddr) || attr_req->isUncacheable() ||
-        attr_req->isStrictlyOrdered() || attr_req->isLocalAccess()) {
-        DPRINTF(FDIP, "S1 drop non-cacheable/invalid vaddr=%#lx paddr=%#lx\n",
-                vaddr, paddr);
+    const bool checkLineEnd = meta.externalId || lineObserver;
+    if (!system->isMemAddr(paddr) ||
+        (checkLineEnd && (paddr > MaxAddr - (blkSize - 1) ||
+         !system->isMemAddr(paddr + (blkSize - 1)))) ||
+        attr_req->isUncacheable() || attr_req->isStrictlyOrdered() ||
+        attr_req->isLocalAccess()) {
+        finishExternal(meta.externalId, Completion::Failed);
         return false;
     }
-    if (readyQueue.size() >= queueSize) {
+    if (cached || pending) {
+        stats.pfInCache++;
+        inflightWaiters.push_back({paddr, secure, std::move(meta)});
+        if (cached) {
+            completeLine(paddr, secure, true, false, true);
+        }
+        return false;
+    }
+    if (!meta.highPriorityProbe && ordinaryReadyCount() >= queueSize) {
+        finishExternal(meta.externalId, Completion::Failed);
         return false;
     }
 
@@ -229,8 +307,7 @@ FDIPPrefetcher::enqueueTranslatedLine(Addr vaddr, Addr paddr, Addr pc,
     auto insert_pos = std::find_if(
         readyQueue.begin(), readyQueue.end(),
         [ready_tick](const ReadyEntry &e) { return e.tick > ready_tick; });
-    readyQueue.insert(insert_pos, ReadyEntry{
-        ready_tick, vaddr, paddr, pc, context_id, tid, generation, flags});
+    readyQueue.insert(insert_pos, {ready_tick, paddr, flags, std::move(meta)});
     return true;
 }
 
@@ -241,46 +318,40 @@ FDIPPrefetcher::onTranslationFinish(PendingTranslation *entry, bool failed)
         pendingTranslations.begin(), pendingTranslations.end(),
         [entry](const PendingTranslation &cand) { return &cand == entry; });
     assert(it != pendingTranslations.end());
+    auto completed = std::move(*it);
+    pendingTranslations.erase(it);
 
-    bool enqueued_any = false;
-    if (!it->isSquashed && !failed &&
-        it->generation >= currentGeneration(it->tid)) {
-        const Addr paddr = it->req->getPaddr();
-        enqueued_any |= enqueueTranslatedLine(
-            it->vaddr, paddr, it->pc, it->contextId, it->tid,
-            it->generation, it->req);
-
-        if (it->hasCompanion && !it->req->isLocalAccess()) {
+    bool enqueued = false;
+    if (!completed.isSquashed && !failed) {
+        const Addr paddr = completed.req->getPaddr();
+        if (completed.primaryLive && isLive(completed.primaryMeta)) {
+            enqueued |= enqueueTranslatedLine(
+                std::move(completed.primaryMeta), paddr, completed.req);
+        }
+        if (completed.companionMeta && isLive(*completed.companionMeta) &&
+            !completed.req->isLocalAccess()) {
+            auto &meta = *completed.companionMeta;
             const Addr comp_paddr =
-                pageAddress(paddr) | pageOffset(it->companionVaddr);
-            const Request::FlagsType page_flags =
-                static_cast<Request::FlagsType>(it->req->getFlags()) &
+                pageAddress(paddr) | pageOffset(meta.vaddr);
+            const Request::FlagsType flags =
+                static_cast<Request::FlagsType>(completed.req->getFlags()) &
                 kPageAttrFlags;
-            RequestPtr comp_req = std::make_shared<Request>();
-            comp_req->setVirt(
-                it->companionVaddr, blkSize,
-                Request::INST_FETCH | Request::PREFETCH | page_flags,
-                requestorId, it->companionPC);
-            comp_req->setContext(it->contextId);
-            comp_req->setPaddr(comp_paddr);
-            const Fault comp_fault = (tlb != nullptr && it->tc != nullptr)
-                ? tlb->checkPhysicalAccess(comp_req, it->tc, BaseMMU::Execute)
-                : NoFault;
-            if (comp_fault == NoFault) {
-                enqueued_any |= enqueueTranslatedLine(
-                    it->companionVaddr, comp_paddr, it->companionPC,
-                    it->contextId, it->tid, it->generation, comp_req);
-            } else {
-                DPRINTF(FDIP,
-                        "Companion physical check failed vaddr=%#lx "
-                        "paddr=%#lx\n",
-                        it->companionVaddr, comp_paddr);
+            auto req = std::make_shared<Request>();
+            req->setVirt(meta.vaddr, blkSize,
+                         Request::INST_FETCH | Request::PREFETCH | flags,
+                         requestorId, meta.pc);
+            req->setContext(meta.contextId);
+            req->setPaddr(comp_paddr);
+            if (tlb && tlb->checkPhysicalAccess(
+                    req, completed.tc, BaseMMU::Execute) == NoFault) {
+                enqueued |= enqueueTranslatedLine(
+                    std::move(meta), comp_paddr, req);
             }
         }
+    } else if (failed) {
+        finishExternal(completed.primaryMeta.externalId, Completion::Failed);
     }
-
-    pendingTranslations.erase(it);
-    if (enqueued_any && !readyQueue.empty() && packetReady) {
+    if (enqueued && !readyQueue.empty() && packetReady) {
         packetReady(readyQueue.front().tick);
     }
     if (drainState() == DrainState::Draining && pendingTranslations.empty()) {
@@ -294,7 +365,8 @@ FDIPPrefetcher::squashEntries(std::optional<ThreadID> tid, uint64_t min_gen)
     size_t canceled = 0;
 
     for (auto it = readyQueue.begin(); it != readyQueue.end(); ) {
-        if ((!tid || it->tid == *tid) && it->generation < min_gen) {
+        if (!it->meta.externalId && (!tid || it->meta.tid == *tid) &&
+            it->meta.generation < min_gen) {
             it = readyQueue.erase(it);
             ++canceled;
         } else {
@@ -304,9 +376,10 @@ FDIPPrefetcher::squashEntries(std::optional<ThreadID> tid, uint64_t min_gen)
 
     for (auto it = pendingTranslations.begin();
          it != pendingTranslations.end(); ) {
-        if (!it->isSquashed && (!tid || it->tid == *tid) &&
-            it->generation < min_gen) {
-            canceled += it->hasCompanion ? 2 : 1;
+        if (!it->primaryMeta.externalId && !it->isSquashed &&
+            (!tid || it->primaryMeta.tid == *tid) &&
+            it->primaryMeta.generation < min_gen) {
+            canceled += it->primaryLive + it->companionMeta.has_value();
             if (it->ongoing) {
                 it->isSquashed = true;
                 ++it;
@@ -318,6 +391,10 @@ FDIPPrefetcher::squashEntries(std::optional<ThreadID> tid, uint64_t min_gen)
         }
     }
 
+    inflightWaiters.remove_if([&](const InflightLine &line) {
+        return !line.meta.externalId && (!tid || line.meta.tid == *tid) &&
+               line.meta.generation < min_gen;
+    });
     return canceled;
 }
 
@@ -337,22 +414,36 @@ PacketPtr
 FDIPPrefetcher::getPacket()
 {
     while (hasPendingPacket()) {
-        const ReadyEntry entry = readyQueue.front();
-        readyQueue.pop_front();
-        if (entry.generation < currentGeneration(entry.tid)) {
+        auto it = readyQueue.begin();
+        if (!externalWaiters.empty()) {
+            const auto high = std::find_if(
+                readyQueue.begin(), readyQueue.end(),
+                [](const ReadyEntry &entry) {
+                    return entry.tick <= curTick() &&
+                           entry.meta.highPriorityProbe;
+                });
+            if (high != readyQueue.end()) {
+                it = high;
+            }
+        }
+        auto entry = std::move(*it);
+        readyQueue.erase(it);
+        const auto &meta = entry.meta;
+        if (!isLive(meta)) {
             stats.hintsCanceled++;
             continue;
         }
 
         RequestPtr req = std::make_shared<Request>(
-            entry.vaddr, blkSize,
+            meta.vaddr, blkSize,
             Request::PREFETCH | Request::INST_FETCH | entry.flags,
-            requestorId, entry.pc, entry.contextId);
+            requestorId, meta.pc, meta.contextId);
         req->setPaddr(entry.paddr);
         req->taskId(context_switch_task_id::Prefetcher);
         Request::XsMetadata xs_meta(PrefetchSourceType::FDIP, 0);
-        xs_meta.fdipTid = entry.tid;
-        xs_meta.fdipGeneration = entry.generation;
+        xs_meta.fdipTid = meta.tid;
+        xs_meta.fdipGeneration = meta.generation;
+        xs_meta.fdipTrackedPrefetch = meta.externalId != 0 || meta.pathSeq != 0;
         req->setXsMetadata(xs_meta);
 
         PacketPtr pkt = new Packet(req, MemCmd::HardPFReq);
@@ -363,8 +454,12 @@ FDIPPrefetcher::getPacket()
             recordIssuedPrefetch(pkt);
         }
         DPRINTF(FDIP, "S2 issue tid=%u gen=%llu vaddr=%#lx paddr=%#lx\n",
-                entry.tid, static_cast<unsigned long long>(entry.generation),
-                entry.vaddr, entry.paddr);
+                meta.tid, static_cast<unsigned long long>(meta.generation),
+                meta.vaddr, entry.paddr);
+        if (meta.externalId || !meta.contexts.empty()) {
+            inflightWaiters.push_back({
+                entry.paddr, req->isSecure(), std::move(entry.meta)});
+        }
         return pkt;
     }
     return nullptr;
@@ -373,7 +468,7 @@ FDIPPrefetcher::getPacket()
 bool
 FDIPPrefetcher::submitFDIPBundle(const std::vector<FDIPPrefetchHint> &hints)
 {
-    if (hints.empty() || hints.size() > 2 ||
+    if (!enableFtq || hints.empty() || hints.size() > 2 ||
         tlb == nullptr || system == nullptr ||
         drainState() != DrainState::Running) {
         return false;
@@ -418,7 +513,7 @@ FDIPPrefetcher::submitFDIPBundle(const std::vector<FDIPPrefetchHint> &hints)
 
     if (new_lines > 0) {
         const size_t reserved_lines =
-            readyQueue.size() + activePendingTranslationLineCount();
+            ordinaryReadyCount() + activePendingTranslationLineCount();
         if (reserved_lines + new_lines > queueSize) {
             stats.s0StalledQueueFull++;
             return false;
@@ -432,7 +527,11 @@ FDIPPrefetcher::submitFDIPBundle(const std::vector<FDIPPrefetchHint> &hints)
 
     stats.hintsDeduplicated += deduplicated;
     if (share_translation) {
-        enqueueTranslation(*to_enqueue[0], to_enqueue[1]);
+        auto primary = *to_enqueue[0];
+        auto companion = *to_enqueue[1];
+        primary.contexts.clear();
+        companion.contexts.clear();
+        enqueueTranslation(primary, &companion);
         stats.hintsQueued += 2;
         DPRINTF(FDIP,
                 "S0 accept dual tid=%u ftq=%llu/%llu gen=%llu lines=%#lx,%#lx\n",
@@ -443,7 +542,9 @@ FDIPPrefetcher::submitFDIPBundle(const std::vector<FDIPPrefetchHint> &hints)
                 to_enqueue[0]->vaddr, to_enqueue[1]->vaddr);
     } else {
         for (const auto *hint : to_enqueue) {
-            enqueueTranslation(*hint, nullptr);
+            auto meta = *hint;
+            meta.contexts.clear();
+            enqueueTranslation(meta, nullptr);
             stats.hintsQueued++;
             DPRINTF(FDIP,
                     "S0 accept tid=%u ftq=%llu gen=%llu pc=%#lx line=%#lx\n",
@@ -451,6 +552,11 @@ FDIPPrefetcher::submitFDIPBundle(const std::vector<FDIPPrefetchHint> &hints)
                     static_cast<unsigned long long>(hint->ftqId),
                     static_cast<unsigned long long>(hint->generation),
                     hint->pc, hint->vaddr);
+        }
+    }
+    for (const auto &hint : hints) {
+        if (!hint.contexts.empty()) {
+            attachContexts(hint);
         }
     }
     stats.twoPrefetchCases[static_cast<unsigned>(
@@ -464,6 +570,7 @@ FDIPPrefetcher::squashThread(ThreadID tid)
     const uint64_t next_gen = currentGeneration(tid) + 1;
     generations[tid] = next_gen;
     stats.hintsCanceled += squashEntries(tid, next_gen);
+    cancelExternal(tid, std::nullopt);
 }
 
 bool
@@ -476,6 +583,15 @@ FDIPPrefetcher::shouldDropStaleFill(const PacketPtr &pkt) const
     const auto &meta = pkt->req->getXsMetadata();
     if (meta.prefetchSource != PrefetchSourceType::FDIP) {
         return false;
+    }
+    for (const auto &line : inflightWaiters) {
+        if (line.paddr == pkt->getBlockAddr(blkSize) &&
+            line.secure == pkt->isSecure() && isLive(line.meta)) {
+            return false;
+        }
+    }
+    if (meta.fdipTrackedPrefetch) {
+        return true;
     }
     return meta.fdipGeneration < currentGeneration(meta.fdipTid);
 }
@@ -492,11 +608,279 @@ FDIPPrefetcher::notifyStaleMshrCanceled()
     stats.staleMshrsCanceled++;
 }
 
+void
+FDIPPrefetcher::setLineObserver(InstPrefetchLineObserver *observer)
+{
+    if (lineObserver != observer) {
+        cancelExternal(std::nullopt, std::nullopt);
+        inflightWaiters.clear();
+        lineObserver = observer;
+    }
+}
+
+uint64_t
+FDIPPrefetcher::submitExternalInstPrefetch(const ExternalInstPrefetchReq &req)
+{
+    if (!lineObserver || cancelingExternal || !system || !tlb ||
+        drainState() != DrainState::Running || externalWaiters.size() >= 48 ||
+        req.contextId >= system->threads.size() ||
+        !system->threads[req.contextId] || req.vaddr % blkSize != 0) {
+        return 0;
+    }
+    if (!req.highPriorityProbe &&
+        (ordinaryReadyCount() + activePendingTranslationLineCount() >=
+            queueSize || pendingTranslations.size() >=
+            pendingTranslationQueueSize)) {
+        return 0;
+    }
+    panic_if(nextExternalId == UINT64_MAX, "FDIP request ID exhausted");
+    FDIPPrefetchHint hint;
+    hint.externalId = ++nextExternalId;
+    hint.highPriorityProbe = req.highPriorityProbe;
+    hint.tid = req.tid;
+    hint.ftqId = req.ftqId;
+    hint.generation = externalAlgoEpoch[req.tid];
+    hint.contextId = req.contextId;
+    hint.vaddr = req.vaddr;
+    hint.pc = req.pc;
+    externalWaiters.emplace(hint.externalId,
+                            ExternalWaiter{req, hint.generation});
+    enqueueTranslation(hint, nullptr);
+    return hint.externalId;
+}
+
+void
+FDIPPrefetcher::finishExternal(uint64_t id, Completion result, Addr paddr,
+                               bool secure, bool hit)
+{
+    auto node = externalWaiters.extract(id);
+    if (node.empty() || !lineObserver) {
+        return;
+    }
+    const auto &req = node.mapped().req;
+    switch (result) {
+      case Completion::Ready:
+        lineObserver->onReady(id, req, paddr, secure, hit);
+        break;
+      case Completion::Failed:
+        lineObserver->onFailed(id, req);
+        break;
+      case Completion::Canceled:
+        lineObserver->onCanceled(id, req);
+        break;
+    }
+}
+
+void
+FDIPPrefetcher::cancelExternal(std::optional<ThreadID> tid,
+                              std::optional<uint64_t> keep)
+{
+    std::vector<std::pair<uint64_t, ExternalInstPrefetchReq>> canceled;
+    for (auto it = externalWaiters.begin(); it != externalWaiters.end();) {
+        const auto &[id, waiter] = *it;
+        if ((!tid || waiter.req.tid == *tid) &&
+            (!keep || waiter.req.ftqId > *keep)) {
+            canceled.emplace_back(id, waiter.req);
+            it = externalWaiters.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto &[thread, epoch] : externalAlgoEpoch) {
+        if (!tid || thread == *tid) {
+            ++epoch;
+        }
+    }
+    for (auto &[id, waiter] : externalWaiters) {
+        waiter.epoch = externalAlgoEpoch.at(waiter.req.tid);
+    }
+    const auto dead = [&](const FDIPPrefetchHint &meta) {
+        return meta.externalId && !isLive(meta);
+    };
+    readyQueue.remove_if([&](const ReadyEntry &e) { return dead(e.meta); });
+    inflightWaiters.remove_if(
+        [&](const InflightLine &line) { return dead(line.meta); });
+    pendingTranslations.remove_if([&](PendingTranslation &entry) {
+        if (!dead(entry.primaryMeta)) {
+            return false;
+        }
+        entry.isSquashed = true;
+        return !entry.ongoing;
+    });
+    if (lineObserver) {
+        const bool already_canceling = cancelingExternal;
+        cancelingExternal = true;
+        auto *observer = lineObserver;
+        for (const auto &[id, req] : canceled) {
+            observer->onCanceled(id, req);
+        }
+        cancelingExternal = already_canceling;
+    }
+}
+
+void
+FDIPPrefetcher::failExternalInstPrefetch(uint64_t id)
+{
+    readyQueue.remove_if(
+        [id](const ReadyEntry &e) { return e.meta.externalId == id; });
+    inflightWaiters.remove_if(
+        [id](const InflightLine &line) { return line.meta.externalId == id; });
+    pendingTranslations.remove_if([id](PendingTranslation &entry) {
+        if (entry.primaryMeta.externalId != id) {
+            return false;
+        }
+        entry.isSquashed = true;
+        return !entry.ongoing;
+    });
+    finishExternal(id, Completion::Failed);
+}
+
+void
+FDIPPrefetcher::squashExternalThread(ThreadID tid, uint64_t keepThroughFtqId)
+{
+    cancelExternal(tid, keepThroughFtqId);
+}
+
+void
+FDIPPrefetcher::squashAfterFtqId(ThreadID tid, uint64_t keepFtqId,
+                                uint64_t keepPathSeq)
+{
+    const auto trim = [&](FDIPPrefetchHint &meta) {
+        if (meta.externalId || meta.tid != tid) {
+            return false;
+        }
+        auto &contexts = meta.contexts;
+        contexts.erase(std::remove_if(contexts.begin(), contexts.end(),
+            [&](const FdipTargetContext &c) {
+                return c.ftqId > keepFtqId || c.pathSeq > keepPathSeq;
+            }), contexts.end());
+        return contexts.empty() &&
+            (meta.ftqId > keepFtqId || meta.pathSeq > keepPathSeq);
+    };
+    pendingTranslations.remove_if([&](PendingTranslation &entry) {
+        entry.primaryLive &= !trim(entry.primaryMeta);
+        if (entry.companionMeta && trim(*entry.companionMeta)) {
+            entry.companionMeta.reset();
+        }
+        if (entry.primaryLive || entry.companionMeta) {
+            return false;
+        }
+        entry.isSquashed = true;
+        return !entry.ongoing;
+    });
+    readyQueue.remove_if([&](ReadyEntry &e) { return trim(e.meta); });
+    inflightWaiters.remove_if(
+        [&](InflightLine &line) { return trim(line.meta); });
+}
+
+void
+FDIPPrefetcher::completeLine(Addr paddr, bool secure, bool resident,
+                             bool pure, bool hit)
+{
+    paddr = blockAddress(paddr);
+    std::list<InflightLine> completed;
+    for (auto it = inflightWaiters.begin(); it != inflightWaiters.end();) {
+        const auto current = it++;
+        if (current->paddr == paddr && current->secure == secure) {
+            completed.splice(completed.end(), inflightWaiters, current);
+        }
+    }
+    auto *observer = lineObserver;
+    if (!observer) {
+        return;
+    }
+
+    using ExternalCompletion = std::pair<uint64_t, ExternalInstPrefetchReq>;
+    std::vector<ExternalCompletion> external;
+    std::vector<FdipTargetContext> contexts;
+    for (auto &line : completed) {
+        auto &meta = line.meta;
+        if (!isLive(meta)) {
+            continue;
+        }
+        if (meta.externalId) {
+            auto waiter = externalWaiters.extract(meta.externalId);
+            external.emplace_back(meta.externalId, waiter.mapped().req);
+        } else {
+            contexts.insert(contexts.end(), meta.contexts.begin(),
+                            meta.contexts.end());
+        }
+    }
+    std::stable_sort(contexts.begin(), contexts.end(),
+        [](const FdipTargetContext &a, const FdipTargetContext &b) {
+            return a.ftqId < b.ftqId;
+        });
+    if (resident && !hit) {
+        for (const auto &context : contexts) {
+            observer->onPrefetchFill(context, paddr, secure, pure);
+        }
+        for (const auto &[id, req] : external) {
+            observer->onPrefetchFill(req, paddr, secure, pure);
+        }
+    }
+    if (resident) {
+        for (const auto &context : contexts) {
+            observer->onFdipLine(context, paddr, secure, hit);
+        }
+    }
+    for (const auto &[id, req] : external) {
+        if (resident) {
+            observer->onReady(id, req, paddr, secure, hit);
+        } else {
+            observer->onFailed(id, req);
+        }
+    }
+}
+
+void
+FDIPPrefetcher::notifyLineFill(Addr paddr, bool secure, bool resident,
+                               bool pure)
+{
+    completeLine(paddr, secure, resident, pure, false);
+}
+
+void
+FDIPPrefetcher::notifyPrefetchAdmitResult(PacketPtr pkt,
+                                        PrefetchAdmitStatus status)
+{
+    if (!lineObserver) {
+        return;
+    }
+    if (status == PrefetchAdmitStatus::HitInCache) {
+        completeLine(pkt->getAddr(), pkt->isSecure(), true, false, true);
+    } else if (status == PrefetchAdmitStatus::HitInWB ||
+               status == PrefetchAdmitStatus::MshrFull) {
+        completeLine(pkt->getAddr(), pkt->isSecure(), false, false, false);
+    }
+}
+
+void
+FDIPPrefetcher::notifyStaleFillDropped(Addr paddr, bool secure)
+{
+    notifyStaleFillDropped();
+    notifyPrefetchFailed(paddr, secure);
+}
+
+void
+FDIPPrefetcher::notifyStaleMshrCanceled(Addr paddr, bool secure)
+{
+    notifyStaleMshrCanceled();
+    notifyPrefetchFailed(paddr, secure);
+}
+
+void
+FDIPPrefetcher::notifyPrefetchFailed(Addr paddr, bool secure)
+{
+    completeLine(paddr, secure, false, false, false);
+}
+
 DrainState
 FDIPPrefetcher::drain()
 {
     advanceGlobalGeneration();
     stats.hintsCanceled += squashEntries(std::nullopt, globalGeneration);
+    cancelExternal(std::nullopt, std::nullopt);
+    inflightWaiters.clear();
     if (tlbReqEvent.scheduled()) {
         deschedule(tlbReqEvent);
     }

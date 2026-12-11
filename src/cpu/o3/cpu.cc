@@ -58,6 +58,7 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/thread_context.hh"
 #include "cpu/o3/trace/TraceReader.hh"
+#include "cpu/pred/btb/prefetch/btb_prefetch_host.hh"
 #include "cpu/reg_class.hh"
 #include "cpu/simple_thread.hh"
 #include "cpu/thread_context.hh"
@@ -760,6 +761,10 @@ CPU::startup()
   
 
     fetch.startupStage();
+    if (auto *bpu = fetch.btbPredictor();
+        !switchedOut() && bpu && bpu->prefetchHost()) {
+        bpu->prefetchHost()->bind(this);
+    }
     decode.startupStage();
     iew.startupStage();
     rename.startupStage();
@@ -1244,6 +1249,9 @@ CPU::switchOut()
 #endif
     DPRINTF(O3CPU, "Switching out\n");
     BaseCPU::switchOut();
+    if (auto *bpu = fetch.btbPredictor(); bpu && bpu->prefetchHost()) {
+        bpu->prefetchHost()->switchOut();
+    }
 
     activityRec.reset();
 
@@ -1274,8 +1282,25 @@ CPU::takeOverFrom(BaseCPU *oldCPU)
     assert(!tickEvent.scheduled());
 
     auto *oldO3CPU = dynamic_cast<CPU *>(oldCPU);
-    if (oldO3CPU)
+    if (oldO3CPU) {
         globalSeqNum = oldO3CPU->globalSeqNum;
+        if (auto *bpu = oldO3CPU->fetch.btbPredictor();
+            bpu && bpu->prefetchHost()) {
+            bpu->prefetchHost()->switchOut();
+        }
+    }
+    auto *bpu = fetch.btbPredictor();
+    auto *host = bpu ? bpu->prefetchHost() : nullptr;
+    if (host) {
+        if (!fdipPrefetcher && oldO3CPU) {
+            fdipPrefetcher = oldO3CPU->fdipPrefetcher;
+        }
+        if (fdipPrefetcher && mmu) {
+            fdipPrefetcher->setFilterActiveTlb(true);
+            fdipPrefetcher->addTLB(mmu->itb, mmu->functional);
+        }
+        host->bind(this);
+    }
 
     lastRunningCycle = curCycle();
     _status = Idle;
@@ -1540,6 +1565,16 @@ CPU::addInst(const DynInstPtr &inst)
 void
 CPU::instDone(ThreadID tid, const DynInstPtr &inst)
 {
+    if (inst->isSerializeAfter() && inst->isNonSpeculative()) {
+        auto *bpu = fetch.btbPredictor();
+        auto *host = bpu ? bpu->prefetchHost() : nullptr;
+        if (host) {
+            const auto name = inst->staticInst->getName();
+            if (name == "sfence_vma" || name == "fence_i") {
+                host->codeSync(tid);
+            }
+        }
+    }
     if (!inst->isMicroop() || inst->isLastMicroop()) {
         thread[tid]->numInst++;
         thread[tid]->threadStats.numInsts++;

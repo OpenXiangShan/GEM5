@@ -45,6 +45,7 @@
 #ifndef __CPU_PRED_BTB_UBTB_HH__
 #define __CPU_PRED_BTB_UBTB_HH__
 
+#include <functional>
 #include <queue>
 #include <vector>
 
@@ -94,12 +95,27 @@ class UBTB : public TimedBaseBTBPredictor
     typedef struct TickedUBTBEntry : public BTBEntry
     {
         unsigned uctr; //2-bit saturation counter used in replacement policy
-        uint64_t tick;  // timestamp for MRU replacement
+        uint64_t tick;  // Timestamp for MRU replacement.
+        uint8_t asidTag = 0;
         TickedUBTBEntry() : BTBEntry(), uctr(0), tick(0) {}
         TickedUBTBEntry(const BTBEntry &be, uint64_t tick) : BTBEntry(be), uctr(0), tick(tick) {}
     }TickedUBTBEntry;
 
+    using SideS1LookupHook = std::function<void(
+        ThreadID, Addr, uint8_t, bool, std::vector<BTBEntry> &, bool &)>;
+    void setSideS1LookupHook(SideS1LookupHook hook)
+    {
+        sideS1LookupHook = std::move(hook);
+    }
+    TickedUBTBEntry lookupNoSideEffect(Addr startAddr, ThreadID tid,
+                                       uint8_t asidHash) const;
+    bool hadNativeHit(const FetchTarget &target, Addr pc);
+    bool invalidateEntryByPC(Addr pc, ThreadID tid, uint8_t asidHash);
+
     using UBTBIter = typename std::vector<TickedUBTBEntry>::iterator;
+    UBTBIter promotePrefetchedEntry(const BTBEntry &entry, Addr startAddr,
+                                    ThreadID tid, uint8_t asidHash);
+
     using UBTBHeap = std::vector<UBTBIter>; // for MRU tracking
 
     void tickStart() override{};
@@ -208,11 +224,13 @@ class UBTB : public TimedBaseBTBPredictor
     struct UBTBMeta
     {
         TickedUBTBEntry hit_entry;
+        TickedUBTBEntry native_hit_entry;
         UBTBMeta() {
             hit_entry = TickedUBTBEntry();
         }
     };
     std::vector<std::shared_ptr<UBTBMeta>> threadMeta;
+    SideS1LookupHook sideS1LookupHook;
 
     // helper methods
     /*
@@ -248,8 +266,6 @@ class UBTB : public TimedBaseBTBPredictor
      * @return Iterator to the matching entry if found, or ubtb.end() if not found
      */
     UBTBIter lookup(Addr startAddr, ThreadID tid, uint8_t asidHash);
-    TickedUBTBEntry lookupNoSideEffect(Addr startAddr, ThreadID tid,
-                                       uint8_t asidHash) const;
 
     /** helper method called by putPCHistory: Check uBTB entry pc range and update statistics
      * @param entry The uBTB entry to check
