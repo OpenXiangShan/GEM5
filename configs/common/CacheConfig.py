@@ -44,6 +44,10 @@ import math
 import m5
 from m5.objects import *
 from m5.util import fatal
+from common.BtbPrefetcherConfig import (
+    apply_fdip_l1i_partition,
+    configure_btb_prefetcher,
+)
 from common.Caches import *
 from common.LSQBankConflict import set_lsq_bank_conflict_cache_params
 from common import ObjectList
@@ -300,6 +304,9 @@ def config_cache(options, system):
     if options.memchecker:
         system.memchecker = MemChecker()
 
+    btb_prefetch_enabled = (
+        getattr(options, "btb_prefetcher", "disabled") != "disabled"
+    )
     if validate_fdip_options(options, require_caches=True):
         options.l1i_hwp_type = 'FDIPPrefetcher'
 
@@ -308,24 +315,29 @@ def config_cache(options, system):
             icache = icache_class(**_get_cache_opts(system.cpu[i], 'l1i', options))
             if (icache.prefetcher != NULL and
                     isinstance(icache.prefetcher, FDIPPrefetcher)):
-                if not hasattr(system.cpu[i], 'add_fdip_prefetcher'):
+                cpu = system.cpu[i]
+                if hasattr(cpu, 'add_fdip_prefetcher'):
+                    if not isinstance(cpu.branchPred, DecoupledBPUWithBTB):
+                        fatal("FDIPPrefetcher requires DecoupledBPUWithBTB")
+                    cpu.add_fdip_prefetcher(icache.prefetcher)
+                elif not btb_prefetch_enabled:
                     fatal(
                         "FDIPPrefetcher requires an O3 CPU with "
                         "add_fdip_prefetcher"
                     )
-                if not isinstance(system.cpu[i].branchPred,
-                                  DecoupledBPUWithBTB):
-                    fatal("FDIPPrefetcher requires DecoupledBPUWithBTB")
-                system.cpu[i].add_fdip_prefetcher(icache.prefetcher)
                 # KMHv3 RTL ICacheMissUnit: 4 demand + 10 prefetch MSHRs and
                 # 4 tag read ports for concurrent demand + dual-line FDIP.
-                icache.mshrs = 14
-                icache.demand_fetch_mshrs = 4
-                icache.inst_prefetch_mshrs = 10
-                icache.tag_load_read_ports = 4
+                apply_fdip_l1i_partition(icache)
             dcache = dcache_class(**_get_cache_opts(system.cpu[i], 'l1d', options))
-            if dcache.prefetcher != NULL and options.cpu_type == 'DerivO3CPU':
-                system.cpu[i].add_pf_downstream(dcache.prefetcher)
+            if (dcache.prefetcher != NULL and
+                    options.cpu_type == 'DerivO3CPU'):
+                cpu = system.cpu[i]
+                if btb_prefetch_enabled and not hasattr(
+                    cpu, 'add_pf_downstream'
+                ):
+                    cpu._switch_l1d_prefetcher = dcache.prefetcher
+                else:
+                    cpu.add_pf_downstream(dcache.prefetcher)
 
             if options.ideal_cache:
                 icache.response_latency = 0
@@ -408,6 +420,7 @@ def config_cache(options, system):
         else:
             system.cpu[i].connectBus(system.membus)
 
+    configure_btb_prefetcher(options, system)
     print('Finish memory system configuration')
     return system
 
