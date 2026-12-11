@@ -258,9 +258,9 @@ class BTBITTAGE : public TimedBaseBTBPredictor
     {
         std::unordered_map<Addr, TagePrediction> preds;
         bitset usefulMask;
-        std::vector<FoldedHistSnapshot> tagFoldedHist;
-        std::vector<FoldedHistSnapshot> altTagFoldedHist;
-        std::vector<FoldedHistSnapshot> indexFoldedHist;
+        FoldedHistList tagFoldedHist;
+        FoldedHistList altTagFoldedHist;
+        FoldedHistList indexFoldedHist;
     };
 
     std::vector<std::shared_ptr<TageMeta>> threadMeta;

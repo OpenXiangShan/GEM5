@@ -12,6 +12,7 @@
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/pred/btb/branch_outcome.hh"
+#include "cpu/pred/btb/history_snapshot.hh"
 #include "cpu/pred/general_arch_db.hh"
 #include "cpu/static_inst.hh"
 
@@ -278,7 +279,7 @@ struct FetchTarget
     boost::dynamic_bitset<> history; // record GHR/s0History
     boost::dynamic_bitset<> phistory; // record PATH/s0History
     boost::dynamic_bitset<> bwhistory; // record BWHR/s0History
-    std::vector<boost::dynamic_bitset<>> lhistory; // record LHR/s0History
+    LocalHistorySnapshot lhistory; // record LHR/s0History
     std::queue<Addr> previousPCs; // previous PCs, used by ahead BTB
 
     // for profiling
@@ -406,7 +407,7 @@ struct HistoryRecoveryContext
     const boost::dynamic_bitset<> &history;
     const boost::dynamic_bitset<> &phistory;
     const boost::dynamic_bitset<> &bwhistory;
-    const std::vector<boost::dynamic_bitset<>> &lhistory;
+    const LocalHistorySnapshot &lhistory;
 
     explicit HistoryRecoveryContext(const FetchTarget &target)
         : tid(target.tid),
