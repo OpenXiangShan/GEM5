@@ -44,6 +44,7 @@ from m5.defines import buildEnv
 from m5.objects import *
 
 from common.Benchmarks import *
+from common.BtbPrefetcherConfig import addBtbPrefetchOptions
 from common import ObjectList
 
 vio_9p_help = """\
@@ -266,6 +267,7 @@ def addNoISAOptions(parser, configure_xiangshan=False):
 def addCommonOptions(parser, configure_xiangshan=False):
     # start by adding the base options that do not assume an ISA
     addNoISAOptions(parser,configure_xiangshan=configure_xiangshan)
+    addBtbPrefetchOptions(parser)
 
     parser.add_argument("--matrix", action="store_true",
                         help="Configure the RISC-V Matrix backend and scheduler")
