@@ -3,13 +3,29 @@
 
 import m5.objects as objects
 from m5.params import Bool, CheckedInt, NULL, String
-from m5.util import fatal
+from m5.util import fatal, warn
 
 
-_ALGORITHMS = {}
+_ALGORITHMS = {
+    "skia": "SkiaBtbPrefetcher",
+    "smartscout": "SmartScoutBtbPrefetcher",
+    "boomerang": "BoomerangBtbPrefetcher",
+    "divconq": "DivConqBtbPrefetcher",
+    "ferret": "FerretBtbPrefetcher",
+    "markov": "MarkovBtbPrefetcher",
+    "phantom": "PhantomBtbPrefetcher",
+}
 _CPU_GROUPS = ("cpu", "switch_cpus", "switch_cpus_1", "repeat_switch_cpus")
 _TRACE_MODES = ("static_prescan", "online_seen")
-_PARAMETER_CHOICES = {}
+_PARAMETER_CHOICES = {
+    "skia": {"mode": ("both", "head", "tail")},
+    "boomerang": {
+        "mode": ("full_probe", "fdip_return"),
+        "next_blocks": range(0, 33),
+        "max_walk_lines": range(1, 65),
+    },
+    "markov": {"target_level": ("ubtb", "mbtb")},
+}
 
 
 def apply_fdip_l1i_partition(icache):
@@ -23,14 +39,14 @@ def addBtbPrefetchOptions(parser):
     parser.add_argument(
         "--btb-prefetcher", default="disabled",
         choices=("disabled", *_ALGORITHMS, *_ALGORITHMS.values()),
-        help="BTB prefetcher",
+        help="BTB prefetch algorithm",
     )
     parser.add_argument(
         "--btb-prefetcher-param", action="append", default=[],
         metavar="KEY=VALUE", help="Override a BTB prefetcher parameter",
     )
     for flag in (
-        "btb-predecode-rvc-sync",
+        "btb-predecode-rvc-sync", "phantom-use-real-l2",
         "btb-prefetcher-l1i-partition",
     ):
         group = parser.add_mutually_exclusive_group()
@@ -51,6 +67,7 @@ def _prefetcher_parameters(options, cls, algorithm):
     for option, key in (
         ("btb_predecode_rvc_sync", "predecode_rvc_sync"),
         ("btb_predecode_trace_mode", "trace_predecode_mode"),
+        ("phantom_use_real_l2", "use_real_l2"),
     ):
         value = getattr(options, option, None)
         if value is not None:
@@ -149,7 +166,7 @@ def configure_btb_prefetcher(options, system, *, final=False):
         if getattr(options, "btb_prefetcher_param", ()):
             fatal("--btb-prefetcher-param requires an enabled BTB prefetcher")
         for flag in (
-            "btb-predecode-rvc-sync",
+            "btb-predecode-rvc-sync", "phantom-use-real-l2",
             "btb-predecode-trace-mode", "btb-prefetcher-l1i-partition",
         ):
             if getattr(options, flag.replace("-", "_"), None) is not None:
@@ -166,6 +183,13 @@ def configure_btb_prefetcher(options, system, *, final=False):
         key for key, name in _ALGORITHMS.items() if name == class_name
     )
     params = _prefetcher_parameters(options, cls, algorithm)
+
+    is_skia = class_name == _ALGORITHMS["skia"]
+    if is_skia and getattr(options, "enable_trace_mode", False):
+        fatal("SkiaBtbPrefetcher cannot run in trace mode because "
+              "trace fetch does not provide FTQ FDIP line events")
+
+    buses = getattr(system, "tol2bus_list", ())
 
     seen = set()
     for group in _CPU_GROUPS:
@@ -194,7 +218,45 @@ def configure_btb_prefetcher(options, system, *, final=False):
             # Switching CPUs take over the initial CPU's cache ports.
             icache = getattr(system.cpu[index], "icache", NULL)
             _configure_l1i(options, cpu, icache, cpu_needs_active)
+            if final and is_skia:
+                if bool(getattr(cpu, "enableTraceMode", False)):
+                    fatal("SkiaBtbPrefetcher cannot run in trace mode because "
+                          "trace fetch does not provide FTQ FDIP line events")
+                engine = getattr(icache, "prefetcher", NULL)
+                if (
+                    not isinstance(engine, objects.FDIPPrefetcher) or
+                    not bool(engine.enable_fdip_ftq) or
+                    int(engine.lookahead_entries) <= 0 or
+                    int(engine.queue_size) < 2 or
+                    int(engine.max_prefetch_requests_with_pending_translation)
+                    <= 0
+                ):
+                    fatal("SkiaBtbPrefetcher requires FTQ-driven FDIP "
+                          "with queue_size >= 2 and nonzero lookahead and "
+                          "pending translation capacity (--enable-fdip)")
+            if not first_bpu_visit:
+                continue
             seen.add(id(bpu))
+            if (
+                final and class_name == _ALGORITHMS["boomerang"]
+                and str(plugin.mode) == "fdip_return"
+                and not getattr(options, "enable_fdip", False)
+                and getattr(options, "l1i_hwp_type", None) != "FDIPPrefetcher"
+            ):
+                warn("Boomerang fdip_return has no FDIP return events. "
+                     "Enable FDIP with --enable-fdip.")
+            real_l2 = (
+                class_name == _ALGORITHMS["phantom"]
+                and bool(plugin.use_real_l2)
+            )
+            if final and real_l2 and (
+                not getattr(options, "l2cache", False) or not buses
+            ):
+                fatal("Phantom real L2 requires --l2cache and a private L2 bus")
+            if final and real_l2 and not len(plugin.l2_port):
+                if index >= len(buses):
+                    fatal("Phantom real L2 requires a bus for CPU %d", index)
+                plugin.l2_port = buses[index].cpu_side_ports
 
     if final and not seen:
         fatal("%s requires an O3 CPU with DecoupledBPUWithBTB", class_name)
