@@ -6,6 +6,7 @@
 #include "PipelineResources.hh"
 #include "base/trace.hh"
 #include "debug/L2MainPipe.hh"
+#include "mem/cache/base.hh"
 #include "mem/cache/xs_l2/L2CacheSlice.hh"
 #include "mem/cache/xs_l2/PipelineResources.hh"
 #include "mem/packet.hh"
@@ -41,9 +42,14 @@ L2MainPipe::getDirWriteStage() const
     return owner->pipeDirWriteStage - 1;
 }
 
-inline PipelineResources
+PipelineResources
 L2MainPipe::getPipelineResources(PacketPtr pkt, TaskSource source) const
 {
+    if (M5_UNLIKELY(BaseCache::isSidebandMetadataRequest(pkt))) {
+        return PipelineResources::DirRead | (pkt->isWrite() ?
+            PipelineResources::DirWrite | PipelineResources::DataWrite :
+            PipelineResources::DataRead);
+    }
     return taskResourceMap.at(source) | getExtraResources(pkt, source);
 }
 
@@ -74,7 +80,8 @@ PipelineResources
 L2MainPipe::getExtraResources(PacketPtr pkt, TaskSource source) const
 {
     PipelineResources extra = PipelineResources::Free;
-    bool hit = owner->cache_accessor->findBlock(pkt->getAddr(), pkt->isSecure()) != nullptr;
+    const bool hit = owner->cache_accessor->findBlock(
+        pkt->getAddr(), pkt->isSecure()) != nullptr;
     if (source == TaskSource::L1MSHR) {
         // acquire from L1 should write directory when hit in L2
         if (hit) {
@@ -158,11 +165,18 @@ L2MainPipe::setBlockByDir(PacketPtr pkt, TaskSource source) const
 bool
 L2MainPipe::isTaskAvailable(PacketPtr pkt, TaskSource source) const
 {
-    PipelineResources resources = getPipelineResources(pkt, source);
+    return isTaskAvailable(pkt, source, getPipelineResources(pkt, source));
+}
+
+bool
+L2MainPipe::isTaskAvailable(PacketPtr pkt, TaskSource source,
+                            PipelineResources resources) const
+{
     bool setBlock = setBlockByDir(pkt, source);
     if (owner->dirReadBypass) {
         bool sameSet = owner->getSetIdx(pkt->getAddr()) == owner->getSetIdx(scoreboardTasks[getDirWriteStage()].addr);
-        if ((source == TaskSource::L1MSHR) && sameSet) {
+        if ((source == TaskSource::L1MSHR) && sameSet &&
+            !BaseCache::isSidebandMetadataRequest(pkt)) {
             // here cancel the DirRead resource, to skip the directory read&write check
             resources &= ~PipelineResources::DirRead;
         }
@@ -192,10 +206,17 @@ L2MainPipe::isTaskAvailable(PacketPtr pkt, TaskSource source) const
 void
 L2MainPipe::buildTask(PacketPtr pkt, TaskSource source)
 {
+    buildTask(pkt, source, getPipelineResources(pkt, source));
+}
+
+void
+L2MainPipe::buildTask(PacketPtr pkt, TaskSource source,
+                      PipelineResources resources)
+{
     scoreboardTasks[0].source = source;
     scoreboardTasks[0].pkt = pkt;
     scoreboardTasks[0].addr = pkt->getAddr();
-    scoreboardResources[0] |= getPipelineResources(pkt, source);
+    scoreboardResources[0] |= resources;
 }
 
 void

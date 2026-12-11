@@ -727,7 +727,12 @@ BaseCache::probeHit(const PacketPtr pkt) const
     if (pkt->isEviction())
         return false;          // writeback/clean-evict path, not a read hit
     CacheBlk *blk = tags->findBlock(pkt->getAddr(), pkt->isSecure());
-    return blk && blk->isSet(CacheBlk::ReadableBit);
+    if (M5_UNLIKELY(isSidebandMetadataRequest(pkt))) {
+        return isSidebandMetadataBlock(blk) &&
+               blk->isSet(CacheBlk::ReadableBit);
+    }
+    return blk && blk->isSet(CacheBlk::ReadableBit) &&
+           !(M5_UNLIKELY(hasSidebandMetadata) && isSidebandMetadataBlock(blk));
 }
 
 void
@@ -1485,6 +1490,9 @@ BaseCache::recvAtomic(PacketPtr pkt)
 void
 BaseCache::functionalAccess(PacketPtr pkt, bool from_cpu_side)
 {
+    if (M5_UNLIKELY(isSidebandMetadataRequest(pkt))) {
+        return;
+    }
     Addr blk_addr = pkt->getBlockAddr(blkSize);
     bool is_secure = pkt->isSecure();
     CacheBlk *blk = tags->findBlock(pkt->getAddr(), is_secure);
@@ -1492,6 +1500,9 @@ BaseCache::functionalAccess(PacketPtr pkt, bool from_cpu_side)
 
     pkt->pushLabel(name());
 
+    if (M5_UNLIKELY(hasSidebandMetadata) && isSidebandMetadataBlock(blk)) {
+        blk = nullptr;
+    }
     CacheBlkPrintWrapper cbpw(blk);
 
     // Note that just because an L2/L3 has valid data doesn't mean an
@@ -1652,7 +1663,7 @@ BaseCache::admitPrefetchPacket(PacketPtr pkt, bool partitioned_l1i)
     assert(pkt->req->hasXsMetadata());
     const auto pf_type = pkt->req->getPFSource();
     PrefetchAdmitStatus status;
-    if (tags->findBlock(pf_addr, pkt->isSecure())) {
+    if (findDataBlock(pf_addr, pkt->isSecure())) {
         DPRINTF(HWPrefetch, "Prefetch %#x has hit in cache, dropped.\n",
                 pf_addr);
         prefetcher->pfHitInCache(pf_type);
@@ -2719,8 +2730,16 @@ BaseCache::allocateBlock(
 
     // Find replacement victim
     std::vector<CacheBlk*> evict_blks;
-    CacheBlk *victim = tags->findVictim(pkt, is_secure, blk_size_bits,
-                                        evict_blks);
+    CacheBlk *victim = nullptr;
+    if (M5_UNLIKELY(isSidebandMetadataRequest(pkt))) {
+        // A same-domain alias can be replaced in its current slot.
+        victim = tags->findBlock(addr, is_secure);
+    }
+    if (victim) {
+        evict_blks.push_back(victim);
+    } else {
+        victim = tags->findVictim(pkt, is_secure, blk_size_bits, evict_blks);
+    }
 
     // It is valid to return nullptr if there is no victim
     if (!victim)
@@ -2742,6 +2761,23 @@ BaseCache::allocateBlock(
             }
             pfbad_victims.push_back(
                 {regenerateBlkAddr(evict_blk), evict_blk->isSecure()});
+        }
+    }
+
+    if (M5_UNLIKELY(isSidebandMetadataRequest(pkt))) {
+        // Include aliases in the same eviction transaction as the victim.
+        auto *alias = tags->findBlock(addr, !is_secure);
+        if (alias && std::find(evict_blks.begin(), evict_blks.end(), alias) ==
+                     evict_blks.end()) {
+            evict_blks.push_back(alias);
+        }
+        const auto needed_wb = std::count_if(
+            evict_blks.begin(), evict_blks.end(), [](const CacheBlk *blk) {
+                return blk->isValid() && !isSidebandMetadataBlock(blk);
+            });
+        if (writeBuffer.freeEntriesAboveReserve() <
+            static_cast<size_t>(needed_wb)) {
+            return nullptr;
         }
     }
 
@@ -2769,8 +2805,75 @@ BaseCache::allocateBlock(
 }
 
 void
+BaseCache::accessSidebandMetadata(PacketPtr pkt)
+{
+    assert(pkt->isRequest() && pkt->needsResponse());
+    assert(pkt->getSize() == blkSize && pkt->getOffset(blkSize) == 0);
+
+    Cycles latency = lookupLatency;
+    const Addr addr = pkt->getAddr();
+    CacheBlk *blk = tags->findBlock(addr, pkt->isSecure());
+    const bool hit = isSidebandMetadataBlock(blk);
+    if (hit) {
+        blk = tags->accessBlock(pkt, latency);
+    } else {
+        blk = nullptr;
+    }
+
+    PacketList writebacks;
+    if (pkt->isWrite()) {
+        if (!hit && !mshrQueue.findMatch(addr, false) &&
+            !mshrQueue.findMatch(addr, true) &&
+            !writeBuffer.findMatch(addr, false) &&
+            !writeBuffer.findMatch(addr, true)) {
+            blk = allocateBlock(pkt, writebacks);
+        }
+        if (blk) {
+            hasSidebandMetadata = true;
+            Request::XsMetadata metadata;
+            metadata.isSidebandMetadata = true;
+            blk->setXsMetadata(metadata);
+            blk->setCoherenceBits(CacheBlk::ReadableBit);
+            std::memcpy(blk->data, pkt->getConstPtr<uint8_t>(), blkSize);
+            blk->setWhenReady(clockEdge(latency + dataLatency) +
+                              pkt->headerDelay + pkt->payloadDelay);
+        }
+        latency += dataLatency;
+    } else {
+        assert(pkt->isRead());
+        auto *data = pkt->getPtr<uint8_t>();
+        if (hit) {
+            std::memcpy(data, blk->data, blkSize);
+            latency = calculateAccessLatency(blk, pkt->headerDelay, latency);
+        } else {
+            std::memset(data, 0, blkSize);
+        }
+    }
+    const Tick requestDelay =
+        pkt->isRead() && hit ? 0 : pkt->headerDelay;
+    const Tick accessDone =
+        clockEdge(latency) + requestDelay + pkt->payloadDelay;
+    doWritebacks(writebacks, accessDone);
+    auto metadata = pkt->req->getXsMetadata();
+    metadata.sidebandMiss = !blk;
+    pkt->req->setXsMetadata(metadata);
+    pkt->makeTimingResponse();
+    pkt->headerDelay = pkt->payloadDelay = 0;
+    cpuSidePort.schedTimingResp(
+        pkt, accessDone + cyclesToTicks(responseLatency));
+}
+
+void
 BaseCache::invalidateBlock(CacheBlk *blk)
 {
+    if (M5_UNLIKELY(hasSidebandMetadata) && isSidebandMetadataBlock(blk)) {
+        tags->invalidate(blk);
+        return;
+    }
+    if (l1iBtbObserver && blk && blk != tempBlock && blk->isValid()) {
+        l1iBtbObserver->onCacheEvict(
+            regenerateBlkAddr(blk), blk->isSecure(), blk->wasPrefetched());
+    }
     static uint64_t _inval_cnt{0};
     // notify prefetcher to send some info to lower level per 128 cache invalidations
     if ((_inval_cnt++ % 128) == 127) {
@@ -3789,10 +3892,22 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
         // state not worsened). Misses still NAK+retry. mustSendRetry is
         // left untouched so the retry owed to NAK'd misses still fires
         // when the cache unblocks.
-        if (cache.hitUnderBlock && cache.probeHit(pkt) &&
-            cache.tryAccessTag(pkt)) {
-            cache.incHitUnderBlockServed();
-            return true;
+        if (cache.hitUnderBlock && cache.probeHit(pkt)) {
+            if (cache.cacheLevel == 2 &&
+                cache.isSidebandMetadataRequest(pkt)) {
+                const int slice = cache.getSliceIdx(pkt->getAddr());
+                if (slice >= 0 && cache.checkSLiceBusy(pkt, slice)) {
+                    if (blocked)
+                        mustSendRetry = true;
+                    else
+                        scheduleRetryNextCycle();
+                    return false;
+                }
+            }
+            if (cache.tryAccessTag(pkt)) {
+                cache.incHitUnderBlockServed();
+                return true;
+            }
         }
         mustSendRetry = true;
         return false;

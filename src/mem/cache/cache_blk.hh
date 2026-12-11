@@ -323,6 +323,12 @@ class CacheBlk : public TaggedEntry
     /** get the XS metadata associated to this block. */
     Request::XsMetadata getXsMetadata() const { return _xsMeta; }
 
+    bool
+    isSidebandMetadata() const
+    {
+        return isValid() && _xsMeta.isSidebandMetadata;
+    }
+
     /** Get the requestor id associated to this block. */
     uint32_t getSrcRequestorId() const { return _srcRequestorId; }
 
