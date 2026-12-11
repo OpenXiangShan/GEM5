@@ -1,0 +1,17 @@
+Import("*")
+
+if env["CONF"]["TARGET_ISA"] == "null":
+    Return()
+
+GTest(
+    "btb_prefetch_framework.test",
+    "btb_prefetch_framework.test.cc",
+    "../btb_prefetcher_base.cc",
+    "../btb_predecoder.cc",
+    "../../ftq.cc",
+    "../../mbtb.cc",
+    "../../timed_base_pred.cc",
+    "../../../../../sim/cur_tick.cc",
+)
+
+env.Append(UNITTESTS=["btb_prefetch_framework.test"])
