@@ -1130,9 +1130,6 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
                             walker->l2tlb->L2TLBInsert(inl2Entry.gpaddr, inl2Entry, l2_level, L_L2L2, l2_i, false,
                                                      gstage);
                         } else if (l2_level == 1) {
-                            inl2Entry.index =
-                                (gPaddr >> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                    (walker->l2tlb->L2TLB_L1_MASK);
                             walker->l2tlb->L2TLBInsert(inl2Entry.gpaddr, inl2Entry, l2_level, L_L2L1, l2_i, false,
                                                      gstage);
                         }
@@ -1221,15 +1218,11 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
                         inl2Entry.paddr = l2pte.ppn;
                         inl2Entry.pte = l2pte;
                         if (l2_level == 0) {
-                            inl2Entry.index =
-                                (inl2Entry.gpaddr >> (L2TLB_BLK_OFFSET + PageShift)) & walker->l2tlb->L2TLB_L0_MASK;
                             walker->l2tlb->L2TLBInsert(inl2Entry.gpaddr, inl2Entry, l2_level, L_L2L0, l2_i, false,
                                                      gstage);
                         }
 
                         else if (l2_level == 1) {
-                            inl2Entry.index = (inl2Entry.gpaddr >> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                              (walker->l2tlb->L2TLB_L1_MASK);
                             walker->l2tlb->L2TLBInsert(inl2Entry.gpaddr, inl2Entry, l2_level, L_L2sp1, l2_i, false,
                                                      gstage);
                         }  // hit level =1
@@ -1429,14 +1422,9 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
                                         "pte %#x, ppn %#x, level %d\n",
                                         l2pte, l2pte.ppn, level);
                                 if (l2_level == 0) {
-                                    inl2Entry.index = (inl2Entry.vaddr >> (L2TLB_BLK_OFFSET + PageShift)) &
-                                                      walker->l2tlb->L2TLB_L0_MASK;
                                     walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level,
                                                                 L_L2L0, l2_i, false, vsstage);
                                 } else if (l2_level == 1) {
-                                    inl2Entry.index =
-                                        (inl2Entry.vaddr >> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                        walker->l2tlb->L2TLB_L1_MASK;
                                     walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp1, l2_i,
                                                              false, vsstage);
                                 } else if (l2_level == 2) {
@@ -1534,8 +1522,6 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
                                 walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L2, l2_i, false,
                                                          vsstage);
                             } else if (l2_level == 1) {
-                                inl2Entry.index = (inl2Entry.vaddr>> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                                  (walker->l2tlb->L2TLB_L1_MASK);
                                 walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L1, l2_i, false,
                                                          vsstage);
                             }
@@ -1756,8 +1742,6 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                                                      direct);
                         }
                         if (l2_level == 1) {
-                            inl2Entry.index = (inl2Entry.vaddr >> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                              (walker->l2tlb->L2TLB_L1_MASK);
                             walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L1, l2_i, false,
                                                      direct);
                         }
@@ -1869,20 +1853,14 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                     inl2Entry.paddr = l2pte.ppn;
                     inl2Entry.pte = l2pte;
                     if (l2_level == 0) {
-                        inl2Entry.index = (entry.vaddr >> (L2TLB_BLK_OFFSET + PageShift)) &
-                                            walker->l2tlb->L2TLB_L0_MASK;
                         walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L0, l2_i, false, direct);
                     }
 
                     else if (l2_level == 1)  {
-                        inl2Entry.index = (inl2Entry.vaddr >> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                              (walker->l2tlb->L2TLB_L1_MASK);
                         walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp1, l2_i, false, direct);
                     }// hit level =1
 
                     else if (l2_level == 2)  {
-                        // inl2Entry.index = (inl2Entry.vaddr >> (2 * LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                        //                     (walker->l2tlb->L2TLB_L2_MASK);
                         walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp2, l2_i, false, direct);
                     }
 
@@ -1971,8 +1949,6 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                 nextlineEntry.paddr = l2pte.ppn;
                 nextlineEntry.pte = l2pte;
                 if (nextlineEntry.level == 0) {
-                    nextlineEntry.index =
-                        (nextlineEntry.vaddr >> (PageShift + L2TLB_BLK_OFFSET)) & (walker->l2tlb->L2TLB_L0_MASK);
                     walker->l2tlb->L2TLBInsert(nextlineEntry.vaddr, nextlineEntry,
                                                 nextlineLevel, L_L2L0, n_l2_i, false, direct);
                 } else if (nextlineEntry.level == 1) {
