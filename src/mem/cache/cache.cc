@@ -178,6 +178,14 @@ bool
 Cache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
               PacketList &writebacks)
 {
+    if (M5_UNLIKELY(hasSidebandMetadata)) {
+        for (bool secure : {false, true}) {
+            auto *alias = tags->findBlock(pkt->getAddr(), secure);
+            if (isSidebandMetadataBlock(alias)) {
+                invalidateBlock(alias);
+            }
+        }
+    }
 
     if (pkt->req->isUncacheable()) {
         assert(pkt->isRequest());
@@ -469,6 +477,14 @@ Cache::handleTimingReqMiss(PacketPtr pkt, CacheBlk *blk, Tick forward_time,
 void
 Cache::recvTimingReq(PacketPtr pkt)
 {
+    if (M5_UNLIKELY(isSidebandMetadataRequest(pkt))) {
+        if (level() == 2) {
+            calculateSliceBusy(pkt, false);
+        }
+        accessSidebandMetadata(pkt);
+        return;
+    }
+
     DPRINTF(CacheTags, "%s tags:\n%s\n", __func__, tags->print());
 
     promoteWholeLineWrites(pkt);
@@ -1108,6 +1124,11 @@ Cache::sendHintViaMSHRTargets(MSHR *mshr, const PacketPtr pkt)
 PacketPtr
 Cache::evictBlock(CacheBlk *blk)
 {
+    if (M5_UNLIKELY(hasSidebandMetadata) && isSidebandMetadataBlock(blk)) {
+        invalidateBlock(blk);
+        return nullptr;
+    }
+
     PacketPtr pkt = (blk->isSet(CacheBlk::DirtyBit) || writebackClean) ?
         writebackBlk(blk) : cleanEvictBlk(blk);
 
@@ -1441,6 +1462,10 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
 void
 Cache::recvTimingSnoopReq(PacketPtr pkt)
 {
+    if (M5_UNLIKELY(isSidebandMetadataRequest(pkt))) {
+        return;
+    }
+
     DPRINTF(CacheVerbose, "%s: for %s\n", __func__, pkt->print());
 
     // no need to snoop requests that are not in range
@@ -1450,6 +1475,9 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
 
     bool is_secure = pkt->isSecure();
     CacheBlk *blk = tags->findBlock(pkt->getAddr(), is_secure);
+    if (M5_UNLIKELY(hasSidebandMetadata) && isSidebandMetadataBlock(blk)) {
+        blk = nullptr;
+    }
 
     Addr blk_addr = pkt->getBlockAddr(blkSize);
     MSHR *mshr = mshrQueue.findMatch(blk_addr, is_secure);
@@ -1562,12 +1590,19 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
 Tick
 Cache::recvAtomicSnoop(PacketPtr pkt)
 {
+    if (M5_UNLIKELY(isSidebandMetadataRequest(pkt))) {
+        return 0;
+    }
+
     // no need to snoop requests that are not in range.
     if (!inRange(pkt->getAddr())) {
         return 0;
     }
 
     CacheBlk *blk = tags->findBlock(pkt->getAddr(), pkt->isSecure());
+    if (M5_UNLIKELY(hasSidebandMetadata) && isSidebandMetadataBlock(blk)) {
+        blk = nullptr;
+    }
     uint32_t snoop_delay = handleSnoop(pkt, blk, false, false, false, nullptr);
     return snoop_delay + lookupLatency * clockPeriod();
 }
