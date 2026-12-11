@@ -327,6 +327,137 @@ MBTB::putPCHistory(Addr startAddr,
     
     // Update metadata for later stages
     updatePredictionMeta(processed_entries, stagePreds);
+
+    if (sideS3LookupHook && !stagePreds.empty()) {
+        const auto &native = nativeEntries(tid);
+        auto augmented = native;
+        sideS3LookupHook(tid, startAddr, asidHash, augmented);
+        for (auto &entry : augmented) {
+            const auto pc = entry.branch.pc;
+            const bool nativeHit = std::any_of(
+                native.begin(), native.end(),
+                [pc](const auto &hit) { return hit.branch.pc == pc; });
+            if (!nativeHit) {
+                entry.fromPrefetchSideBuffer = true;
+                entry.source = getComponentIdx();
+                threadMeta[tid]->sideBufferPCs.push_back(pc);
+            }
+        }
+        FillStageLoop(s) {
+            auto &predictions = stagePreds[s].btbEntries;
+            predictions.assign(augmented.begin(), augmented.end());
+            checkAscending(predictions);
+        }
+    }
+}
+
+std::vector<BTBEntry>
+MBTB::lookupEntriesNoSideEffect(Addr pc, ThreadID tid, uint8_t asidHash) const
+{
+    auto entries = processEntriesNoSideEffect(
+        lookupNoSideEffect(pc, tid, asidHash), pc);
+    return {entries.begin(), entries.end()};
+}
+
+void
+MBTB::insertPrefetchEntry(const BTBEntry &entry, uint8_t asidHash,
+                          bool lowPriorityTimestamp, ThreadID tid)
+{
+    if (!entry.valid || entry.branch.size == 0) {
+        return;
+    }
+
+    Addr alignedPC = entry.branch.pc & ~(blockSize - 1);
+    int sram_id = getSRAMId(alignedPC);
+    auto &target_sram = (sram_id == 0) ? sram0 : sram1;
+    auto &target_mru = (sram_id == 0) ? mru0 : mru1;
+    Addr btb_idx = getIndex(entry.branch.pc, asidHash, tid);
+
+    BTBEntry entry_to_write = entry;
+    entry_to_write.valid = true;
+    entry_to_write.fromPrefetchSideBuffer = false;
+    entry_to_write.tag = getTag(entry.branch.pc, asidHash);
+    entry_to_write.source = getComponentIdx();
+
+    for (auto it = target_sram[btb_idx].begin();
+         it != target_sram[btb_idx].end(); ++it) {
+        if (it->valid && it->branch.pc == entry.branch.pc &&
+            it->tag == entry_to_write.tag) {
+            if (lowPriorityTimestamp) {
+                return;
+            }
+            if (entry_to_write.branch.isCond) {
+                entry_to_write.ctr = it->ctr;
+            }
+            TickedBTBEntry ticked(entry_to_write, curTick());
+            updateExistingInSRAMSet(
+                btb_idx, target_mru[btb_idx], it, ticked, tid);
+            return;
+        }
+    }
+
+    auto &victimCache = victimCaches[tid];
+    for (int i = 0; i < static_cast<int>(victimCache.size()); ++i) {
+        if (victimCache[i].valid &&
+            victimCache[i].branch.pc == entry.branch.pc &&
+            victimCache[i].tag == entry_to_write.tag) {
+            if (lowPriorityTimestamp) {
+                return;
+            }
+            if (entry_to_write.branch.isCond) {
+                entry_to_write.ctr = victimCache[i].ctr;
+            }
+            TickedBTBEntry ticked(entry_to_write, curTick());
+            commitToVictimCache(i, ticked, tid);
+            return;
+        }
+    }
+
+    TickedBTBEntry ticked(entry_to_write,
+                          lowPriorityTimestamp ? 0 : curTick());
+    replaceOldestInSRAMSet(sram_id, btb_idx, target_mru[btb_idx], ticked, tid);
+}
+
+bool
+MBTB::hadNativeHit(const FetchTarget &target, Addr pc)
+{
+    const auto meta = std::static_pointer_cast<BTBMeta>(
+        target.predMetas[getComponentIdx()]);
+    return meta && std::any_of(
+        meta->hit_entries.begin(), meta->hit_entries.end(),
+        [pc](const BTBEntry &entry) {
+            return entry.valid && entry.branch.pc == pc;
+        });
+}
+
+bool
+MBTB::invalidateEntryByPC(Addr branchPC, ThreadID tid, uint8_t asidHash)
+{
+    bool invalidated = false;
+    const Addr alignedPC = branchPC & ~(blockSize - 1);
+    const int sram_id = getSRAMId(alignedPC);
+    auto &target_sram = (sram_id == 0) ? sram0 : sram1;
+    auto &target_mru = (sram_id == 0) ? mru0 : mru1;
+    const Addr btb_idx = getIndex(branchPC, asidHash, tid);
+    const Addr expected_tag = getTag(branchPC, asidHash);
+
+    for (auto it = target_sram[btb_idx].begin();
+         it != target_sram[btb_idx].end(); ++it) {
+        if (it->valid && it->branch.pc == branchPC &&
+            it->tag == expected_tag) {
+            *it = TickedBTBEntry();
+            invalidated = true;
+        }
+    }
+    if (invalidated) {
+        std::make_heap(target_mru[btb_idx].begin(),
+                       target_mru[btb_idx].end(), older());
+    }
+    if (eraseFromVictimCacheByPC(branchPC, expected_tag, tid)) {
+        invalidated = true;
+    }
+    reuseInvalidatedSlots |= invalidated;
+    return invalidated;
 }
 
 std::vector<BranchPrediction>
@@ -561,7 +692,7 @@ MBTB::updateBTBEntry(
     bool found = false;
     auto it = target_sram[btb_idx].begin();
     for (; it != target_sram[btb_idx].end(); it++) {
-        if (it->branch.pc == entry.branch.pc) {
+        if (it->valid && it->branch.pc == entry.branch.pc) {
             found = true;
             break;
         }
@@ -598,7 +729,7 @@ MBTB::updateBTBEntry(
         // In-place update in victim cache to avoid ping-ponging between MBTB and VC
         commitToVictimCache(vc_idx, ticked_entry, stream.tid);
         return;
-    } else {
+    } else if (!(suppressSideBufferAlloc && entry.fromPrefetchSideBuffer)) {
         // Not found anywhere, replace oldest in SRAM set
         replaceOldestInSRAMSet(
             sram_id, btb_idx, target_mru[btb_idx], ticked_entry, stream.tid);
@@ -614,6 +745,7 @@ MBTB::buildUpdatedEntry(const BTBEntry &entry,
 {
     // Execution facts replace old attributes; only the live counter survives.
     auto entry_to_write = entry;
+    entry_to_write.fromPrefetchSideBuffer = false;
     // Always recalculate tag based on the actual PC being written
     entry_to_write.tag = getTag(entry_to_write.branch.pc, stream.asidHash);
     // Keep a newly allocated conditional weakly taken, matching RTL.
@@ -673,7 +805,14 @@ MBTB::replaceOldestInSRAMSet(int sram_id,
     DPRINTF(BTB, "trying to replace entry in SRAM%d set %#lx\n", sram_id, btb_idx);
     // put the oldest entry in this set to the back of heap
     std::pop_heap(heap.begin(), heap.end(), older());
-    const auto& entry_in_btb_now = heap.back();
+    auto entry_in_btb_now = heap.back();
+    if (reuseInvalidatedSlots && entry_in_btb_now->valid) {
+        auto it = std::find_if(heap.begin(), heap.end(),
+            [](const auto &way) { return !way->valid; });
+        if (it != heap.end()) {
+            entry_in_btb_now = *it;
+        }
+    }
 #ifndef UNIT_TEST
     if (enableDB) {
         BTBTrace rec;
@@ -753,6 +892,12 @@ MBTB::update(
 
         BTBEntry entry(branch.branch);
         entry.source = getComponentIdx();
+        if (suppressSideBufferAlloc) {
+            const auto &pcs = meta->sideBufferPCs;
+            const auto pos = std::find(
+                pcs.begin(), pcs.end(), branch.branch.pc);
+            entry.fromPrefetchSideBuffer = pos != pcs.end();
+        }
         if (hit == meta->hit_entries.end()) {
             btbStats.newEntry++;
             if (branch.branch.isCond) {

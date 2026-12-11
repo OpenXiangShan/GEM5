@@ -291,6 +291,14 @@ class Fetch
     /** Initialize stage. */
     void startupStage();
     /** Trace-mode status (delegated to TraceFetch). */
+    bool isFtqReferencedByFetch(ThreadID tid, uint64_t ftqId) const;
+    void squashAfterFtqRescue(ThreadID tid, uint64_t rescuedFtqId);
+    void wakeFetchForBtbPrefetch();
+    bool observeBtbDemandTag(ThreadID tid, const RequestPtr &req,
+                             bool cacheHit, bool prefetchHit);
+    const prefetch::FdipTargetContext *btbDemandContext(ThreadID tid) const;
+    auto *btbPredictor() const { return dbpbtb; }
+
     bool isTraceMode() const;
     bool isTraceEOF() const;
     /** Current trace reader position (records consumed; see
@@ -429,7 +437,10 @@ class Fetch
     void handleSuccessfulTranslation(
         ThreadID tid, DemandFetchRequest::Line &line);
     void updateCacheRequest(ThreadID tid);
-    void clearCacheRequest(ThreadID tid);
+    void clearCacheRequest(ThreadID tid, bool wrongPath = false);
+    void dispatchBtbDemandAccess(ThreadID tid, bool wrongPath);
+    void publishBtbDemandLine(const prefetch::FdipTargetContext &context,
+                              const RequestPtr &req);
     void discardRetryPackets(ThreadID tid);
     void deliverFetchFault(ThreadID tid, const Fault &fault);
     StallReason ensureInstructionBytes(ThreadID tid, Addr pc, unsigned size,

@@ -109,9 +109,11 @@ class AheadBTB : public TimedBaseBTBPredictor
     typedef struct TickedBTBEntry : public BTBEntry
     {
         uint64_t tick;  // timestamp for MRU replacement
-        TickedBTBEntry(const BTBEntry &entry, uint64_t tick)
-            : BTBEntry(entry), tick(tick) {}
-        TickedBTBEntry() : tick(0) {}
+        uint8_t asidTag = 0;
+        TickedBTBEntry(const BTBEntry &entry, uint64_t tick,
+                       uint8_t asid_tag = 0)
+            : BTBEntry(entry), tick(tick), asidTag(asid_tag) {}
+        TickedBTBEntry() : tick(0), asidTag(0) {}
     }TickedBTBEntry;
 
     // A BTB set is a vector of entries (ways)
@@ -233,6 +235,8 @@ class AheadBTB : public TimedBaseBTBPredictor
     }
 
 
+    void invalidateEntryByPC(Addr branchPC, ThreadID tid = 0,
+                             uint8_t asidHash = 0);
     void updateUsingS3Pred(FullBTBPrediction &s3Pred, const Addr previousPC);
 
   private:
@@ -391,7 +395,7 @@ class AheadBTB : public TimedBaseBTBPredictor
      */
     void updateBTBEntry(
         Addr btb_idx, Addr btb_tag, const BTBEntry &entry,
-        bool actual_taken, Addr actual_target);
+        bool actual_taken, Addr actual_target, uint8_t asidHash = 0);
 
     /*
      * Comparator for MRU heap
@@ -414,13 +418,15 @@ class AheadBTB : public TimedBaseBTBPredictor
     template<class Entry>
     void checkAscending(std::vector<Entry> &es) {
         Addr last = 0;
+        bool first = true;
         bool misorder = false;
         for (auto &entry : es) {
-            if (entry.branch.pc <= last) {
+            if (!first && entry.branch.pc <= last) {
                 misorder = true;
                 break;
             }
             last = entry.branch.pc;
+            first = false;
         }
         if (misorder) {
             panic("BTB entries are not in ascending order");

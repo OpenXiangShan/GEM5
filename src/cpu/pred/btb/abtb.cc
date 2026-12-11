@@ -607,7 +607,7 @@ AheadBTB::checkPredictionHit(
 void
 AheadBTB::updateBTBEntry(
     Addr btb_idx, Addr btb_tag, const BTBEntry &entry,
-    bool actual_taken, Addr actual_target)
+    bool actual_taken, Addr actual_target, uint8_t asidHash)
 {
 
     // Look for matching entry
@@ -635,7 +635,7 @@ AheadBTB::updateBTBEntry(
     if (entry_to_write.branch.isIndirect && actual_taken) {
         entry_to_write.branch.target = actual_target;
     }
-    auto ticked_entry = TickedBTBEntry(entry_to_write, curTick());
+    auto ticked_entry = TickedBTBEntry(entry_to_write, curTick(), asidHash);
     if (found) {
         // Update existing entry
         *it = ticked_entry;
@@ -687,6 +687,33 @@ AheadBTB::updateBTBEntry(
 
 
 void
+AheadBTB::invalidateEntryByPC(Addr branchPC, ThreadID tid, uint8_t asidHash)
+{
+    size_t firstSet = 0;
+    size_t endSet = btb.size();
+    if (usesTidPartitionedStorage()) {
+        const size_t perThread = btb.size() / 2;
+        firstSet = static_cast<size_t>(tid) * perThread;
+        endSet = std::min(firstSet + perThread, btb.size());
+    }
+    for (size_t i = firstSet; i < endSet; ++i) {
+        bool invalidated = false;
+        for (auto &entry : btb[i]) {
+            if (entry.valid && entry.branch.pc == branchPC &&
+                entry.asidTag == asidHash) {
+                entry = TickedBTBEntry();
+                invalidated = true;
+            }
+        }
+        if (invalidated) {
+            auto &heap = mruList[i];
+            std::make_heap(heap.begin(), heap.end(), older());
+        }
+    }
+}
+
+
+void
 AheadBTB::updateUsingS3Pred(FullBTBPrediction &s3Pred, const Addr previousPC)
 {
     if (!usingS3Pred) {
@@ -724,7 +751,8 @@ AheadBTB::updateUsingS3Pred(FullBTBPrediction &s3Pred, const Addr previousPC)
         const auto taken_entry = s3Pred.getTakenEntry();
         const bool entry_taken = s3Pred.isTaken() && taken_entry.branch.pc == entry.branch.pc;
         updateBTBEntry(
-            btb_idx, btb_tag, entry, entry_taken, taken_entry.branch.target);
+            btb_idx, btb_tag, entry, entry_taken, taken_entry.branch.target,
+            s3Pred.asidHash);
     }
 }
 std::vector<BTBEntry>
@@ -804,7 +832,8 @@ AheadBTB::update(
 
         BTBEntry entry(branch.branch);
         entry.source = getComponentIdx();
-        updateBTBEntry(btb_idx, btb_tag, entry, branch.taken, branch.branch.target);
+        updateBTBEntry(btb_idx, btb_tag, entry, branch.taken,
+                       branch.branch.target, stream.asidHash);
     }
 }
 

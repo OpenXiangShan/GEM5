@@ -1,0 +1,15 @@
+Import("*")
+
+if env["CONF"]["TARGET_ISA"] == "null":
+    Return()
+
+SimObject(
+    "BtbPrefetcher.py",
+    sim_objects=[
+        "BaseBtbPrefetcher",
+        "BaseSpatialBtbPrefetcher",
+    ],
+)
+Source("btb_prefetcher_base.cc")
+Source("btb_predecoder.cc")
+Source("btb_prefetch_host.cc")
