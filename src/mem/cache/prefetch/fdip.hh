@@ -44,15 +44,10 @@ class FDIPPrefetcher : public Base
     struct PendingTranslation : public BaseMMU::Translation
     {
         FDIPPrefetcher *owner;
-        ThreadID tid;
-        uint64_t generation;
-        ContextID contextId;
+        FDIPPrefetchHint primaryMeta;
+        std::optional<FDIPPrefetchHint> companionMeta;
         ThreadContext *tc;
-        Addr vaddr;
-        Addr pc;
-        bool hasCompanion;
-        Addr companionVaddr;
-        Addr companionPC;
+        bool primaryLive = true;
         RequestPtr req;
         bool ongoing;
         bool isSquashed;
@@ -60,13 +55,11 @@ class FDIPPrefetcher : public Base
         PendingTranslation(FDIPPrefetcher *o, const FDIPPrefetchHint &primary,
                            const FDIPPrefetchHint *companion,
                            ThreadContext *thread_ctx, RequestPtr trans_req)
-            : owner(o), tid(primary.tid), generation(primary.generation),
-              contextId(primary.contextId), tc(thread_ctx),
-              vaddr(primary.vaddr), pc(primary.pc),
-              hasCompanion(companion != nullptr),
-              companionVaddr(companion ? companion->vaddr : 0),
-              companionPC(companion ? companion->pc : 0),
-              req(std::move(trans_req)), ongoing(false), isSquashed(false)
+            : owner(o), primaryMeta(primary),
+              companionMeta(companion ?
+                  std::make_optional(*companion) : std::nullopt),
+              tc(thread_ctx), req(std::move(trans_req)),
+              ongoing(false), isSquashed(false)
         {}
 
         void markDelayed() override {}
@@ -78,14 +71,44 @@ class FDIPPrefetcher : public Base
     struct ReadyEntry
     {
         Tick tick;
-        Addr vaddr;
         Addr paddr;
-        Addr pc;
-        ContextID contextId;
-        ThreadID tid;
-        uint64_t generation;
         Request::FlagsType flags;
+        FDIPPrefetchHint meta;
     };
+
+    struct InflightLine
+    {
+        Addr paddr;
+        bool secure;
+        FDIPPrefetchHint meta;
+    };
+
+    struct ExternalWaiter
+    {
+        ExternalInstPrefetchReq req;
+        uint64_t epoch;
+    };
+
+    InstPrefetchLineObserver *lineObserver = nullptr;
+    std::list<InflightLine> inflightWaiters;
+    std::unordered_map<uint64_t, ExternalWaiter> externalWaiters;
+    std::unordered_map<ThreadID, uint64_t> externalAlgoEpoch;
+    uint64_t nextExternalId = 0;
+    std::vector<BaseTLB *> subscribedTlbs;
+    bool filterActiveTlb = false;
+    const bool enableFtq;
+    bool cancelingExternal = false;
+
+    enum class Completion { Ready, Failed, Canceled };
+    void finishExternal(uint64_t id, Completion result, Addr paddr = 0,
+                        bool secure = false, bool hit = false);
+    void cancelExternal(std::optional<ThreadID> tid,
+                        std::optional<uint64_t> keep);
+    void completeLine(Addr paddr, bool secure, bool resident,
+                      bool pure, bool hit);
+    bool isLive(const FDIPPrefetchHint &meta) const;
+    bool attachContexts(const FDIPPrefetchHint &hint);
+    size_t ordinaryReadyCount() const;
 
     const unsigned latency;
     const unsigned queueSize;
@@ -107,9 +130,7 @@ class FDIPPrefetcher : public Base
                             const FDIPPrefetchHint *companion);
     void processPendingTranslations();
     void onTranslationFinish(PendingTranslation *entry, bool failed);
-    bool enqueueTranslatedLine(Addr vaddr, Addr paddr, Addr pc,
-                               ContextID context_id, ThreadID tid,
-                               uint64_t generation,
+    bool enqueueTranslatedLine(FDIPPrefetchHint meta, Addr paddr,
                                const RequestPtr &attr_req);
     size_t squashEntries(std::optional<ThreadID> tid, uint64_t min_gen);
 
@@ -133,6 +154,22 @@ class FDIPPrefetcher : public Base
     ~FDIPPrefetcher() override = default;
 
     void addTLB(BaseTLB *t, bool functional) override;
+    void setFilterActiveTlb(bool enabled) { filterActiveTlb = enabled; }
+
+    bool ftqEnabled() const { return enableFtq; }
+    void setLineObserver(InstPrefetchLineObserver *observer);
+    CacheAccessor *cacheAccessor() const { return cache; }
+    uint64_t submitExternalInstPrefetch(const ExternalInstPrefetchReq &req);
+    void failExternalInstPrefetch(uint64_t id);
+    void squashAfterFtqId(ThreadID tid, uint64_t keepFtqId,
+                          uint64_t keepPathSeq);
+    void squashExternalThread(ThreadID tid, uint64_t keepThroughFtqId);
+    void notifyLineFill(Addr paddr, bool secure, bool resident, bool pure);
+    void notifyPrefetchAdmitResult(PacketPtr pkt,
+                                   PrefetchAdmitStatus status) override;
+    void notifyStaleFillDropped(Addr paddr, bool secure) override;
+    void notifyStaleMshrCanceled(Addr paddr, bool secure) override;
+    void notifyPrefetchFailed(Addr paddr, bool secure) override;
 
     unsigned lookaheadEntriesLimit() const { return lookaheadEntries; }
     uint64_t currentGeneration(ThreadID tid) const;

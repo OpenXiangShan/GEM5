@@ -54,6 +54,7 @@
 #include <queue>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "base/addr_range.hh"
@@ -69,6 +70,7 @@
 #include "mem/cache/cache_probe_arg.hh"
 #include "mem/cache/compressors/base.hh"
 #include "mem/cache/icache_banks.hh"
+#include "mem/cache/l1i_btb_observer.hh"
 #include "mem/cache/mshr_queue.hh"
 #include "mem/cache/prefetch/associative_set.hh"
 #include "mem/cache/prefetch/base.hh"
@@ -352,6 +354,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
         virtual AddrRangeList getAddrRanges() const override;
 
       public:
+
+        BaseCache &ownerCache() const { return cache; }
 
         CpuSidePort(const std::string &_name, BaseCache& _cache,
                     const std::string &_label);
@@ -793,6 +797,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
      */
     QueueEntry* getNextQueueEntry();
     void admitPartitionedL1IPrefetch();
+    void reportPrefetchAdmit(PacketPtr pkt, PrefetchAdmitStatus status);
+    L1IBtbObserver *l1iBtbObserver = nullptr;
 
     bool hasHintsWaiting();
 
@@ -1695,6 +1701,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
   private:
 
+    std::pair<PrefetchAdmitStatus, MSHR *>
+    admitPrefetchPacket(PacketPtr pkt, bool partitioned_l1i);
+
     /** Packets forwarded as uncacheable writes and awaiting a response. */
     std::unordered_set<PacketPtr> outstandingUncacheableWrites;
 
@@ -1726,6 +1735,17 @@ public:
     bool hitUnderBlock = false;
 
     /** Read-only hit probe (no LRU/writeback side effects) for hit-under-blocked. */
+    static BaseCache *fromCpuSidePort(Port &port)
+    {
+        auto *cpu_port = dynamic_cast<CpuSidePort *>(&port);
+        return cpu_port ? &cpu_port->ownerCache() : nullptr;
+    }
+
+    void setL1IBtbObserver(L1IBtbObserver *observer)
+    {
+        l1iBtbObserver = observer;
+    }
+
     bool probeHit(const PacketPtr pkt) const;
 
     /** Paired Data SRAM read constraint; no tag-port or replacement update. */

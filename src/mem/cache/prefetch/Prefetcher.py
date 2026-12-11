@@ -265,6 +265,10 @@ class FDIPPrefetcher(BasePrefetcher):
     cxx_class = 'gem5::prefetch::FDIPPrefetcher'
     cxx_header = "mem/cache/prefetch/fdip.hh"
 
+    enable_fdip_ftq = Param.Bool(
+        True, "Enable FTQ-driven FDIP bundle submission"
+    )
+
     use_virtual_addresses = True
     prefetch_on_access = False
     prefetch_on_pf_hit = False
