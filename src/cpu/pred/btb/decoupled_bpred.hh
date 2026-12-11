@@ -49,6 +49,7 @@ namespace btb_pred
 
 using DynInstPtr = o3::DynInstPtr;
 using CPU = o3::CPU;
+class BtbPrefetchHost;
 
 /**
  * @class DecoupledBPUWithBTB
@@ -67,9 +68,15 @@ class DecoupledBPUWithBTB : public BPredUnit
     typedef DecoupledBPUWithBTBParams Params;
 
     DecoupledBPUWithBTB(const Params &params);
+    ~DecoupledBPUWithBTB() override;
+    void init() override;
 
   private:
-    CPU *cpu;
+    friend class BtbPrefetchHost;
+    CPU *cpu = nullptr;
+    std::unique_ptr<BtbPrefetchHost> btbPrefetchHost;
+    bool tryEarlyFtqRescue(ThreadID tid, FetchTargetId id,
+                           const BTBEntry &entry);
     ThreadID nextPredictTid = 0;
     const unsigned numPredictingThreads;
     unsigned predictWidth;  // Prediction block width in bytes
@@ -218,7 +225,7 @@ class DecoupledBPUWithBTB : public BPredUnit
      * - Generates necessary bubbles
      * - Updates prediction state
      */
-    void generateFinalPredAndCreateBubbles(ThreadID tid);
+    bool generateFinalPredAndCreateBubbles(ThreadID tid);
     void setPredictionSources(ThreadID tid);
     void fastTrainPredictors(ThreadID tid);
 
@@ -385,6 +392,9 @@ class DecoupledBPUWithBTB : public BPredUnit
 
     void setCpu(CPU *_cpu) { cpu = _cpu; }
     uint8_t getThreadAsidHash(ThreadID tid) const;
+    uint16_t getThreadFullAsid(ThreadID tid) const;
+    BtbPrefetchHost *prefetchHost() const { return btbPrefetchHost.get(); }
+    bool isBlockingBpuForProbe(ThreadID tid) const;
 
     void consumeFetchTarget(unsigned fetched_inst_num, ThreadID tid);
 
@@ -488,7 +498,9 @@ class DecoupledBPUWithBTB : public BPredUnit
     // For memory violation, target continues after squashing
     void nonControlSquash(unsigned fsq_id,
                           const PCStateBase &inst_pc, Addr redirect_pc,
-                          const InstSeqNum seq, ThreadID tid, const unsigned &currentLoopIter);
+                          const InstSeqNum seq, ThreadID tid,
+                          const unsigned &currentLoopIter,
+                          bool is_false_predecode_hit = false);
 
     // Not a control. But target is actually disturbed
     void trapSquash(unsigned fsq_id, Addr last_committed_pc,

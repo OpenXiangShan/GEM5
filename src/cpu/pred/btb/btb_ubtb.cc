@@ -186,6 +186,20 @@ UBTB::putPCHistory(Addr startAddr, const boost::dynamic_bitset<> &history, std::
     PredStatistics(entry, startAddr);
 
     // Fill predictions for each pipeline stage
+    if (sideS1LookupHook) {
+        threadMeta[tid]->native_hit_entry = entry;
+        std::vector<BTBEntry> entries;
+        if (entry.valid) {
+            entries.push_back(entry);
+        }
+        bool supplied = false;
+        sideS1LookupHook(tid, startAddr, asidHash, entry.valid, entries,
+                         supplied);
+        if (!entry.valid && supplied && !entries.empty()) {
+            entry = TickedUBTBEntry(entries.front(), curTick());
+            entry.source = getComponentIdx();
+        }
+    }
     fillStagePredictions(entry, stagePreds);
 
     // Update metadata for later stages
@@ -203,6 +217,9 @@ UBTB::refreshPredictionMeta(Addr startAddr,
     auto &meta = threadMeta[pred.tid];
     meta->hit_entry = lookupNoSideEffect(
         startAddr, pred.tid, pred.asidHash);
+    if (sideS1LookupHook) {
+        meta->native_hit_entry = meta->hit_entry;
+    }
 }
 
 UBTB::UBTBIter
@@ -279,7 +296,83 @@ UBTB::replaceOldEntry(UBTBIter oldEntryIter, const BTBEntry &newTakenEntry,
     newEntry.ctr = 0; // have a bug here:ubtb will accept ctr from mbtb, reset it to 0 at here
     // important: update tag (mbtb and ubtb have different tags, even diffferent tag length)
     newEntry.tag = getTag(startAddr, asidHash);
+    newEntry.asidTag = asidHash;
+    newEntry.fromPrefetchSideBuffer = false;
     *oldEntryIter = newEntry;
+}
+
+
+UBTB::UBTBIter
+UBTB::promotePrefetchedEntry(const BTBEntry &entry, Addr startAddr,
+                             ThreadID tid, uint8_t asidHash)
+{
+    if (!entry.valid || (startAddr & 0x1)) {
+        return ubtb.end();
+    }
+    const Addr block_end = predictionBlockEnd(startAddr, predictWidth);
+    if (entry.branch.pc < startAddr || entry.branch.pc >= block_end) {
+        return ubtb.end();
+    }
+
+    auto existing = lookup(startAddr, tid, asidHash);
+    if (existing != ubtb.end()) {
+        replaceOldEntry(existing, entry, startAddr, asidHash);
+        existing->uctr = 1;
+        std::make_heap(mruList.begin(), mruList.end(), older());
+        return existing;
+    }
+
+    auto [rangeBegin, rangeEnd] = threadRange(tid);
+    UBTBIter target = rangeEnd;
+    for (auto it = rangeBegin; it != rangeEnd; ++it) {
+        if (!it->valid) {
+            target = it;
+            break;
+        }
+    }
+    if (target == rangeEnd) {
+        target = std::min_element(
+            rangeBegin, rangeEnd,
+            [](const TickedUBTBEntry &a, const TickedUBTBEntry &b) {
+                return a.tick < b.tick;
+            });
+    }
+    if (target == rangeEnd) {
+        return ubtb.end();
+    }
+    BTBEntry tagged = entry;
+    tagged.source = getComponentIdx();
+    replaceOldEntry(target, tagged, startAddr, asidHash);
+    target->uctr = 1;
+    std::make_heap(mruList.begin(), mruList.end(), older());
+    return target;
+}
+
+bool
+UBTB::hadNativeHit(const FetchTarget &target, Addr pc)
+{
+    const auto meta = std::static_pointer_cast<UBTBMeta>(
+        target.predMetas[getComponentIdx()]);
+    return meta && meta->native_hit_entry.valid &&
+           meta->native_hit_entry.branch.pc == pc;
+}
+
+bool
+UBTB::invalidateEntryByPC(Addr branchPC, ThreadID tid, uint8_t asidHash)
+{
+    bool invalidated = false;
+    auto [rangeBegin, rangeEnd] = threadRange(tid);
+    for (auto it = rangeBegin; it != rangeEnd; ++it) {
+        if (it->valid && it->branch.pc == branchPC &&
+            it->asidTag == asidHash) {
+            *it = TickedUBTBEntry();
+            invalidated = true;
+        }
+    }
+    if (invalidated) {
+        std::make_heap(mruList.begin(), mruList.end(), older());
+    }
+    return invalidated;
 }
 
 

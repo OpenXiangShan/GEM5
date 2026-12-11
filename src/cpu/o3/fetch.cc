@@ -58,12 +58,14 @@
 #include "cpu/base.hh"
 #include "cpu/exetrace.hh"
 #include "cpu/nop_static_inst.hh"
+#include "cpu/o3/bpu_update.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/fdip_two_prefetch.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/trace/TraceFetch.hh"
 #include "cpu/pred/btb/decoupled_bpred.hh"
+#include "cpu/pred/btb/prefetch/btb_prefetch_host.hh"
 #include "cpu/valuepred/example_value_predictor_metadata.hh"
 #include "debug/Activity.hh"
 #include "debug/Drain.hh"
@@ -783,7 +785,7 @@ Fetch::clearStates(ThreadID tid)
     macroop[tid] = NULL;
     delayedCommit[tid] = false;
     clearRedirectPending(tid);
-    clearCacheRequest(tid);
+    clearCacheRequest(tid, true);
     pendingTraceSupplyValid[tid] = false;
     fetchQueue[tid].clear();
     squashIcachePrefetchHints(tid);
@@ -921,6 +923,14 @@ Fetch::processCacheCompletion(PacketPtr raw_pkt)
                         pkt->getConstPtr<uint8_t>(), pkt->getSize());
         }
         line->status = AccessComplete;
+        // DivConq observes tag results at request-group completion, when
+        // the fault and squash classification of both fragments is known.
+        auto *host = dbpbtb ? dbpbtb->prefetchHost() : nullptr;
+        if (host && host->needsDemandLineEvents() &&
+            !host->needsDemandTagObservation() &&
+            buffer.cacheReq.prediction) {
+            publishBtbDemandLine(*buffer.cacheReq.prediction, pkt->req);
+        }
         if ((cpu->getTea() || cpu->getDip()) && pkt->cacheAccessDepth > 0)
             line->teaPsv |= TeaEvent::bit(TeaEvent::DR_L1);
     }
@@ -946,7 +956,31 @@ Fetch::updateCacheRequest(ThreadID tid)
             fetchStats.splitLineWaitCycles += cycles;
         buffer.splitWaitKind = 0;
     }
+    dispatchBtbDemandAccess(tid, false);
+    auto *host = dbpbtb ? dbpbtb->prefetchHost() : nullptr;
+    if (host && host->needsDemandTagObservation() &&
+        host->needsDemandLineEvents() && group.prediction) {
+        for (auto &line : group.lines) {
+            if (line.status != AccessComplete) {
+                break;
+            }
+            if (!line.demandLineDelivered) {
+                publishBtbDemandLine(*group.prediction, line.req);
+                line.demandLineDelivered = true;
+            }
+        }
+    }
     if (status == AccessFailed) {
+        if (host && host->needsDemandTagObservation() && group.prediction) {
+            bool discarded = false;
+            for (const auto &line : group.lines) {
+                discarded |= line.status == AccessFailed;
+                if (discarded) {
+                    host->cancelDemandLine(
+                        *group.prediction, line.req->getVaddr());
+                }
+            }
+        }
         group.discardAfterFault();
         discardRetryPackets(tid);
     }
@@ -968,12 +1002,96 @@ Fetch::discardRetryPackets(ThreadID tid)
 }
 
 void
-Fetch::clearCacheRequest(ThreadID tid)
+Fetch::clearCacheRequest(ThreadID tid, bool wrongPath)
 {
+    dispatchBtbDemandAccess(tid, wrongPath);
     discardRetryPackets(tid);
     threads[tid].cacheReq.reset();
     threads[tid].reset();
     pendingHalfword[tid].reset();
+}
+
+void
+Fetch::dispatchBtbDemandAccess(ThreadID tid, bool wrongPath)
+{
+    auto *host = dbpbtb ? dbpbtb->prefetchHost() : nullptr;
+    if (!host || !host->needsDemandTagObservation()) {
+        return;
+    }
+    for (auto &line : threads[tid].cacheReq.lines) {
+        if (!wrongPath && line.status != AccessComplete)
+            break;
+        if (line.demandObserved) {
+            line.demandObserved = false;
+            host->demandAccess(
+                tid, line.req, line.cacheHit, line.prefetchHit, wrongPath,
+                line.isSplitContinuation);
+        }
+    }
+}
+
+void
+Fetch::publishBtbDemandLine(const prefetch::FdipTargetContext &context,
+                            const RequestPtr &req)
+{
+    const Addr mask = ~(Addr(cacheBlkSize) - 1);
+    dbpbtb->prefetchHost()->demandLine(
+        context, req->getVaddr() & mask, req->getPaddr() & mask,
+        req->isSecure());
+}
+
+bool
+Fetch::observeBtbDemandTag(ThreadID tid, const RequestPtr &req,
+                           bool cacheHit, bool prefetchHit)
+{
+    auto *line = threads[tid].cacheReq.find(req);
+    if (!line || line->demandObserved) {
+        return false;
+    }
+    line->demandObserved = true;
+    line->cacheHit = cacheHit;
+    line->prefetchHit = prefetchHit;
+    return true;
+}
+
+const prefetch::FdipTargetContext *
+Fetch::btbDemandContext(ThreadID tid) const
+{
+    const auto &prediction = threads[tid].cacheReq.prediction;
+    return prediction ? &*prediction : nullptr;
+}
+
+bool
+Fetch::isFtqReferencedByFetch(ThreadID tid, uint64_t id) const
+{
+    const auto &group = threads[tid].cacheReq;
+    const auto &half = pendingHalfword[tid];
+    return (!group.lines.empty() && group.ftqId == id) ||
+           (half && (half->ftqId == id || half->ftqId + 1 == id));
+}
+
+void
+Fetch::squashAfterFtqRescue(ThreadID tid, uint64_t id)
+{
+    const auto safe = std::max(dbpbtb->ftqFetchId(tid), id + 1);
+    icachePrefetchPtr[tid] = safe;
+    icachePrefetchNeedsResync[tid] = false;
+    if (auto *fdip = cpu->fdipPrefetcher) {
+        const auto ctx = dbpbtb->prefetchHost()->context(tid, id);
+        if (ctx) {
+            fdip->squashAfterFtqId(tid, id, ctx->pathSeq);
+        }
+        fdip->squashExternalThread(tid, id);
+    }
+}
+
+void
+Fetch::wakeFetchForBtbPrefetch()
+{
+    if (!cpu->switchedOut()) {
+        cpu->wakeCPU();
+        switchToActive();
+    }
 }
 
 void
@@ -1141,7 +1259,7 @@ Fetch::lookupAndUpdateNextPC(const DynInstPtr &inst, PCStateBase &next_pc,
         squashIcachePrefetchHints(tid);
         dbpbtb->nonControlSquash(prediction.ftqId, next_pc,
                                  next_pc.instAddr(), inst->seqNum, tid,
-                                 currentLoopIter);
+                                 currentLoopIter, true);
         ftqEntryFetchedInsts[tid] = 0;
         threads[tid].valid = false;
         pendingHalfword[tid].reset();
@@ -1282,7 +1400,7 @@ Fetch::deliverFetchFault(ThreadID tid, const Fault &fault)
     set(instruction->predPC, next_pc);
 
     ++numInst;
-    clearCacheRequest(tid);
+    clearCacheRequest(tid, false);
     wroteToTimeBuffer = true;
     cpu->activityThisCycle();
     setThreadStatus(tid, TrapPending);
@@ -1367,7 +1485,7 @@ Fetch::doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqN
     decoder[tid]->reset();
     clearRedirectPending(tid);
 
-    clearCacheRequest(tid);
+    clearCacheRequest(tid, true);
     pendingTraceSupplyValid[tid] = false;
 
     setThreadStatus(tid, Squashing);
@@ -1438,7 +1556,8 @@ Fetch::updateFetchStatus()
     while (act_tid != end) {
         ThreadID tid = *act_tid++;
 
-        if (canFetchInstructions(tid) || fetchStatus[tid] == Squashing ||
+        if ((dbpbtb && dbpbtb->isBlockingBpuForProbe(tid)) ||
+            canFetchInstructions(tid) || fetchStatus[tid] == Squashing ||
             threads[tid].cacheReq.getOverallStatus() == AccessComplete) {
 
             if (_status == Inactive) {
@@ -1513,7 +1632,8 @@ void
 Fetch::issueIcachePrefetchHints()
 {
     if (cpu->fdipPrefetcher == nullptr || dbpbtb == nullptr ||
-        isTraceMode() || cpu->drainState() != DrainState::Running) {
+        !cpu->fdipPrefetcher->ftqEnabled() || isTraceMode() ||
+        cpu->drainState() != DrainState::Running) {
         return;
     }
 
@@ -1595,7 +1715,29 @@ Fetch::issueIcachePrefetchHints()
             // in Queued::pfq without inversion as demand advances.
             hint.priority = 0;
             hint.twoPrefetchCase = plan.twoCase;
-            hints.push_back(hint);
+            if (auto *host = dbpbtb->prefetchHost();
+                host && host->needsFdipLineEvents()) {
+                const auto add_context = [&](const FdipTargetLines &lines) {
+                    if (hint.vaddr != lines.firstLine &&
+                        !(lines.crossLine &&
+                          hint.vaddr == lines.firstLine + cacheBlkSize)) {
+                        return;
+                    }
+                    auto ctx = host->context(tid, lines.ftqId);
+                    if (ctx) {
+                        ctx->lineVaddr = hint.vaddr;
+                        if (hint.ftqId == lines.ftqId) {
+                            hint.pathSeq = ctx->pathSeq;
+                        }
+                        hint.contexts.push_back(*ctx);
+                    }
+                };
+                add_context(first_lines);
+                if (plan.advance == 2) {
+                    add_context(second_lines);
+                }
+            }
+            hints.push_back(std::move(hint));
         }
 
         icachePrefetchRrTid = (tid + 1) % numThreads;
@@ -3136,7 +3278,7 @@ Fetch::handlePredecodeFault(ThreadID tid, const DynInstPtr &instruction,
         dbpbtb->nonControlSquash(
             instruction->getFtqId(), instruction->pcState(),
             target.instAddr(), instruction->seqNum, tid,
-            instruction->getLoopIteration());
+            instruction->getLoopIteration(), true);
     } else {
         dbpbtb->controlSquash(
             instruction->getFtqId(), instruction->pcState(), target,
@@ -3448,6 +3590,8 @@ Fetch::ensureInstructionBytes(ThreadID tid, Addr pc, unsigned size,
         const auto bytes = fetchFragmentBytes(
             missing, end - missing, cacheBlkSize);
         addCacheRequest(tid, missing, bytes, threads[tid].fetchpc->instAddr());
+        group.lines.back().isSplitContinuation =
+            (missing / cacheBlkSize != pc / cacheBlkSize);
         missing += bytes;
     }
     buffer.valid = false;
@@ -3510,6 +3654,19 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
                 tid, waitForVsetvl[tid]);
     }
 
+    auto *host = dbpbtb ? dbpbtb->prefetchHost() : nullptr;
+    if (host && host->needsDemandTagObservation() &&
+        (!instruction->isMicroop() || instruction->isFirstMicroop())) {
+        auto branch = instruction->isControl() ?
+            makeBranchOutcome(instruction).branch :
+            branch_prediction::btb_pred::BranchInfo{};
+        if (branch.isIndirect) {
+            branch.target = traceForThisInst &&
+                traceForThisInst->getHasBranchTarget() ?
+                traceForThisInst->getBranchTarget() : 0;
+        }
+        host->demandInst(tid, pc.instAddr(), branch);
+    }
     instruction->setVersion(localSquashVer[tid]);
     ppFetch->notify(instruction);
     numInst++;
@@ -3740,12 +3897,19 @@ Fetch::sendNextCacheRequest(ThreadID tid, const PCStateBase &pc_state) {
     group.reset();
     buffer.reset();
     buffer.startPC = start;
+    group.ftqId = prediction.ftqId;
+    if (auto *host = dbpbtb->prefetchHost();
+        host && host->needsDemandLineEvents()) {
+        group.prediction = host->context(tid, prediction.ftqId);
+    }
 
     Addr addr = start;
     for (const unsigned size : range) {
         if (!size)
             break;
         addCacheRequest(tid, addr, size, addr);
+        group.lines.back().isSplitContinuation = half.has_value() ||
+            (addr != start && prediction.demandEndPC() > addr);
         addr += size;
     }
     if (range[1])
