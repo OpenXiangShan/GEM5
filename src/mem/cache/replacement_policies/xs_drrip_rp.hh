@@ -111,6 +111,9 @@ class XSDRRIP : public Base
     // Number of ways per set
     const unsigned numWays;
 
+    // First-use release insertion override; -1 preserves the mode's RRPV.
+    const int releaseRrpv;
+
     // Policy Selection Counter (used only in DRRIP mode)
     // Tracks relative performance of SRRIP and BRRIP
     mutable SatCounter32 pselCounter;
