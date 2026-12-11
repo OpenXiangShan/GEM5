@@ -66,7 +66,6 @@ jobs:
       - name: Select regular SPEC06 slices
         id: slices
         if: steps.spec.outputs.requested == 'true'
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
         env:
           BASE_REV: ${{ github.event_name == 'push' && 'HEAD' || 'HEAD^1' }}
         run: |
@@ -94,7 +93,6 @@ jobs:
       - name: Run SPEC slices
         id: perf
         if: steps.slices.outcome == 'success'
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
         run: |
           python3 -m util.xs_scripts.ci.run_perf_ci --archive-root "$RUNNER_TEMP" \
             --build-type opt --config-path configs/example/kmhv3.py \
@@ -104,7 +102,6 @@ jobs:
       - name: Publish baseline or report PR IPC
         id: spec_report
         if: steps.perf.outcome == 'success'
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
         working-directory: ${{ runner.temp }}
         env:
           CURRENT: ${{ steps.perf.outputs.archive }}
@@ -135,18 +132,29 @@ jobs:
           fi
 
       - name: Comment SPEC IPC comparison to PR
-        if: github.event_name == 'pull_request' && steps.spec.outputs.requested == 'true'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.spec.outputs.requested == 'true' }}
         continue-on-error: true
         uses: actions/github-script@v9
         env:
           SPEC_READY: ${{ steps.spec_report.outcome == 'success' }}
+          SPEC_SELECTION_OUTCOME: ${{ steps.slices.outcome }}
+          SPEC_RUN_OUTCOME: ${{ steps.perf.outcome }}
         with:
           script: |
             const fs = require('fs');
             const run = `${context.serverUrl}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`;
-            const body = process.env.SPEC_READY === 'true'
-              ? fs.readFileSync(`${process.env.RUNNER_TEMP}/spec-ipc.md`, 'utf8')
-              : `SPEC IPC comparison incomplete. [Actions run](${run})`;
+            let body;
+            if (process.env.SPEC_READY === 'true') {
+              body = fs.readFileSync(`${process.env.RUNNER_TEMP}/spec-ipc.md`, 'utf8');
+            } else {
+              let reason = '**IPC report generation failed.**';
+              if (process.env.SPEC_SELECTION_OUTCOME === 'failure') {
+                reason = '**SPEC06 slice selection failed.**';
+              } else if (process.env.SPEC_RUN_OUTCOME === 'failure') {
+                reason = '**One or more SPEC06 slices failed or produced incomplete statistics.**';
+              }
+              body = `### ❌ SPEC06 IPC check failed\n\n${reason}\n\nThe IPC table is unavailable for this run. [View Actions logs](${run}).`;
+            }
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
