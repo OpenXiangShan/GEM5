@@ -40,6 +40,7 @@
 #ifndef __CPU_PRED_BTB_MBTB_HH__
 #define __CPU_PRED_BTB_MBTB_HH__
 
+#include <functional>
 #include <queue>
 #include <vector>
 
@@ -148,6 +149,27 @@ class MBTB : public TimedBaseBTBPredictor
     void putPCHistory(Addr startAddr, const boost::dynamic_bitset<> &history,
                       std::vector<FullBTBPrediction> &stagePreds) override;
 
+    using SideS3LookupHook = std::function<void(
+        ThreadID, Addr, uint8_t, std::vector<BTBEntry> &)>;
+    void setSideS3LookupHook(SideS3LookupHook hook)
+    {
+        sideS3LookupHook = std::move(hook);
+    }
+    void setSuppressSideBufferAlloc(bool suppress)
+    {
+        suppressSideBufferAlloc = suppress;
+    }
+    void insertPrefetchEntry(const BTBEntry &entry, uint8_t asidHash,
+                             bool lowPriorityTimestamp, ThreadID tid);
+    const std::vector<BTBEntry> &nativeEntries(ThreadID tid) const
+    {
+        return threadMeta[tid]->hit_entries;
+    }
+    bool hadNativeHit(const FetchTarget &target, Addr pc);
+    bool invalidateEntryByPC(Addr branchPC, ThreadID tid, uint8_t asidHash);
+    std::vector<BTBEntry> lookupEntriesNoSideEffect(
+        Addr pc, ThreadID tid, uint8_t asidHash) const;
+
     std::vector<BranchPrediction> getPredictedEntriesNoSideEffect(
         Addr startAddr, ThreadID tid, uint8_t asidHash) const;
 
@@ -249,6 +271,7 @@ class MBTB : public TimedBaseBTBPredictor
 
     typedef struct BTBMeta {
         std::vector<BTBEntry> hit_entries;
+        std::vector<Addr> sideBufferPCs;
         BTBMeta() {
             std::vector<BTBEntry> es;
             hit_entries = es;
@@ -330,6 +353,10 @@ class MBTB : public TimedBaseBTBPredictor
      * Returns true if a's timestamp is larger than b's
      * This creates a min-heap where the oldest entry is at the top
      */
+    SideS3LookupHook sideS3LookupHook;
+    bool suppressSideBufferAlloc = false;
+    bool reuseInvalidatedSlots = false;
+
     struct older
     {
         bool operator()(const BTBSetIter &a, const BTBSetIter &b) const
@@ -346,13 +373,15 @@ class MBTB : public TimedBaseBTBPredictor
     template<class Entry>
     void checkAscending(std::vector<Entry> &es) {
         Addr last = 0;
+        bool first = true;
         bool misorder = false;
         for (auto &entry : es) {
-            if (entry.branch.pc <= last) {
+            if (!first && entry.branch.pc <= last) {
                 misorder = true;
                 break;
             }
             last = entry.branch.pc;
+            first = false;
         }
         if (misorder) {
             panic("BTB entries are not in ascending order");

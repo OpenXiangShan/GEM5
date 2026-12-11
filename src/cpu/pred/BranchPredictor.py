@@ -1210,6 +1210,10 @@ class DecoupledBPUWithBTB(BranchPredictor):
     cxx_class = 'gem5::branch_prediction::btb_pred::DecoupledBPUWithBTB'
     cxx_header = "cpu/pred/btb/decoupled_bpred.hh"
 
+    btbPrefetcher = Param.BaseBtbPrefetcher(
+        NULL, "Optional BTB prefetcher plugin"
+    )
+
     # n = 2
     ftq_size = Param.Unsigned(128, "Fetch target queue size")
     smtFTQMode = Param.SMTFTQMode('Independent',

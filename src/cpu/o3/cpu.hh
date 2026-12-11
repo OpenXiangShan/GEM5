@@ -153,6 +153,16 @@ class CPU : public BaseCPU
     }
     gem5::prefetch::FDIPPrefetcher *fdipPrefetcher{nullptr};
     void addFDIPPrefetcher(gem5::prefetch::Base *prefetcher);
+    void wakeFetchForBtbPrefetch() { fetch.wakeFetchForBtbPrefetch(); }
+    bool isFtqReferencedByFetch(ThreadID tid, uint64_t id) const
+    { return fetch.isFtqReferencedByFetch(tid, id); }
+    void squashAfterFtqRescue(ThreadID tid, uint64_t id)
+    { fetch.squashAfterFtqRescue(tid, id); }
+    bool observeBtbDemandTag(ThreadID tid, const RequestPtr &req,
+                             bool cacheHit, bool prefetchHit)
+    { return fetch.observeBtbDemandTag(tid, req, cacheHit, prefetchHit); }
+    const prefetch::FdipTargetContext *btbDemandContext(ThreadID tid) const
+    { return fetch.btbDemandContext(tid); }
     enum Status
     {
         Running,

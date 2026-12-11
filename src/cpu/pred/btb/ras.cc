@@ -520,6 +520,41 @@ BTBRAS::getTop_meta(ThreadID tid) {
     }
 }
 
+bool
+BTBRAS::canRecoverState(const RASMeta *meta, ThreadID tid) const
+{
+    const auto &state = threadStates[tid];
+    if (numInflightEntries < 2 || !meta || state.BOS < 0 ||
+        state.TOSW < state.BOS ||
+        state.TOSW - state.BOS > numInflightEntries ||
+        meta->TOSW < state.BOS ||
+        meta->TOSW > state.TOSW || meta->TOSR < -1 ||
+        meta->TOSR >= meta->TOSW || meta->ssp < 0 ||
+        static_cast<unsigned>(meta->ssp) >= numEntries ||
+        meta->TOSW - state.BOS > numInflightEntries - 2) {
+        return false;
+    }
+
+    for (auto ptr = meta->TOSR; ptr >= state.BOS; ) {
+        const auto parent = state.inflightStack[inflightIndex(ptr)].nos;
+        if (parent < -1 || parent >= ptr) {
+            return false;
+        }
+        ptr = parent;
+    }
+    return true;
+}
+
+Addr
+BTBRAS::peekTarget(ThreadID tid) const
+{
+    const auto &state = threadStates[tid];
+    if (inflightInRange(state, state.TOSR)) {
+        return state.inflightStack[inflightIndex(state.TOSR)].data.retAddr;
+    }
+    return state.stack[state.ssp].data.retAddr;
+}
+
 Addr
 BTBRAS::getTopAddrFromMetas(const FetchTarget &stream)
 {

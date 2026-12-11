@@ -79,6 +79,15 @@ FetchTargetQueue::squashAfter(FetchTargetId squashId, ThreadID tid)
 }
 
 void
+FetchTargetQueue::truncateAfterInFlight(FetchTargetId targetId, ThreadID tid)
+{
+    assert(hasTarget(targetId, tid) && targetId >= fetchId(tid));
+    while (backId(tid) > targetId) {
+        queue[tid].cap.pop_back();
+    }
+}
+
+void
 FetchTargetQueue::clear(ThreadID tid)
 {
     const FetchTargetId nextTargetId = std::max(
