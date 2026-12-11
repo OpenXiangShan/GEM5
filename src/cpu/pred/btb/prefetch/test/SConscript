@@ -14,4 +14,54 @@ GTest(
     "../../../../../sim/cur_tick.cc",
 )
 
-env.Append(UNITTESTS=["btb_prefetch_framework.test"])
+GTest("btb_prefetch_algos.test",
+      "btb_prefetch_algos.test.cc", "../btb_prefetcher_base.cc",
+      "../skia.cc", "../smartscout.cc", "../boomerang.cc",
+      "../divconq.cc", "../ferret.cc", "../phantom.cc",
+      "../btb_predecoder.cc", "../../mbtb.cc",
+      "../../timed_base_pred.cc")
+GTest("btb_prefetch_skia_fidelity.test",
+      "btb_prefetch_skia_fidelity.test.cc", "../btb_prefetcher_base.cc",
+      "../skia.cc",
+      "../btb_predecoder.cc")
+GTest("btb_prefetch_smartscout_fidelity.test",
+      "btb_prefetch_smartscout_fidelity.test.cc", "../btb_prefetcher_base.cc",
+      "../smartscout.cc",
+      "../btb_predecoder.cc")
+GTest("btb_prefetch_boomerang_fidelity.test",
+      "btb_prefetch_boomerang_fidelity.test.cc", "../btb_prefetcher_base.cc",
+      "../boomerang.cc",
+      "../btb_predecoder.cc")
+GTest("btb_prefetch_divconq_fidelity.test",
+      "btb_prefetch_divconq_fidelity.test.cc", "../btb_prefetcher_base.cc",
+      "../divconq.cc",
+      "../btb_predecoder.cc")
+GTest("btb_prefetch_ferret_fidelity.test",
+      "btb_prefetch_ferret_fidelity.test.cc", "../btb_prefetcher_base.cc",
+      "../ferret.cc")
+GTest("btb_prefetch_phantom_fidelity.test",
+      "btb_prefetch_phantom_fidelity.test.cc", "../btb_prefetcher_base.cc",
+      "../phantom.cc")
+GTest("btb_prefetch_xsdev_bridge.test",
+      "btb_prefetch_xsdev_bridge.test.cc", "../btb_prefetcher_base.cc",
+      "../boomerang.cc",
+      "../divconq.cc", "../phantom.cc", "../skia.cc", "../btb_predecoder.cc",
+      "../../mbtb.cc", "../../timed_base_pred.cc",
+      "../../../../../mem/packet.cc", "../../../../../sim/bufval.cc",
+      "../../../../../debug/PacketSender.cc",
+      "../../../../../base/atomicio.cc", "../../../../../base/debug.cc",
+      "../../../../../base/match.cc", "../../../../../base/str.cc",
+      "../../../../../base/trace.cc", "../../../../../sim/cur_tick.cc",
+      "../../../../../sim/backtrace_%s.cc" % env["BACKTRACE_IMPL"])
+
+env.Append(UNITTESTS=[
+    "btb_prefetch_framework.test",
+    "btb_prefetch_algos.test",
+    "btb_prefetch_skia_fidelity.test",
+    "btb_prefetch_smartscout_fidelity.test",
+    "btb_prefetch_boomerang_fidelity.test",
+    "btb_prefetch_divconq_fidelity.test",
+    "btb_prefetch_ferret_fidelity.test",
+    "btb_prefetch_phantom_fidelity.test",
+    "btb_prefetch_xsdev_bridge.test",
+])

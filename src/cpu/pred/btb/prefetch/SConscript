@@ -8,8 +8,21 @@ SimObject(
     sim_objects=[
         "BaseBtbPrefetcher",
         "BaseSpatialBtbPrefetcher",
+        "SkiaBtbPrefetcher",
+        "SmartScoutBtbPrefetcher",
+        "BoomerangBtbPrefetcher",
+        "DivConqBtbPrefetcher",
+        "FerretBtbPrefetcher",
+        "PhantomBtbPrefetcher",
+        "MarkovBtbPrefetcher",
     ],
 )
 Source("btb_prefetcher_base.cc")
 Source("btb_predecoder.cc")
 Source("btb_prefetch_host.cc")
+Source("skia.cc")
+Source("smartscout.cc")
+Source("boomerang.cc")
+Source("divconq.cc")
+Source("ferret.cc")
+Source("phantom.cc")
