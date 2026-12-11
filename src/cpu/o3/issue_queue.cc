@@ -2086,7 +2086,8 @@ Scheduler::addToFU(const DynInstPtr& inst)
         auto &meta = *inst->xsMeta;
         meta.instAddr = inst->pcState().instAddr();
         meta.lldpContext = inst->contextId();
-        meta.lldpChain = inst->lldpChain;
+        if (inst->lldpChain.valid)
+            meta.lldpChain = std::make_unique<const lldp::Chain>(inst->lldpChain);
         meta.lldpLoadImm = inst->staticInst->supportsLldp() ?
             inst->staticInst->getImm() : 0;
         const std::string name = inst->staticInst->getName();
@@ -2099,7 +2100,7 @@ Scheduler::addToFU(const DynInstPtr& inst)
         meta.lldpSigned = name == "lb" || name == "lh" || name == "lw" ||
             name == "c_lw" || name == "c_lwsp";
         meta.lldpLoad &= meta.lldpSize != 0;
-        if (meta.lldpChain.valid)
+        if (meta.lldpChain)
             cpu->ppLldpDependenceTrain->notify(inst->xsMeta);
     }
     instsToFu.push_back({inst, inst->fpWakeAttempt});
