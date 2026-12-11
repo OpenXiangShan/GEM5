@@ -393,6 +393,7 @@ class Request
     typedef struct XsMetadata
     {
         bool validXsMetadata;
+        bool fdipTrackedPrefetch = false;
         o3::XsDynInstMetaPtr instXsMetadata;
         PrefetchSourceType prefetchSource;
         int prefetchDepth;
@@ -433,6 +434,7 @@ class Request
 
         void invalidate() {
             validXsMetadata = false;
+            fdipTrackedPrefetch = false;
             instXsMetadata = nullptr;
             prefetchSource = PF_NONE;
             prefetchDepth = 0;

@@ -885,6 +885,10 @@ BaseCache::recvTimingReq(PacketPtr pkt)
         DPRINTF(Cache, "Before hit notify, pkt has data: %i\n", pkt->hasData());
         ppHit->notify(pkt);
 
+        if (l1iBtbObserver && pkt->req->isInstFetch() && pkt->isDemand()) {
+            l1iBtbObserver->onDemandTagResult(
+                pkt->req, true, blk && blk->wasPrefetched());
+        }
         bool first_acc_after_pf = false;
         if (prefetcher && blk && blk->wasPrefetched()) {
             DPRINTF(Cache, "Hit on prefetch for addr %#x (%s), source: %i\n", pkt->getAddr(),
@@ -968,6 +972,11 @@ BaseCache::recvTimingReq(PacketPtr pkt)
         }
 
         handleTimingReqMiss(pkt, blk, forward_time, request_time);
+        if (l1iBtbObserver && pkt->req->isInstFetch() && pkt->isDemand() &&
+            !pkt->mshrArbFailed() && !pkt->mshrAliasFailed() &&
+            !pkt->isHitInWriteBuffer()) {
+            l1iBtbObserver->onDemandTagResult(pkt->req, false, false);
+        }
 
         ppMiss->notify(pkt);
     }
@@ -1175,7 +1184,8 @@ BaseCache::recvTimingResp(PacketPtr pkt)
                 }
             }
             withdraw_discarded_holder = (!blk || !blk->isValid());
-            prefetcher->notifyStaleFillDropped();
+            prefetcher->notifyStaleFillDropped(
+                pkt->getAddr(), pkt->isSecure());
         } else {
             const bool allocate = (writeAllocator && mshr->wasWholeLineWrite) ?
                 writeAllocator->allocate() : mshr->allocOnFill();
@@ -1210,10 +1220,27 @@ BaseCache::recvTimingResp(PacketPtr pkt)
                     PrefetchSourceType::PF_NONE,
                 &dcache_refill_need_data_read);
             assert(blk != nullptr);
+            if (l1iBtbObserver) {
+                const auto source = pure_prefetch_fill ? mshr->getPFSource() :
+                    PrefetchSourceType::PF_NONE;
+                const bool resident = blk != tempBlock && blk->isValid();
+                l1iBtbObserver->onCacheFill(
+                    pkt->getAddr(), pkt->isSecure(), resident,
+                    pure_prefetch_fill &&
+                        source != PrefetchSourceType::PF_NONE,
+                    source);
+            }
             if (prefetcher) {
                 prefetcher->notifyCachelineRefill(pkt->getAddr(), pkt->isSecure());
             }
             ppFill->notify(pkt);
+        }
+    }
+
+    if (is_error && isL1I()) {
+        if (prefetcher) {
+            prefetcher->notifyPrefetchFailed(
+                pkt->getAddr(), pkt->isSecure());
         }
     }
 
@@ -1241,6 +1268,14 @@ BaseCache::recvTimingResp(PacketPtr pkt)
         }
     }
 
+    if (is_error && isL1I() && l1iBtbObserver) {
+        for (const auto &target : mshr->copyServiceableTargets(pkt)) {
+            if (target.source == MSHR::Target::FromCPU &&
+                target.pkt->req->isInstFetch()) {
+                l1iBtbObserver->onDemandFillError(target.pkt->req);
+            }
+        }
+    }
     serviceMSHRTargets(mshr, pkt, drop_stale_pf_fill ? nullptr : blk);
 
     bool dcache_refill_notified = false;
@@ -1603,6 +1638,60 @@ BaseCache::hasHintsWaiting()
 }
 
 void
+BaseCache::reportPrefetchAdmit(PacketPtr pkt, PrefetchAdmitStatus status)
+{
+    if (isL1I() && prefetcher && l1iBtbObserver) {
+        prefetcher->notifyPrefetchAdmitResult(pkt, status);
+    }
+}
+
+std::pair<PrefetchAdmitStatus, MSHR *>
+BaseCache::admitPrefetchPacket(PacketPtr pkt, bool partitioned_l1i)
+{
+    const Addr pf_addr = pkt->getBlockAddr(blkSize);
+    assert(pkt->req->hasXsMetadata());
+    const auto pf_type = pkt->req->getPFSource();
+    PrefetchAdmitStatus status;
+    if (tags->findBlock(pf_addr, pkt->isSecure())) {
+        DPRINTF(HWPrefetch, "Prefetch %#x has hit in cache, dropped.\n",
+                pf_addr);
+        prefetcher->pfHitInCache(pf_type);
+        status = PrefetchAdmitStatus::HitInCache;
+    } else if (mshrQueue.findMatch(pf_addr, pkt->isSecure())) {
+        DPRINTF(HWPrefetch, "Prefetch %#x has hit in a MSHR, dropped.\n",
+                pf_addr);
+        prefetcher->pfHitInMSHR(pf_type);
+        status = PrefetchAdmitStatus::HitInMSHR;
+    } else if (writeBuffer.findMatch(pf_addr, pkt->isSecure())) {
+        DPRINTF(HWPrefetch,
+                "Prefetch %#x has hit in the Write Buffer, dropped.\n",
+                pf_addr);
+        prefetcher->pfHitInWB(pf_type);
+        status = PrefetchAdmitStatus::HitInWB;
+    } else if (!canAllocateL1IMSHR(pkt)) {
+        reportPrefetchAdmit(pkt, PrefetchAdmitStatus::MshrFull);
+        delete pkt;
+        return {PrefetchAdmitStatus::MshrFull, nullptr};
+    } else {
+        assert(pkt->req->requestorId() < system->maxRequestors());
+        stats.cmdStats(pkt).mshrMisses[pkt->req->requestorId()]++;
+        DPRINTF(HWPrefetch, "Allocating MSHR for prefetching addr %#x\n",
+                pf_addr);
+        // The current send attempt can use the MSHR without a new event.
+        auto *mshr = allocateMissBuffer(pkt, curTick(), false);
+        reportPrefetchAdmit(pkt, PrefetchAdmitStatus::Allocated);
+        return {PrefetchAdmitStatus::Allocated, mshr};
+    }
+
+    reportPrefetchAdmit(pkt, status);
+    if (!partitioned_l1i && pf_type == PrefetchSourceType::SStream) {
+        prefetcher->streamPflate();
+    }
+    delete pkt;
+    return {status, nullptr};
+}
+
+void
 BaseCache::admitPartitionedL1IPrefetch()
 {
     if (!hasPartitionedL1IMSHRs() || !prefetcher ||
@@ -1619,35 +1708,8 @@ BaseCache::admitPartitionedL1IPrefetch()
         if (!pkt) {
             return;
         }
-        const Addr pf_addr = pkt->getBlockAddr(blkSize);
-        const PrefetchSourceType pf_type =
-            pkt->req->getXsMetadata().prefetchSource;
-        if (tags->findBlock(pf_addr, pkt->isSecure())) {
-            DPRINTF(HWPrefetch, "Prefetch %#x has hit in cache, dropped.\n",
-                    pf_addr);
-            prefetcher->pfHitInCache(pf_type);
-            delete pkt;
-        } else if (mshrQueue.findMatch(pf_addr, pkt->isSecure())) {
-            DPRINTF(HWPrefetch, "Prefetch %#x has hit in a MSHR, dropped.\n",
-                    pf_addr);
-            prefetcher->pfHitInMSHR(pf_type);
-            delete pkt;
-        } else if (writeBuffer.findMatch(pf_addr, pkt->isSecure())) {
-            DPRINTF(HWPrefetch,
-                    "Prefetch %#x has hit in the Write Buffer, dropped.\n",
-                    pf_addr);
-            prefetcher->pfHitInWB(pf_type);
-            delete pkt;
-        } else {
-            if (!canAllocateL1IMSHR(pkt)) {
-                delete pkt;
-                return;
-            }
-            assert(pkt->req->requestorId() < system->maxRequestors());
-            stats.cmdStats(pkt).mshrMisses[pkt->req->requestorId()]++;
-            DPRINTF(HWPrefetch, "Allocating MSHR for prefetching addr %#x\n",
-                    pf_addr);
-            allocateMissBuffer(pkt, curTick(), false);
+        const auto [status, mshr] = admitPrefetchPacket(pkt, true);
+        if (status == PrefetchAdmitStatus::MshrFull || mshr) {
             return;
         }
     }
@@ -1692,13 +1754,18 @@ BaseCache::getNextQueueEntry()
            !miss_mshr->hasDeferredTargets() &&
            miss_mshr->hasTargets() &&
            prefetcher->shouldDropStaleFill(miss_mshr->getTarget()->pkt)) {
+        const Addr stale_addr = miss_mshr->getTarget()->pkt->getAddr();
+        const bool stale_secure = miss_mshr->getTarget()->pkt->isSecure();
         while (miss_mshr->hasTargets()) {
             PacketPtr stale_pkt = miss_mshr->getTarget()->pkt;
             miss_mshr->popTarget();
             delete stale_pkt;
         }
         mshrQueue.deallocate(miss_mshr);
-        prefetcher->notifyStaleMshrCanceled();
+        if (l1iBtbObserver) {
+            l1iBtbObserver->onCacheFillCanceled(stale_addr, stale_secure);
+        }
+        prefetcher->notifyStaleMshrCanceled(stale_addr, stale_secure);
         if (partitioned_l1i) {
             admitPartitionedL1IPrefetch();
         }
@@ -1748,53 +1815,10 @@ BaseCache::getNextQueueEntry()
             pkt = prefetcher->getPacket();
         }
         if (pkt) {
-            Addr pf_addr = pkt->getBlockAddr(blkSize);
-            PrefetchSourceType pf_type = pkt->req->getXsMetadata().prefetchSource;
-            if (tags->findBlock(pf_addr, pkt->isSecure())) {
-                DPRINTF(HWPrefetch, "Prefetch %#x has hit in cache, "
-                        "dropped.\n", pf_addr);
-                prefetcher->pfHitInCache(pf_type);
-                if (pf_type == PrefetchSourceType::SStream)
-                    prefetcher->streamPflate();
-                // free the request and packet
-                delete pkt;
-            } else if (mshrQueue.findMatch(pf_addr, pkt->isSecure())) {
-                DPRINTF(HWPrefetch, "Prefetch %#x has hit in a MSHR, "
-                        "dropped.\n", pf_addr);
-                prefetcher->pfHitInMSHR(pf_type);
-                if (pf_type == PrefetchSourceType::SStream)
-                    prefetcher->streamPflate();
-                // free the request and packet
-                delete pkt;
-            } else if (writeBuffer.findMatch(pf_addr, pkt->isSecure())) {
-                DPRINTF(HWPrefetch, "Prefetch %#x has hit in the "
-                        "Write Buffer, dropped.\n", pf_addr);
-                prefetcher->pfHitInWB(pf_type);
-                if (pf_type == PrefetchSourceType::SStream)
-                    prefetcher->streamPflate();
-                // free the request and packet
-                delete pkt;
-            } else {
-                if (!canAllocateL1IMSHR(pkt)) {
-                    delete pkt;
-                    return nullptr;
-                }
-                // Update statistic on number of prefetches issued
-                // (hwpf_mshr_misses)
-                assert(pkt->req->requestorId() < system->maxRequestors());
-                stats.cmdStats(pkt).mshrMisses[pkt->req->requestorId()]++;
-
-                // allocate an MSHR and return it, note
-                // that we send the packet straight away, so do not
-                // schedule the send
-                DPRINTF(HWPrefetch, "Allocating MSHR for prefetching addr %#x\n", pf_addr);
-                auto buf = allocateMissBuffer(pkt, curTick(), false);
-                return buf;
+            const auto [status, mshr] = admitPrefetchPacket(pkt, false);
+            if (status == PrefetchAdmitStatus::MshrFull || mshr) {
+                return mshr;
             }
-            // if (prefetcher->hasHintsWaiting() && !memSidePort.hasSchedSendEvent()) {
-            //     DPRINTF(HWPrefetch, "Prefetcher has hints waiting, issuing them next cycle (%llu).\n", nextCycle());
-            //     memSidePort.schedSendEvent(nextCycle());
-            // }
         } else {
             DPRINTF(HWPrefetch, "No prefetch packet obtained\n");
         }
@@ -2747,6 +2771,10 @@ BaseCache::allocateBlock(
 void
 BaseCache::invalidateBlock(CacheBlk *blk)
 {
+    if (l1iBtbObserver && blk && blk != tempBlock && blk->isValid()) {
+        l1iBtbObserver->onCacheEvict(
+            regenerateBlkAddr(blk), blk->isSecure(), blk->wasPrefetched());
+    }
     static uint64_t _inval_cnt{0};
     // notify prefetcher to send some info to lower level per 128 cache invalidations
     if ((_inval_cnt++ % 128) == 127) {

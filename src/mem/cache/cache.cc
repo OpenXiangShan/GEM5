@@ -1661,7 +1661,7 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
                     "Deallocating mshr target %#x.\n",
                     mshr->blkAddr);
 
-            // Deallocate the mshr target
+            const bool lastTarget = mshr->getNumTargets() == 1;
             if (mshrQueue.forceDeallocateTarget(mshr) &&
                 !hasPartitionedL1IMSHRs()) {
                 // Clear block if this deallocation resulted freed an
@@ -1669,7 +1669,17 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
                 clearBlocked(Blocked_NoMSHRs);
             }
 
-            // given that no response is expected, delete Request and Packet
+            if (lastTarget && isL1I()) {
+                if (l1iBtbObserver) {
+                    l1iBtbObserver->onCacheFillCanceled(
+                        tgt_pkt->getAddr(), tgt_pkt->isSecure());
+                }
+                if (prefetcher) {
+                    prefetcher->notifyPrefetchFailed(
+                        tgt_pkt->getAddr(), tgt_pkt->isSecure());
+                }
+            }
+            // No response is expected for the removed prefetch.
             delete tgt_pkt;
 
             return false;
