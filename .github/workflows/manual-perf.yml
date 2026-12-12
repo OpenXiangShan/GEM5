@@ -30,8 +30,8 @@ on:
           - gcc12-spec06-smt-0.3c
           - gcc12-spec06-smt-1.0c
           - gcc12-spec06-smt-int-1.0c
-          - h-spec06-0.3c
-          - h-spec06-1.0c
+          - spec06-gcc16-rv64gcb-h-0.3c
+          - spec06-gcc16-rv64gcb-h-1.0c
           - gcc12-spec06-0.8c
           - gcc12-spec06-1.0c
           - xscc-spec06-1.0c
