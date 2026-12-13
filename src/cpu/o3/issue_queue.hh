@@ -181,6 +181,8 @@ class IssueQue : public SimObject
     std::vector<std::vector<std::pair<int, int>>> rMiscRdRfTPI;
 #endif
 
+    std::vector<TimeBuffer<DynInstPtr>> delay_ageQue;
+
     std::vector<std::vector<std::pair<int, int>>> intWrRfTPI;
 #if GEM5_ENABLE_MATRIX
     std::vector<std::vector<std::pair<int, int>>> rMiscWrRfTPI;
@@ -366,6 +368,7 @@ class Scheduler : public SimObject
     const int intel_fewops = 4;
     bool old_disp = false;
     const int intRegfileBanks;
+    const bool age_readarb = false;
 
     /** Load/store pipe counts derived from scheduler issue ports. */
     unsigned loadPipeCount = 0;
