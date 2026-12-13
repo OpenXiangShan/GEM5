@@ -1002,7 +1002,7 @@ IssueQue::issueToFu()
         issued++;
     }
 
-    if (issued > 0) {
+    if (issued > 0 && cpu->collectIQStats) {
         iqstats->issueDist[issued]++;
     }
     if (replayed) {
@@ -1401,10 +1401,10 @@ IssueQue::scheduleInst()
 void
 IssueQue::tick()
 {
-    iqstats->avgInsts = instNum;
-
-    if (instNumInsert > 0) {
-        iqstats->insertDist[instNumInsert]++;
+    if (cpu->collectIQStats) {
+        iqstats->avgInsts = instNum;
+        if (instNumInsert > 0)
+            iqstats->insertDist[instNumInsert]++;
     }
     instNumInsert = 0;
     enqueuedThisCycle.clear();

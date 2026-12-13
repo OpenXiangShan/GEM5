@@ -214,6 +214,8 @@ class BaseO3CPU(BaseCPU):
         matrixCZeroLoadLatency = Param.Unsigned(
             256, "CUTE C zero-load CML occupancy cycles")
 
+    collectIQStats = Param.Bool(
+        True, "Collect per-IQ occupancy averages and insert/issue histograms")
     wbWidth = Param.Unsigned(20, "Writeback width")
     vectorMemCompletionDelay = Param.Cycles(0,
         "Extra delay from vector memory completion to IEW writeback")

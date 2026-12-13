@@ -518,6 +518,7 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         cpu.smtFetchBlockThreshold = args.smt_fetch_block_threshold
         cpu.smtBorrowThrottleCycles = args.smt_fetch_throttle_cycles
         # === MLP predictor: pass parameters ===
+        cpu.collectIQStats = getattr(args, "collect_iq_stats", True)
         cpu.mlpPredictorEnable = args.mlp_predictor_enable
         cpu.smtMlpFetchBlockPolicy = SMTMLPFetchBlockPolicy(args.smt_mlp_fetch_block_policy)
         cpu.mlpMissPatternTableSize = args.mlp_miss_pattern_table_size
@@ -1154,6 +1155,13 @@ def xiangshan_system_init(*, smt=False):
     parser.add_argument(
         "--disable-dip", dest="enable_dip", action="store_false", default=None,
         help="Disable DIP dispatch per-instruction cycle stacks",
+    )
+    parser.add_argument(
+        "--disable-iq-stats",
+        dest="collect_iq_stats",
+        action="store_false",
+        default=True,
+        help="Skip per-IQ occupancy averages and insert/issue histograms",
     )
     parser.add_argument(
         "--disable-profile-report", dest="profile_report",

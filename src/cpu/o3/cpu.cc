@@ -140,6 +140,7 @@ CPU::CPU(const BaseO3CPUParams &params)
       decodeTimebuffer(params.backComSize, params.forwardComSize),
       renameTimebuffer(params.backComSize, params.forwardComSize),
       iewTimebuffer(params.backComSize, params.forwardComSize),
+      collectIQStats(params.collectIQStats),
       activityRec(name(), NumStages,
                   params.backComSize + params.forwardComSize,
                   params.activity),

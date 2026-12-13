@@ -641,6 +641,8 @@ class CPU : public BaseCPU
     /** The IEW stage's instruction queue. */
     TimeBuffer<IEWStruct> iewTimebuffer;
 
+    const bool collectIQStats;
+
     StallSignals stallSig;
 
   private:
