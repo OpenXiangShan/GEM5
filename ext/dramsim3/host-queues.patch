@@ -1,0 +1,72 @@
+diff --git a/src/command_queue.cc b/src/command_queue.cc
+index f121d28..c0f5f5a 100644
+--- a/src/command_queue.cc
++++ b/src/command_queue.cc
+@@ -35,9 +35,23 @@ CommandQueue::CommandQueue(int channel_id, const Config& config,
+
+ Command CommandQueue::GetCommandToIssue() {
++    // A failed full rotation leaves the cursor unchanged. Try populated
++    // queues after the cursor first, then wrap through the cursor itself.
++    uint64_t pending = nonempty_;
++    const uint64_t after = (~uint64_t(1)) << (queue_idx_ % 64);
+     for (int i = 0; i < num_queues_; i++) {
+-        auto& queue = GetNextQueue();
++        int index;
++        if (num_queues_ <= 64) {
++            if (!pending) break;
++            uint64_t next = pending & after;
++            index = __builtin_ctzll(next ? next : pending);
++            pending &= ~(uint64_t(1) << index);
++        } else {
++            GetNextQueue();
++            index = queue_idx_;
++        }
++        auto& queue = queues_[index];
+         // if we're refresing, skip the command queues that are involved
+         if (is_in_ref_) {
+-            if (ref_q_indices_.find(queue_idx_) != ref_q_indices_.end()) {
++            if (ref_q_indices_.find(index) != ref_q_indices_.end()) {
+                 continue;
+             }
+@@ -45,4 +59,5 @@ Command CommandQueue::GetCommandToIssue() {
+         auto cmd = GetFirstReadyInQueue(queue);
+         if (cmd.IsValid()) {
++            queue_idx_ = index;
+             if (cmd.IsReadWrite()) {
+                 EraseRWCommand(cmd);
+@@ -116,5 +131,6 @@ bool CommandQueue::WillAcceptCommand(int rank, int bankgroup, int bank) const {
+
+ bool CommandQueue::QueueEmpty() const {
+-    for (const auto q : queues_) {
++    if (num_queues_ <= 64) return nonempty_ == 0;
++    for (const auto& q : queues_) {
+         if (!q.empty()) {
+             return false;
+@@ -128,4 +144,8 @@ bool CommandQueue::AddCommand(Command cmd) {
+     auto& queue = GetQueue(cmd.Rank(), cmd.Bankgroup(), cmd.Bank());
+     if (queue.size() < queue_size_) {
++        if (num_queues_ <= 64 && queue.empty()) {
++            int index = GetQueueIndex(cmd.Rank(), cmd.Bankgroup(), cmd.Bank());
++            nonempty_ |= uint64_t(1) << index;
++        }
+         queue.push_back(cmd);
+         rank_q_empty[cmd.Rank()] = false;
+@@ -201,4 +221,7 @@ void CommandQueue::EraseRWCommand(const Command& cmd) {
+         if (cmd.hex_addr == cmd_it->hex_addr && cmd.cmd_type == cmd_it->cmd_type) {
+             queue.erase(cmd_it);
++            if (num_queues_ <= 64 && queue.empty()) {
++                nonempty_ &= ~(uint64_t(1) << queue_idx_);
++            }
+             return;
+         }
+diff --git a/src/command_queue.h b/src/command_queue.h
+index 5bc8d3f..4d1c79c 100644
+--- a/src/command_queue.h
++++ b/src/command_queue.h
+@@ -55,4 +55,6 @@ class CommandQueue {
+     size_t queue_size_;
+     int queue_idx_;
++    // Larger configurations retain the original round-robin walk.
++    uint64_t nonempty_ = 0;
+     uint64_t clk_;
+ };
