@@ -223,6 +223,8 @@ class BaseO3CPU(BaseCPU):
     renameToROBDelay = Param.Cycles(1, "Rename to reorder buffer delay")
     commitWidth = Param.Unsigned(8, "Physical entry commit width for Hybrid; group window otherwise")
 
+    collectPipelineDistributions = Param.Bool(
+        True, "Sample pipeline bandwidth, occupancy and ROB group distributions")
     enableLoadTriple = Param.Bool(
         False, "Collect repeated committed load PC/address/value triples")
 

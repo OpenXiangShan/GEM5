@@ -2080,7 +2080,7 @@ Commit::commitInsts()
 
 #endif
     DPRINTF(CommitRate, "%i\n", num_committed);
-    stats.numCommittedDist.sample(num_committed);
+    cpu->samplePipeline(stats.numCommittedDist, num_committed);
 
     assert(!rob->isHybrid() || completed_entries <= commitWidth);
     if ((rob->isHybrid() ? completed_entries : num_committed) == commitWidth) {

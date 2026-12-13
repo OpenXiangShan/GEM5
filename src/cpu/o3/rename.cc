@@ -563,8 +563,8 @@ Rename::tick()
             blockReason = stallSig->decodeBlockReason[blocked_tid];
         }
         toIEW->renameStallReason = renameStalls;
-        stats.threadsRenamedPerCycle.sample(0);
-        stats.instsRenamedPerCycle.sample(0);
+        cpu->samplePipeline(stats.threadsRenamedPerCycle, 0);
+        cpu->samplePipeline(stats.instsRenamedPerCycle, 0);
         updateActivate();
         return;
     }
@@ -626,8 +626,8 @@ Rename::tick()
             stallSig->decodeBlockReason[tid];
     }
 
-    stats.threadsRenamedPerCycle.sample(threads_renamed);
-    stats.instsRenamedPerCycle.sample(renamed_this_cycle);
+    cpu->samplePipeline(stats.threadsRenamedPerCycle, threads_renamed);
+    cpu->samplePipeline(stats.instsRenamedPerCycle, renamed_this_cycle);
 
     toIEW->renameStallReason = renameStalls;
 

@@ -780,7 +780,7 @@ InstructionQueue::scheduleReadyInsts()
         iqStats.statIssuedInstType[issued_inst->threadNumber][issued_inst->opClass()]++;
     }
 
-    iqStats.numIssuedDist.sample(total_issued);
+    cpu->samplePipeline(iqStats.numIssuedDist, total_issued);
     iqStats.instsIssued+= total_issued;
 
     // If we issued any instructions, tell the CPU we had activity.

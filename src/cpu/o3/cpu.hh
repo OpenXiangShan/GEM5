@@ -523,6 +523,13 @@ class CPU : public BaseCPU
     Tea *getTea() const { return tea.get(); }
     Dip *getDip() const { return dip.get(); }
 
+    void
+    samplePipeline(statistics::Distribution &dist, unsigned value) const
+    {
+        if (collectPipelineDistributions)
+            dist.sample(value);
+    }
+
     /**
      * Return the oldest in-flight instruction sequence number.
      * If there are no in-flight instructions, returns the maximum value
@@ -752,6 +759,8 @@ class CPU : public BaseCPU
     /** Rolling Stat for the number of all-thread committed instructions */
     Rolling ipc_r;
     Rolling cpi_r;
+
+    const bool collectPipelineDistributions;
 
     /** Issue Width, using for intel topdown stats */
     int issueWidth; // issueWidth = decodeWidth = renameWidth!!!

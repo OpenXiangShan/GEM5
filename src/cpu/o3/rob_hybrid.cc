@@ -44,6 +44,7 @@
 #include <initializer_list>
 
 #include "base/logging.hh"
+#include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/rob.hh"
 #include "cpu/static_inst.hh"
@@ -192,8 +193,8 @@ ROB::insertHybridBatch(const std::vector<DynInstPtr> &insts,
                     id, inst->seqNum, inst->hybridSlotIsFormer);
         }
         stats.hybridGroupType[static_cast<unsigned>(group.type)]++;
-        stats.hybridGroupLength.sample(group.memberCount());
-        stats.instPergroup.sample(group.memberCount());
+        cpu->samplePipeline(stats.hybridGroupLength, group.memberCount());
+        cpu->samplePipeline(stats.instPergroup, group.memberCount());
     }
     stats.hybridAllocatedGroups += plan.size();
     stats.hybridAllocatedInsts += insts.size();

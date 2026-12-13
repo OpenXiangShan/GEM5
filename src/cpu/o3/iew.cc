@@ -1763,14 +1763,15 @@ IEW::dispatchInsts()
             iew_info.iqCount = scheduler->getIQInsts(tid);
         }
         if (!enableDispatchStage) {
-            iewStats.dispDist.sample(dispatched_total);
+            cpu->samplePipeline(iewStats.dispDist, dispatched_total);
         }
-        iewStats.dispatchThreadsPerCycle.sample(threads_dispatched);
+        cpu->samplePipeline(iewStats.dispatchThreadsPerCycle,
+            threads_dispatched);
     } else {
         if (!enableDispatchStage) {
-            iewStats.dispDist.sample(0);
+            cpu->samplePipeline(iewStats.dispDist, 0);
         }
-        iewStats.dispatchThreadsPerCycle.sample(0);
+        cpu->samplePipeline(iewStats.dispatchThreadsPerCycle, 0);
     }
 }
 
@@ -2317,7 +2318,7 @@ IEW::dispatchInstFromDispQue()
             dispatched++;
         }
     }
-    iewStats.dispDist.sample(dis_num_inst);
+    cpu->samplePipeline(iewStats.dispDist, dis_num_inst);
 }
 
 void

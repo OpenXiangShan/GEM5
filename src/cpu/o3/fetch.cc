@@ -1673,7 +1673,7 @@ Fetch::fetchAndProcessInstructions(bool status_change)
         fetch(status_change);
     }
 
-    fetchStats.fetchLineRequestsCreatedPerCycle.sample(
+    cpu->samplePipeline(fetchStats.fetchLineRequestsCreatedPerCycle,
         fetchLineRequestsCreated);
 
     // === Block Policy: consume IEW long-latency signals ===
@@ -1683,7 +1683,7 @@ Fetch::fetchAndProcessInstructions(bool status_change)
     toDecode->fetchStallReason = stallReason;
 
     // Record number of instructions fetched this cycle for distribution.
-    fetchStats.nisnDist.sample(numInst);
+    cpu->samplePipeline(fetchStats.nisnDist, numInst);
 
     if (status_change) {
         // Change the fetch stage status if there was a status change.
@@ -1935,8 +1935,8 @@ Fetch::sendInstructionsToDecode()
         for (int i = 0; i < numThreads; i++) {
             measureFrontendBubbles(0, i);
         }
-        fetchStats.decodeThreadsPerCycle.sample(0);
-        fetchStats.instsSentToDecodePerCycle.sample(0);
+        cpu->samplePipeline(fetchStats.decodeThreadsPerCycle, 0);
+        cpu->samplePipeline(fetchStats.instsSentToDecodePerCycle, 0);
         return;
     }
 
@@ -1952,8 +1952,8 @@ Fetch::sendInstructionsToDecode()
         for (int i = 0; i < numThreads; i++) {
             measureFrontendBubbles(0, i);
         }
-        fetchStats.decodeThreadsPerCycle.sample(0);
-        fetchStats.instsSentToDecodePerCycle.sample(0);
+        cpu->samplePipeline(fetchStats.decodeThreadsPerCycle, 0);
+        cpu->samplePipeline(fetchStats.instsSentToDecodePerCycle, 0);
         return;
     }
 
@@ -2068,8 +2068,9 @@ Fetch::sendInstructionsToDecode()
     }
 
     // total_insts_to_decode is kept only for the aggregate stats sample below.
-    fetchStats.decodeThreadsPerCycle.sample(selected_tids.size());
-    fetchStats.instsSentToDecodePerCycle.sample(total_insts_to_decode);
+    cpu->samplePipeline(fetchStats.decodeThreadsPerCycle, selected_tids.size());
+    cpu->samplePipeline(fetchStats.instsSentToDecodePerCycle,
+        total_insts_to_decode);
 
     // If there was activity this cycle, inform the CPU of it
     if (wroteToTimeBuffer) {
@@ -2734,10 +2735,10 @@ Fetch::processResolveUpdates()
                 enqueueCount++;
             }
         }
-        fetchStats.resolveEnqueueCount.sample(enqueueCount);
+        cpu->samplePipeline(fetchStats.resolveEnqueueCount, enqueueCount);
     }
 
-    fetchStats.resolveQueueOccupancy.sample(resolveQueue.size());
+    cpu->samplePipeline(fetchStats.resolveQueueOccupancy, resolveQueue.size());
 
     // Process only entries that were already queued before this cycle.
     if (had_pending_resolve && !resolveQueue.empty()) {
@@ -3306,7 +3307,8 @@ Fetch::fetch(bool &status_change)
     if (fetch_attempted) {
         ++fetchStats.cycles;
     }
-    fetchStats.fetchTargetsStartedPerCycle.sample(fetch_targets_started);
+    cpu->samplePipeline(fetchStats.fetchTargetsStartedPerCycle,
+        fetch_targets_started);
 }
 
 StallReason

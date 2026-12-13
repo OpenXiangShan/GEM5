@@ -523,6 +523,7 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         cpu.mlpMissPatternTableSize = args.mlp_miss_pattern_table_size
         cpu.mlpDistanceTableSize = args.mlp_distance_table_size
         cpu.mlpLongLatencyCacheDepth = args.mlp_long_latency_cache_depth
+        cpu.collectPipelineDistributions = getattr(args, "collect_pipeline_distributions", True)
         cpu.enableLoadTriple = args.enable_load_triple
         cpu.enableDip = args.enable_dip
         cpu.dipSamplePeriod = args.dip_sample_period
@@ -1167,6 +1168,13 @@ def xiangshan_system_init(*, smt=False):
         action="store_true",
         default=None,
         help="Enable O3 Timing Event Attribution sampling (default for Classic)",
+    )
+    parser.add_argument(
+        "--disable-pipeline-distributions",
+        dest="collect_pipeline_distributions",
+        action="store_false",
+        default=True,
+        help="Skip pipeline bandwidth, occupancy and ROB group distributions",
     )
     parser.add_argument(
         "--disable-tea",

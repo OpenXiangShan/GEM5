@@ -547,7 +547,7 @@ ROB::insertInstWithGroup(const DynInstPtr &inst, bool new_group)
     } else if (new_group) {
         assert(canAllocate(tid, 1));
         if (!isHybrid() && !threadGroups[tid].empty()) [[likely]] {
-            stats.instPergroup.sample(threadGroups[tid].back());
+            cpu->samplePipeline(stats.instPergroup, threadGroups[tid].back());
         }
         threadGroups[tid].push_back(1);
     } else {

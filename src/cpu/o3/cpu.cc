@@ -150,6 +150,7 @@ CPU::CPU(const BaseO3CPUParams &params)
       perfCCT(new PerfCCT(params.arch_db && params.arch_db->dumpLifetime, params.arch_db)),
       ipc_r("ipc", "", 1000, archDBer),
       cpi_r("cpi", "", 1000, archDBer),
+      collectPipelineDistributions(params.collectPipelineDistributions),
       issueWidth(params.decodeWidth),
       enableMoveElimination(params.enableMoveElimination),
       enableConstantFolding(params.enableConstantFolding),

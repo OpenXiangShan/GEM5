@@ -840,8 +840,8 @@ Decode::tick()
             blockReason = stallSig->fetchBlockReason[blocked_tid];
         }
         toRename->decodeStallReason = decodeStalls;
-        stats.threadsDecodedPerCycle.sample(0);
-        stats.instsDecodedPerCycle.sample(0);
+        cpu->samplePipeline(stats.threadsDecodedPerCycle, 0);
+        cpu->samplePipeline(stats.instsDecodedPerCycle, 0);
         updateActivate();
         return;
     }
@@ -908,8 +908,9 @@ Decode::tick()
     }
     ++stats.runCycles;
 
-    stats.threadsDecodedPerCycle.sample(decoded_threads_this_cycle);
-    stats.instsDecodedPerCycle.sample(decoded_this_cycle);
+    cpu->samplePipeline(stats.threadsDecodedPerCycle,
+        decoded_threads_this_cycle);
+    cpu->samplePipeline(stats.instsDecodedPerCycle, decoded_this_cycle);
 
     updateActivate();
 
@@ -1146,12 +1147,12 @@ Decode::tickCompaction()
     stats.compactionDiscardedInsts += discarded;
     stats.compactionFusedPairs += fused;
     stats.compactionOutputInsts += toRenameIndex;
-    stats.compactionRawPerCycle.sample(raw);
-    stats.compactionOutputPerCycle.sample(toRenameIndex);
-    stats.compactionOccupancy.sample(compactionBuffer.size());
+    cpu->samplePipeline(stats.compactionRawPerCycle, raw);
+    cpu->samplePipeline(stats.compactionOutputPerCycle, toRenameIndex);
+    cpu->samplePipeline(stats.compactionOccupancy, compactionBuffer.size());
     ++stats.compactionStopReasons[static_cast<unsigned>(stop)];
-    stats.threadsDecodedPerCycle.sample(raw != 0);
-    stats.instsDecodedPerCycle.sample(raw);
+    cpu->samplePipeline(stats.threadsDecodedPerCycle, raw != 0);
+    cpu->samplePipeline(stats.instsDecodedPerCycle, raw);
     measureDecodeBubbles(toRenameIndex, 0);
 
     for (unsigned lane = toRenameIndex; lane < decodeWidth; ++lane) {
