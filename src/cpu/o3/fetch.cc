@@ -2109,6 +2109,9 @@ Fetch::updateStallReasons(unsigned insts_to_decode, ThreadID tid)
 void
 Fetch::measureFrontendBubbles(unsigned insts_to_decode, ThreadID tid)
 {
+    if (!cpu->collectTopdownStats)
+        return;
+
     // Intel TopDown method for measuring frontend bubbles
     // Count unutilized issue slots when backend is not stalled (decode not stalled)
     // For N-wide machine, if frontend supplies 0 instructions:

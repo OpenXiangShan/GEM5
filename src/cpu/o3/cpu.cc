@@ -100,6 +100,7 @@ CPU::CPU(const BaseO3CPUParams &params)
 #ifndef NDEBUG
       instcount(0),
 #endif
+      collectTopdownStats(params.collectTopdownStats),
       removeInstsThisCycle(false),
       fetch(this, params),
       decode(this, params),

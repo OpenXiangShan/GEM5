@@ -2133,6 +2133,9 @@ Scheduler::issueAndSelect()
 
     for (auto iq : issueQues)
         iq->issueToFu();
+    if (!cpu->collectTopdownStats)
+        return;
+
     if (instsToFu.size() < intel_fewops) {
         stats.exec_stall_cycle++;
     }

@@ -551,6 +551,8 @@ class CPU : public BaseCPU
     std::set<InstSeqNum> snList;
 #endif
 
+    const bool collectTopdownStats;
+
     /** Records if instructions need to be removed this cycle due to
      *  being retired or squashed.
      */

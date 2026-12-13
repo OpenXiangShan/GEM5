@@ -166,6 +166,8 @@ class BaseO3CPU(BaseCPU):
     iewToFetchDelay = Param.Cycles(1, "Issue/Execute/Writeback to fetch "
                                    "delay")
     commitToFetchDelay = Param.Cycles(3, "Commit to fetch delay")
+    collectTopdownStats = Param.Bool(
+        True, "Collect frontend bubbles and scheduler Topdown stall counters")
     fetchWidth = Param.Unsigned(16, "Fetch width")
     fetchBufferSize = Param.Unsigned(66, "Fetch buffer size in bytes")
     enableTwoFetch = Param.Bool(False,

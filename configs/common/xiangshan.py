@@ -500,6 +500,7 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         test_sys.multi_thread = True
 
     for cpu in test_sys.cpu:
+        cpu.collectTopdownStats = getattr(args, "collect_topdown_stats", True)
         if getattr(args, 'disable_split_l1_dtlb', False):
             cpu.mmu.stb = NULL
             cpu.mmu.ptb = NULL
@@ -1133,6 +1134,13 @@ def xiangshan_system_init(*, smt=False):
         action="store_true",
         default=False,
         help="Disable direction TAGE sources in kmhv3 and force MGSC standalone SC prediction",
+    )
+    parser.add_argument(
+        "--disable-topdown-stats",
+        dest="collect_topdown_stats",
+        action="store_false",
+        default=True,
+        help="Skip frontend bubbles and scheduler Topdown stall counters",
     )
     parser.add_argument(
         "--disable-bpu-profiler",

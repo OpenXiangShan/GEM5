@@ -552,6 +552,9 @@ Decode::squash(ThreadID tid)
 void
 Decode::measureDecodeBubbles(unsigned insts_decoded, ThreadID tid)
 {
+    if (!cpu->collectTopdownStats)
+        return;
+
     // Analogous to Fetch::measureFrontendBubbles
     // Count unutilized decode slots when backend is not stalled
     // For N-wide decode, if decode supplies 0 instructions:
