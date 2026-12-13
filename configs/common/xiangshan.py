@@ -1135,10 +1135,15 @@ def xiangshan_system_init(*, smt=False):
         help="Disable direction TAGE sources in kmhv3 and force MGSC standalone SC prediction",
     )
     parser.add_argument(
+        "--enable-bpu-profiler",
+        action="store_true",
+        help="Collect detailed BPU CSV profiles and phase histories (off by default)",
+    )
+    parser.add_argument(
         "--disable-bpu-profiler",
         dest="enable_bpu_profiler",
         action="store_false",
-        default=True,
+        default=False,
         help="Disable detailed BPU CSV profiles and phase histories",
     )
     parser.add_argument(
@@ -1147,12 +1152,12 @@ def xiangshan_system_init(*, smt=False):
         help="Collect repeated committed load PC/address/value triples",
     )
     parser.add_argument(
-        "--enable-dip", dest="enable_dip", action="store_true", default=None,
+        "--enable-dip", dest="enable_dip", action="store_true", default=False,
         help="Enable DIP dispatch per-instruction cycle stacks "
-             "(default for Classic without SMT)",
+             "(off by default, requires Classic without SMT)",
     )
     parser.add_argument(
-        "--disable-dip", dest="enable_dip", action="store_false", default=None,
+        "--disable-dip", dest="enable_dip", action="store_false", default=False,
         help="Disable DIP dispatch per-instruction cycle stacks",
     )
     parser.add_argument(
@@ -1165,14 +1170,15 @@ def xiangshan_system_init(*, smt=False):
     parser.add_argument(
         "--enable-tea",
         action="store_true",
-        default=None,
-        help="Enable O3 Timing Event Attribution sampling (default for Classic)",
+        default=False,
+        help="Enable O3 Timing Event Attribution sampling "
+             "(off by default, requires Classic)",
     )
     parser.add_argument(
         "--disable-tea",
         dest="enable_tea",
         action="store_false",
-        default=None,
+        default=False,
         help="Disable O3 Timing Event Attribution sampling",
     )
     parser.add_argument(
@@ -1310,12 +1316,6 @@ def xiangshan_system_init(*, smt=False):
     if '--ruby' in sys.argv:
         Ruby.define_options(parser)
     args = parser.parse_args()
-
-    # Ruby does not supply the cache access depth used by either profiler.
-    if args.enable_tea is None:
-        args.enable_tea = not args.ruby
-    if args.enable_dip is None:
-        args.enable_dip = not args.ruby and not args.smt
 
     if args.enable_dip and args.smt:
         parser.error("--enable-dip is not supported with --smt; "
