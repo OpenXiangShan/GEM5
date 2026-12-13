@@ -626,6 +626,8 @@ class CPU : public BaseCPU
 
     StallSignals stallSignals;
 
+    const bool collectLaneStallStats;
+
     /** The main time buffer to do backwards communication. */
     TimeBuffer<TimeStruct> timeBuffer;
 

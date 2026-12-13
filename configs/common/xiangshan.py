@@ -505,6 +505,7 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
             cpu.mmu.ptb = NULL
         if args.smt:
             cpu.numThreads = 2
+        cpu.collectLaneStallStats = getattr(args, "collect_lane_stall_stats", True)
         cpu.enableSpMT = args.enable_spmt
         if args.enable_spmt:
             assert args.smt, "--enable-spmt requires --smt to be enabled"
@@ -1145,6 +1146,13 @@ def xiangshan_system_init(*, smt=False):
         "--enable-load-triple",
         action="store_true",
         help="Collect repeated committed load PC/address/value triples",
+    )
+    parser.add_argument(
+        "--disable-lane-stall-stats",
+        dest="collect_lane_stall_stats",
+        action="store_false",
+        default=True,
+        help="Skip per-lane fetch, decode, rename and dispatch stall reasons",
     )
     parser.add_argument(
         "--enable-dip", dest="enable_dip", action="store_true", default=None,

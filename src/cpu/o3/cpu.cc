@@ -135,6 +135,7 @@ CPU::CPU(const BaseO3CPUParams &params)
                   params.mlpDistanceTableSize,
                   params.numROBEntries * rob.getInstsPerGroup()),
 
+      collectLaneStallStats(params.collectLaneStallStats),
       timeBuffer(params.backComSize, params.forwardComSize),
       fetchTimebuffer(params.backComSize, params.forwardComSize),
       decodeTimebuffer(params.backComSize, params.forwardComSize),

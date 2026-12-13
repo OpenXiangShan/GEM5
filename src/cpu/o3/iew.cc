@@ -2757,19 +2757,14 @@ IEW::tick()
     if (auto *dip = cpu->getDip()) {
         dip->setFrontendReasons(fromRename->renameStallReason[0]);
     }
-    for (const ThreadID tid : *activeThreads) {
-        for (const auto reason : fromRename->fetchStallReason[tid]) {
-            iewStats.fetchStallReason[reason]++;
-        }
-    }
-    for (const ThreadID tid : *activeThreads) {
-        for (const auto reason : fromRename->decodeStallReason[tid]) {
-            iewStats.decodeStallReason[reason]++;
-        }
-    }
-    for (const ThreadID tid : *activeThreads) {
-        for (const auto reason : fromRename->renameStallReason[tid]) {
-            iewStats.renameStallReason[reason]++;
+    if (cpu->collectLaneStallStats) {
+        for (const ThreadID tid : *activeThreads) {
+            for (const auto reason : fromRename->fetchStallReason[tid])
+                iewStats.fetchStallReason[reason]++;
+            for (const auto reason : fromRename->decodeStallReason[tid])
+                iewStats.decodeStallReason[reason]++;
+            for (const auto reason : fromRename->renameStallReason[tid])
+                iewStats.renameStallReason[reason]++;
         }
     }
 
@@ -2847,8 +2842,9 @@ IEW::tick()
     checkSquash();
     dispatchInsts();
 
-    for (int i = 0;i < dispatchStalls.size();i++) {
-        iewStats.dispatchStallReason[dispatchStalls[i]]++;
+    if (cpu->collectLaneStallStats) {
+        for (const auto reason : dispatchStalls)
+            iewStats.dispatchStallReason[reason]++;
     }
 
     // update the LSQ and scheduler before we check for ready instructions to execute
