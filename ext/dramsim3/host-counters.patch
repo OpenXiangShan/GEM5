@@ -1,0 +1,68 @@
+diff --git a/src/controller.cc b/src/controller.cc
+index a582dcc..ee5a5c9 100644
+--- a/src/controller.cc
++++ b/src/controller.cc
+@@ -96,12 +96,12 @@ void Controller::ClockTick() {
+     for (int i = 0; i < config_.ranks; i++) {
+         if (channel_state_.IsRankSelfRefreshing(i)) {
+-            simple_stats_.IncrementVec("sref_cycles", i);
++            simple_stats_.CountSelfRefresh(i);
+         } else {
+             bool all_idle = channel_state_.IsAllBankIdleInRank(i);
+             if (all_idle) {
+-                simple_stats_.IncrementVec("all_bank_idle_cycles", i);
++                simple_stats_.CountIdle(i);
+                 channel_state_.rank_idle_cycles[i] += 1;
+             } else {
+-                simple_stats_.IncrementVec("rank_active_cycles", i);
++                simple_stats_.CountActive(i);
+                 // reset
+                 channel_state_.rank_idle_cycles[i] = 0;
+@@ -145,5 +145,5 @@ void Controller::ClockTick() {
+     clk_++;
+     cmd_queue_.ClockTick();
+-    simple_stats_.Increment("num_cycles");
++    simple_stats_.CountCycle();
+     return;
+ }
+diff --git a/src/simple_stats.cc b/src/simple_stats.cc
+index 4c2c6f1..581fb8a 100644
+--- a/src/simple_stats.cc
++++ b/src/simple_stats.cc
+@@ -76,4 +76,8 @@ SimpleStats::SimpleStats(const Config& config, int channel_id)
+     InitStat("average_interarrival", "calculated",
+              "Average request interarrival latency (cycles)");
++    cycles_ = &epoch_counters_.at("num_cycles");
++    idle_ = &epoch_vec_counters_.at("all_bank_idle_cycles");
++    active_ = &epoch_vec_counters_.at("rank_active_cycles");
++    sref_ = &epoch_vec_counters_.at("sref_cycles");
+ }
+
+diff --git a/src/simple_stats.h b/src/simple_stats.h
+index 2e03892..2d09581 100644
+--- a/src/simple_stats.h
++++ b/src/simple_stats.h
+@@ -15,7 +15,16 @@ class SimpleStats {
+    public:
+     SimpleStats(const Config& config, int channel_id);
++    // Reset and epoch rollover zero the existing nodes in place.
++    void CountCycle() { ++*cycles_; }
++    void CountIdle(int rank) { ++(*idle_)[rank]; }
++    void CountActive(int rank) { ++(*active_)[rank]; }
++    void CountSelfRefresh(int rank) { ++(*sref_)[rank]; }
++
+     // incrementing counter
+     void Increment(const std::string name) { epoch_counters_[name] += 1; }
+
++    SimpleStats(const SimpleStats&) = delete;
++    SimpleStats& operator=(const SimpleStats&) = delete;
++
+     // incrementing for vec counter
+     void IncrementVec(const std::string name, int pos) {
+@@ -76,4 +85,6 @@ class SimpleStats {
+     VecStat vec_counters_;
+     VecStat epoch_vec_counters_;
++    uint64_t* cycles_;
++    std::vector<uint64_t> *idle_, *active_, *sref_;
+
+     // NOTE: doubles_ vec_doubles_ and calculated_ are basically one time
