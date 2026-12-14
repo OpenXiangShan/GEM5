@@ -738,10 +738,14 @@ class Fetch
     /** The width of decode in instructions. */
     unsigned decodeWidth;
 
-    /** Enable the post-recovery fast-fetch bypass. */
+    /** Enable the fast-fetch bypass within packet routing. */
     const bool enableFastFetch;
-    /** Use early mask routing only on the supported frontend pipeline. */
-    const bool fastFetchRouting;
+    /**
+     * Route packets on the supported predecode pipeline. This remains active
+     * with enableFastFetch=false to preserve normal packet timing and buffering;
+     * enableFastFetch controls whether Decode may accept a packet early.
+     */
+    const bool packetRoutingEnabled;
     const bool enableFastFetchOnEmpty;
     const Cycles normalDeliveryDelay;
 

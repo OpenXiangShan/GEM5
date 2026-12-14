@@ -202,7 +202,8 @@ class Decode
      * sorted by thread.
      */
     void moveInstsToBuffer();
-    void routeFastFetchPacket();
+    /** Route a whole Fetch packet to the fast or normal arrival path. */
+    void routeFetchPacket();
     unsigned inFlightFetchGroups(ThreadID tid) const;
 
     void checkSquash();
@@ -313,10 +314,13 @@ class Decode
     /** Fetch to decode delay. */
     Cycles fetchToDecodeDelay;
 
-    /** Whether the post-recovery fast path is enabled. */
+    /** Whether packet routing may accept a whole packet early. */
     const bool enableFastFetch;
-    /** Keep mask routing active for matched fast-disabled controls. */
-    const bool fastFetchRouting;
+    /**
+     * Use the packet-routing path even with enableFastFetch=false, retaining
+     * normal packet timing, buffering and in-flight group accounting.
+     */
+    const bool packetRoutingEnabled;
 
     /** The width of decode, in instructions. */
     unsigned decodeWidth;

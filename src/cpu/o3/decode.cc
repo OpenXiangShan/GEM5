@@ -81,10 +81,10 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
       commitToDecodeDelay(params.commitToDecodeDelay),
       fetchToDecodeDelay(params.fetchToDecodeDelay),
       enableFastFetch(params.enableFastFetch),
-      fastFetchRouting(params.enablePredecode && params.numThreads == 1 &&
-                       !params.enableTraceMode &&
-                       !params.enableDecodeFusionCompaction &&
-                       params.fetchToDecodeDelay >= Cycles(3)),
+      packetRoutingEnabled(params.enablePredecode && params.numThreads == 1 &&
+                           !params.enableTraceMode &&
+                           !params.enableDecodeFusionCompaction &&
+                           params.fetchToDecodeDelay >= Cycles(3)),
       decodeWidth(params.decodeWidth),
       numPreDispatchThreads(params.smtNumPreDispatchThreads),
       aggregateDecodeWidth(decodeWidth * numPreDispatchThreads),
@@ -170,7 +170,7 @@ void
 Decode::clearStates(ThreadID tid)
 {
     fastFetchContinuing[tid] = false;
-    if (fastFetchRouting) {
+    if (packetRoutingEnabled) {
         fastFetchClosedEpoch[tid] = fetch_ptr->getFastFetchEpoch(tid);
         fastFetchNormalOnly[tid] = true;
         fixedbuffer[tid].clear();
@@ -191,7 +191,7 @@ Decode::resetStage()
     _status = Inactive;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         fastFetchContinuing[tid] = false;
-        if (fastFetchRouting) {
+        if (packetRoutingEnabled) {
             fixedbuffer[tid].clear();
             stallBuffer[tid].clear();
             eachstallSize[tid].clear();
@@ -380,7 +380,7 @@ Decode::setFetchQueue(TimeBuffer<FetchStruct> *fq_ptr)
 
     // Setup wire to read information from fetch queue.
     fromFetch = fetchQueue->getWire(-fetchToDecodeDelay);
-    if (fastFetchRouting) {
+    if (packetRoutingEnabled) {
         fromFastFetch = fetchQueue->getWire(-(fetchToDecodeDelay - Cycles(1)));
     }
 }
@@ -399,7 +399,7 @@ Decode::drainSanityCheck() const
     }
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         assert(fixedbuffer[tid].empty());
-        if (fastFetchRouting) {
+        if (packetRoutingEnabled) {
             assert(stallBuffer[tid].empty());
             assert(eachstallSize[tid].empty());
         }
@@ -415,7 +415,7 @@ Decode::isDrained() const
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         if (!fixedbuffer[tid].empty())
             return false;
-        if (fastFetchRouting && !stallBuffer[tid].empty())
+        if (packetRoutingEnabled && !stallBuffer[tid].empty())
             return false;
     }
     return true;
@@ -453,7 +453,7 @@ void
 Decode::selfSquash(const DynInstPtr &inst, ThreadID tid)
 {
     fastFetchContinuing[tid] = false;
-    if (fastFetchRouting) {
+    if (packetRoutingEnabled) {
         fastFetchClosedEpoch[tid] = fetch_ptr->getFastFetchEpoch(tid);
         fastFetchNormalOnly[tid] = true;
         fetch_ptr->stopFastFetchEpoch(tid, fastFetchClosedEpoch[tid]);
@@ -557,7 +557,7 @@ Decode::squash(ThreadID tid)
         return 0;
     }
 
-    if (fastFetchRouting) {
+    if (packetRoutingEnabled) {
         fastFetchClosedEpoch[tid] = fetch_ptr->getFastFetchEpoch(tid);
         fastFetchNormalOnly[tid] = true;
         fetch_ptr->stopFastFetchEpoch(tid, fastFetchClosedEpoch[tid]);
@@ -648,7 +648,7 @@ Decode::updateActivate()
         ThreadID tid = *threads++;
 
         if (!stallSig->blockDecode[tid] ||
-            (fastFetchRouting && !stallBuffer[tid].empty())) {
+            (packetRoutingEnabled && !stallBuffer[tid].empty())) {
             any_unblocking = true;
             break;
         }
@@ -676,7 +676,7 @@ Decode::updateActivate()
 }
 
 void
-Decode::routeFastFetchPacket()
+Decode::routeFetchPacket()
 {
     auto &packet = *fromFastFetch;
     if (!packet.size) {
@@ -794,7 +794,7 @@ Decode::inFlightFetchGroups(ThreadID tid) const
         const auto &packet = *fetchQueue->getWire(-offset);
         for (int index = 0; index < packet.size; ++index) {
             if (packet.insts[index]->threadNumber == tid &&
-                (!fastFetchRouting || packet.normalFetchMask.test(index))) {
+                (!packetRoutingEnabled || packet.normalFetchMask.test(index))) {
                 ++groups;
                 break;
             }
@@ -824,9 +824,9 @@ void
 Decode::moveInstsToBuffer()
 {
     auto normal_lane = [this](int index) {
-        return !fastFetchRouting || fromFetch->normalFetchMask.test(index);
+        return !packetRoutingEnabled || fromFetch->normalFetchMask.test(index);
     };
-    panic_if(fastFetchRouting && fromFetch->size &&
+    panic_if(packetRoutingEnabled && fromFetch->size &&
              !fromFetch->fastFetchRouted,
              "Normal packet arrived before its routing decision");
     // Helper lambda: try to move head group from a specific thread's stallBuffer
@@ -851,7 +851,7 @@ Decode::moveInstsToBuffer()
             assert(!fixedbuffer[inst->threadNumber].full());
             fixedbuffer[inst->threadNumber].push_back(inst);
             stallBuffer[tid].pop_front();
-            if (fastFetchRouting) {
+            if (packetRoutingEnabled) {
                 DPRINTF(FastFetch,
                         "normal-ready tid=%u seq=%llu cycle=%llu\n",
                         tid, inst->seqNum,
@@ -909,7 +909,7 @@ Decode::moveInstsToBuffer()
             }
             const ThreadID tid = fromFetch->insts[i]->threadNumber;
             stallBuffer[tid].push_back(fromFetch->insts[i]);
-            if (fastFetchRouting) {
+            if (packetRoutingEnabled) {
                 panic_if(fromFetch->normalReadyCycle > cpu->curCycle(),
                          "Normal packet enqueued before its original stage");
                 DPRINTF(FastFetch,
@@ -990,8 +990,8 @@ Decode::tick()
 
     moveInstsToBuffer();
     checkSquash();
-    if (fastFetchRouting) {
-        routeFastFetchPacket();
+    if (packetRoutingEnabled) {
+        routeFetchPacket();
     }
 
     // check threads stall & status

@@ -113,10 +113,10 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
       twoFetchMaxBytes(params.twoFetchMaxBytes),
       decodeWidth(params.decodeWidth),
       enableFastFetch(params.enableFastFetch),
-      fastFetchRouting(params.enablePredecode && params.numThreads == 1 &&
-                       !params.enableTraceMode &&
-                       !params.enableDecodeFusionCompaction &&
-                       params.fetchToDecodeDelay >= Cycles(3)),
+      packetRoutingEnabled(params.enablePredecode && params.numThreads == 1 &&
+                           !params.enableTraceMode &&
+                           !params.enableDecodeFusionCompaction &&
+                           params.fetchToDecodeDelay >= Cycles(3)),
       enableFastFetchOnEmpty(params.enableFastFetchOnEmpty),
       normalDeliveryDelay(params.fetchToDecodeDelay),
       fastFetchBytes(params.fastFetchBytes),
@@ -165,7 +165,7 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
         panic_if(fastFetchBytes == 0 || fastFetchBytes > fetchBufferSize,
                  "fastFetchBytes (%u) must be in [1, fetchBufferSize=%u]",
                  fastFetchBytes, fetchBufferSize);
-        panic_if(!fastFetchRouting,
+        panic_if(!packetRoutingEnabled,
                  "fast fetch requires single-thread non-trace predecode "
                  "without compaction and fetchToDecodeDelay >= 3");
     }
@@ -1931,14 +1931,14 @@ Fetch::sendInstructionsToDecode()
             }
         }
 
-        if (enableFastFetch && fastFetchRouting &&
+        if (enableFastFetch && packetRoutingEnabled &&
             enableFastFetchOnEmpty && !fastFetchPending[tid] && !insts.empty() &&
             fetchStatus[tid] == Running && !redirectPending[tid] &&
             !cpu->isDraining() && cpu->getDecode()->canStartEmptyFastFetch(tid)) {
             startFastFetch(tid, true);
         }
         const auto packet_block = insts.empty() ? 0 : insts.front()->getFtqId();
-        if (fastFetchRouting) {
+        if (packetRoutingEnabled) {
             toDecode->fastFetchEpoch = fastFetchEpoch[tid];
         }
         // Preserve the normal packet boundaries; Decode bypasses a whole
@@ -1946,7 +1946,7 @@ Fetch::sendInstructionsToDecode()
         while (!insts.empty() && thread_insts < decodeWidth) {
             assert(toDecode->size < MaxWidth);
             const auto &inst = insts.front();
-            if (fastFetchRouting && prepareFastFetchMask(inst)) {
+            if (packetRoutingEnabled && prepareFastFetchMask(inst)) {
                 toDecode->fastFetchMask.set(toDecode->size);
             }
             toDecode->normalFetchMask.set(toDecode->size);
@@ -1964,7 +1964,7 @@ Fetch::sendInstructionsToDecode()
             insts.pop_front();
             ++thread_insts;
         }
-        if (fastFetchRouting && thread_insts) {
+        if (packetRoutingEnabled && thread_insts) {
             const auto &last = toDecode->insts[toDecode->size - 1];
             const bool complete =
                 last->pcState().getFallThruPC() >= last->getFetchBlockEndPC() ||
@@ -2645,16 +2645,6 @@ Fetch::processResolveUpdates()
             squashResolveQueue(tid, iewInfo.redirectLastValidSeqNum);
         }
         for (const auto &resolved : iewInfo.resolvedCFIs) {
-            DPRINTF(FastFetch,
-                    "resolve-input tid=%u seq=%llu pc=%#lx ftq=%llu "
-                    "taken=%u target=%#lx early_redirect=%u cutoff=%llu "
-                    "commit_squash=%u commit_cutoff=%llu\n",
-                    tid, resolved.seqNum, resolved.branch.pc, resolved.ftqId,
-                    resolved.taken, resolved.branch.target,
-                    iewInfo.redirectPending,
-                    iewInfo.redirectLastValidSeqNum,
-                    fromCommit->commitInfo[tid].squash,
-                    fromCommit->commitInfo[tid].doneSeqNum);
             if (!resolveSquashCutoff[tid] ||
                 resolved.seqNum <= *resolveSquashCutoff[tid]) {
                 enqueueSize++;
@@ -2715,8 +2705,6 @@ Fetch::processResolveUpdates()
         auto &entry = resolveQueue.front();
         ThreadID tid = entry.tid;
         bool success = dbpbtb->resolveUpdate(entry.events);
-        DPRINTF(FastFetch, "resolve-update tid=%u ftq=%llu count=%u success=%u\n",
-                tid, entry.ftqId, entry.events.size(), success);
         if (success) {
             dbpbtb->notifyResolveSuccess(tid);
             fetchStats.resolveDequeueEventCount += entry.events.size();
@@ -2738,8 +2726,6 @@ Fetch::squashResolveQueue(ThreadID tid, InstSeqNum squashSeqNum)
     cutoff = squashSeqNum;
     DPRINTF(Fetch, "[tid:%i] Resolve queue squash cutoff=%llu\n",
             tid, squashSeqNum);
-    DPRINTF(FastFetch, "resolve-cutoff tid=%u seq=%llu queued=%u\n",
-            tid, squashSeqNum, resolveQueue.size());
     for (auto entry = resolveQueue.begin(); entry != resolveQueue.end();) {
         if (entry->tid != tid) {
             ++entry;
@@ -3019,7 +3005,7 @@ Fetch::startFastFetch(ThreadID tid, bool on_empty)
     if (!on_empty) {
         clearFastFetchState(tid);
     }
-    if (fastFetchRouting) {
+    if (packetRoutingEnabled) {
         ++fastFetchEpoch[tid];
         panic_if(fastFetchEpoch[tid] == 0, "Fast fetch epoch overflow");
     }
