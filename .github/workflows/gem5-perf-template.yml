@@ -123,7 +123,7 @@ jobs:
           STATS_FILE: ${{ steps.perf.outputs.trace_format && 'stats.txt' || 'm5out/stats.txt' }}
         shell: bash
         run: |
-          python3 - <<'PY' | tee -a metadata.txt >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           from pathlib import Path
           import os
           import re
@@ -147,10 +147,15 @@ jobs:
                   if len(counts) >= 2 and all(n.isdecimal() and int(n) > 0 for n in counts):
                       host_insts.append(sum(map(int, counts)))
           location = f"on {hosts.pop()}" if len(hosts) == 1 else f"across {len(hosts)} nodes"
-          if len(host_insts) == len(slices):
-              print(f"Host user instructions per simulated instruction: {sum(host_insts) / insts:,.2f} {location} (warmup + measurement)")
+          if insts > 0 and len(host_insts) == len(slices):
+              ratio = sum(host_insts) / insts
+              value = f"{ratio:.2f}"
+              print(f"Host user instructions per simulated instruction: {ratio:,.2f} {location} (warmup + measurement)")
           else:
+              value = "unavailable"
               print(f"Host instruction count unavailable {location} ({len(host_insts)}/{len(slices)} slices counted).")
+          with Path("metadata.txt").open("a") as metadata:
+              print(f"host_instructions_per_sim_inst: {value}", file=metadata)
           PY
 
       - name: Score performance test
