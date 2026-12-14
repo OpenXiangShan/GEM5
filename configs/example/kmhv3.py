@@ -63,6 +63,8 @@ def setKmhV3Params(args, system):
         cpu.numPhysFloatRegs = 256
         cpu.enable_storeSet_train = True
         cpu.EnablePHASTMDP = False
+        cpu.LFSTSize = 16
+        cpu.LFSTEntrySize = 2
 
         # dispatch
         cpu.enableDispatchStage = False
