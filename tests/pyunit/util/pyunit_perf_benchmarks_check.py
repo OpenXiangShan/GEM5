@@ -160,6 +160,10 @@ class CustomBenchmarkTest(unittest.TestCase):
             checkpoint_path=str(self.root),
             config_path="kmhv3.py",
             gcbv_ref_so=str(self.image),
+            enable_dip=True,
+            enable_tea=False,
+            enable_bpu_profiler=True,
+            extra_args="--enable-dip --enable-dynamic-pf=True",
         )
         outputs = self.base / "outputs"
         stdout = subprocess.check_output(
@@ -198,6 +202,11 @@ class CustomBenchmarkTest(unittest.TestCase):
         )
         self.assertIn(f"Archiving performance data to {directory}", stdout)
         self.assertTrue(directory.name.endswith("_kmhv3_run42"))
+        self.assertIn(
+            "extra_args: --enable-dip --enable-dynamic-pf=True "
+            "--enable-bpu-profiler\n",
+            (directory / "metadata.txt").read_text(),
+        )
         self.assertEqual(
             (directory / "passed.lst").read_text(), "gcc_input_42\n"
         )
@@ -583,6 +592,9 @@ class RunnerTest(unittest.TestCase):
             build_type="fast",
             gcbv_ref_so="",
             extra_args="",
+            enable_dip=False,
+            enable_tea=False,
+            enable_bpu_profiler=False,
         )
         with patch.dict(
             os.environ, dict.fromkeys(CHECKPOINT_ENV, "stale")
@@ -630,6 +642,41 @@ class RunnerTest(unittest.TestCase):
                         any(f.startswith("--gcpt-restorer") for f in flags)
                     )
 
+    def test_profiler_switches_respect_smt_and_ruby(self):
+        ref = self.root / "ref.so"
+        ref.touch()
+        args = Namespace(
+            build_type="fast",
+            gcbv_ref_so="",
+            enable_dip=True,
+            enable_tea=True,
+            enable_bpu_profiler=True,
+        )
+        single = MODULE.resolve_benchmark("gcc12-spec06-1.0c")
+        smt = MODULE.resolve_benchmark("gcc12-spec06-smt-1.0c")
+        with patch(
+            "ci.run_perf_ci.subprocess.check_output", return_value=str(ref)
+        ), patch("sys.stderr") as warnings:
+            for profile, config, extra in (
+                (smt, "smt_idealkmhv3.py", ""),
+                (single, "smt_idealkmhv3.py", ""),
+                (single, "kmhv3.py", "--smt"),
+                (single, "kmhv3.py", "--ruby"),
+            ):
+                with self.subTest(config=config, extra=extra):
+                    (self.root / config).touch()
+                    args.config_path = config
+                    args.extra_args = extra
+                    _, flags, _, _ = prepare_command(self.root, profile, args)
+                    self.assertNotIn("--enable-dip", flags)
+                    self.assertEqual("--enable-tea" in flags, extra != "--ruby")
+                    self.assertIn("--enable-bpu-profiler", flags)
+                    warnings.write.assert_any_call(
+                        "::warning::Skipping --enable-dip for "
+                        + ("Ruby" if extra == "--ruby" else "SMT")
+                    )
+                    warnings.reset_mock()
+
     def test_weekly_profiles_keep_ref_and_memory_paired(self):
         config = self.root / "kmhv3.py"
         config.touch()
@@ -640,6 +687,9 @@ class RunnerTest(unittest.TestCase):
             build_type="fast",
             gcbv_ref_so="",
             extra_args="",
+            enable_dip=False,
+            enable_tea=False,
+            enable_bpu_profiler=False,
         )
         xscc = MODULE.resolve_benchmark("xscc-spec06-1.0c")
         mode = MODULE.CHECKPOINT_MODES[xscc.mode]

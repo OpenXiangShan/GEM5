@@ -7,6 +7,18 @@ on:
         required: true
         type: string
         description: "gem5 config file path (relative to repo root), e.g. configs/example/idealkmhv3.py"
+      enable_dip:
+        description: 'Enable DIP dispatch profiling (single-thread Classic only)'
+        type: boolean
+        default: false
+      enable_tea:
+        description: 'Enable TEA timing attribution (Classic only)'
+        type: boolean
+        default: false
+      enable_bpu_profiler:
+        description: 'Enable BPU profiler (detailed CSV profiles and phase histories)'
+        type: boolean
+        default: false
       extra_args:
         required: false
         type: string
