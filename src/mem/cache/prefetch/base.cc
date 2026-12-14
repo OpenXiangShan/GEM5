@@ -76,7 +76,8 @@ Base::PrefetchInfo::PrefetchInfo(PacketPtr pkt, Addr addr, bool miss)
     if (!write && miss) {
         data = nullptr;
         data_ptr = nullptr;
-    } else if (pkt->isStorePFTrain()) {
+    } else if (pkt->isStorePFTrain() || pkt->isMaskedWrite()) {
+        // Masked writes do not provide a complete training payload.
         data = nullptr;
         data_ptr = nullptr;
     } else {
@@ -104,7 +105,7 @@ Base::PrefetchInfo::PrefetchInfo(
     if (!write && miss) {
         data = nullptr;
         data_ptr = nullptr;
-    } else if (pkt->isStorePFTrain()) {
+    } else if (pkt->isStorePFTrain() || pkt->isMaskedWrite()) {
         data = nullptr;
         data_ptr = nullptr;
     } else {
@@ -145,7 +146,7 @@ Base::PrefetchInfo_old::PrefetchInfo_old(PacketPtr pkt, Addr addr, bool miss)
     if (!write && miss) {
         data = nullptr;
         data_ptr = nullptr;
-    } else if (pkt->isStorePFTrain()) {
+    } else if (pkt->isStorePFTrain() || pkt->isMaskedWrite()) {
         data = nullptr;
         data_ptr = nullptr;
     } else {
@@ -172,7 +173,7 @@ Base::PrefetchInfo_old::PrefetchInfo_old(
     if (!write && miss) {
         data = nullptr;
         data_ptr = nullptr;
-    } else if (pkt->isStorePFTrain()) {
+    } else if (pkt->isStorePFTrain() || pkt->isMaskedWrite()) {
         data = nullptr;
         data_ptr = nullptr;
     } else {
