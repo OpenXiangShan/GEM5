@@ -20,6 +20,10 @@ on:
         type: boolean
         default: false
         description: "Report host user-space instructions per simulated instruction across warmup and measurement."
+      pr_03c_summary:
+        type: boolean
+        default: false
+        description: "Save scores and weighted counters for SPEC06 0.3c PR comparisons on both PR and xs-dev runs."
       checkpoint_path:
         required: false
         type: string
@@ -158,9 +162,12 @@ jobs:
           BENCHMARK_TYPE: ${{ steps.perf.outputs.benchmark_type }}
           TRACE_FORMAT: ${{ steps.perf.outputs.trace_format }}
           SCORE_SCRIPT: ${{ steps.perf.outputs.score_script }}
+          PR_03C_SUMMARY: ${{ inputs.pr_03c_summary }}
           PARTIAL: ${{ steps.perf.outputs.partial }}
         run: |
           score="$ARCHIVE/score.txt"
+          # Both modes use metrics_summary.json, but with different schemas.
+          # Trace exports ROI metrics. PR_03C_SUMMARY exports SPEC06 0.3c scores and counters.
           if [[ -n "$TRACE_FORMAT" ]]; then
             if ! python3 -m util.xs_scripts.ci.trace_report \
               "$BENCHMARK_TYPE" "$ARCHIVE" \
@@ -189,7 +196,17 @@ jobs:
             export PYTHONPATH="$PWD:/nfs/home/yanyue/.local/lib/python3.12/site-packages:${PYTHONPATH:-}"
             {
               if [[ -n "$PARTIAL" ]]; then echo "$PARTIAL"; fi
-              bash -e "example-scripts/$SCORE_SCRIPT" "$tmp/spec_all" "$ARCHIVE/cluster.json"
+              if [[ "$PR_03C_SUMMARY" == true ]]; then
+                # Same SPEC06 scorer, with weighted output from the same pass.
+                ulimit -n 4096
+                mkdir -p results
+                python3 batch.py -s "$tmp/spec_all" -o results/points.csv
+                python3 simpoint_cpt/compute_weighted.py -r results/points.csv \
+                  -j "$ARCHIVE/cluster.json" --score results/score.csv -o results/weighted.csv
+                python3 "$GITHUB_WORKSPACE/.perf-workflow/util/xs_scripts/ci/pr_03spec_metrics.py" "$ARCHIVE"
+              else
+                bash -e "example-scripts/$SCORE_SCRIPT" "$tmp/spec_all" "$ARCHIVE/cluster.json"
+              fi
             } > "$score"
           fi
           {

@@ -136,7 +136,15 @@ workflow 的并行 runner 传递。
 
 ### 性能结果
 
-由现有的性能评论机器人 (`actions_gem5.py`) 自动处理；label workflow 本身不再发送触发提示评论：
+给同仓库 PR 添加 **`perf-align`**，对比 PR head 与分叉点（打标签时 PR 和 `xs-dev` 的
+最近共同祖先）的 SPEC06 0.3c 分数。分叉点没有成功的主线 Align 记录时跳过对比。
+提交更新后需重新加标签才能重跑。
+
+PR 评论和 Actions 摘要展示各项分数、变化最大的 6 个 benchmark 的加权分支 MPKI 和
+Topdown 指标，以及 DeepSeek 分析。缺少可比数据时跳过对比，AI 不可用时仍展示数值。
+
+原有评论机器人 `actions_gem5.py` 继续独立运行。
+
 - 📊 与主分支性能对比
 - 📊 与PR上一个commit对比
 - 📊 详细的性能指标表格
