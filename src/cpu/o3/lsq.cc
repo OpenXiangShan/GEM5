@@ -980,6 +980,10 @@ LSQ::tick()
 void
 LSQ::clearAddresses()
 {
+    // LoadPipe bank checks in this IEW tick use the MainPipe state that was
+    // current when the tick began. A StoreBuffer accepted after the advance
+    // occupies a bank starting in the following cycle.
+    markDcacheMainPipeBusyBanks();
     advanceDcacheMainPipe();
     recentlyloadAddr.clear();
 }
@@ -1685,7 +1689,6 @@ LSQ::processWriteback()
     }
 
     storeBufferWriteback();
-    markDcacheMainPipeBusyBanks();
 
 
     // Output backpressure is independent from SQ->SBuffer enqueue ready.
