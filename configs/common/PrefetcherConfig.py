@@ -448,11 +448,6 @@ def validate_fdip_options(options, error_fn=fatal, require_caches=False,
             "--enable-fdip / --l1i-hwp-type=FDIPPrefetcher is not supported "
             "with --ruby (classic L1I cache only)"
         )
-    if getattr(options, 'enable_trace_mode', False):
-        error_fn(
-            "--enable-fdip / --l1i-hwp-type=FDIPPrefetcher is not yet "
-            "supported with --enable-trace-mode"
-        )
     if require_caches and not getattr(options, 'caches', False):
         error_fn(
             "--enable-fdip / --l1i-hwp-type=FDIPPrefetcher requires --caches"

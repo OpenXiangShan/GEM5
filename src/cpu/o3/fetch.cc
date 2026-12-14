@@ -1513,7 +1513,7 @@ void
 Fetch::issueIcachePrefetchHints()
 {
     if (cpu->fdipPrefetcher == nullptr || dbpbtb == nullptr ||
-        isTraceMode() || cpu->drainState() != DrainState::Running) {
+        cpu->drainState() != DrainState::Running) {
         return;
     }
 
@@ -1522,6 +1522,7 @@ Fetch::issueIcachePrefetchHints()
         return;
     }
 
+    const bool trace_mode = isTraceMode();
     using branch_prediction::btb_pred::FetchTargetId;
     // Arbitrate at most one FDIP bundle per cycle across active threads on
     // the shared L1I S0 port, rotating round-robin.
@@ -1534,6 +1535,9 @@ Fetch::issueIcachePrefetchHints()
         if ((tid == 0 && interruptPending) || fetchStatus[tid] == Idle ||
             fetchStatus[tid] == Squashing ||
             fetchStatus[tid] == TrapPending) {
+            continue;
+        }
+        if (trace_mode && traceFetch->isInputExhausted(tid)) {
             continue;
         }
         if (!dbpbtb->ftqHasFetching(tid)) {
@@ -1563,8 +1567,7 @@ Fetch::issueIcachePrefetchHints()
 
         const auto first_pred = dbpbtb->ftqFetchBlockById(tid, first_id);
         const auto first_lines = fdipTargetLines(
-            first_id, first_pred.startPC, first_pred.demandEndPC(),
-            cacheBlkSize, fetchBufferSize);
+            first_pred, cacheBlkSize, fetchBufferSize, trace_mode);
 
         FdipTargetLines second_lines;
         const FdipTargetLines *second_ptr = nullptr;
@@ -1574,8 +1577,7 @@ Fetch::issueIcachePrefetchHints()
             dbpbtb->ftqHasTarget(tid, next_id)) {
             const auto second_pred = dbpbtb->ftqFetchBlockById(tid, next_id);
             second_lines = fdipTargetLines(
-                next_id, second_pred.startPC, second_pred.demandEndPC(),
-                cacheBlkSize, fetchBufferSize);
+                second_pred, cacheBlkSize, fetchBufferSize, trace_mode);
             second_ptr = &second_lines;
         }
 
