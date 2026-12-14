@@ -1140,25 +1140,15 @@ def xiangshan_system_init(*, smt=False):
         help="Collect detailed BPU CSV profiles and phase histories (off by default)",
     )
     parser.add_argument(
-        "--disable-bpu-profiler",
-        dest="enable_bpu_profiler",
-        action="store_false",
-        default=False,
-        help="Disable detailed BPU CSV profiles and phase histories",
-    )
-    parser.add_argument(
         "--enable-load-triple",
         action="store_true",
         help="Collect repeated committed load PC/address/value triples",
     )
     parser.add_argument(
-        "--enable-dip", dest="enable_dip", action="store_true", default=False,
+        "--enable-dip",
+        action="store_true",
         help="Enable DIP dispatch per-instruction cycle stacks "
              "(off by default, requires Classic without SMT)",
-    )
-    parser.add_argument(
-        "--disable-dip", dest="enable_dip", action="store_false", default=False,
-        help="Disable DIP dispatch per-instruction cycle stacks",
     )
     parser.add_argument(
         "--disable-profile-report", dest="profile_report",
@@ -1170,16 +1160,8 @@ def xiangshan_system_init(*, smt=False):
     parser.add_argument(
         "--enable-tea",
         action="store_true",
-        default=False,
         help="Enable O3 Timing Event Attribution sampling "
              "(off by default, requires Classic)",
-    )
-    parser.add_argument(
-        "--disable-tea",
-        dest="enable_tea",
-        action="store_false",
-        default=False,
-        help="Disable O3 Timing Event Attribution sampling",
     )
     parser.add_argument(
         "--tea-sample-period",

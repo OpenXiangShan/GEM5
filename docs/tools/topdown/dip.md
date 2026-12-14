@@ -23,8 +23,6 @@ DIP and TEA require the classic memory system because Ruby does not
 supply cache-depth metadata. DIP additionally requires a single thread
 per CPU and rejects `--smt`.
 
-Use `--disable-dip` to turn DIP off; `--enable-dip` explicitly turns it on
-for non-SMT runs.
 `--dip-sample-period=N` samples every N active CPU ticks;
 zero and one enumerate every tick. TEA and DIP can run together. DIP also
 preserves fetch cache-line miss metadata when TEA is disabled.

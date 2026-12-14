@@ -60,10 +60,9 @@ Normal single-core GCPT slices use their embedded restorer.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--enable-tea` | Off | Create the TEA tracker and enable attribution |
-| `--disable-tea` | Not set | Disable the TEA tracker and attribution |
 | `--tea-sample-period=N` | `1` | Sample every N CPU cycles; both `0` and `1` sample every cycle |
 
-Use `--disable-tea` to disable TEA. Setting the sample period to `0` does not
+Omit `--enable-tea` to keep TEA off. Setting the sample period to `0` does not
 disable it. Ruby lacks cache-depth attribution and rejects both
 `--enable-tea` and `--enable-dip`. When disabled,
 TEA creates no tracker, runs no attribution callbacks or event marking, and
