@@ -1487,7 +1487,8 @@ class LSQ
         const StoreBufferEntry &entry,
         DcacheMainPipeS2Callback on_s2_issue = {}) const;
 
-    void markDcacheMainPipeBusyBanks();
+    void markDcacheMainPipeBusyBanks(bool clear = true,
+                                     bool include_store_buffer = true);
 
     bool dcacheBankMaskAny(const DcacheBankMask &mask) const;
     bool dcacheBankMaskOverlap(const DcacheBankMask &lhs,

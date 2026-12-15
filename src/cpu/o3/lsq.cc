@@ -1227,11 +1227,13 @@ LSQ::makeStoreBufferMainPipeRequest(
 }
 
 void
-LSQ::markDcacheMainPipeBusyBanks()
+LSQ::markDcacheMainPipeBusyBanks(bool clear, bool include_store_buffer)
 {
-    for (unsigned div = 0; div < dcacheSetDivNum; ++div) {
-        std::fill(bankOccupied.at(div).begin(), bankOccupied.at(div).end(),
-                  false);
+    if (clear) {
+        for (unsigned div = 0; div < dcacheSetDivNum; ++div) {
+            std::fill(bankOccupied.at(div).begin(), bankOccupied.at(div).end(),
+                      false);
+        }
     }
 
     auto mark_banks = [this](const DcacheMainPipeRequest &req,
@@ -1248,7 +1250,8 @@ LSQ::markDcacheMainPipeBusyBanks()
     const auto &s4_data_write =
         dcacheMainPipeStage(DcacheMainPipeStage::S4DataWrite);
 
-    if (s1_data_read.valid && s1_data_read.req.needDataRead) {
+    if (s1_data_read.valid && s1_data_read.req.needDataRead &&
+        (include_store_buffer || !s1_data_read.req.isStoreBuffer())) {
         mark_banks(s1_data_read.req, s1_data_read.req.readBanks);
     }
     if (s4_data_write.valid && s4_data_write.req.needDataWrite) {
@@ -1689,7 +1692,9 @@ LSQ::processWriteback()
     }
 
     storeBufferWriteback();
-
+    // Keep refill/prefetch requests admitted during advance visible this
+    // cycle, but defer a newly admitted StoreBuffer S1 until next cycle.
+    markDcacheMainPipeBusyBanks(false, false);
 
     // Output backpressure is independent from SQ->SBuffer enqueue ready.
     // Continue offering entries that can allocate or merge; the blocked
