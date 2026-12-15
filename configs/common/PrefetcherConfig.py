@@ -455,21 +455,6 @@ def validate_fdip_options(options, error_fn=fatal, require_caches=False,
     return True
 
 
-def is_pf_buffer_enabled(options):
-    # Enabled by default; --disable-pf-buffer is the only CLI override.
-    return getattr(options, 'enable_pf_buffer', True)
-
-def _configure_pf_buffer(prefetcher, pf_buffer_enabled):
-    if prefetcher != NULL and hasattr(prefetcher, 'use_pf_buffer'):
-        prefetcher.use_pf_buffer = pf_buffer_enabled
-
-def _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled):
-    # These controls are disabled when the pf-buffer handles filtering.
-    if hasattr(prefetcher, 'prefetch_train'):
-        prefetcher.prefetch_train = not pf_buffer_enabled
-    if hasattr(prefetcher, 'queue_filter'):
-        prefetcher.queue_filter = not pf_buffer_enabled
-
 def _set_prefetch_tlb(prefetcher, ptb):
     if isinstance(prefetcher, QueuedPrefetcher):
         prefetcher.prefetch_tlb = ptb
@@ -502,6 +487,9 @@ def _configure_xs_composite_common(prefetcher, options):
         prefetcher.stream_pf_ahead = False
 
 def _configure_xs_composite_default(prefetcher, options):
+    prefetcher.use_xs_rtl_pf_framework = False
+    prefetcher.prefetch_train = True
+    prefetcher.queue_filter = True
     prefetcher.enable_activepage = True
     prefetcher.enable_pht = True
     prefetcher.enable_berti = True
@@ -513,6 +501,9 @@ def _configure_xs_composite_default(prefetcher, options):
     prefetcher.pht_pf_level = options.pht_pf_level
 
 def _configure_xs_composite_kmh_align(prefetcher):
+    prefetcher.use_xs_rtl_pf_framework = True
+    prefetcher.prefetch_train = False
+    prefetcher.queue_filter = False
     prefetcher.enable_activepage = False
     prefetcher.enable_pht = True
     prefetcher.enable_berti = False
@@ -525,7 +516,7 @@ def _configure_xs_composite_kmh_align(prefetcher):
     prefetcher.pht_pf_level = 2
     prefetcher.enable_sms_dynamic_prefetch_level = False
 
-def _configure_xs_composite(prefetcher, options, pf_buffer_enabled):
+def _configure_xs_composite(prefetcher, options):
     _configure_xs_composite_common(prefetcher, options)
 
     # Start from the selected XSComposite profile, then apply explicit overrides.
@@ -544,10 +535,16 @@ def _configure_xs_composite(prefetcher, options, pf_buffer_enabled):
             prefetcher.lldp.training_cpu = (
                 options._lldp_training_cpu if options.l1d_enable_lldp else NULL)
 
-    _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
+    # LLDP's private queue is serviced by the legacy packet arbiter.
+    if prefetcher.enable_lldp:
+        prefetcher.use_xs_rtl_pf_framework = False
+
 
 def _configure_l2_composite_default(prefetcher):
     # Normal L2CompositeWithWorker profile.
+    prefetcher.use_xs_rtl_pf_framework = False
+    prefetcher.prefetch_train = True
+    prefetcher.queue_filter = True
     prefetcher.enable_bop = True
     prefetcher.enable_cdp = True
     prefetcher.enable_cmc = False
@@ -563,6 +560,9 @@ def configure_l2_teacher_student_bop(prefetcher):
 
 def _configure_l2_composite_kmh_align(prefetcher):
     # RTL-aligned L2CompositeWithWorker profile.
+    prefetcher.use_xs_rtl_pf_framework = True
+    prefetcher.prefetch_train = True
+    prefetcher.queue_filter = False
     prefetcher.enable_cmc = False
     prefetcher.enable_bop = True
     prefetcher.enable_cdp = True
@@ -598,31 +598,37 @@ def _configure_l2_composite(prefetcher, prefetcher_name, options):
     if hasattr(options, 'l2_enable_lldp') and hasattr(prefetcher, 'enable_lldp'):
         prefetcher.enable_lldp = options.l2_enable_lldp
 
-def _configure_l2_prefetcher(prefetcher, prefetcher_name, options,
-                             pf_buffer_enabled):
+    # These sources need the wrapper's getPacket() path.
+    if prefetcher_name == 'L2CompositeWithWorkerPrefetcher' and (
+            prefetcher.enable_cmc or prefetcher.enable_despacito_stream or
+            prefetcher.enable_lldp):
+        prefetcher.use_xs_rtl_pf_framework = False
+
+
+def _configure_l2_prefetcher(prefetcher, prefetcher_name, options):
     # classic_l2 attaches the real L2 prefetcher directly to the L2 cache.
     # Aligned L2 uses this level only as a forwarder to l2_wrapper.
     if options.classic_l2:
         _configure_l2_composite(prefetcher, prefetcher_name, options)
-        _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
+        if isinstance(prefetcher, QueuedPrefetcher):
+            prefetcher.use_xs_rtl_pf_framework = False
+            prefetcher.queue_filter = True
         if options.l1_to_l2_pf_hint:
             prefetcher.queue_size = 64
             prefetcher.max_prefetch_requests_with_pending_translation = 128
     else:
         assert prefetcher_name == 'PrefetcherForwarder'
 
-def _configure_l2_wrapper_prefetcher(prefetcher, prefetcher_name, options,
-                                     pf_buffer_enabled):
-    # Aligned L2 attaches the real L2 prefetcher to l2_wrapper.
-    # Classic L2 has no wrapper-level real prefetcher.
-    if not options.classic_l2:
-        _configure_l2_composite(prefetcher, prefetcher_name, options)
-        _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
-        if getattr(options, 'l2_wrapper_prefetch_train', False):
-            prefetcher.prefetch_train = True
-        if options.l1_to_l2_pf_hint:
-            prefetcher.queue_size = 128
-            prefetcher.max_prefetch_requests_with_pending_translation = 128
+
+def _configure_l2_wrapper_prefetcher(prefetcher, prefetcher_name, options):
+    if options.classic_l2:
+        return
+
+    _configure_l2_composite(prefetcher, prefetcher_name, options)
+    if options.l1_to_l2_pf_hint:
+        prefetcher.queue_size = 128
+        prefetcher.max_prefetch_requests_with_pending_translation = 128
+
 
 def _configure_l3_prefetcher(prefetcher, options):
     if options.l2_to_l3_pf_hint:
@@ -633,13 +639,10 @@ def create_prefetcher(cpu, cache_level, options):
     prefetcher_attr = '{}_hwp_type'.format(cache_level)
     prefetcher_name = ''
     prefetcher = NULL
-    pf_buffer_enabled = is_pf_buffer_enabled(options)
     if hasattr(options, prefetcher_attr):
         prefetcher_name = getattr(options, prefetcher_attr)
         prefetcher = _get_hwp(prefetcher_name)
         print(f"create_prefetcher at {cache_level}: {prefetcher_name}")
-
-    _configure_pf_buffer(prefetcher, pf_buffer_enabled)
 
     if prefetcher == NULL:
         return NULL
@@ -695,21 +698,18 @@ def create_prefetcher(cpu, cache_level, options):
         return prefetcher
 
     if prefetcher_name == 'LLDPrefetcher':
-        prefetcher.use_pf_buffer = False
         if cache_level == 'l1d':
             prefetcher.training_cpu = cpu
         return prefetcher
 
     if prefetcher_name == 'XSCompositePrefetcher':
-        _configure_xs_composite(prefetcher, options, pf_buffer_enabled)
+        _configure_xs_composite(prefetcher, options)
 
     if cache_level == 'l2':
-        _configure_l2_prefetcher(prefetcher, prefetcher_name, options,
-                                 pf_buffer_enabled)
+        _configure_l2_prefetcher(prefetcher, prefetcher_name, options)
 
     if cache_level == 'l2_wrapper':
-        _configure_l2_wrapper_prefetcher(prefetcher, prefetcher_name, options,
-                                         pf_buffer_enabled)
+        _configure_l2_wrapper_prefetcher(prefetcher, prefetcher_name, options)
 
     if cache_level == 'l3':
         _configure_l3_prefetcher(prefetcher, options)

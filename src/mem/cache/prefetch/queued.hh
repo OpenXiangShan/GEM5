@@ -61,8 +61,14 @@ namespace prefetch
 
 using PFTriggerInfo = Base::PFtriggerInfo;
 
+struct BufferedPrefetchRequest;
+class PFRequestBuffer;
+
 class Queued : public Base
 {
+    friend struct BufferedPrefetchRequest;
+    friend class PFRequestBuffer;
+
   public:
     struct PrefetchCmd
     {
@@ -386,6 +392,16 @@ class Queued : public Base
                                    PrefetchSourceType source, bool miss_repeat);
     PacketPtr getPacket() override;
 
+    /** Transfer a translated packet and its ready tick to the next level. */
+    void sendPrefetchHint(PacketPtr pkt, unsigned destination, Tick ready);
+    /** Adapt a packet hint for receivers using the legacy rxHint interface. */
+    void recvPrefetchHint(PacketPtr pkt, unsigned destination,
+                          Tick ready) override;
+    // Schedule source input and translation processing on the next edge.
+    void schedulePrefetchBufferProcessing();
+    // Notify the consumer when a request becomes eligible for output.
+    virtual void notifyPrefetchReady(Tick ready);
+
     bool hasPendingPacket() override;
 
     bool admitIncomingPrefetchPacket(const PacketPtr &pkt) override;
@@ -416,6 +432,8 @@ class Queued : public Base
     void processMissingTranslations(unsigned max);
 
     virtual bool usePrefetchTlb(PrefetchSourceType source) const;
+    // Both translation paths route by the producer of the VA candidate.
+    BaseTLB *translationTlb(PrefetchSourceType source) const;
 
     /**
      * Indicates that the translation of the address of the provided  deferred
@@ -506,35 +524,13 @@ class Queued : public Base
     }
     void offloadToDownStream() override;
   protected:
-    const bool usePFBuffer{false};
-    std::list<AddrPriority> PFRequestBuffer;
-    const int max_pf_buffer_size{8};
-    //here we implement a buffer that drop the pf requests when the buffer is full
-    virtual void InsertPFRequestToBuffer(const AddrPriority &addr_prio) {
-        if (PFRequestBuffer.size() < max_pf_buffer_size) {
-            PFRequestBuffer.push_back(addr_prio);
-        }else{
-            PFRequestBuffer.pop_front();
-            PFRequestBuffer.push_back(addr_prio);
-        }
-    };
-    /** Event to handle the delay queue processing */
-    void PFSendEventWrapper();
-    EventFunctionWrapper PFReqSendEvent;
-
-  public:
-    virtual bool hasPFRequestsInBuffer()  {
-        return !PFRequestBuffer.empty();
-    }
-    virtual bool GetPFRequestsFromBuffer(std::vector<AddrPriority> &addresses) {
-        if (PFRequestBuffer.empty()) {
-            return false;
-        }
-        AddrPriority addr_prio = PFRequestBuffer.front();
-        PFRequestBuffer.pop_front();
-        addresses.push_back(addr_prio);
-        return true;
-    };
+    // Composites read the configuration. Children check their bound resources.
+    const bool useXsRtlPfFramework{false};
+    /** Select source buffering in place of the shared Queued path. */
+    virtual bool xsRtlPfFrameworkEnabled() const { return false; }
+    /** Arbitrate pending inputs and translation requests on a clock edge. */
+    virtual void processPrefetchBuffers() {}
+    EventFunctionWrapper prefetchBufferEvent;
 };
 
 } // namespace prefetch
