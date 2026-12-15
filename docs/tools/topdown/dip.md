@@ -5,26 +5,24 @@ implementation follows the per-slot attribution policy in Figure 3 of
 *Chips Need DIP: Time-Proportional Per-Instruction Cycle Stacks at Dispatch*
 (ASPLOS 2026, DOI 10.1145/3779212.3790139).
 
-DIP and TEA are enabled by default with the single-thread XiangShan
-configuration. DIP defaults off with `--smt`; explicitly enabling it with SMT
-is rejected because its dispatch-slot attribution currently supports one
-thread per CPU:
+DIP, TEA and detailed BPU profiling are off by default. Use
+`--enable-dip`, `--enable-tea` and `--enable-bpu-profiler` independently.
+To enable all three on a single-thread Classic run, use the following command.
 
 ```sh
 build/RISCV/gem5.opt configs/example/kmhv3.py \
-    --generic-rv-cpt=<checkpoint.zstd>
+    --generic-rv-cpt=/path/to/checkpoint.zstd \
+    --enable-dip --enable-tea --enable-bpu-profiler
 ```
 
 Difftest is enabled by default. Configure its reference model with
 `--difftest-ref-so=<reference.so>` or `GCBV_REF_SO`; use `--disable-difftest`
 when running without a reference model.
 
-DIP requires the classic memory system. With Ruby, pass both `--disable-dip`
-and `--disable-tea`, because Ruby does not supply the cache-depth metadata used
-for frontend events.
+DIP and TEA require the classic memory system because Ruby does not
+supply cache-depth metadata. DIP additionally requires a single thread
+per CPU and rejects `--smt`.
 
-Use `--disable-dip` to turn DIP off; `--enable-dip` explicitly turns it on
-for non-SMT runs.
 `--dip-sample-period=N` samples every N active CPU ticks;
 zero and one enumerate every tick. TEA and DIP can run together. DIP also
 preserves fetch cache-line miss metadata when TEA is disabled.

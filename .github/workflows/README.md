@@ -84,6 +84,20 @@ self-hosted runner，并没有分别验证 Ubuntu 20.04/22.04/24.04；README 中
 - `idealkmhv3.py` 默认关闭动态预取；`smt_idealkmhv3.py` 保持当前默认行为
 - 需要手动切换动态预取时，请在 `manual-perf.yml` 的 `extra_args` 中直接写 `--enable-dynamic-pf=True|False`
 
+### 性能分析开关
+
+在 Actions → Manual Performance Test → Run workflow 中可独立勾选以下三项，默认均不勾选。
+
+| 复选框 | 传给 gem5 的参数 | 适用范围 |
+| --- | --- | --- |
+| Enable DIP dispatch profiling | `--enable-dip` | 单线程 Classic |
+| Enable TEA timing attribution | `--enable-tea` | Classic，支持 SMT |
+| Enable BPU profiler | `--enable-bpu-profiler` | 详细 BPU CSV 和阶段历史 |
+
+运行脚本会跳过当前配置不支持的勾选项，并在 Actions 日志中给出警告。
+`extra_args` 中直接填写的参数会保留，勾选同一项不会重复追加。可在结果目录的
+`metadata.txt` 中查看最终参数。测试旧分支时，未勾选项沿用该分支的默认值。
+
 ### Dynamic Prefetch Toggle
 
 `manual-perf.yml` 不再提供独立的动态预取输入。相关行为由 `extra_args` 显式控制：
@@ -182,6 +196,8 @@ workflow 的并行 runner 传递。
 #### 5. 其他测试
 - `gem5-vector.yml` - RVV 扩展测试
 - `gem5-ideal-btb-perf-weekly.yml` - 定时任务（每周四），全部 13 个性能任务使用默认共享池，包括 GCC16/XSCC SPEC06、SPEC17 和 SPEC26 的 align 与 ideal 回归、SPEC06/SPEC17 SMT 回归、GCC12 动态预取回归，以及 Google/CBP trace 回归。每个任务沿用模板的每节点 32 个并发。
+
+Weekly 的单线程 SPEC 任务默认开启 DIP、TEA 和 BPU profiler，SMT SPEC 任务仅开启 TEA 和 BPU profiler。手动重跑 Weekly 时也使用这些设置。Trace 和 RVWMO 任务保持原配置。
 
 共享执行器每次向远端派发前要求 `MemAvailable > max(总内存 × 10%, 64 GiB)`。
 内存不足或探测失败时跳过该机，至少 60 秒后重试；任务保留在队列中，不因内存拒绝而回退本机。

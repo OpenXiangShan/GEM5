@@ -107,6 +107,25 @@ def prepare_command(repo, profile, args):
         a.replace("${GEM5_HOME}", str(repo)).replace("$GEM5_HOME", str(repo))
         for a in shlex.split(args.extra_args)
     ]
+    smt = (
+        profile.mode == "smt"
+        or config.name == "smt_idealkmhv3.py"
+        or "--smt" in extra
+    )
+    ruby = "--ruby" in extra
+    for flag, enabled, supported in (
+        ("--enable-dip", args.enable_dip, not smt and not ruby),
+        ("--enable-tea", args.enable_tea, not ruby),
+        ("--enable-bpu-profiler", args.enable_bpu_profiler, True),
+    ):
+        if not enabled or flag in extra:
+            continue
+        if supported:
+            extra.append(flag)
+        else:
+            reason = "Ruby" if ruby else "SMT"
+            print(f"::warning::Skipping {flag} for {reason}", file=sys.stderr)
+
     env = simulation_env()
     env.update(GEM5_HOME=str(repo), GEM5_BUILD_TYPE=args.build_type)
     for key in CHECKPOINT_ENV:
@@ -162,6 +181,8 @@ def main():
         "distributed-servers",
     ):
         parser.add_argument("--" + flag, default="")
+    for flag in ("--enable-dip", "--enable-tea", "--enable-bpu-profiler"):
+        parser.add_argument(flag, action="store_true")
     parser.add_argument(
         "--check-result", action=argparse.BooleanOptionalAction, default=True
     )
