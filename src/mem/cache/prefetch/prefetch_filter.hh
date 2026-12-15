@@ -1,18 +1,18 @@
-// PrefetchFilter header moved out of sms.hh
-
 #ifndef GEM5_PREFETCH_FILTER_HH
 #define GEM5_PREFETCH_FILTER_HH
 
+#include <array>
 #include <cstdint>
-#include <memory>
+#include <functional>
+#include <optional>
 #include <string>
-#include <vector>
+#include <utility>
 
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "mem/cache/prefetch/associative_set.hh"
 #include "mem/cache/prefetch/context_key.hh"
-#include "mem/cache/prefetch/queued.hh"  // for AddrPriority and PrefetchSourceType
+#include "mem/cache/prefetch/pf_request_buffer.hh"
 #include "mem/cache/tags/tagged_entry.hh"
 
 namespace gem5 {
@@ -21,91 +21,44 @@ class BaseIndexingPolicy;
 class Base;
 namespace replacement_policy { class Base; }
 using AddrPriority = gem5::prefetch::Queued::AddrPriority;
+/** Offer a virtual region and block mask to the parent's input arbiter. */
+using InsertRegionCallback = std::function<void(
+    Addr base, uint64_t bits, unsigned level, const PFTriggerInfo &trigger)>;
+
+/** Merge block masks and translate each resident region as a unit. */
 class PrefetchFilter
 {
   public:
-  using TriggerInfo = Base::PFtriggerInfo;
+    using TriggerInfo = Base::PFtriggerInfo;
 
+    /** One virtual region with a shared translation and per-level masks. */
     struct Entry : public TaggedEntry
     {
-        Addr region_addr;    // region number (Vaddr[38:10] or Paddr[35:10] when paddr_valid)
-        uint64_t region_bits; // which blocks in region should be prefetched (runtime width)
-        uint64_t filter_bits; // which prefetch requests have been issued
-        uint64_t l1_bits;     // blocks whose destination is L1
-        uint64_t l2_bits;     // blocks whose destination is L2
-        uint64_t l3_bits;     // blocks whose destination is L3
-        uint8_t alias_bits;   // Vaddr[13:12] for VIPT aliasing,not needed
-        bool paddr_valid;     // true if region_addr is physical
-        bool decr_mode;       // 1 if decrementing prefetch mode
-        uint64_t PFlevel;      // prefetch level for this region, L1/L2/L3
-        ContextID contextId;   // VA namespace of this region
-        std::vector<std::unique_ptr<TriggerInfo>> bitTriggers;
+        Addr region_addr;     // Virtual region number used for matching
+        uint64_t filter_bits; // Blocks already sent to their target level
+        uint64_t l1_bits;     // Blocks targeting L1
+        uint64_t l2_bits;     // Blocks targeting L2
+        uint64_t l3_bits;     // Blocks targeting L3
+        bool decr_mode;       // Select the highest pending block first
+        ContextID contextId;  // Trigger context used for region matching
+        // All blocks share the region base PA and ready tick.
+        std::optional<BufferedPrefetchRequest> request;
+        uint64_t generation{0};  // Allocation ID for callbacks and handles
+        bool translating{false}; // Region translation in flight
 
         Entry()
-            : TaggedEntry(), region_addr(0), region_bits(0), filter_bits(0),
-              l1_bits(0), l2_bits(0), l3_bits(0), alias_bits(0),
-              paddr_valid(false), decr_mode(false), PFlevel(0),
-              contextId(InvalidContextID) {}
+            : TaggedEntry(), region_addr(0), filter_bits(0),
+              l1_bits(0), l2_bits(0), l3_bits(0),
+              decr_mode(false), contextId(InvalidContextID) {}
 
-        Entry(const Entry &other)
-            : TaggedEntry(other),
-              region_addr(other.region_addr),
-              region_bits(other.region_bits),
-              filter_bits(other.filter_bits),
-              l1_bits(other.l1_bits),
-              l2_bits(other.l2_bits),
-              l3_bits(other.l3_bits),
-              alias_bits(other.alias_bits),
-              paddr_valid(other.paddr_valid),
-              decr_mode(other.decr_mode),
-              PFlevel(other.PFlevel),
-              contextId(other.contextId)
+        bool readyForTranslation() const
         {
-            copyTriggers(other);
+            return isValid() && request && !request->paddr && !translating;
         }
 
-        Entry& operator=(const Entry &other)
+        bool hasPhysicalAddress() const
         {
-            if (this != &other) {
-                TaggedEntry::operator=(other);
-                region_addr = other.region_addr;
-                region_bits = other.region_bits;
-                filter_bits = other.filter_bits;
-                l1_bits = other.l1_bits;
-                l2_bits = other.l2_bits;
-                l3_bits = other.l3_bits;
-                alias_bits = other.alias_bits;
-                paddr_valid = other.paddr_valid;
-                decr_mode = other.decr_mode;
-                PFlevel = other.PFlevel;
-                contextId = other.contextId;
-                copyTriggers(other);
-            }
-            return *this;
-        }
-
-        Entry(Entry &&) noexcept = default;
-        Entry& operator=(Entry &&) noexcept = default;
-        ~Entry() = default;
-
-        void _setSecure(bool is_secure) {
-            if (is_secure) TaggedEntry::setSecure();
-        }
-
-      private:
-        void copyTriggers(const Entry &other)
-        {
-            bitTriggers.clear();
-            bitTriggers.reserve(other.bitTriggers.size());
-            for (const auto &src : other.bitTriggers) {
-                if (src) {
-                    PacketPtr pkt = src->pkt;
-                    bitTriggers.emplace_back(
-                        std::make_unique<TriggerInfo>(pkt, *(src->pfi_old)));
-                } else {
-                    bitTriggers.emplace_back(nullptr);
-                }
-            }
+            return isValid() && request && request->paddr;
         }
     };
 
@@ -118,51 +71,42 @@ class PrefetchFilter
       const std::string &name = "prefetch_filter");
     ~PrefetchFilter();
 
-    // Lookup entry by virtual address (uses VA->region conversion and TaggedEntry tag)
-    Entry* findByVaddr(Addr vaddr, bool is_secure = false);
-
-    // Lookup by region number (region = vaddr / REGION_SIZE)
-    Entry* findByRegion(Addr region, bool is_secure = false);
-
-    // Allocate or replace an entry for this vaddr/region. Returns the entry pointer.
-    Entry* allocateForVaddr(Addr vaddr, bool is_secure = false, Addr region_addr = 0);
-
-    // Mark that a specific block index in region has been issued as prefetch.
-    void markBlockSent(Entry *e, unsigned blk_idx);
-
-    // Add region_bits (OR) to the entry, marking predicted blocks for prefetch
-    void addRegionBits(Entry *e, uint64_t bits);
-
-    // Insert or update an entry for a given region. If an entry for `region`
-    // exists, OR `region_bits` into the existing entry and return it. If it
-    // doesn't, allocate/overwrite a victim entry and initialize its fields
-    // (filter_bits defaults to 0) and insert it into the table. Returns the
-    // updated or newly inserted Entry pointer.
-    Entry* Insert(Addr region_addr = 0, uint64_t region_bits = 0, uint8_t alias_bits = 0,
-      bool paddr_valid = false, bool decr_mode = false,
-      bool is_secure = false, uint64_t PFlevel = 1,
-      const TriggerInfo *trigger = nullptr, uint64_t l1_bits = 0,
-      uint64_t l2_bits = 0, uint64_t l3_bits = 0);
-    // Get blocks still pending prefetch (region_bits & ~filter_bits)
-    uint64_t pendingBlocks(Entry *e) const;
-
-    // Compute alias bits from virtual address
-    static uint8_t aliasFromVaddr(Addr vaddr) { return (vaddr >> 12) & 0x3; }
+    /** Merge blocks on a hit or prepare the base address of a new region. */
+    bool tryInsert(Queued &owner, Addr region_base, bool decr,
+                   const TriggerInfo &trigger, bool allow_same_page,
+                   const std::array<uint64_t, 3> &bits);
+    bool hasPendingTranslation() const;
+    /** Grant one pending region a TLB lookup in round-robin order. */
+    bool issueTranslation(Queued &owner);
+    Tick nextPrefetchReadyTime(unsigned level) const;
+    /** Select a ready block for this level without marking it sent. */
+    std::optional<ReadyPrefetch> peekReadyPrefetch(unsigned level, Tick now) const;
+    /** Revalidate the selection and mark only the chosen block sent. */
+    PacketPtr takeReadyPrefetch(Queued &owner, unsigned level, uint64_t handle);
 
   private:
     AssociativeSet<Entry> table;
     unsigned regionSize;
     unsigned blkSize;
     unsigned regionBlks;
-    unsigned rrIndex{0};
+    std::array<unsigned, 3> outputIndex{}; // Next region to scan per level
+    unsigned translationIndex{0};          // Next region to scan for the TLB
+    uint64_t nextGeneration{0};
     const unsigned REGION_ADDR_RAW_WIDTH;
     const unsigned vaddrHashWidth; // width for vaddr hash (per chisel spec)
 
-    void ensureTriggerStorage(Entry &e);
-    void storeTriggersForBits(Entry &e, uint64_t bits, const TriggerInfo *trigger);
+    /** Apply the TLB response only to the allocation that requested it. */
+    void finishTranslation(Queued &owner, unsigned slot, uint64_t generation,
+                           std::optional<Addr> paddr);
     uint64_t pendingForLevel(const Entry &e, unsigned level) const;
+    /** Keep the closest target level for each block and return new bits. */
     uint64_t applyLevelBits(Entry &e, uint64_t incoming, unsigned level);
-    void refreshDebugPFLevel(Entry &e);
+    void markBlockSent(Entry *entry, unsigned block);
+    /** Find or allocate the region and return the accepted block mask. */
+    std::pair<Entry *, uint64_t> findOrInsertRegion(
+        Addr region, bool secure, ContextID context, bool decr,
+        const std::array<uint64_t, 3> &bits);
+    void countIssued(unsigned level);
 
     // Compute region-hash tag as described by chisel:
     // low  = region_tag[BLK_ADDR_RAW_WIDTH-1:0]
@@ -172,34 +116,26 @@ class PrefetchFilter
     Addr regionHashTag(Addr vaddr) const;
 
   public:
-    // Statistics for the PrefetchFilter. Parent should be provided by the
-    // owner (e.g. XSCompositePrefetcher::stats) so counters are exposed in
-    // gem5's statistics framework.
+    /** Region-level admission and translation, block-level issue and loss. */
     struct Stats : public statistics::Group
     {
       Stats(statistics::Group *parent, const std::string &name);
-        statistics::Scalar insertCount;
-        statistics::Scalar queryHitCount;
-        statistics::Scalar prefetchIssued;
-        statistics::Scalar replacementCount;
-        statistics::Scalar l1Calls;
-        statistics::Scalar l1Issued;
-        statistics::Scalar l2Calls;
-        statistics::Scalar l2Issued;
-        statistics::Scalar l3Calls;
-        statistics::Scalar l3Issued;
-        statistics::Scalar hashcollisionCount;
-        statistics::Scalar contextAliasCount;
+        statistics::Scalar insertCount;         // Region lookups
+        statistics::Scalar queryHitCount;       // Resident region matches
+        statistics::Scalar prefetchIssued;      // Blocks taken across levels
+        statistics::Scalar replacementCount;    // All new region allocations
+        statistics::Scalar l1Issued;            // Blocks taken for L1
+        statistics::Scalar l2Issued;            // Blocks taken for L2
+        statistics::Scalar l3Issued;            // Blocks taken for L3
+        statistics::Scalar hashcollisionCount;  // Tag matches rejected
+        statistics::Scalar contextAliasCount;   // Same VA in another context
+        statistics::Scalar translationRequests; // Region lookups sent to TLB
+        statistics::Scalar translationSuccess;  // Region PAs installed
+        statistics::Scalar translationFaults;   // Regions dropped on failure
+        statistics::Scalar overwrittenBlocks;   // Unsent blocks evicted
+        statistics::Scalar inputConflicts;      // Same-cycle input conflicts
     } stats;
     PrefetchSourceType pfSourceType;
-    const std::string table_name;
-  public:
-  // Select next prefetch address from the filter table using a round-robin
-  // arbiter. Returns true and pushes an AddrPriority into `addresses` if a candidate is found.
-  bool GetPFAddrL1(std::vector<AddrPriority> &addresses);
-  bool GetPFAddrL2(std::vector<AddrPriority> &addresses);
-  bool GetPFAddrL3(std::vector<AddrPriority> &addresses);
-  bool hasPFRequestsInBuffer();
 };
 
 } // namespace prefetch
