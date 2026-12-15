@@ -217,6 +217,12 @@ class KMHV3Scheduler(Scheduler):
             IssuePort(fu=[IntALU(), IntDiv(), IntMisc()],
                       rp=[IntRD(10, 0), IntRD(11, 1)])
         ]),
+        IssueQue(name='intIQ6', inports=2, size=20, oports=[
+            IssuePort(fu=[IntALU()])
+        ]),
+        IssueQue(name='intIQ7', inports=2, size=20, oports=[
+            IssuePort(fu=[IntALU()])
+        ]),
     ]
     __memIQs = [
         IssueQue(name='ld0', inports=2, size=20, oports=[
@@ -228,6 +234,9 @@ class KMHV3Scheduler(Scheduler):
         IssueQue(name='ld2', inports=2, size=20, oports=[
             IssuePort(fu=[ReadPort()],
                       rp=[IntRD(11, 0)])]),
+        IssueQue(name='ld3', inports=2, size=20, oports=[
+            IssuePort(fu=[ReadPort()])
+        ]),
         IssueQue(name='sta0', inports=2, size=16, oports=[
             IssuePort(fu=[WritePort()],
                       rp=[IntRD(6, 1)])]),
@@ -257,6 +266,12 @@ class KMHV3Scheduler(Scheduler):
         IssueQue(name='fpIQ3', inports=2, size=20, oports=[
             IssuePort(fu=[FP_ALU(), FP_MAC()],
                       rp=[FpRD(9,0), FpRD(10,0), FpRD(11,0)])
+        ]),
+        IssueQue(name='fpIQ4', inports=2, size=20, oports=[
+            IssuePort(fu=[FP_ALU(), FP_MAC()])
+        ]),
+        IssueQue(name='fpIQ5', inports=2, size=20, oports=[
+            IssuePort(fu=[FP_ALU(), FP_MAC()])
         ]),
     ]
     __vecIQs = [

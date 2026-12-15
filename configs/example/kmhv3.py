@@ -52,22 +52,22 @@ def setKmhV3Params(args, system):
 
         # decode
         cpu.fetchToDecodeDelay = 3
-        cpu.decodeWidth = 8
+        cpu.decodeWidth = 10
         cpu.enable_loadFusion = False
         cpu.enableConstantFolding = False
         cpu.enableDecodeFusionCompaction = False
 
         # rename
-        cpu.renameWidth = 8
-        cpu.numPhysIntRegs = 224
-        cpu.numPhysFloatRegs = 256
+        cpu.renameWidth = 10
+        cpu.numPhysIntRegs = 272
+        cpu.numPhysFloatRegs = 320
         cpu.enable_storeSet_train = True
         cpu.EnablePHASTMDP = False
 
         # dispatch
         cpu.enableDispatchStage = False
-        cpu.numDQEntries = [8, 8, 8]
-        cpu.dispWidth = [8, 8, 8]
+        cpu.numDQEntries = [10, 10, 10]
+        cpu.dispWidth = [10, 10, 10]
 
         # scheduler
         if args.enable_spmt:
@@ -110,11 +110,13 @@ def setKmhV3Params(args, system):
             cpu.scheduler.IQs[2].oports[1].rp = [IntRD(4, 1), IntRD(5, 1)]
 
         # rob
-        cpu.commitWidth = 8
-        cpu.squashWidth = 8
-        cpu.phyregReleaseWidth = 8
-        configure_kmhv3_rob(cpu, args)
-        cpu.numRABEntries = 352
+        cpu.commitWidth = 10
+        cpu.squashWidth = 10
+        cpu.phyregReleaseWidth = 10
+        cpu.RobCompressPolicy = 'none'
+        cpu.CROB_instPerGroup = 1
+        cpu.numROBEntries = 512 if args.rob_total_entry is None else args.rob_total_entry
+        cpu.numRABEntries = 512
         cpu.robWalkPolicy = args.rob_walk_policy
 
         if args.enable_value_prediction:
