@@ -1,4 +1,4 @@
-"""Report SPEC06 0.3c Align scores for a PR head and its merge base on xs-dev."""
+"""Report SPEC06 0.3c scores for a PR head and its merge base on xs-dev."""
 
 import json
 import os
@@ -11,7 +11,7 @@ from repo_status import GitHub, deepseek, neutralize_mentions
 from .pr_03spec_metrics import METRICS, SUITES
 
 
-PROMPT = """Review this gem5 SPEC06 0.3c Align comparison in English.
+PROMPT = """Review this gem5 SPEC06 0.3c performance comparison in English.
 Write up to three short bullets covering overall change, gains and regressions.
 Cite paired weighted counters by benchmark and value. Changes in percentages
 are percentage points. Separate observations from hypotheses. One sampled run
@@ -113,7 +113,7 @@ def report(pr, env):
     )
     head = pr["head"]["sha"]
     baseline = env["BASE_RUN_ID"]
-    title = "### SPEC06 GCC16 0.3c · Align (`kmhv3.py`)"
+    title = f"### {env['REPORT_TITLE']}"
     tested = f"[PR head `{head[:12]}`]({runs}/{env['GITHUB_RUN_ID']})"
     header = f"{title}\n\n{tested}"
     if env["PERF_RESULT"] != "success":

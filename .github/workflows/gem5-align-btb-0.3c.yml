@@ -33,53 +33,15 @@ jobs:
     if: >-
       !cancelled() && github.event_name == 'pull_request_target' &&
       needs.perf_test.result != 'skipped'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    uses: ./.github/workflows/gem5-pr-spec06-report.yml
+    with:
+      perf_result: ${{ needs.perf_test.result }}
+      baseline_workflow: gem5-align-btb-0.3c.yml
+      artifact_name: score-spec06-rva23-novec-gcc16-0.3c
+      report_title: SPEC06 GCC16 0.3c · Align (`kmhv3.py`)
     permissions:
       actions: read
       contents: read
       pull-requests: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.workflow_sha }}
-          sparse-checkout: |
-            util/xs_scripts/ci
-            .github/scripts
-          persist-credentials: false
-      - name: Download Align scores for the PR head and its merge base
-        id: scores
-        if: needs.perf_test.result == 'success'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          ARTIFACT: score-spec06-rva23-novec-gcc16-0.3c
-        run: |
-          merge_base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" \
-            --jq '.merge_base_commit.sha // empty')
-          if [[ -z "$merge_base" ]]; then
-            echo "::error::GitHub did not return a merge base for $BASE_SHA and $HEAD_SHA"
-            exit 1
-          fi
-          echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
-          base_run=$(gh run list --workflow gem5-align-btb-0.3c.yml --event push \
-            --branch xs-dev --commit "$merge_base" --status success --limit 1 \
-            --json databaseId --jq '.[0].databaseId // empty')
-          echo "base_run=$base_run" >> "$GITHUB_OUTPUT"
-          if [[ -n "$base_run" ]]; then
-            gh run download "$base_run" -n "$ARTIFACT" -D "$RUNNER_TEMP/base"
-            gh run download "$GITHUB_RUN_ID" -n "$ARTIFACT" -D "$RUNNER_TEMP/pr"
-          else
-            echo "::warning::No successful xs-dev Align push for merge base $merge_base"
-          fi
-      - name: Analyze counters and comment on the PR
-        if: ${{ !cancelled() }}
-        env:
-          PYTHONPATH: .github/scripts
-          PERF_RESULT: ${{ needs.perf_test.result }}
-          MERGE_BASE_SHA: ${{ steps.scores.outputs.merge_base }}
-          BASE_RUN_ID: ${{ steps.scores.outputs.base_run }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-        run: python3 -m util.xs_scripts.ci.pr_03spec_report
+    secrets:
+      deepseek_api_key: ${{ secrets.DEEPSEEK_API_KEY }}

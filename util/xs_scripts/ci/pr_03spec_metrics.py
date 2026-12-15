@@ -1,4 +1,4 @@
-"""Save Align scores and weighted counters for SPEC06 0.3c PR comparisons."""
+"""Save scores and weighted counters for SPEC06 0.3c PR comparisons."""
 
 import csv
 import hashlib
