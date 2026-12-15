@@ -1487,7 +1487,8 @@ class LSQ
         const StoreBufferEntry &entry,
         DcacheMainPipeS2Callback on_s2_issue = {}) const;
 
-    void markDcacheMainPipeBusyBanks();
+    void snapshotDcacheMainPipeBanks(
+        std::vector<std::vector<bool>> &banks) const;
 
     bool dcacheBankMaskAny(const DcacheBankMask &mask) const;
     bool dcacheBankMaskOverlap(const DcacheBankMask &lhs,
@@ -1506,6 +1507,8 @@ class LSQ
     struct NullStruct {};
     boost::compute::detail::lru_cache<uint64_t, NullStruct> recentlyloadAddr;
     std::vector<std::vector<bool>> bankOccupied;
+    // Next-cycle MainPipe occupancy, including requests accepted in S0 now.
+    std::vector<std::vector<bool>> bankOccupiedNext;
 
     void notifyDcacheRefill(
         Addr addr, bool need_data_read = true,

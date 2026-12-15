@@ -843,6 +843,8 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
     storeBuffer.setMaxThread(numThreads);
     storeBuffer.setEnableSpMT(enableSpMT);
     bankOccupied.resize(dcacheSetDivNum, std::vector<bool>(numBank, false));
+    bankOccupiedNext.resize(dcacheSetDivNum,
+                            std::vector<bool>(numBank, false));
 }
 
 
@@ -980,6 +982,8 @@ LSQ::tick()
 void
 LSQ::clearAddresses()
 {
+    // Promote the previous MainPipe edge into the view used by this tick's loads.
+    bankOccupied = bankOccupiedNext;
     advanceDcacheMainPipe();
     recentlyloadAddr.clear();
 }
@@ -1223,18 +1227,19 @@ LSQ::makeStoreBufferMainPipeRequest(
 }
 
 void
-LSQ::markDcacheMainPipeBusyBanks()
+LSQ::snapshotDcacheMainPipeBanks(
+    std::vector<std::vector<bool>> &banks) const
 {
     for (unsigned div = 0; div < dcacheSetDivNum; ++div) {
-        std::fill(bankOccupied.at(div).begin(), bankOccupied.at(div).end(),
+        std::fill(banks.at(div).begin(), banks.at(div).end(),
                   false);
     }
 
-    auto mark_banks = [this](const DcacheMainPipeRequest &req,
-                             const DcacheBankMask &mask) {
+    auto mark_banks = [this, &banks](const DcacheMainPipeRequest &req,
+                                     const DcacheBankMask &mask) {
         for (unsigned bank = 0; bank < numBank; ++bank) {
             if (mask.at(bank)) {
-                bankOccupied.at(req.div).at(bank) = true;
+                banks.at(req.div).at(bank) = true;
             }
         }
     };
@@ -1685,7 +1690,8 @@ LSQ::processWriteback()
     }
 
     storeBufferWriteback();
-    markDcacheMainPipeBusyBanks();
+    // S0 admissions in this tick become visible to LoadPipe next tick.
+    snapshotDcacheMainPipeBanks(bankOccupiedNext);
 
 
     // Output backpressure is independent from SQ->SBuffer enqueue ready.
