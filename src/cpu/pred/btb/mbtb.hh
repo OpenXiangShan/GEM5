@@ -107,8 +107,9 @@ class MBTB : public TimedBaseBTBPredictor
     typedef struct TickedBTBEntry : public BTBEntry
     {
         uint64_t tick;  // timestamp for MRU replacement
-        TickedBTBEntry(const BTBEntry &entry, uint64_t tick)
-            : BTBEntry(entry), tick(tick) {}
+        ThreadID owner = 0; // Destination of an eviction to a private VC.
+        TickedBTBEntry(const BTBEntry &entry, uint64_t tick, ThreadID owner)
+            : BTBEntry(entry), tick(tick), owner(owner) {}
         TickedBTBEntry() : tick(0) {}
     }TickedBTBEntry;
 
@@ -149,7 +150,7 @@ class MBTB : public TimedBaseBTBPredictor
                       std::vector<FullBTBPrediction> &stagePreds) override;
 
     std::vector<BranchPrediction> getPredictedEntriesNoSideEffect(
-        Addr startAddr, ThreadID tid, uint8_t asidHash) const;
+        Addr startAddr, ThreadID tid) const;
 
     /** Get prediction BTBMeta
      *  @return Returns the prediction meta
@@ -216,12 +217,9 @@ class MBTB : public TimedBaseBTBPredictor
      *  @param inst_PC The branch to look up.
      *  @return Returns the index into the BTB.
      */
-    inline Addr getIndex(Addr instPC, uint8_t asidHash,
-                         ThreadID tid) const {
+    inline Addr getIndex(Addr instPC, ThreadID tid) const {
         Addr baseIndex = (instPC >> idxShiftAmt) & idxMask;
-        Addr index = xorAsidHashIntoIndex(
-            baseIndex, floorLog2(numSets), asidHash);
-        return partitionIndex(index, numSets, tid);
+        return partitionIndex(baseIndex, numSets, tid);
     }
 
     /** Returns the tag bits of a given address.
@@ -230,11 +228,10 @@ class MBTB : public TimedBaseBTBPredictor
      *  @param inst_PC The branch's address.
      *  @return Returns the tag bits.
      */
-    inline Addr getTag(Addr instPC, uint8_t asidHash) const {
+    inline Addr getTag(Addr instPC, ThreadID tid) const {
         const unsigned shift = tagShiftAmt -
             (usesTidPartitionedStorage() ? 1 : 0);
-        Addr baseTag = (instPC >> shift) & tagMask;
-        return injectAsidHashIntoTag(baseTag, tagBits, asidHash);
+        return taggedKey(instPC >> shift, tid) & tagMask;
     }
 
     /** Update the 2-bit saturating counter for conditional branches
@@ -305,7 +302,7 @@ class MBTB : public TimedBaseBTBPredictor
                                bool actual_taken,
                                Addr actual_target,
                                const BTBEntry* existing_entry,
-                               const PredictionUpdateContext &context);
+                               Addr tag);
 
     // Helper: update an existing entry in SRAM set
     void updateExistingInSRAMSet(Addr btb_idx,
@@ -364,26 +361,24 @@ class MBTB : public TimedBaseBTBPredictor
      *  @return Returns all hit BTB entries.
      */
     std::vector<TickedBTBEntry> lookup(Addr block_pc, ThreadID tid,
-                                       uint8_t asidHash,
                                        std::shared_ptr<BTBMeta> meta);
     std::vector<TickedBTBEntry> lookupNoSideEffect(
-        Addr block_pc, ThreadID tid, uint8_t asidHash) const;
+        Addr block_pc, ThreadID tid) const;
 
     /** Helper function to lookup entries in a single block
      * @param block_pc The aligned PC to lookup
      * @return Vector of matching BTB entries
      */
-    std::vector<TickedBTBEntry> lookupSingleBlock(Addr block_pc, ThreadID tid,
-                                                  uint8_t asidHash);
+    std::vector<TickedBTBEntry> lookupSingleBlock(Addr block_pc, ThreadID tid);
 
     /** Victim cache operations */
     std::vector<TickedBTBEntry> lookupVictimCache(
-        Addr block_pc, ThreadID tid, uint8_t asidHash);
+        Addr block_pc, ThreadID tid);
     std::vector<TickedBTBEntry> lookupSingleBlockNoSideEffect(
-        Addr block_pc, ThreadID tid, uint8_t asidHash) const;
+        Addr block_pc, ThreadID tid) const;
     std::vector<TickedBTBEntry> lookupVictimCacheNoSideEffect(
-        Addr block_pc, ThreadID tid, uint8_t asidHash) const;
-    void insertVictimCache(const TickedBTBEntry& evicted_entry, ThreadID tid);
+        Addr block_pc, ThreadID tid) const;
+    void insertVictimCache(const TickedBTBEntry& evicted_entry);
     bool eraseFromVictimCacheByPC(Addr pc, Addr tag, ThreadID tid);
 
     /** Dual SRAM BTB structure:

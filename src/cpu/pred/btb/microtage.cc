@@ -215,8 +215,7 @@ MicroTAGE::TagePrediction
 MicroTAGE::generateSinglePrediction(const BranchPrediction &btb_entry,
                                  const Addr &startPC,
                                  std::shared_ptr<TageMeta> predMeta,
-                                 ThreadID tid,
-                                 uint8_t asidHash) {
+                                 ThreadID tid) {
     DPRINTF(UTAGE, "generateSinglePrediction for btbEntry: %#lx\n", btb_entry.branch.pc);
     const auto &state = historyState(tid);
 
@@ -230,15 +229,14 @@ MicroTAGE::generateSinglePrediction(const BranchPrediction &btb_entry,
     for (int i = numPredictors - 1; i >= 0; --i) {
         // Calculate index and tag: use snapshot if provided, otherwise use current folded history
         // Tag includes position XOR (like RTL: tag = tempTag ^ cfiPosition)
-        Addr index = predMeta ? getTageIndex(
-            startPC, i, predMeta->indexFoldedHist[i].get(), asidHash, tid)
-                              : getTageIndex(
-            startPC, i, state.indexFoldedHist[i].get(), asidHash, tid);
+        const auto foldedIndex = predMeta ? predMeta->indexFoldedHist[i].get() :
+                                           state.indexFoldedHist[i].get();
+        Addr index = getTageIndex(startPC, i, foldedIndex, tid);
         Addr tag = predMeta ? getTageTag(startPC, i,
                             predMeta->tagFoldedHist[i].get(),predMeta->altTagFoldedHist[i].get(),
-                            position, asidHash)
+                            position, tid)
                         : getTageTag(startPC, i, state.tagFoldedHist[i].get(),
-                                     state.altTagFoldedHist[i].get(), position, asidHash);
+                                     state.altTagFoldedHist[i].get(), position, tid);
 
         bool match = false; // for each table, only one way can be matched
         TageEntry matching_entry;
@@ -294,7 +292,7 @@ MicroTAGE::generateSinglePrediction(const BranchPrediction &btb_entry,
  * @return Map of branch PC addresses to their predicted outcomes
  */
 void
-MicroTAGE::lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEntries, ThreadID tid, uint8_t asidHash)
+MicroTAGE::lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEntries, ThreadID tid)
 {
     DPRINTF(UTAGE, "lookupHelper startAddr: %#lx\n", startPC);
 
@@ -303,7 +301,7 @@ MicroTAGE::lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbE
         // Only predict for valid conditional branches
         if (btb_entry.branch.isCond && btb_entry.valid && isAbtbEntry(btb_entry)) {
             auto pred = generateSinglePrediction(btb_entry, startPC, nullptr,
-                                                 tid, asidHash);
+                                                 tid);
             threadMeta[tid]->preds[btb_entry.branch.pc] = pred;
             tageStats.updateStatsWithTagePrediction(pred, true);
             btb_entry.taken = pred.taken;
@@ -349,7 +347,6 @@ MicroTAGE::putPCHistory(Addr startPC, const bitset &,
                        std::vector<FullBTBPrediction> &stagePreds)
 {
     const ThreadID tid = predictorTid(stagePreds);
-    const uint8_t asidHash = stagePreds.empty() ? 0 : stagePreds.front().asidHash;
     // Record prediction bank for next tick's conflict detection
     lastPredBankId = getBankId(startPC);
     predBankValid = true;
@@ -377,7 +374,7 @@ MicroTAGE::putPCHistory(Addr startPC, const bitset &,
     for (int s = getDelay(); s < stagePreds.size(); s++) {
         // TODO: only lookup once for one btb entry in different stages
         auto &stage_pred = stagePreds[s];
-        lookupHelper(startPC, stage_pred.btbEntries, tid, asidHash);
+        lookupHelper(startPC, stage_pred.btbEntries, tid);
     }
 
 }
@@ -401,7 +398,7 @@ MicroTAGE::refreshPredictionMeta(Addr startPC,
 
     for (const auto &btb_entry : meta->abtbEntries) {
         meta->preds[btb_entry.branch.pc] = generateSinglePrediction(
-            btb_entry, startPC, nullptr, tid, pred.asidHash);
+            btb_entry, startPC, nullptr, tid);
     }
 
     threadMeta[tid] = std::move(meta);
@@ -504,14 +501,13 @@ MicroTAGE::updatePredictorStateAndCheckAllocation(const BranchPrediction &entry,
             main_info.table, main_info.index, main_info.way);
 
         auto &way = tageTable[main_info.table][main_info.index][main_info.way];
-
-        // Update prediction counter
-        updateCounter(actual_taken, 3, way.counter);
-
-        // Protect providers that improve on the aBTB direction.
-        bool main_is_correct = main_info.taken() == actual_taken;
-        if (main_info.taken() != base_taken && main_is_correct) {
-            way.useful = 1;
+        const bool main_is_correct = main_info.taken() == actual_taken;
+        // A delayed update can outlive the provider in a shared SRAM way.
+        if (way.valid && way.tag == main_info.tag) {
+            updateCounter(actual_taken, 3, way.counter);
+            if (main_info.taken() != base_taken && main_is_correct) {
+                way.useful = 1;
+            }
         }
         DPRINTF(UTAGE, "useful bit is now %d\n", way.useful);
 
@@ -595,11 +591,13 @@ MicroTAGE::updatePredictorStateAndCheckAllocationS3(const BranchPrediction &entr
             main_info.table, main_info.index, main_info.way);
 
         auto &way = tageTable[main_info.table][main_info.index][main_info.way];
-        updateCounter(actual_taken, 3, way.counter);
-
-        bool main_is_correct = main_info.taken() == actual_taken;
-        if (main_info.taken() != base_taken && main_is_correct) {
-            way.useful = 1;
+        const bool main_is_correct = main_info.taken() == actual_taken;
+        // A delayed update can outlive the provider in a shared SRAM way.
+        if (way.valid && way.tag == main_info.tag) {
+            updateCounter(actual_taken, 3, way.counter);
+            if (main_info.taken() != base_taken && main_is_correct) {
+                way.useful = 1;
+            }
         }
         DPRINTF(UTAGE, "useful bit is now %d\n", way.useful);
 
@@ -656,7 +654,6 @@ MicroTAGE::handleNewEntryAllocation(const Addr &startPC,
                                  bool actual_taken,
                                  unsigned start_table,
                                  std::shared_ptr<TageMeta> meta,
-                                 uint8_t asidHash,
                                  TrainingMode mode,
                                  uint64_t &allocated_table,
                                  uint64_t &allocated_index,
@@ -701,10 +698,10 @@ MicroTAGE::handleNewEntryAllocation(const Addr &startPC,
 
     for (unsigned ti = start_table; ti < numPredictors; ++ti) {
         Addr newIndex = getTageIndex(
-            startPC, ti, meta->indexFoldedHist[ti].get(), asidHash, tid);
+            startPC, ti, meta->indexFoldedHist[ti].get(), tid);
         Addr newTag = getTageTag(startPC, ti,
             meta->tagFoldedHist[ti].get(), meta->altTagFoldedHist[ti].get(),
-            position, asidHash);
+            position, tid);
 
         auto &set = tageTable[ti][newIndex];
 
@@ -893,7 +890,7 @@ MicroTAGE::updateUsingS3Pred(FullBTBPrediction &s3Pred)
         entries_to_update.push_back(
             TrainingEntry{entry, entry.taken, false});
     }
-    trainEntries(entries_to_update, predMeta, startAddr, tid, s3Pred.asidHash,
+    trainEntries(entries_to_update, predMeta, startAddr, tid,
                  TrainingMode::S3Update);
 }
 
@@ -902,7 +899,6 @@ MicroTAGE::trainEntries(const std::vector<TrainingEntry> &entries_to_update,
                         const std::shared_ptr<TageMeta> &predMeta,
                         const Addr &startPC,
                         ThreadID tid,
-                        uint8_t asidHash,
                         TrainingMode mode)
 {
     const bool isS3Update = mode == TrainingMode::S3Update;
@@ -912,7 +908,7 @@ MicroTAGE::trainEntries(const std::vector<TrainingEntry> &entries_to_update,
         [&](const BranchPrediction &btb_entry) -> TagePrediction {
             if (updateOnRead) {
                 return generateSinglePrediction(
-                    btb_entry, startPC, predMeta, tid, asidHash);
+                    btb_entry, startPC, predMeta, tid);
             }
 
             auto pred_it = predMeta->preds.find(btb_entry.branch.pc);
@@ -924,7 +920,7 @@ MicroTAGE::trainEntries(const std::vector<TrainingEntry> &entries_to_update,
                     "%s: missing predMeta entry for pc %#lx, recompute with snapshot\n",
                     context, btb_entry.branch.pc);
             return generateSinglePrediction(
-                btb_entry, startPC, predMeta, tid, asidHash);
+                btb_entry, startPC, predMeta, tid);
         };
 
     for (const auto &training_entry : entries_to_update) {
@@ -961,7 +957,7 @@ MicroTAGE::trainEntries(const std::vector<TrainingEntry> &entries_to_update,
         }
 
         handleNewEntryAllocation(startPC, btb_entry, actual_taken,
-                                 start_table, predMeta, asidHash, mode,
+                                 start_table, predMeta, mode,
                                  allocated_table, allocated_index,
                                  allocated_way, tid);
     }
@@ -998,7 +994,7 @@ MicroTAGE::trainResolvedEntries(
             entry, branch.taken, branch.mispredicted});
     }
 
-    trainEntries(entries, predMeta, startPC, stream.tid, stream.asidHash,
+    trainEntries(entries, predMeta, startPC, stream.tid,
                  TrainingMode::Resolved);
 }
 
@@ -1057,7 +1053,7 @@ MicroTAGE::updateCounter(bool taken, unsigned width, short &counter) {
 // Calculate TAGE tag with folded history - optimized version using bitwise operations
 Addr
 MicroTAGE::getTageTag(Addr pc, int t, uint64_t foldedHist, uint64_t altFoldedHist,
-                      Addr position, uint8_t asidHash)
+                      Addr position, ThreadID tid)
 {
     // Create mask for tableTagBits[t] to limit result size
     Addr mask = (1ULL << tableTagBits[t]) - 1;
@@ -1072,13 +1068,11 @@ MicroTAGE::getTageTag(Addr pc, int t, uint64_t foldedHist, uint64_t altFoldedHis
     Addr altTagBits = (altFoldedHist << 1) & mask;
 
     // XOR all components together, including position (like RTL)
-    return injectAsidHashIntoTag(pcBits ^ foldedBits ^ position ^ altTagBits,
-                                 tableTagBits[t], asidHash);
+    return taggedKey(pcBits ^ foldedBits ^ position ^ altTagBits, tid) & mask;
 }
 
 Addr
-MicroTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist,
-                        uint8_t asidHash, ThreadID tid)
+MicroTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist, ThreadID tid)
 {
     const unsigned localIndexBits = partitionIndexBits(tableIndexBits[t]);
     Addr mask = (1ULL << localIndexBits) - 1;
@@ -1087,16 +1081,14 @@ MicroTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist,
     Addr pcBits = (pc >> pcShift) & mask;
     Addr foldedBits = foldedHist & mask;
 
-    Addr localIndex = xorAsidHashIntoIndex(
-        pcBits ^ foldedBits, localIndexBits, asidHash);
+    Addr localIndex = pcBits ^ foldedBits;
     return partitionIndex(localIndex, tableSizes[t], tid);
 }
 
 Addr
-MicroTAGE::getTageIndex(Addr pc, int t, uint8_t asidHash, ThreadID tid)
+MicroTAGE::getTageIndex(Addr pc, int t, ThreadID tid)
 {
-    return getTageIndex(pc, t, historyState(tid).indexFoldedHist[t].get(),
-                        asidHash, tid);
+    return getTageIndex(pc, t, historyState(tid).indexFoldedHist[t].get(), tid);
 }
 
 bool

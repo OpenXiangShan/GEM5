@@ -16,7 +16,7 @@ namespace test
 namespace
 {
 
-class MBTBCapacityTest : public ::testing::TestWithParam<unsigned>
+class MBTBCapacityTest : public ::testing::Test
 {
   protected:
     static constexpr unsigned Entries = 8192;
@@ -29,13 +29,11 @@ class MBTBCapacityTest : public ::testing::TestWithParam<unsigned>
         std::vector<FullBTBPrediction> predictions(4);
         for (auto &pred : predictions) {
             pred.tid = tid;
-            pred.asidHash = GetParam();
         }
         btb.putPCHistory(pc, boost::dynamic_bitset<>(8, 0), predictions);
 
         FetchTarget stream;
         stream.tid = tid;
-        stream.asidHash = GetParam();
         stream.startPC = pc;
         stream.predMetas[0] = btb.getPredictionMeta(tid);
         stream.setPredictedBranches(predictions[btb.getDelay()].btbEntries);
@@ -54,8 +52,7 @@ class MBTBCapacityTest : public ::testing::TestWithParam<unsigned>
     void
     expectResident(MBTB &btb, Addr pc, Addr target, ThreadID tid = 0)
     {
-        const auto entries = btb.getPredictedEntriesNoSideEffect(
-            pc, tid, GetParam());
+        const auto entries = btb.getPredictedEntriesNoSideEffect(pc, tid);
         const auto it = std::find_if(entries.begin(), entries.end(),
             [pc](const BranchPrediction &entry) {
                 return entry.branch.pc == pc;
@@ -66,7 +63,6 @@ class MBTBCapacityTest : public ::testing::TestWithParam<unsigned>
         std::vector<FullBTBPrediction> predictions(4);
         for (auto &pred : predictions) {
             pred.tid = tid;
-            pred.asidHash = GetParam();
         }
         btb.putPCHistory(pc, boost::dynamic_bitset<>(8, 0), predictions);
         const auto &predicted = predictions[btb.getDelay()].btbEntries;
@@ -116,17 +112,33 @@ class MBTBCapacityTest : public ::testing::TestWithParam<unsigned>
     }
 };
 
-TEST_P(MBTBCapacityTest, AllConfiguredEntriesRemainResident)
+TEST_F(MBTBCapacityTest, SharedSetEvictsToOwnersVictimCache)
+{
+    MBTB btb(16, 16, 1, 1, 2);
+    const Addr pc = 0x1004;
+    train(btb, pc, 0x2000, 0);
+    EXPECT_TRUE(btb.getPredictedEntriesNoSideEffect(pc, 1).empty());
+    train(btb, pc, 0x3000, 1);
+    ASSERT_EQ(btb.btbStats.updateReplaceValidOne, 1);
+    expectResident(btb, pc, 0x2000, 0);
+    expectResident(btb, pc, 0x3000, 1);
+    train(btb, pc, 0x4000, 0);
+    EXPECT_EQ(btb.btbStats.updateInVC, 1);
+    expectResident(btb, pc, 0x4000, 0);
+    expectResident(btb, pc, 0x3000, 1);
+}
+
+TEST_F(MBTBCapacityTest, AllConfiguredEntriesRemainResident)
 {
     checkFullCapacity(false);
 }
 
-TEST_P(MBTBCapacityTest, TidPartitionsUseTheirFullCapacity)
+TEST_F(MBTBCapacityTest, TidPartitionsUseTheirFullCapacity)
 {
     checkFullCapacity(true);
 }
 
-TEST_P(MBTBCapacityTest, FormerConflictStrideUsesIndependentSets)
+TEST_F(MBTBCapacityTest, FormerConflictStrideUsesIndependentSets)
 {
     MBTB btb(Entries, 16, Ways, 1, 0);
     for (unsigned bank = 0; bank < 2; ++bank) {
@@ -146,7 +158,7 @@ TEST_P(MBTBCapacityTest, FormerConflictStrideUsesIndependentSets)
     }
 }
 
-TEST_P(MBTBCapacityTest, TagsStartAboveTheSramLocalIndex)
+TEST_F(MBTBCapacityTest, TagsStartAboveTheSramLocalIndex)
 {
     for (bool partitioned : {false, true}) {
         MBTB btb(Entries, 16, Ways, 1, 0);
@@ -164,7 +176,6 @@ TEST_P(MBTBCapacityTest, TagsStartAboveTheSramLocalIndex)
                 std::vector<FullBTBPrediction> predictions(4);
                 for (auto &pred : predictions) {
                     pred.tid = tid;
-                    pred.asidHash = GetParam();
                 }
                 btb.putPCHistory(pc, boost::dynamic_bitset<>(8, 0),
                                  predictions);
@@ -182,7 +193,7 @@ TEST_P(MBTBCapacityTest, TagsStartAboveTheSramLocalIndex)
     }
 }
 
-TEST_P(MBTBCapacityTest, FourWayConflictsStillEvict)
+TEST_F(MBTBCapacityTest, FourWayConflictsStillEvict)
 {
     MBTB btb(Entries, 16, Ways, 1, 0);
     for (unsigned bank = 0; bank < 2; ++bank) {
@@ -204,7 +215,7 @@ TEST_P(MBTBCapacityTest, FourWayConflictsStillEvict)
         for (unsigned i = 0; i < Ways + 1; ++i) {
             const Addr pc = 0x100004 + bank * BlockSize + i * 0x10000;
             const auto entries = btb.getPredictedEntriesNoSideEffect(
-                pc, 0, GetParam());
+                pc, 0);
             resident += std::count_if(entries.begin(), entries.end(),
                 [pc](const BranchPrediction &entry) {
                     return entry.branch.pc == pc;
@@ -213,9 +224,6 @@ TEST_P(MBTBCapacityTest, FourWayConflictsStillEvict)
         EXPECT_EQ(resident, Ways);
     }
 }
-
-INSTANTIATE_TEST_SUITE_P(AllAsidHashes, MBTBCapacityTest,
-                        ::testing::Range(0u, 16u));
 
 } // anonymous namespace
 } // namespace test

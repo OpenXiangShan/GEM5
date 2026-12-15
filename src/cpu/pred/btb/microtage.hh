@@ -168,20 +168,19 @@ class MicroTAGE : public TimedBaseBTBPredictor
 #endif
 
     // Look up predictions in TAGE tables for a stream of instructions
-    void lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEntries, ThreadID tid, uint8_t asidHash);
+    void lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEntries, ThreadID tid);
 
     // Calculate TAGE index for a given PC and table
-    Addr getTageIndex(Addr pc, int table, uint8_t asidHash = 0,
+    Addr getTageIndex(Addr pc, int table,
                       ThreadID tid = 0);
 
     // Calculate TAGE index with folded history (uint64_t version for performance)
-    Addr getTageIndex(Addr pc, int table, uint64_t foldedHist,
-                      uint8_t asidHash = 0, ThreadID tid = 0);
+    Addr getTageIndex(Addr pc, int table, uint64_t foldedHist, ThreadID tid);
 
     // Calculate TAGE tag with folded history (uint64_t version for performance)
     // position: branch position within the block (xored into tag like RTL)
     Addr getTageTag(Addr pc, int table, uint64_t foldedHist, uint64_t altFoldedHist,
-                    Addr position = 0, uint8_t asidHash = 0);
+                    Addr position = 0, ThreadID tid = 0);
 
     // Get branch index within a prediction block
     unsigned getBranchIndexInBlock(Addr branchPC, Addr startPC);
@@ -391,7 +390,6 @@ public:
                       const std::shared_ptr<TageMeta> &predMeta,
                       const Addr &startPC,
                       ThreadID tid,
-                      uint8_t asidHash,
                       TrainingMode mode);
     void trainResolvedEntries(const PreparedUpdate &update,
                               const std::shared_ptr<TageMeta> &predMeta,
@@ -410,8 +408,7 @@ public:
     TagePrediction generateSinglePrediction(const BranchPrediction &btb_entry,
                                            const Addr &startPC,
                                            const std::shared_ptr<TageMeta> predMeta = nullptr,
-                                           ThreadID tid = 0,
-                                           uint8_t asidHash = 0);
+                                           ThreadID tid = 0);
 
     // Build the reachable conditional prefix for S3 teacher update.
     std::vector<BranchPrediction> prepareS3UpdateEntriesFromAbtbMeta(
@@ -437,7 +434,6 @@ public:
                                  bool actual_taken,
                                  unsigned main_table,
                                  std::shared_ptr<TageMeta> meta,
-                                 uint8_t asidHash,
                                  TrainingMode mode,
                                  uint64_t &allocated_table,
                                  uint64_t &allocated_index,
