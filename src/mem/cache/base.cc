@@ -1357,10 +1357,12 @@ BaseCache::recvTimingResp(PacketPtr pkt)
         }
     };
 
+    bool reissue_after_temp_evict = false;
     // We are stopping servicing targets early for the Locked RMW Read until
     // the write comes.
     if (!mshr->hasLockedRMWReadTarget()) {
         if (mshr->promoteDeferredTargets()) {
+            reissue_after_temp_evict = blk == tempBlock && blk->isValid();
             // avoid later read getting stale data while write miss is
             // outstanding.. see comment in timingAccess()
             if (blk) {
@@ -1410,6 +1412,14 @@ BaseCache::recvTimingResp(PacketPtr pkt)
     const Tick forward_time = clockEdge(forwardLatency) + pkt->headerDelay;
     // copy writebacks to write buffer
     doWritebacks(writebacks, forward_time);
+
+    // Promotion restores the target's original order. If the temporary
+    // fill queued an eviction, its release must precede the new request
+    // for the same line in getNextQueueEntry().
+    if (reissue_after_temp_evict &&
+        writeBuffer.findMatch(mshr->blkAddr, mshr->isSecure)) {
+        mshr->order = order++;
+    }
 
     DPRINTF(CacheVerbose, "%s: Leaving with %s\n", __func__, pkt->print());
     delete pkt;
