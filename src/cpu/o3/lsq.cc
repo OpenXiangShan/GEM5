@@ -980,6 +980,8 @@ LSQ::tick()
 void
 LSQ::clearAddresses()
 {
+    // LoadPipe S1 competes with the MainPipe state at cycle start.
+    snapshotDcacheMainPipeBanksForLoadPipe(dcacheMainPipe);
     advanceDcacheMainPipe();
     recentlyloadAddr.clear();
 }
@@ -1223,7 +1225,8 @@ LSQ::makeStoreBufferMainPipeRequest(
 }
 
 void
-LSQ::markDcacheMainPipeBusyBanks()
+LSQ::snapshotDcacheMainPipeBanksForLoadPipe(
+    const DcacheMainPipeBufferedPipe &current)
 {
     for (unsigned div = 0; div < dcacheSetDivNum; ++div) {
         std::fill(bankOccupied.at(div).begin(), bankOccupied.at(div).end(),
@@ -1240,9 +1243,9 @@ LSQ::markDcacheMainPipeBusyBanks()
     };
 
     const auto &s1_data_read =
-        dcacheMainPipeStage(DcacheMainPipeStage::S1DataRead);
+        current.at(dcacheMainPipeIndex(DcacheMainPipeStage::S1DataRead));
     const auto &s4_data_write =
-        dcacheMainPipeStage(DcacheMainPipeStage::S4DataWrite);
+        current.at(dcacheMainPipeIndex(DcacheMainPipeStage::S4DataWrite));
 
     if (s1_data_read.valid && s1_data_read.req.needDataRead) {
         mark_banks(s1_data_read.req, s1_data_read.req.readBanks);
@@ -1685,7 +1688,6 @@ LSQ::processWriteback()
     }
 
     storeBufferWriteback();
-    markDcacheMainPipeBusyBanks();
 
 
     // Output backpressure is independent from SQ->SBuffer enqueue ready.
