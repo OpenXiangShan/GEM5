@@ -1243,19 +1243,12 @@ IssueQue::reapFpDivider(unsigned port)
     if (!owner)
         return;
 
-    // Selective wakeup cancellation can requeue the owner without going
-    // through IssueQue::cancel. An unissued attempt has no pending result.
+    // Selective wakeup cancellation can requeue an unissued owner without
+    // going through IssueQue::cancel.
     if (!owner->isIssued() &&
         (owner->canceled() || !owner->isScheduled() ||
          owner->fpWakeAttempt != divider.attempt)) {
         clearBusy(owner);
-    } else if (owner->isSquashed() &&
-               (!divider.writebackTick || curTick() > divider.writebackTick)) {
-        // A discarded FU event never calls bypassWriteback. Let the old
-        // result slot expire without releasing or changing any other owner.
-        DPRINTF(Schedule, "FP divider expired seq=%llu port=%u\n",
-                owner->seqNum, port);
-        divider = {};
     }
 }
 
@@ -1685,7 +1678,9 @@ IssueQue::doSquash(SquashInfo squashInfo)
     for (auto it = instList.begin(); it != instList.end();) {
         if (((*it)->seqNum > squashInfo.squashSn) && ((*it)->threadNumber == squashInfo.squashTid)) {
             const bool sharedDivider = usesSeparateFpDivider(*it);
-            if (sharedDivider && !(*it)->isIssued())
+            // RTL flush makes the shared divider available again. Squashed
+            // completions cannot write back or release a replacement owner.
+            if (sharedDivider)
                 clearBusy(*it);
             scheduler->fpCancel(*it, true);
             scheduler->fpForget(*it);
