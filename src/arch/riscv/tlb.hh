@@ -88,7 +88,6 @@ class TLB : public BaseTLB
     uint64_t regulationNum;
     std::vector<TlbEntry> tlb;  // our TLB
     TlbEntryTrie trie;          // for quick access
-    EntryList freeList;         // free entries
     uint64_t lruSeq;
     bool  hitInSp;
     uint64_t hitPreEntry;
@@ -440,6 +439,7 @@ class TLB : public BaseTLB
                            const char *bank_name);
     ReplacementTable &l2ReplacementFor(int level);
     size_t l2ReplacementUnit(const TlbEntry *entry, int level) const;
+    size_t l1RefillWay();
     void touchL1(TlbEntry &entry);
 
     uint64_t nextSeq() { return ++lruSeq; }
