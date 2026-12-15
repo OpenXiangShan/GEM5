@@ -391,7 +391,10 @@ class Packet : public Printable
 
         // CleanEvict retiring a coherence holder after dropping a stale
         // prefetch fill that was never installed into the cache.
-        PREFETCH_DISCARD_EVICT = 0x02000000
+        PREFETCH_DISCARD_EVICT = 0x02000000,
+
+        // A CleanEvict that raced with a refill for the same cache line.
+        STALE_CLEAN_EVICT = 0x04000000
     };
 
     Flags flags;
@@ -836,6 +839,13 @@ class Packet : public Printable
     {
         return flags.isSet(PREFETCH_DISCARD_EVICT);
     }
+    void setStaleCleanEvict()
+    {
+        assert(cmd == MemCmd::CleanEvict);
+        flags.set(STALE_CLEAN_EVICT);
+    }
+    bool isStaleCleanEvict() const { return flags.isSet(STALE_CLEAN_EVICT); }
+    void clearStaleCleanEvict() { flags.clear(STALE_CLEAN_EVICT); }
 
     //MSHR alias failure flag handle
     void setMshrAliasFailed() { flags.set(MSHR_ALIAS_FAIL); }

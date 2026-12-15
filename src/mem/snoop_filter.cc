@@ -53,7 +53,7 @@ namespace gem5
 const int SnoopFilter::SNOOP_MASK_SIZE;
 
 std::pair<SnoopFilter::SnoopList, Cycles>
-SnoopFilter::lookupRequest(const Packet *cpkt, const ResponsePort &cpu_side_port)
+SnoopFilter::lookupRequest(Packet *cpkt, const ResponsePort &cpu_side_port)
 {
     if (smallPorts) {
         return lookupRequest(smallState, cpkt, cpu_side_port);
@@ -123,12 +123,14 @@ SnoopFilter::eraseIfNullEntry(SnoopState<Bits> &state, typename SnoopState<Bits>
 
 template<size_t Bits>
 std::pair<SnoopFilter::SnoopList, Cycles>
-SnoopFilter::lookupRequest(SnoopState<Bits> &state, const Packet *cpkt, const ResponsePort &cpu_side_port)
+SnoopFilter::lookupRequest(SnoopState<Bits> &state, Packet *cpkt, const ResponsePort &cpu_side_port)
 {
     using SnoopMask = std::bitset<Bits>;
     using SnoopItem = SnoopItemFor<Bits>;
     auto &cachedLocations = state.cachedLocations;
     auto &reqLookupResult = state.reqLookupResult;
+    reqLookupResult.packet = cpkt;
+    reqLookupResult.staleCleanEvict = false;
 
     DPRINTF(SnoopFilter, "%s: src %s packet %s\n", __func__,
             cpu_side_port.name(), cpkt->print());
@@ -156,6 +158,16 @@ SnoopFilter::lookupRequest(SnoopState<Bits> &state, const Packet *cpkt, const Re
             cachedLocations.emplace(line_addr, SnoopItem()).first;
     }
     SnoopItem& sf_item = reqLookupResult.it->second;
+    const bool stale_clean_evict = cpkt->isStaleCleanEvict() ||
+        (!cpkt->isPrefetchDiscardEvict() &&
+         cpkt->cmd == MemCmd::CleanEvict &&
+         (sf_item.requested & req_port).any());
+    if (stale_clean_evict && !cpkt->isStaleCleanEvict()) {
+        // This CleanEvict predates the in-flight request on the same port.
+        // Preserve the holder that the request may install across retries.
+        cpkt->setStaleCleanEvict();
+    }
+    reqLookupResult.staleCleanEvict = stale_clean_evict;
     SnoopMask interested = sf_item.holder | sf_item.requested;
 
     // Store unmodified value of snoop filter item in temp storage in
@@ -200,11 +212,11 @@ SnoopFilter::lookupRequest(SnoopState<Bits> &state, const Packet *cpkt, const Re
         }
     } else { // if (!cpkt->needsResponse())
         assert(cpkt->isEviction());
-        // A discarded prefetch eviction may race with an invalidation that
-        // already cleared the holder. Ordinary evictions still require a
-        // registered holder.
+        // Discarded prefetch and refill-racing CleanEvicts may arrive after
+        // the corresponding holder was already retired or replaced.
         const bool retired = sf_item.retireHolder(
-            req_port, cpkt->isBlockCached(), cpkt->isPrefetchDiscardEvict());
+            req_port, cpkt->isBlockCached(), cpkt->isPrefetchDiscardEvict(),
+            stale_clean_evict);
         panic_if(!retired, "requestor %x is not a holder :( SF value %x.%x\n",
                  traceMask(req_port), traceMask(sf_item.requested),
                  traceMask(sf_item.holder));
@@ -243,6 +255,13 @@ SnoopFilter::finishRequest(SnoopState<Bits> &state, bool will_retry, Addr addr, 
         }
 
         eraseIfNullEntry(state, reqLookupResult.it);
+    }
+    if (!will_retry) {
+        if (reqLookupResult.packet && reqLookupResult.staleCleanEvict) {
+            reqLookupResult.packet->clearStaleCleanEvict();
+        }
+        reqLookupResult.packet = nullptr;
+        reqLookupResult.staleCleanEvict = false;
     }
 }
 
