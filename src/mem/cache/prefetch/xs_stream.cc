@@ -172,7 +172,7 @@ namespace
 template <class Visit, class Emit>
 void
 forEachStreamRegion(Addr start, unsigned degree, unsigned block_size,
-                    unsigned region_size, bool allow_cross_region,
+                    unsigned region_size, bool allow_cross_region, bool decr,
                     Visit visit, Emit emit)
 {
     assert(block_size && region_size && region_size % block_size == 0);
@@ -181,7 +181,8 @@ forEachStreamRegion(Addr start, unsigned degree, unsigned block_size,
     Addr region = start / region_size;
     uint64_t bits = 0;
     for (unsigned i = 0; i < degree; ++i) {
-        const Addr target = start + Addr(i) * block_size;
+        const Addr offset = Addr(i) * block_size;
+        const Addr target = decr ? start - offset : start + offset;
         const Addr target_region = target / region_size;
         if (target_region != region) {
             emit(region, bits);
@@ -203,6 +204,19 @@ void
 XsStreamPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriority> &addresses,
                                      int prio, PrefetchSourceType src, int pf_degree, int ahead_level, STREAMEntry *entry)
 {
+    if (xsRtlPfFrameworkEnabled()) {
+        // Each destination arbitrates one region per cycle.
+        pfi.setTriggerInfo_PFsrc(src);
+        forEachStreamRegion(addr, pf_degree, blkSize, regionSize,
+            /*allow_cross_region=*/false, entry->decrMode,
+            [&](Addr) { ++prefetchStats.pfGenerated; },
+            [&](Addr region, uint64_t bits) {
+                insertRegion(region * regionSize, bits, ahead_level,
+                             pfi.trigger_info);
+            });
+        return;
+    }
+
     auto add_target = [&](Addr pf_addr) {
         // Count generated prefetch
         prefetchStats.pfGenerated++;
@@ -226,15 +240,8 @@ XsStreamPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::ve
             }
         }
     };
-    pfi.setTriggerInfo_PFsrc(src);
-    auto *buffer = ahead_level > 1 ? stridestream_pfFilter_l2l3 :
-                                    stridestream_pfFilter_l1;
     forEachStreamRegion(addr, pf_degree, blkSize, regionSize,
-        allowCrossRegion, add_target,
-        [&](Addr region, uint64_t bits) {
-            buffer->Insert(region, bits, 0, true, entry->decrMode,
-                           pfi.isSecure(), ahead_level, &pfi.trigger_info);
-        });
+        allowCrossRegion, /*decr=*/false, add_target, [](Addr, uint64_t) {});
 }
 
 

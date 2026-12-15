@@ -1,6 +1,8 @@
 #ifndef __MEM_CACHE_PREFETCH_XSSTREAM_HH__
 #define __MEM_CACHE_PREFETCH_XSSTREAM_HH__
+
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <boost/compute/detail/lru_cache.hpp>
@@ -10,10 +12,11 @@
 #include "base/types.hh"
 #include "debug/XsStreamPrefetcher.hh"
 #include "mem/cache/prefetch/associative_set.hh"
-// #include "mem/cache/prefetch/queued.hh"
+#include "mem/cache/prefetch/prefetch_filter.hh"
+#include "mem/cache/prefetch/queued.hh"
 #include "mem/packet.hh"
 #include "params/XsStreamPrefetcher.hh"
-#include "mem/cache/prefetch/prefetch_filter.hh"
+
 namespace gem5
 {
 struct XsStreamPrefetcherParams;
@@ -22,7 +25,16 @@ namespace prefetch
 {
 class XsStreamPrefetcher : public Queued
 {
+  private:
+    InsertRegionCallback insertRegion;
+
   protected:
+    bool
+    xsRtlPfFrameworkEnabled() const override
+    {
+        return static_cast<bool>(insertRegion);
+    }
+
     const unsigned int regionSize;
     int depth;
     int badPreNum;
@@ -97,14 +109,20 @@ class XsStreamPrefetcher : public Queued
     const unsigned pfFilterSize{256};
     boost::compute::detail::lru_cache<Addr, Addr> streamBlkFilter;
     XsStreamPrefetcher(const XsStreamPrefetcherParams &p);
+
+    /** Connect Stream to the parent's per-destination region arbiter. */
+    void
+    enableXsRtlPfFramework(InsertRegionCallback callback)
+    {
+        insertRegion = std::move(callback);
+    }
+
     using Queued::calculatePrefetch;
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses) override
     {
         panic("not implemented");
     };
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, int late_num);
-    PrefetchFilter* stridestream_pfFilter_l1;
-    PrefetchFilter* stridestream_pfFilter_l2l3;
 };
 }
 }

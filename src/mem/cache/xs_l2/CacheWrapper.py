@@ -58,6 +58,7 @@ class L2CacheWrapper(ClockedObject):
         "Ports to connect to the slices' CPU-side")
 
     num_slices = Param.Unsigned("Number of slices")
+    prefetch_queue_size = Param.Unsigned(32, "Prefetch FIFO entries per slice")
     cache_size = Param.MemorySize("Cache size")
     cache_assoc = Param.Unsigned("Cache associativity")
     block_bits = Param.Unsigned(6, "Log2 of cache block size in bytes")

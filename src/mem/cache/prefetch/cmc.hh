@@ -1,11 +1,10 @@
 #ifndef GEM5_NEXTLINE_HH
 #define GEM5_NEXTLINE_HH
 
+#include <vector>
+
 #include <boost/circular_buffer.hpp>
 #include <boost/compute/detail/lru_cache.hpp>
-#include <list>
-#include <memory>
-#include <vector>
 
 #include "base/types.hh"
 #include "cpu/pred/general_arch_db.hh"
@@ -28,7 +27,6 @@ namespace prefetch
 class CMCPrefetcher : public Queued
 {
   public:
-        using TriggerInfo = PFTriggerInfo;
     class StorageEntry;
     class RecordEntry
     {
@@ -68,46 +66,9 @@ class CMCPrefetcher : public Queued
             uint64_t id;
             ContextID contextId;
             void invalidate() override;
-            std::unique_ptr<TriggerInfo> trigger;
             StorageEntry()
-                : addresses(), refcnt(0), id(0),
-                  contextId(InvalidContextID), trigger(nullptr)
+                : addresses(), refcnt(0), id(0), contextId(InvalidContextID)
             {}
-
-            // copy constructor
-            StorageEntry(const StorageEntry &other)
-                : TaggedEntry(other),
-                  addresses(other.addresses),
-                  refcnt(other.refcnt),
-                  id(other.id),
-                  contextId(other.contextId)
-            {
-                if (other.trigger) {
-                    trigger = std::make_unique<TriggerInfo>(*(other.trigger));
-                }
-            }
-
-            // copy assignment
-            StorageEntry& operator=(const StorageEntry &other)
-            {
-                if (this != &other) {
-                    TaggedEntry::operator=(other);
-                    addresses = other.addresses;
-                    refcnt = other.refcnt;
-                    id = other.id;
-                    contextId = other.contextId;
-                    if (other.trigger) {
-                        trigger = std::make_unique<TriggerInfo>(*(other.trigger));
-                    } else {
-                        trigger.reset();
-                    }
-                }
-                return *this;
-            }
-
-            StorageEntry(StorageEntry &&) noexcept = default;
-            StorageEntry& operator=(StorageEntry &&) noexcept = default;
-            ~StorageEntry() = default;
     };
   private:
     Recorder recorder;
@@ -128,9 +89,6 @@ class CMCPrefetcher : public Queued
         statistics::Scalar trainingCompletions;
         statistics::Scalar storageInserts;
         statistics::Scalar storageUpdates;
-        statistics::Scalar dataQueueEnqueues;
-        statistics::Scalar dataQueueDrops;
-        statistics::Scalar queuedCandidatesSent;
     } statsCMC;
 
     bool enableDB;
@@ -161,15 +119,6 @@ class CMCPrefetcher : public Queued
 
     static const int STACK_SIZE = 4;
     boost::circular_buffer<RecordEntry> trigger;
-    protected:
-    std::list<StorageEntry> tpDataQueue;
-    const int maxTpDataQueueSize = 8;
-    StorageEntry sendingEntry;
-    int sendIDX_PTR = 0; // Points to the next address in sendingEntry.
-    void InsertPFRequestToBuffer(const AddrPriority &addr_prio) override;
-    public:
-    bool GetPFRequestsFromBuffer(std::vector<AddrPriority> &addresses) override;
-    bool hasPFRequestsInBuffer() override;
 };
 
 struct TriggerTrace : public Record
