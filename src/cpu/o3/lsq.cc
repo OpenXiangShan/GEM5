@@ -980,6 +980,8 @@ LSQ::tick()
 void
 LSQ::clearAddresses()
 {
+    // LoadPipe S1 competes with the MainPipe state at cycle start.
+    snapshotDcacheMainPipeBanksForLoadPipe(dcacheMainPipe);
     advanceDcacheMainPipe();
     recentlyloadAddr.clear();
 }
@@ -1112,35 +1114,6 @@ LSQ::dcacheMainPipeStage(DcacheMainPipeStage stage) const
     return dcacheMainPipe.at(dcacheMainPipeIndex(stage));
 }
 
-bool
-LSQ::willDcacheRefillTagWriteNextCycle() const
-{
-    const auto &s2_data_resp =
-        dcacheMainPipeStage(DcacheMainPipeStage::S2DataResp);
-    const auto &s3_tag_write =
-        dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite);
-    const auto &s4_data_write =
-        dcacheMainPipeStage(DcacheMainPipeStage::S4DataWrite);
-
-    // Keep these readiness rules aligned with advanceDcacheMainPipe().
-    const bool s4_can_go = true;
-    const bool s4_ready = !s4_data_write.valid || s4_can_go;
-    const bool s3_can_go = s4_ready;
-    const bool s3_ready = !s3_tag_write.valid || s3_can_go;
-    const bool s2_can_go = s3_ready;
-
-    const DcacheMainPipeSlot *next_s3 = nullptr;
-    if (s3_tag_write.valid && !s3_can_go) {
-        next_s3 = &s3_tag_write;
-    } else if (s2_data_resp.valid && s2_can_go) {
-        next_s3 = &s2_data_resp;
-    }
-
-    return next_s3 &&
-        next_s3->req.isRefill() &&
-        next_s3->req.needTagWrite;
-}
-
 LSQ::DcacheBankMask
 LSQ::fullDcacheBankMask() const
 {
@@ -1223,7 +1196,8 @@ LSQ::makeStoreBufferMainPipeRequest(
 }
 
 void
-LSQ::markDcacheMainPipeBusyBanks()
+LSQ::snapshotDcacheMainPipeBanksForLoadPipe(
+    const DcacheMainPipeBufferedPipe &current)
 {
     for (unsigned div = 0; div < dcacheSetDivNum; ++div) {
         std::fill(bankOccupied.at(div).begin(), bankOccupied.at(div).end(),
@@ -1240,9 +1214,9 @@ LSQ::markDcacheMainPipeBusyBanks()
     };
 
     const auto &s1_data_read =
-        dcacheMainPipeStage(DcacheMainPipeStage::S1DataRead);
+        current.at(dcacheMainPipeIndex(DcacheMainPipeStage::S1DataRead));
     const auto &s4_data_write =
-        dcacheMainPipeStage(DcacheMainPipeStage::S4DataWrite);
+        current.at(dcacheMainPipeIndex(DcacheMainPipeStage::S4DataWrite));
 
     if (s1_data_read.valid && s1_data_read.req.needDataRead) {
         mark_banks(s1_data_read.req, s1_data_read.req.readBanks);
@@ -1685,7 +1659,6 @@ LSQ::processWriteback()
     }
 
     storeBufferWriteback();
-    markDcacheMainPipeBusyBanks();
 
 
     // Output backpressure is independent from SQ->SBuffer enqueue ready.
