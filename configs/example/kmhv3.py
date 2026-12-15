@@ -31,7 +31,8 @@ def setPtwLevelLimitParams(args, tlb):
     tlb.walker.ptw_level3_limit = args.ptw_level3_limit
     tlb.walker.ptw_miss_queue_size = args.ptw_miss_queue_size
 
-def setKmhV3Params(args, system):
+
+def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
     for cpu in system.cpu:
 
         # fetch (idealfetch not care)
@@ -52,28 +53,28 @@ def setKmhV3Params(args, system):
 
         # decode
         cpu.fetchToDecodeDelay = 3
-        cpu.decodeWidth = 10
+        cpu.decodeWidth = 8
         cpu.enable_loadFusion = False
         cpu.enableConstantFolding = False
         cpu.enableDecodeFusionCompaction = False
 
         # rename
-        cpu.renameWidth = 10
-        cpu.numPhysIntRegs = 272
-        cpu.numPhysFloatRegs = 320
+        cpu.renameWidth = 8
+        cpu.numPhysIntRegs = 224
+        cpu.numPhysFloatRegs = 256
         cpu.enable_storeSet_train = True
         cpu.EnablePHASTMDP = False
 
         # dispatch
         cpu.enableDispatchStage = False
-        cpu.numDQEntries = [10, 10, 10]
-        cpu.dispWidth = [10, 10, 10]
+        cpu.numDQEntries = [8, 8, 8]
+        cpu.dispWidth = [8, 8, 8]
 
         # scheduler
         if args.enable_spmt:
             cpu.scheduler = KMHV3SpMTScheduler()
         else:
-            cpu.scheduler = KMHV3Scheduler()
+            cpu.scheduler = scheduler_cls()
 
         cpu.scheduler.disableAllRegArb()
         for iq in cpu.scheduler.IQs:
@@ -110,13 +111,11 @@ def setKmhV3Params(args, system):
             cpu.scheduler.IQs[2].oports[1].rp = [IntRD(4, 1), IntRD(5, 1)]
 
         # rob
-        cpu.commitWidth = 10
-        cpu.squashWidth = 10
-        cpu.phyregReleaseWidth = 10
-        cpu.RobCompressPolicy = 'none'
-        cpu.CROB_instPerGroup = 1
-        cpu.numROBEntries = 512 if args.rob_total_entry is None else args.rob_total_entry
-        cpu.numRABEntries = 512
+        cpu.commitWidth = 8
+        cpu.squashWidth = 8
+        cpu.phyregReleaseWidth = 8
+        configure_kmhv3_rob(cpu, args)
+        cpu.numRABEntries = 352
         cpu.robWalkPolicy = args.rob_walk_policy
 
         if args.enable_value_prediction:
@@ -246,7 +245,8 @@ def setKmhV3Params(args, system):
         system.l3.prefetch_can_offload = False
         system.l3.num_slices = 4
 
-if __name__ == '__m5_main__':
+
+def main(set_params=setKmhV3Params):
     FutureClass = None
 
     args = xiangshan_system_init()
@@ -271,11 +271,16 @@ if __name__ == '__m5_main__':
     test_sys = build_xiangshan_system(args)
     if args.raw_cpt and args.generic_rv_cpt and os.path.basename(args.generic_rv_cpt) == "linux.bin":
         configure_xiangshan_linux_workload(test_sys, args)
-    # Set ideal parameters here with the highest priority, over command-line arguments
-    setKmhV3Params(args, test_sys)
+    set_params(args, test_sys)
 
     root = Root(full_system=True, system=test_sys)
     if maybe_handle_solver_runtime(root, args):
         sys.exit(0)
 
     Simulation.run_vanilla(args, root, test_sys, FutureClass)
+    # Keep the configured system accessible in the gem5 -i console.
+    return args, root, test_sys
+
+
+if __name__ == '__m5_main__':
+    args, root, test_sys = main()
