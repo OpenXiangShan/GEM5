@@ -183,10 +183,12 @@ tageStats(this, p.numPredictors, p.numBanks)
             auto &state = threadHistory[tid];
             state.tagFoldedHist.emplace_back((int)histLengths[i], (int)tableTagBits[i], 16, historyType);
             state.altTagFoldedHist.emplace_back((int)histLengths[i], (int)tableTagBits[i] - 1, 16, historyType);
+            // A two-bit path shift otherwise keeps the lanes disjoint
+            // for even index widths. Leave both tag folds unchanged.
+            const int width = partitionIndexBits(tableIndexBits[i]);
+            const bool twist = usePathHistory && width % 2 == 0;
             state.indexFoldedHist.emplace_back(
-                (int)histLengths[i],
-                (int)partitionIndexBits(tableIndexBits[i]), 16,
-                historyType);
+                (int)histLengths[i], width, 16, historyType, twist);
         }
     }
     usefulResetCnt = 0;

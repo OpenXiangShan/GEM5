@@ -28,7 +28,7 @@ FoldedHistBase::fold(const boost::dynamic_bitset<> &ghr) const
 
         // Extract chunk from bitset
         for (size_t i = 0; i < chunkSize; i++) {
-            chunk |= (ghr[startBit + i] << i);
+            chunk |= (uint64_t(ghr[startBit + i]) << lane(startBit + i));
         }
 
         // XOR this chunk into the ideal folded history
@@ -51,6 +51,7 @@ FoldedHistBase::recover(const FoldedHistBase &other)
     assert(foldedLen == other.foldedLen);
     assert(maxShamt == other.maxShamt);
     assert(histLen == other.histLen);
+    assert(twisted == other.twisted);
     // Copy the folded history
     _folded = other._folded;
 }
@@ -232,7 +233,7 @@ PathFoldedHist::update(const boost::dynamic_bitset<> &ghr, int shamt, bool taken
             // Step 3: Copy the XORed bits back to lower positions
             for (int i = 0; i < shamt; i++) {
                 uint64_t highBit = (temp >> (foldedLen + i)) & 1;
-                temp |= (highBit << i);
+                temp |= (highBit << (twisted ? (i ^ 1) : i));
             }
 
             // Step 4: Add new branch outcome
@@ -241,7 +242,21 @@ PathFoldedHist::update(const boost::dynamic_bitset<> &ghr, int shamt, bool taken
                 const uint64_t mask = (1ULL << histLen) - 1;
                 effectiveHash &= mask;
             }
-            temp ^= foldHash(effectiveHash, foldedLen);
+            if (twisted) {
+                assert(shamt == 2);
+                // Match the wrap permutation for every odd hash chunk.
+                const uint64_t even = 0x5555555555555555ULL;
+                bool swap = false;
+                while (effectiveHash) {
+                    const uint64_t chunk = effectiveHash & foldedMask;
+                    temp ^= swap ? ((chunk & even) << 1) |
+                                   ((chunk >> 1) & even) : chunk;
+                    effectiveHash >>= foldedLen;
+                    swap = !swap;
+                }
+            } else {
+                temp ^= foldHash(effectiveHash, foldedLen);
+            }
 
             // Mask to folded length
             temp &= foldedMask;
@@ -259,10 +274,10 @@ TageFoldedHist::TageFoldedHist()
 
 TageFoldedHist::TageFoldedHist(int histLen, int foldedLen,
                                int maxShamt,
-                               HistoryType historyType)
+                               HistoryType historyType, bool twist)
     : historyType(historyType),
       directionHist(histLen, foldedLen, maxShamt),
-      pathHist(histLen, foldedLen, maxShamt)
+      pathHist(histLen, foldedLen, maxShamt, twist)
 {
     if (historyType != HistoryType::GLOBAL &&
         historyType != HistoryType::PATH) {
