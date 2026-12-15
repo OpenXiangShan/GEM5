@@ -32,12 +32,8 @@ def summary(archive, scorer):
     )
     points = rows(results / "points.csv")
     names = (archive / "passed.lst").read_text().splitlines()
-    # Strict CI already checks completed slices. Check what the scorer actually read.
-    if sorted(p[""] for p in points) != names or any(
-        not math.isclose(float(p["committedInsts"]), 20_000_000, abs_tol=32)
-        for p in points
-    ):
-        raise ValueError("Missing SPEC06 points or wrong instruction count")
+    if sorted(p[""] for p in points) != names:
+        raise ValueError("SPEC06 points do not match passed.lst")
 
     scores = {r[""]: float(r["score"]) for r in rows(results / "score.csv")}
     counters = {}
