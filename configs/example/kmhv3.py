@@ -205,7 +205,7 @@ def setKmhV3Params(args, system):
     if args.l2cache:
         for i in range(args.num_cpus):
             if args.classic_l2:
-                system.l2_caches[i].slice_num = 4
+                system.l2_caches[i].num_slices = 4
                 system.l2_caches[i].wpu = NULL
                 system.l2_caches[i].do_fast_writeline = True
                 system.l2_caches[i].prefetch_can_offload = False
@@ -257,7 +257,6 @@ if __name__ == '__m5_main__':
     args.l2_size = '2MB'
     args.l3_size = '32MB'
     args.kmh_align = True   # align prefetcher in RTL, spec06 decrease 1 score
-    args.l2_wrapper_prefetch_train = True
     args.cdp_use_dynamic_degree = False
     args.cdp_accuracy_threshold = 0.05
     args.cdp_use_accuracy_dependent_alignment = False

@@ -2,11 +2,15 @@
 #define __MEM_CACHE_XS_L2_L2_CACHE_WRAPPER_HH__
 
 #include <cstdint>
+#include <deque>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
+#include "base/statistics.hh"
 #include "base/types.hh"
 #include "mem/cache/base.hh"
+#include "mem/cache/prefetch/l2_composite_with_worker.hh"
 #include "mem/cache/xs_l2/L2CacheSlice.hh"
 #include "mem/cache/xs_l2/SlicedCacheAccessor.hh"
 #include "mem/packet.hh"
@@ -55,17 +59,20 @@ namespace gem5
 class L2CacheWrapper : public ClockedObject
 {
   protected:
+    // The legacy sender holds one outstanding prefetch across all slices.
     void processSendPrefetchEvent();
     EventFunctionWrapper sendPrefetchEvent;
 
     bool prefetch_blocked = false;
     PacketPtr outstanding_prefetch = nullptr;
 
+    /** Route the prefetcher's ready notification to the active sender. */
     void scheduleSendPrefetch(Tick ready = MaxTick);
     bool needPrefetch();
 
   public:
     L2CacheWrapper(const L2CacheWrapperParams &p);
+    ~L2CacheWrapper() override;
 
     Port &getPort(const std::string &if_name,
                   PortID idx = InvalidPortID) override;
@@ -149,6 +156,62 @@ class L2CacheWrapper : public ClockedObject
     friend class SliceCPUSidePort;
     friend class SlicedCacheAccessor;
 
+    /** One slice's input grant for the current arbitration round. */
+    struct SelectedPrefetch
+    {
+        // Winning Receiver or local prefetch buffer.
+        prefetch::L2CompositeWithWorkerPrefetcher::OutputSource source;
+        uint64_t handle; // Source-local ID of the selected candidate
+    };
+
+    /** Per-slice FIFO and request port state retained across cycles. */
+    struct SlicePrefetchState
+    {
+        std::deque<PacketPtr> queue;     // Blocks waiting for the send slot
+        PacketPtr pending = nullptr;     // Send slot retained across retries
+        bool waitingForRetry = false;    // Port blocked until recvReqRetry()
+        Tick lastRequestCycle = MaxTick; // Last upstream request attempt
+
+        /** Fill an empty slot from the FIFO head or bypass an empty FIFO. */
+        void fillSendSlot(PacketPtr &incoming);
+        /** Give upstream traffic priority on the shared slice port. */
+        bool canSend(Tick cycle) const;
+        /** Append a packet and return the evicted FIFO head on overflow. */
+        PacketPtr enqueueOrOverwrite(PacketPtr incoming, unsigned capacity);
+    };
+
+    /** Per-slice traffic counters and queue snapshots at stats dump. */
+    struct PrefetchStats : statistics::Group
+    {
+        PrefetchStats(L2CacheWrapper &owner, unsigned slices);
+        void preDumpStats() override;
+
+        const L2CacheWrapper &owner;    // Supplies queue and send slot state
+        statistics::Vector accepted;    // Ingress grants including bypass
+        statistics::Vector overwritten; // FIFO victims on overflow
+        statistics::Vector rejected;    // Failed slice port send attempts
+        statistics::Vector sent;        // Packets accepted by the slice port
+        statistics::Vector occupancy;   // Queued packets at dump
+        statistics::Vector pending;     // Send slot occupied at dump (0 or 1)
+    };
+
+    bool xsRtlPfFrameworkEnabled() const
+    {
+        return l2CompositePrefetcher &&
+               l2CompositePrefetcher->xsRtlPfFrameworkEnabled();
+    }
+
+    /** Arbitrate one input per slice and advance every slice's sender. */
+    void processSlicePrefetches();
+    /** Wake on the earliest source or slice that can make progress. */
+    void scheduleSlicePrefetches();
+    /** Service one slice's send slot and queue any remaining arrival. */
+    void sendSlicePrefetch(PortID id, PacketPtr incoming);
+    /** Account for an upstream request on the target slice's shared port. */
+    bool recvSliceDemand(PortID id, PacketPtr pkt);
+    /** Unblock this slice and give a waiting upstream request first retry. */
+    void recvSliceRetry(PortID id);
+
     const Addr sliceMask;
     const Addr setMask;
     const Addr block_bits;
@@ -158,6 +221,15 @@ class L2CacheWrapper : public ClockedObject
     const uint64_t dirSramBanks;
     SlicedCacheAccessor sliced_cache_accessor;
     prefetch::Base *prefetcher;
+    prefetch::L2CompositeWithWorkerPrefetcher *l2CompositePrefetcher = nullptr;
+    const unsigned prefetchQueueSize; // FIFO capacity per slice, in packets
+    // Slice state persists across rounds. Grants are rebuilt each round.
+    std::vector<SlicePrefetchState> slicePrefetchStates;
+    std::vector<std::optional<SelectedPrefetch>> selectedPrefetchBySlice;
+    Tick lastPrefetchCycle = MaxTick; // Last wrapper arbitration cycle
+    std::optional<PortID> blockedDemandSlice; // Slice owing an upstream retry
+    EventFunctionWrapper slicePrefetchEvent;
+    PrefetchStats prefetchStats;
 
     System* system;
 
