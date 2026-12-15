@@ -981,6 +981,7 @@ void
 LSQ::clearAddresses()
 {
     advanceDcacheMainPipe();
+    markDcacheMainPipeBusyBanks();
     recentlyloadAddr.clear();
 }
 
@@ -1685,7 +1686,6 @@ LSQ::processWriteback()
     }
 
     storeBufferWriteback();
-    markDcacheMainPipeBusyBanks();
 
 
     // Output backpressure is independent from SQ->SBuffer enqueue ready.
