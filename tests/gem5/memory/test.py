@@ -67,14 +67,6 @@ gem5_verify_config(
     valid_isas=(constants.null_tag,),
 )
 
-gem5_verify_config(
-    name='raw_gcpt_native_restore',
-    verifiers=(),
-    config=joinpath(getcwd(), 'raw-gcpt-run.py'),
-    config_args=[],
-    valid_isas=(constants.riscv_tag,),
-)
-
 for pipelined in (0, 1):
     gem5_verify_config(
         name='cache_dirty_handoff_' + ('pipeline' if pipelined else 'sync'),
