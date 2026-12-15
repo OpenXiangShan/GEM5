@@ -1,4 +1,4 @@
-"""Report SPEC06 0.3c scores for a PR head and its merge base on xs-dev."""
+"""Report SPEC06 0.3c scores for a PR head and its xs-dev baseline."""
 
 import json
 import os
@@ -62,7 +62,7 @@ def comparison(base, pr, key):
 
     def scores(names):
         lines = [
-            "| Score per GHz | Merge base | PR | Change |",
+            "| Score per GHz | Baseline | PR | Change |",
             "| --- | ---: | ---: | ---: |",
         ]
         for name in names:
@@ -93,7 +93,7 @@ def comparison(base, pr, key):
         lines.append(
             f"| {name} | {change(name):+.3%} | " + " | ".join(cells) + " |"
         )
-    counters = "Weighted counters (merge base → PR)\n\n" + "\n".join(lines)
+    counters = "Weighted counters (baseline → PR)\n\n" + "\n".join(lines)
     analysis = "AI analysis skipped because paired diagnostic counters are unavailable."
     if has_evidence:
         analysis = analyze(f"{suites}\n\n{breakdown}\n\n{counters}", key)
@@ -118,11 +118,19 @@ def report(pr, env):
     header = f"{title}\n\n{tested}"
     if env["PERF_RESULT"] != "success":
         return header + "\n\nPR test failed. See the linked run."
+    if env.get("SCORES_RESULT") == "failure":
+        return header + "\n\nScore retrieval failed. See the linked run."
     if not baseline:
-        return header + "\n\nAlign baseline unavailable. See the linked run."
+        return header + "\n\nNo usable baseline found. See the linked run."
 
-    base = env["MERGE_BASE_SHA"]
-    header += f" · [Merge base `{base[:12]}`]({runs}/{baseline})\n\n"
+    merge_base = env["MERGE_BASE_SHA"]
+    base = env["BASELINE_SHA"]
+    header += f" · [Baseline `{base[:12]}`]({runs}/{baseline})\n\n"
+    if base != merge_base:
+        header += (
+            f"> Warning: No usable scores for merge base `{merge_base[:12]}`. "
+            f"Using earlier xs-dev baseline `{base[:12]}`.\n\n"
+        )
     root = Path(env["RUNNER_TEMP"])
     try:
         before = json.loads((root / "base/metrics_summary.json").read_text())
@@ -134,7 +142,7 @@ def report(pr, env):
             "See the linked Actions logs for details."
         )
     if before["commit"] != base or after["commit"] != head:
-        return header + "Artifacts do not match the merge base and PR head."
+        return header + "Artifacts do not match the selected baseline and PR head."
     return header + comparison(before, after, env.get("DEEPSEEK_API_KEY"))
 
 

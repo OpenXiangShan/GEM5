@@ -41,7 +41,7 @@ jobs:
             util/xs_scripts/ci
             .github/scripts
           persist-credentials: false
-      - name: Download performance scores for the PR head and merge base
+      - name: Download performance scores for the PR head and baseline
         id: scores
         if: inputs.perf_result == 'success'
         env:
@@ -57,22 +57,41 @@ jobs:
             exit 1
           fi
           echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
-          base_run=$(gh run list --workflow "$BASELINE_WORKFLOW" --event push \
-            --branch xs-dev --commit "$merge_base" --status success --limit 1 \
-            --json databaseId --jq '.[0].databaseId // empty')
-          echo "base_run=$base_run" >> "$GITHUB_OUTPUT"
-          if [[ -n "$base_run" ]]; then
-            gh run download "$base_run" -n "$ARTIFACT" -D "$RUNNER_TEMP/base"
+
+          # Try the merge base, then follow up to 10 first parents on xs-dev.
+          baseline_sha=$merge_base
+          for depth in {0..10}; do
+            if (( depth > 0 )); then
+              baseline_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$baseline_sha" \
+                --jq '.parents[0].sha // empty')
+              [[ -n "$baseline_sha" ]] || break
+            fi
+
+            base_run=$(gh run list --workflow "$BASELINE_WORKFLOW" --event push \
+              --branch xs-dev --commit "$baseline_sha" --status success --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')
+            [[ -n "$base_run" ]] || continue
+
+            dir="$RUNNER_TEMP/base-$base_run"
+            gh run download "$base_run" -n "$ARTIFACT" -D "$dir" || continue
+            jq -e --arg sha "$baseline_sha" '.commit == $sha' \
+              "$dir/metrics_summary.json" >/dev/null || continue
+
+            mv "$dir" "$RUNNER_TEMP/base"
+            echo "base_run=$base_run" >> "$GITHUB_OUTPUT"
+            echo "baseline_sha=$baseline_sha" >> "$GITHUB_OUTPUT"
             gh run download "$GITHUB_RUN_ID" -n "$ARTIFACT" -D "$RUNNER_TEMP/pr"
-          else
-            echo "::warning::No successful xs-dev baseline for merge base $merge_base"
-          fi
+            exit 0
+          done
+          echo "::warning::No baseline found for $merge_base or the previous 10 xs-dev commits."
       - name: Analyze counters and comment on the PR
         if: ${{ !cancelled() }}
         env:
           PYTHONPATH: .github/scripts
           PERF_RESULT: ${{ inputs.perf_result }}
+          SCORES_RESULT: ${{ steps.scores.outcome }}
           MERGE_BASE_SHA: ${{ steps.scores.outputs.merge_base }}
+          BASELINE_SHA: ${{ steps.scores.outputs.baseline_sha }}
           BASE_RUN_ID: ${{ steps.scores.outputs.base_run }}
           REPORT_TITLE: ${{ inputs.report_title }}
           DEEPSEEK_API_KEY: ${{ secrets.deepseek_api_key }}

@@ -137,9 +137,10 @@ workflow 的并行 runner 传递。
 
 ### 性能结果
 
-给目标分支为 `xs-dev` 的同仓库 PR 添加 **`perf`**、**`perf-align`** 或 **`perf-smt`**，分别对比
-Ideal、Align 或 SMT 配置的 PR head 与分叉点（打标签时 PR 和 `xs-dev` 的最近共同祖先）的
-SPEC06 0.3c 分数。分叉点没有成功的对应主线性能记录时跳过对比。
+给目标分支为 `xs-dev` 的同仓库 PR 添加 **`perf`**、**`perf-align`** 或 **`perf-smt`**，
+分别对比 Ideal、Align 或 SMT 配置的 PR head 与分叉点（打标签时 PR 和 `xs-dev` 的最近共同祖先）
+的 SPEC06 0.3c 分数。若分叉点没有成功的对应主线 CI，或结果中缺少 `metrics_summary.json`，
+则沿第一父提交向前最多查找 10 个提交。报告会标明回退所用的提交，仍找不到时提示基线缺失并跳过对比。
 提交更新后需重新加标签才能重跑。
 
 PR 评论和 Actions 摘要展示各项分数、变化最大的 6 个 benchmark 的加权分支 MPKI 和
