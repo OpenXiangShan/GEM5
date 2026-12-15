@@ -35,6 +35,7 @@
 #include <array>
 #include <cstdint>
 #include <list>
+#include <optional>
 #include <vector>
 
 #include "arch/generic/tlb.hh"
@@ -44,6 +45,7 @@
 #include "arch/riscv/regs/misc.hh"
 #include "arch/riscv/utility.hh"
 #include "base/statistics.hh"
+#include "mem/cache/replacement_policies/replaceable_entry.hh"
 #include "mem/request.hh"
 #include "params/RiscvTLB.hh"
 #include "sim/sim_object.hh"
@@ -53,10 +55,16 @@ namespace gem5
 
 class ThreadContext;
 
+namespace replacement_policy
+{
+class Base;
+}
+
 /* To maintain compatibility with other architectures, we'll
    simply create an ITLB and DTLB that will point to the real TLB */
 namespace RiscvISA {
 
+class TlbReplacementPolicy;
 class Walker;
 
 class TLB : public BaseTLB
@@ -77,11 +85,6 @@ class TLB : public BaseTLB
     size_t l2TlbL0Size;
     size_t l2TlbSpSize;
 
-  public:
-    Addr L2TLB_L1_MASK;
-    Addr L2TLB_L0_MASK;
-
-  protected:
     uint64_t regulationNum;
     std::vector<TlbEntry> tlb;  // our TLB
     TlbEntryTrie trie;          // for quick access
@@ -154,12 +157,20 @@ class TLB : public BaseTLB
         statistics::Scalar ReadL2l0TlbMisses;
         statistics::Scalar writeL2Tlbl0Hits;
         statistics::Scalar ReadL2Tlbl0Hits;
+        statistics::Vector l2TlbReadHits;
+        statistics::Vector l2TlbReadMisses;
+        statistics::Vector l2TlbReadAccesses;
+        statistics::Vector l2TlbWriteHits;
+        statistics::Vector l2TlbWriteMisses;
+        statistics::Vector l2TlbWriteAccesses;
+        statistics::Vector l2TlbEvictions;
         statistics::Scalar squashedInsertL2;
         statistics::Scalar ALLInsertL2;
         statistics::Scalar writeL2l0TlbSquashedHits;
         statistics::Scalar ReadL2l0TlbSquashedHits;
 
         statistics::Scalar l1tlbRemove;
+        statistics::Scalar l1tlbEvictions;
         statistics::Scalar l1tlbUsedRemove;
         statistics::Scalar l1tlbUnusedRemove;
         statistics::Scalar l1CompressPotentialAttempts;
@@ -258,14 +269,9 @@ class TLB : public BaseTLB
     TlbEntry *insert(Addr vpn, const TlbEntry &entry, bool suqashed_update, uint8_t translateMode);
     TlbEntry *insertForwardPre(Addr vpn, const TlbEntry &entry);
     TlbEntry *insertBackPre(Addr vpn, const TlbEntry &entry);
-    void configL2Tlb(EntryList *List_choose, TlbEntryTrie *Trie_l2_choose, std::vector<TlbEntry> &l2Tlb_choose,
-                     size_t size, bool sp);
-
-    TlbEntry *L2TLBInsert(Addr vpn, const TlbEntry &entry, int level, int choose, int sign, bool squashed_update,
-                          uint8_t translateMode);
-    TlbEntry *L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose, EntryList *List, TlbEntryTrie *Trie_l2,
-                            int sign, bool squashed_update, uint8_t translateMode);
-    // TlbEntry *L2TLB_insert_in(Addr vpn,const TlbEntry &entry,int level);
+    TlbEntry *L2TLBInsert(Addr vpn, const TlbEntry &entry, int level,
+                          int choose, unsigned pte_index,
+                          bool squashed_update, uint8_t translateMode);
 
     void flushAll() override;
     void demapPage(Addr vaddr, uint64_t asn) override;
@@ -372,23 +378,18 @@ class TLB : public BaseTLB
 
     std::vector<TlbEntry> tlbL2L3;  // our TLB
     TlbEntryTrie trieL2L3;          // for next line
-    EntryList freeListL2L3;         // free entries
 
     std::vector<TlbEntry> tlbL2L2;  // our TLB
     TlbEntryTrie trieL2L2;          // for next line
-    EntryList freeListL2L2;         // free entries
 
     std::vector<TlbEntry> tlbL2L1;  // our TLB
     TlbEntryTrie trieL2L1;          // for next line
-    EntryList freeListL2L1;         // free entries
 
     std::vector<TlbEntry> tlbL2L0;  // our TLB
     TlbEntryTrie trieL2L0;          // for next line
-    EntryList freeListL2L0;         // free entries
 
     std::vector<TlbEntry> tlbL2Sp;  // our TLB
     TlbEntryTrie trieL2sp;          // for next line
-    EntryList freeListL2sp;         // free entries
 
 
     std::vector<TlbEntry> forwardPre;
@@ -399,31 +400,63 @@ class TLB : public BaseTLB
     TlbEntryTrie trieBackPre;
     EntryList freeListBackPre;
 
-    std::vector<TlbEntry *> l2Tlb;
-    std::vector<size_t> l2TlbSize;
-    std::vector<TlbEntryTrie *> l2Trie;
-    std::vector<EntryList *> l2Freelist;
+    // The three superpage levels share one storage bank and trie.
+    const std::array<TlbEntry *, L_L2SUM - 1> l2Tlb = {
+        tlbL2L3.data(), tlbL2L2.data(), tlbL2L1.data(), tlbL2L0.data(),
+        tlbL2Sp.data(), tlbL2Sp.data(), tlbL2Sp.data()
+    };
+    const std::array<size_t, L_L2SUM - 1> l2TlbSize = {
+        l2TlbL3Size, l2TlbL2Size, l2TlbL1Size, l2TlbL0Size,
+        l2TlbSpSize, l2TlbSpSize, l2TlbSpSize
+    };
+    const std::array<TlbEntryTrie *, L_L2SUM - 1> l2Trie = {
+        &trieL2L3, &trieL2L2, &trieL2L1, &trieL2L0,
+        &trieL2sp, &trieL2sp, &trieL2sp
+    };
 
   private:
+    // Replacement data belongs to a physical slot or PTE line, independent
+    // of the translation currently stored there.
+    struct ReplacementTable
+    {
+        ReplacementTable(replacement_policy::Base *policy, size_t units,
+                         size_t ways, const char *table_name);
+
+        void reset(size_t unit, uint64_t sequence);
+        void touch(size_t unit, uint64_t sequence);
+        void invalidate(size_t unit);
+        size_t getVictim(size_t first, size_t ways);
+
+        replacement_policy::Base *const policy;
+        const TlbReplacementPolicy *const tlbPolicy;
+        std::vector<ReplaceableEntry> entries;
+    };
+
+    ReplacementTable l1Replacement;
+    std::array<std::optional<ReplacementTable>, L_L2sp3> l2Replacement;
+
+    size_t l2Ways(int level) const;
+    void initL2Replacement(int level, replacement_policy::Base *policy,
+                           const char *bank_name);
+    ReplacementTable &l2ReplacementFor(int level);
+    size_t l2ReplacementUnit(const TlbEntry *entry, int level) const;
+    void touchL1(TlbEntry &entry);
+
     uint64_t nextSeq() { return ++lruSeq; }
     /** The L2 TLB this TLB's walkers share (ourselves when isStage2). */
     TLB *sharedL2() { return (isStage2 || isTheSharedL2) ?
             this : static_cast<TLB *>(nextLevel()); }
-    void updateL2TLBSeq(TlbEntryTrie *Trie_l2, Addr vpn, Addr step,
-                        uint16_t asid, uint8_t translateMode,
-                        unsigned prefix_width);
-
-
-    void evictLRU();
     void evictForwardPre();
     void evictBackPre();
 
-    void l2TLBEvictLRU(int l2TLBlevel, Addr vaddr);
+    size_t l2RefillLine(int level, Addr vpn);
+    TlbEntry *L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose,
+                            unsigned pte_index, bool squashed_update,
+                            uint8_t translateMode);
 
     void remove(size_t idx);
     void removeForwardPre(size_t idx);
     void removeBackPre(size_t idx);
-    void l2tlbRemoveIn(EntryList *List, TlbEntryTrie *Trie_l2,std::vector<TlbEntry>&tlb,size_t idx, int choose);
     void l2TLBRemove(size_t idx, int choose);
     bool hasTwoStageTranslation(ThreadContext *tc, const RequestPtr &req, BaseMMU::Mode mode);
     bool useTwoStageRoute(ThreadContext *tc, const RequestPtr &req,
