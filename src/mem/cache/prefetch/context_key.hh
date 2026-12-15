@@ -72,6 +72,16 @@ contextKey(Addr key, ContextID context_id)
     return key ^ mixed;
 }
 
+/**
+ * Build a cache-block filter key, optionally qualified by thread context.
+ */
+inline constexpr Addr
+blockFilterKey(Addr addr, unsigned block_size, ContextID context_id, bool context_qualified)
+{
+    Addr block_addr = addr & ~(static_cast<Addr>(block_size) - 1);
+    return context_qualified ? contextKey(block_addr, context_id) : block_addr;
+}
+
 }  // namespace prefetch
 }  // namespace gem5
 
