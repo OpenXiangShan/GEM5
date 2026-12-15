@@ -1487,7 +1487,8 @@ class LSQ
         const StoreBufferEntry &entry,
         DcacheMainPipeS2Callback on_s2_issue = {}) const;
 
-    void markDcacheMainPipeBusyBanks();
+    void snapshotDcacheMainPipeBanksForLoadPipe(
+        const DcacheMainPipeBufferedPipe &current);
 
     bool dcacheBankMaskAny(const DcacheBankMask &mask) const;
     bool dcacheBankMaskOverlap(const DcacheBankMask &lhs,
@@ -1533,8 +1534,6 @@ class LSQ
             dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite);
         return stage.valid && stage.req.isRefill() && stage.req.needTagWrite;
     }
-
-    bool willDcacheRefillTagWriteNextCycle() const;
 
   protected:
     /** D-cache is blocked */
