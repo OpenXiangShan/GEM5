@@ -90,7 +90,7 @@ class FP_SLOW(FUDesc):
     # XiangShan's scalar divider accepts one operation at a time and keeps
     # the FEX divider token busy until the result is bypassed.
     opList = [ OpDesc(opClass='FloatDiv', opLat=14, pipelined=False),
-               OpDesc(opClass='FloatSqrt', opLat=17)]
+               OpDesc(opClass='FloatSqrt', opLat=15, pipelined=False)]
 
 class FP_ALU(FUDesc):
     opList = [ OpDesc(opClass='FloatAdd', opLat=2),

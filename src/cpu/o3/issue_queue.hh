@@ -1,10 +1,12 @@
 #ifndef __CPU_O3_ISSUE_QUEUE_HH__
 #define __CPU_O3_ISSUE_QUEUE_HH__
 
+#include <bitset>
 #include <cstdint>
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <string>
 #include <unordered_map>
@@ -19,6 +21,7 @@
 #include "base/stats/group.hh"
 #include "config/gem5_enable_matrix.hh"
 #include "cpu/inst_seq.hh"
+#include "cpu/o3/divider_output.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/fp_wakeup.hh"
@@ -55,6 +58,7 @@ struct SelectedInst
     uint32_t first;
     DynInstPtr second;
     uint64_t attempt;
+    bool independentDivSibling = false;
 };
 using SelectQue = std::vector<SelectedInst>;
 
@@ -156,9 +160,13 @@ class IssueQue : public SimObject
     {
         int size;
         DynInstPtr insts[8];
+        // Use the immutable reservation generation on managed ports and
+        // the FP attempt elsewhere. The time buffer clears each new slot.
         uint64_t attempts[8];
-        void push(const DynInstPtr& inst);
-        DynInstPtr pop();
+        std::bitset<8> divReservations;
+        std::bitset<8> divSiblings;
+        void push(const DynInstPtr &inst, bool div_sibling);
+        DynInstPtr pop(bool &div_sibling);
     };
 
     std::vector<DynInstPtr> skidBuffer;
@@ -187,6 +195,15 @@ class IssueQue : public SimObject
 #endif
 
     std::vector<int64_t> portBusy;
+    struct DivPort
+    {
+        std::bitset<Num_OpClasses> divOps;
+        DividerOutput output;
+        DynInstPtr tokenInst;
+        bool independentOfDivider(const DynInstPtr &inst) const;
+        uint64_t nativeDataCycle = 0;
+    };
+    std::vector<std::optional<DivPort>> divPorts;
 
     // TX dynamic port optimization control
     bool enableMainRdpOpt = false;
@@ -256,6 +273,21 @@ class IssueQue : public SimObject
         statistics::Vector instsNum;
     }* iqstats = nullptr;
 
+    struct DividerStats : public statistics::Group
+    {
+        explicit DividerStats(statistics::Group *parent);
+
+        statistics::Scalar divTokenBusyCycles;
+        statistics::Scalar divBusyReadySiblingCycles;
+        statistics::Scalar divSiblingIssued;
+        statistics::Scalar divTokenDenied;
+        statistics::Scalar divOutputGrantConflict;
+        statistics::Distribution divOutputDelayDist;
+        statistics::Scalar divReservationRollback;
+        statistics::Scalar divStaleCompletionDiscard;
+    };
+    std::unique_ptr<DividerStats> divStats;
+
     void replay(const DynInstPtr& inst);
     void addToFu(const DynInstPtr& inst);
     bool checkScoreboard(const DynInstPtr& inst);
@@ -286,9 +318,34 @@ class IssueQue : public SimObject
     void cancel(const DynInstPtr& inst);
     void processVectorReadyQ();
     bool issueHasOlderInsts(const DynInstPtr& replay_inst) const;
+    bool configureDecoupledPorts();
+    bool selectionDeferred(const DynInstPtr &inst) const;
+    void sampleDivIssueOpportunity(int port, const ReadyQue &ready);
+    uint64_t siblingOutputCycle(const DynInstPtr &inst,
+                                uint64_t selection_cycle) const;
+    void reserveDivPort(const DynInstPtr &inst, int port);
+    void releasePortReservation(DivPort &port, const DivResOwner &owner,
+                                bool rollback);
+    void registerDivOutputGrant(const DynInstPtr &inst,
+                                uint64_t native_data_cycle);
+    void processDivOutputGrants();
+    void processDivOutputGrant(DivPort &port, uint64_t cycle);
+    bool hasPendingDivGrants() const;
+    bool isDivStateDrained() const;
 
   public:
     inline void clearBusy(uint32_t pi) { portBusy.at(pi) = 0; }
+    bool isDecoupledPort(int pi) const
+    {
+        return pi >= 0 && pi < static_cast<int>(divPorts.size()) &&
+               divPorts[pi].has_value();
+    }
+    bool isDecoupledDivOp(int pi, OpClass op) const
+    {
+        return isDecoupledPort(pi) && divPorts[pi]->divOps.test(op);
+    }
+    void releasePortReservation(const DynInstPtr &inst, bool rollback);
+    void recordStaleCompletionDiscard();
 
     IssueQue(const IssueQueParams& params);
     void setIQID(int id) { IQID = id; }
@@ -353,6 +410,7 @@ class Scheduler : public SimObject
         PendingWakeEventsType* owner;
         IssueQue* to_issue_queue = nullptr;
         uint64_t attempt;
+        uint64_t divResGen;
 
         SpecWakeupCompletion(const DynInstPtr& inst, IssueQue* to, PendingWakeEventsType* owner);
         void process() override;
@@ -417,11 +475,14 @@ class Scheduler : public SimObject
     {
         DynInstPtr inst;
         uint64_t attempt;
+        uint64_t divResGen;
     };
     std::vector<FpPendingInst> instsToFu;
 
     const bool enableFpSpecWakeup;
     const bool enableFpDivSqrtPipelining;
+    std::vector<IssueQue*> decoupledIQs;
+    uint64_t nextDivResGen = 0;
     FpWakeupState fpWakeState;
     struct FpRecord
     {
@@ -547,6 +608,14 @@ class Scheduler : public SimObject
     void specWakeUpFromLoadPipe(const DynInstPtr& inst);
     // Notify divider dependents up to two cycles before native result availability.
     void specWakeUpFromDiv(const DynInstPtr& inst, uint32_t latency);
+    void wakeUpFromDivGrant(const DynInstPtr &inst, uint64_t grant_cycle);
+    void wakeDivDependents(const DynInstPtr &inst, uint32_t cycles_to_bypass);
+    bool isDecoupledDivInst(const DynInstPtr& inst) const;
+    bool divTokenDecouplingEnabled() const { return !decoupledIQs.empty(); }
+    bool hasPendingDivGrants() const;
+    void registerDivOutputGrant(const DynInstPtr &inst,
+                                uint64_t native_data_cycle);
+    void processDivOutputGrants();
     bool loadCancel(const DynInstPtr& inst);
 
     void writebackWakeup(const DynInstPtr& inst);
