@@ -981,6 +981,7 @@ void
 LSQ::clearAddresses()
 {
     advanceDcacheMainPipe();
+    markDcacheMainPipeBusyBanks();
     recentlyloadAddr.clear();
 }
 
@@ -1353,7 +1354,10 @@ LSQ::enterStoreBufferDcacheMainPipe(StoreBufferEntry &entry, PacketPtr data_pkt)
             return issueSbufferPacketFromDcacheMainPipe(data_pkt, tick);
         })};
     entry.inDcacheMainPipe = true;
-    tryIssueDcacheMainPipeSkid(dcacheMainPipe);
+    auto &s1 = dcacheMainPipeStage(DcacheMainPipeStage::S1DataRead);
+    assert(!s1.valid);
+    s1 = std::exchange(dcacheMainPipeSkid, {});
+    ++stats.dcacheMainPipeStoreEnter;
 }
 
 unsigned
@@ -1685,7 +1689,6 @@ LSQ::processWriteback()
     }
 
     storeBufferWriteback();
-    markDcacheMainPipeBusyBanks();
 
 
     // Output backpressure is independent from SQ->SBuffer enqueue ready.
@@ -1992,7 +1995,13 @@ LSQ::sbufferEnterDcacheMainPipe(PacketPtr data_pkt)
     assert(!request->sbuffer_entry->sending);
     assert(!request->sbuffer_entry->inDcacheMainPipe);
 
-    if (!dcacheMainPipeInputOpen) {
+    // Keep an S0-blocked store in the StoreBuffer. Capturing it would
+    // prevent a newly ready refill from using the shared input next tick.
+    const bool input_open = dcacheMainPipeInputOpen;
+    if (!input_open ||
+        !canEnterDcacheMainPipe(
+            makeStoreBufferMainPipeRequest(*request->sbuffer_entry),
+            dcacheMainPipe)) {
         if (!dcacheMainPipeRefillQ.empty() ||
             (dcacheMainPipeSkid.valid && dcacheMainPipeSkid.req.isRefill()))
             ++stats.dcacheMainPipeStoreBlockedByRefill;
