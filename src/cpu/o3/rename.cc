@@ -69,7 +69,8 @@ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
       commitToRenameDelay(params.commitToRenameDelay),
       renameWidth(params.renameWidth),
       numPreDispatchThreads(params.smtNumPreDispatchThreads),
-      aggregateRenameWidth(renameWidth * numPreDispatchThreads),
+      aggregateRenameWidth(params.smtSharedPreDispatch ? renameWidth :
+                           renameWidth * numPreDispatchThreads),
       releaseWidth(params.phyregReleaseWidth),
       numThreads(params.numThreads),
       rab(params.numThreads == 1 ? params.numRABEntries : 0, renameWidth),
@@ -135,6 +136,8 @@ Rename::RenameStats::RenameStats(CPU *cpu, Rename *rename)
                "Number of instructions processed by rename per thread"),
       ADD_STAT(threadsRenamedPerCycle, statistics::units::Count::get(),
                "Distinct SMT threads renamed in one cycle"),
+      ADD_STAT(smtLaneSplit, statistics::units::Cycle::get(),
+               "Shared-8 nonempty cycles indexed by 9 * T0 lanes + T1 lanes"),
       ADD_STAT(instsRenamedPerCycle, statistics::units::Count::get(),
                "Instructions renamed across all SMT threads in one cycle"),
       ADD_STAT(squashedInsts, statistics::units::Count::get(),
@@ -205,6 +208,7 @@ Rename::RenameStats::RenameStats(CPU *cpu, Rename *rename)
     threadsRenamedPerCycle
         .init(0, rename->numPreDispatchThreads, 1)
         .flags(statistics::pdf);
+    smtLaneSplit.init(81).flags(statistics::nozero);
     instsRenamedPerCycle
         .init(0, rename->aggregateRenameWidth, 1)
         .flags(statistics::pdf);
@@ -474,8 +478,9 @@ Rename::tick()
             stallSig->decodeBlockReason[tid];
     };
     regFullThisCycle = false;
+    const unsigned base = cpu->smtSharedPreDispatch ? renameWidth / 2 : group.slots;
     for (int i = 0; i < numThreads; i++) {
-        bool can_rename = canRename(i, group.slots);
+        bool can_rename = canRename(i, base);
         const bool rab_full = !rab.canReserve(group.mappings);
         bool block = stallSig->blockRename[i] || !can_rename || rab_full;
         bool active = !block && !fixedbuffer[i].empty();
@@ -583,6 +588,8 @@ Rename::tick()
         }
     }
 
+    unsigned consumed = 0;
+    unsigned t0_lanes = 0;
     unsigned renamed_this_cycle = 0;
     unsigned threads_renamed = 0;
     for (const ThreadID tid : selected_tids) {
@@ -594,7 +601,17 @@ Rename::tick()
 
         // The first thread may consume shared physical registers, so recheck
         // the next thread against the updated free-list state.
-        if (!canRename(tid, group.slots)) {
+        auto grant = group;
+        if (cpu->smtSharedPreDispatch) {
+            grant.slots = std::min<unsigned>({
+                smtLaneLimit(true, renameWidth, tid, selected_tids,
+                             fixedbuffer, consumed),
+                stallSig->lsqRenameLimit[tid],
+                static_cast<unsigned>(fixedbuffer[tid].size())});
+            while (grant.slots > base && !canRename(tid, grant.slots))
+                --grant.slots;
+        }
+        if (!canRename(tid, grant.slots)) {
             stallSig->blockDecode[tid] = true;
             stallSig->decodeBlockReason[tid] = StallReason::RegFull;
             toDecode->renameInfo[tid].blockReason = StallReason::RegFull;
@@ -603,8 +620,12 @@ Rename::tick()
         }
 
         DPRINTF(Rename, "Processing [tid:%i]\n", tid);
-        const unsigned renamed = renameInsts(tid, group);
+        const unsigned queued = fixedbuffer[tid].size();
+        const unsigned renamed = renameInsts(tid, grant);
+        consumed += queued - fixedbuffer[tid].size();
         renamed_this_cycle += renamed;
+        if (tid == 0)
+            t0_lanes = renamed;
         threads_renamed += renamed != 0;
 
         if (stallSig->blockRename[tid]) {
@@ -627,6 +648,10 @@ Rename::tick()
     }
 
     stats.threadsRenamedPerCycle.sample(threads_renamed);
+    if (cpu->smtSharedPreDispatch && renamed_this_cycle) {
+        panic_if(renamed_this_cycle > 8, "Exceeded shared rename width");
+        ++stats.smtLaneSplit[9 * t0_lanes + (renamed_this_cycle - t0_lanes)];
+    }
     stats.instsRenamedPerCycle.sample(renamed_this_cycle);
 
     toIEW->renameStallReason = renameStalls;
@@ -719,8 +744,8 @@ Rename::canRename(ThreadID tid, unsigned slots)
         }
     }
 
-    // if total demand registers are less than renameWidth,
-    // then set it to renameWidth.
+    // Reserve the worst case for the granted lanes, not both full paths.
+    const int reserve = cpu->smtSharedPreDispatch ? slots : renameWidth;
     // In actual hardware, due to timing constraints,
     // we can only evaluate whether rename can be down in the worst-case scenario.
     for (int i = 0; i < RMiscRegClass + 1; i++) {
@@ -729,7 +754,7 @@ Rename::canRename(ThreadID tid, unsigned slots)
             case FloatRegClass:
             case VecRegClass:
             case RMiscRegClass:
-                demand_phy_regs[i] = std::max(demand_phy_regs[i], (int)renameWidth);
+                demand_phy_regs[i] = std::max(demand_phy_regs[i], reserve);
                 break;
             default:
                 break;
@@ -878,7 +903,7 @@ Rename::renameInsts(ThreadID tid, const RABGroup &group)
     if (!fixedbuffer[tid].empty()) {
         stallSig->blockDecode[tid] = true;
         if (breakRename == StallReason::NoStall) {
-            if (group.slots < renameWidth) {
+            if (rab.capacity() && group.slots < renameWidth) {
                 breakRename = StallReason::RABFull;
                 ++stats.stallEvents[RABFull];
                 stats.smtStallEvents[RABFull].sample(tid);

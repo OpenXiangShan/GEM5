@@ -2007,7 +2007,10 @@ Fetch::sendInstructionsToDecode()
             }
         }
 
-        while (!insts.empty() && thread_insts < decodeWidth) {
+        const unsigned grant = smtLaneLimit(
+            cpu->smtSharedPreDispatch, decodeWidth, tid, selected_tids,
+            fetchQueue, total_insts_to_decode);
+        while (!insts.empty() && thread_insts < grant) {
             assert(toDecode->size < MaxWidth);
             const auto &inst = insts.front();
             toDecode->insts[toDecode->size++] = inst;
@@ -2069,7 +2072,8 @@ Fetch::sendInstructionsToDecode()
         }
     }
 
-    // total_insts_to_decode is kept only for the aggregate stats sample below.
+    panic_if(cpu->smtSharedPreDispatch && total_insts_to_decode > decodeWidth,
+             "Exceeded shared FetchQueue output width");
     fetchStats.decodeThreadsPerCycle.sample(selected_tids.size());
     fetchStats.instsSentToDecodePerCycle.sample(total_insts_to_decode);
 

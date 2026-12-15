@@ -82,7 +82,8 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
       decodeToFetchDelay(params.decodeToFetchDelay),
       decodeWidth(params.decodeWidth),
       numPreDispatchThreads(params.smtNumPreDispatchThreads),
-      aggregateDecodeWidth(decodeWidth * numPreDispatchThreads),
+      aggregateDecodeWidth(params.smtSharedPreDispatch ? decodeWidth :
+                           decodeWidth * numPreDispatchThreads),
       numThreads(params.numThreads),
       enableLoadFusion(params.enable_loadFusion),
       stats(_cpu, params, aggregateDecodeWidth)
@@ -223,6 +224,8 @@ Decode::DecodeStats::DecodeStats(CPU *cpu, const BaseO3CPUParams &params,
                "Number of instructions handled by decode"),
       ADD_STAT(threadsDecodedPerCycle, statistics::units::Count::get(),
                "Distinct SMT threads decoded in one cycle"),
+      ADD_STAT(smtLaneSplit, statistics::units::Cycle::get(),
+               "Shared-8 nonempty cycles indexed by 9 * T0 lanes + T1 lanes"),
       ADD_STAT(instsDecodedPerCycle, statistics::units::Count::get(),
                "Instructions decoded across all SMT threads in one cycle"),
       ADD_STAT(squashedInsts, statistics::units::Count::get(),
@@ -290,6 +293,7 @@ Decode::DecodeStats::DecodeStats(CPU *cpu, const BaseO3CPUParams &params,
     controlMispred.prereq(controlMispred);
     decodedInsts.prereq(decodedInsts);
     threadsDecodedPerCycle.init(0, MaxThreads, 1).flags(statistics::pdf);
+    smtLaneSplit.init(81).flags(statistics::nozero);
     instsDecodedPerCycle.init(0, MaxWidth, 1).flags(statistics::pdf);
     squashedInsts.prereq(squashedInsts);
     mispredictedByPC.flags(statistics::total);
@@ -860,15 +864,22 @@ Decode::tick()
         }
     }
 
+    unsigned consumed = 0;
+    unsigned t0_lanes = 0;
     unsigned decoded_this_cycle = 0;
     unsigned decoded_threads_this_cycle = 0;
     for (const ThreadID tid : selected_tids) {
         DPRINTF(Decode, "Processing [tid:%i]\n", tid);
         setAllStalls(tid, StallReason::NoStall);
         const unsigned before = toRenameIndex;
-        decodeInsts(tid, decodeWidth);
+        const unsigned grant = smtLaneLimit(
+            cpu->smtSharedPreDispatch, decodeWidth, tid, selected_tids,
+            fixedbuffer, consumed);
+        consumed += decodeInsts(tid, grant);
         const unsigned decoded = toRenameIndex - before;
         decoded_this_cycle += decoded;
+        if (tid == 0)
+            t0_lanes = decoded;
         decoded_threads_this_cycle += decoded != 0;
         measureDecodeBubbles(decoded, tid);
         if (auto *dip = cpu->getDip(); dip && fixedbuffer[tid].empty()) {
@@ -909,6 +920,10 @@ Decode::tick()
     ++stats.runCycles;
 
     stats.threadsDecodedPerCycle.sample(decoded_threads_this_cycle);
+    if (cpu->smtSharedPreDispatch && decoded_this_cycle) {
+        panic_if(decoded_this_cycle > 8, "Exceeded shared decode width");
+        ++stats.smtLaneSplit[9 * t0_lanes + (decoded_this_cycle - t0_lanes)];
+    }
     stats.instsDecodedPerCycle.sample(decoded_this_cycle);
 
     updateActivate();
@@ -1182,7 +1197,7 @@ Decode::tickCompaction()
     }
 }
 
-void
+unsigned
 Decode::decodeInsts(ThreadID tid, unsigned max_insts)
 {
     // Instructions can come either from the skid buffer or the list of
@@ -1208,7 +1223,7 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
             }
         }
         setAllStalls(tid, stall);
-        return;
+        return 0;
     }
 
     auto& insts_to_decode = fixedbuffer[tid];
@@ -1310,6 +1325,7 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
     if (toRenameIndex) {
         wroteToTimeBuffer = true;
     }
+    return processed_insts;
 }
 
 StallReason

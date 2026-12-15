@@ -42,7 +42,9 @@
 #ifndef __CPU_O3_COMM_HH__
 #define __CPU_O3_COMM_HH__
 
+#include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <vector>
 
@@ -535,6 +537,24 @@ smtBorrowPriority(const TimeStruct::IewComm &info)
     return score;
 }
 
+// Each stage picks its usual primary. Leave the peer up to half the
+// lanes, then let it use everything the primary did not consume.
+// A late stall of the second path does not replay the first path.
+template<class Queues>
+inline unsigned
+smtLaneLimit(bool shared, unsigned width, ThreadID tid,
+             const std::vector<ThreadID> &selected, const Queues &queues,
+             unsigned used)
+{
+    if (!shared)
+        return width;
+    assert(used <= width);
+    if (selected.size() == 2 && tid == selected.front())
+        return width - std::min<unsigned>(
+            width / 2, queues[selected.back()].size());
+    return width - used;
+}
+
 struct SmtActiveThreadFreeze
 {
     ThreadID previousActive = InvalidThreadID;
@@ -601,6 +621,10 @@ struct StallSignals
     bool blockDecode[MaxThreads];// rename to decode
     bool blockRename[MaxThreads];// iew to rename (if iew is stalling, rename all threads would be stalled)
     bool blockIEW[MaxThreads];// commit to iew
+    // Shared-8 may leave a tail in the ROB input while IEW drains the
+    // already allocated prefix. A trap or squash still blocks both.
+    bool allowRobDrain[MaxThreads]{};
+    unsigned lsqRenameLimit[MaxThreads]{};
     StallReason fetchBlockReason[MaxThreads];// decode to fetch root cause
     StallReason decodeBlockReason[MaxThreads];// rename to decode root cause
     StallReason renameBlockReason[MaxThreads];// iew to rename root cause

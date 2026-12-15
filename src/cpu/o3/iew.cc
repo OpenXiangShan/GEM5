@@ -99,7 +99,8 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
       enableDispatchStage(params.enableDispatchStage),
       renameWidth(params.renameWidth),
       numPreDispatchThreads(params.smtNumPreDispatchThreads),
-      aggregateDispatchWidth(renameWidth * numPreDispatchThreads),
+      aggregateDispatchWidth(params.smtSharedPreDispatch ? renameWidth :
+                           renameWidth * numPreDispatchThreads),
       wbNumInst(0),
       wbCycle(0),
       iewToCommitDelay(params.iewToCommitDelay),
@@ -238,6 +239,8 @@ IEW::IEWStats::IEWStats(CPU *cpu)
     ADD_STAT(branchMispredicts, statistics::units::Count::get(),
              "Number of branch mispredicts detected at execute",
              predictedTakenIncorrect + predictedNotTakenIncorrect),
+    ADD_STAT(smtLaneSplit, statistics::units::Cycle::get(),
+             "Shared-8 nonempty cycles indexed by 9 * T0 lanes + T1 lanes"),
     ADD_STAT(dispDist, statistics::units::Count::get(),
              "Number of instructions dispatched in one cycle"),
     ADD_STAT(dispatchThreadsPerCycle, statistics::units::Count::get(),
@@ -344,6 +347,7 @@ IEW::IEWStats::IEWStats(CPU *cpu)
         .flags(statistics::total);
 
 
+    smtLaneSplit.init(81).flags(statistics::nozero);
     dispDist.init(0, MaxWidth, 1).flags(statistics::pdf);
     dispatchThreadsPerCycle.init(0, MaxThreads, 1).flags(statistics::pdf);
 
@@ -1556,22 +1560,30 @@ IEW::canInsertLDSTQue(ThreadID tid)
 
     int lastClockLQPopEntries = ldstQueue.getAndResetLastLQPopEntries(tid);
     int lastClockSQPopEntries = ldstQueue.getAndResetLastSQPopEntries(tid);
+    // Check four guaranteed lanes first. Rename also needs headroom for
+    // any additional borrowed lanes. Read the pop counters only once.
+    const int reserve = cpu->smtSharedPreDispatch ? renameWidth / 2 : renameWidth;
+    if (cpu->smtSharedPreDispatch) {
+        stallSig->lsqRenameLimit[tid] = std::max(0, std::min(
+            freeLQEntries - lastClockLQPopEntries,
+            freeSQEntries - lastClockSQPopEntries));
+    }
     if (cpu->getTea() && rob->isEmpty(tid) &&
-        freeSQEntries < renameWidth + lastClockSQPopEntries) {
+        freeSQEntries < reserve + lastClockSQPopEntries) {
         cpu->getRename()->markTeaStoreQueueStall(tid);
     }
     if (auto *dip = cpu->getDip()) {
         uint16_t cause = 0;
-        if (freeLQEntries < renameWidth + lastClockLQPopEntries) {
+        if (freeLQEntries < reserve + lastClockLQPopEntries) {
             cause |= Dip::LDQ;
         }
-        if (freeSQEntries < renameWidth + lastClockSQPopEntries) {
+        if (freeSQEntries < reserve + lastClockSQPopEntries) {
             cause |= Dip::STQ;
         }
         dip->upstreamStall(cause);
     }
-    if (freeLQEntries >= renameWidth + lastClockLQPopEntries &&
-        freeSQEntries >= renameWidth + lastClockSQPopEntries) {
+    if (freeLQEntries >= reserve + lastClockLQPopEntries &&
+        freeSQEntries >= reserve + lastClockSQPopEntries) {
         return true;
     }
     return false;
@@ -1675,8 +1687,11 @@ IEW::dispatchInsts()
         bool rename_block = stallSig->blockIEW[i] || ldst_block;
         // LDST queue reservation gates new rename input, but the already
         // buffered tail must still drain through per-instruction LSQ checks.
-        bool active = !stallSig->blockIEW[i] &&
-                      !fixedbuffer[i].empty();
+        bool active = !fixedbuffer[i].empty() &&
+            (!stallSig->blockIEW[i] ||
+             (cpu->smtSharedPreDispatch && stallSig->allowRobDrain[i] &&
+              (fixedbuffer[i].front()->isInROB() ||
+               fixedbuffer[i].front()->isSquashed())));
         StallReason block_reason = StallReason::NoStall;
         if (stallSig->blockIEW[i]) {
             block_reason = stallSig->iewBlockReason[i];
@@ -1722,15 +1737,21 @@ IEW::dispatchInsts()
             }
         }
 
+        unsigned t0_lanes = 0;
         unsigned dispatched_total = 0;
         unsigned threads_dispatched = 0;
         for (const ThreadID tid : selected_tids) {
             DPRINTF(IEW, "Processing [tid:%i]\n", tid);
             blockReason = StallReason::NoStall;
+            const unsigned grant = smtLaneLimit(
+                cpu->smtSharedPreDispatch, renameWidth, tid, selected_tids,
+                fixedbuffer, dispatched_total);
             const unsigned dispatched = enableDispatchStage ?
                 classifyInstToDispQue(tid, renameWidth, dispatched_total) :
-                dispatchInstFromRename(tid, renameWidth, dispatched_total);
+                dispatchInstFromRename(tid, grant, dispatched_total);
             dispatched_total += dispatched;
+            if (tid == 0)
+                t0_lanes = dispatched;
             threads_dispatched += dispatched != 0;
 
             if (!fixedbuffer[tid].empty()) {
@@ -1761,6 +1782,10 @@ IEW::dispatchInsts()
             iew_info.ldstqCount = ldstQueue.getCount(tid);
             iew_info.robCount = rob->getThreadEntries(tid);
             iew_info.iqCount = scheduler->getIQInsts(tid);
+        }
+        if (cpu->smtSharedPreDispatch && dispatched_total) {
+            panic_if(dispatched_total > 8, "Exceeded shared iew width");
+            ++iewStats.smtLaneSplit[9 * t0_lanes + (dispatched_total - t0_lanes)];
         }
         if (!enableDispatchStage) {
             iewStats.dispDist.sample(dispatched_total);
@@ -1813,6 +1838,10 @@ IEW::dispatchInstFromRename(ThreadID tid, unsigned max_insts,
             continue;
         }
 
+        if (cpu->smtSharedPreDispatch && !inst->isInROB()) {
+            breakDispatch = blockReason = StallReason::OtherFragStall;
+            break;
+        }
         if (checkSerialize(inst)) {
             if (auto *dip = cpu->getDip()) {
                 dip->block(inst, Dip::SER);

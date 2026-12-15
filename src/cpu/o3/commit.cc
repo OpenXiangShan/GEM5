@@ -155,7 +155,8 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
       enableStoreSetTrain(params.enable_storeSet_train),
       renameWidth(params.renameWidth),
       numPreDispatchThreads(params.smtNumPreDispatchThreads),
-      aggregateRenameWidth(renameWidth * numPreDispatchThreads),
+      aggregateRenameWidth(params.smtSharedPreDispatch ? renameWidth :
+                           renameWidth * numPreDispatchThreads),
       commitWidth(params.commitWidth),
       numThreads(params.numThreads),
       smtBorrowDonorHoldCycles(params.smtBorrowDonorHoldCycles),
@@ -2673,8 +2674,12 @@ Commit::moveInstsToBuffer()
     for (int i = 0; i < numThreads; i++) {
         bool robblock = commitStatus[i] == ROBSquashing ||
                         commitStatus[i] == TrapPending;
-        const unsigned lanes = i == 0 ? window :
+        unsigned lanes = i == 0 ? window :
             std::min<unsigned>(fixedbuffer[i].size(), renameWidth);
+        if (cpu->smtSharedPreDispatch) {
+            stallSig->allowRobDrain[i] = !robblock;
+            lanes = std::min(lanes, renameWidth / 2);
+        }
         const unsigned allocation = rob->isHybrid() ? hybrid_plan.size() : lanes;
         bool block = !rob->canAllocate(i, allocation) || robblock;
 #if GEM5_ENABLE_MATRIX
@@ -2748,9 +2753,18 @@ Commit::moveInstsToBuffer()
         }
     }
 
+    unsigned used = 0;
     for (const ThreadID tid : selected_tids) {
-        const unsigned insts_to_process = tid == 0 ? window :
+        unsigned insts_to_process = tid == 0 ? window :
             std::min<unsigned>(fixedbuffer[tid].size(), renameWidth);
+        if (cpu->smtSharedPreDispatch) {
+            const unsigned grant = smtLaneLimit(
+                true, renameWidth, tid, selected_tids, fixedbuffer, used);
+            insts_to_process = std::min(insts_to_process, grant);
+            while (insts_to_process > renameWidth / 2 &&
+                   !rob->canAllocate(tid, insts_to_process))
+                --insts_to_process;
+        }
         const unsigned required_groups = rob->isHybrid() ?
             hybrid_plan.size() : insts_to_process;
         if (!rob->canAllocate(tid, required_groups)) {
@@ -2760,6 +2774,8 @@ Commit::moveInstsToBuffer()
             continue;
         }
 
+        used += insts_to_process;
+        panic_if(used > aggregateRenameWidth, "Exceeded ROB insert width");
         if (rob->isHybrid()) {
             assert(tid == 0 && insts_to_process == hybrid_window);
             assert(commitStatus[tid] != ROBSquashing &&

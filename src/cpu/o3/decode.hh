@@ -143,7 +143,7 @@ class Decode
      * fetch, so this function mostly checks if PC-relative branches are
      * correct.
      */
-    void decodeInsts(ThreadID tid, unsigned max_insts);
+    unsigned decodeInsts(ThreadID tid, unsigned max_insts);
 
     void setIgnoreNextFusion(Addr pc) { ignoreFusionPC = pc; lastSetIgnoreTick = curTick(); }
 
@@ -351,6 +351,7 @@ class Decode
         /** Distinct SMT threads decoded in one cycle. */
         statistics::Distribution threadsDecodedPerCycle;
         /** Instructions decoded across all SMT threads in one cycle. */
+        statistics::Vector smtLaneSplit;
         statistics::Distribution instsDecodedPerCycle;
         /** Stat for total number of squashed instructions. */
         statistics::Scalar squashedInsts;

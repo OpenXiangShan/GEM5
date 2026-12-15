@@ -753,6 +753,8 @@ class CPU : public BaseCPU
     Rolling ipc_r;
     Rolling cpi_r;
 
+    const bool smtSharedPreDispatch;
+
     /** Issue Width, using for intel topdown stats */
     int issueWidth; // issueWidth = decodeWidth = renameWidth!!!
 

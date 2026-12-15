@@ -494,6 +494,7 @@ class Rename
         /** Distinct SMT threads renamed in one cycle. */
         statistics::Distribution threadsRenamedPerCycle;
         /** Instructions renamed across all SMT threads in one cycle. */
+        statistics::Vector smtLaneSplit;
         statistics::Distribution instsRenamedPerCycle;
         /** Stat for total number of squashed instructions that rename
          * discards. */

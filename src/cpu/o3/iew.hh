@@ -652,6 +652,7 @@ class IEW
          *  execute. */
         statistics::Formula branchMispredicts;
 
+        statistics::Vector smtLaneSplit;
         statistics::Distribution dispDist;
         /** Distinct SMT threads dispatched in one cycle. */
         statistics::Distribution dispatchThreadsPerCycle;

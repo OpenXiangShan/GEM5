@@ -131,6 +131,11 @@ if __name__ == '__m5_main__':
     setSharedLSQParams(args, test_sys)
     setDualFrontendProbeParams(test_sys, ruby=args.ruby)
     setTidPartitionedPredictorParams(test_sys)
+    if args.smt_shared_8:
+        for cpu in test_sys.cpu:
+            cpu.smtSharedPreDispatch = True
+            cpu.decodeWidth = 8
+            cpu.renameWidth = 8
 
     root = Root(full_system=True, system=test_sys)
 

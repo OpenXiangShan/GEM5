@@ -150,6 +150,7 @@ CPU::CPU(const BaseO3CPUParams &params)
       perfCCT(new PerfCCT(params.arch_db && params.arch_db->dumpLifetime, params.arch_db)),
       ipc_r("ipc", "", 1000, archDBer),
       cpi_r("cpi", "", 1000, archDBer),
+      smtSharedPreDispatch(params.smtSharedPreDispatch),
       issueWidth(params.decodeWidth),
       enableMoveElimination(params.enableMoveElimination),
       enableConstantFolding(params.enableConstantFolding),
@@ -157,6 +158,18 @@ CPU::CPU(const BaseO3CPUParams &params)
       cpuStats(this),
       valuePred(params.valuePred)
 {
+    fatal_if(smtSharedPreDispatch &&
+             (params.numThreads != 2 || params.smtNumPreDispatchThreads != 2 ||
+              params.decodeWidth != 8 || params.renameWidth != 8 ||
+              params.renameToROBDelay != 1 || params.renameToIEWDelay != 1 ||
+              params.decodeToRenameDelay != 1 || params.enableDispatchStage),
+             "Shared-8 requires two SMT paths, equal widths of eight, "
+             "one-cycle rename links and direct dispatch");
+#if GEM5_ENABLE_MATRIX
+    fatal_if(smtSharedPreDispatch && params.enableMatrixBackend,
+             "Shared-8 does not support the matrix backend");
+#endif
+
     if (!params.switched_out) {
         _status = Running;
     } else {

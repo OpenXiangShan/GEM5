@@ -377,6 +377,8 @@ class BaseO3CPU(BaseCPU):
     smtNumPreDispatchThreads = Param.Unsigned(
         1, "Maximum number of distinct SMT threads advanced per cycle from "
            "the fetch queue through decode, rename, dispatch, and ROB insert")
+    smtSharedPreDispatch = Param.Bool(
+        False, "Share decodeWidth and renameWidth across both SMT threads")
     smtFetchPolicy = Param.SMTFetchPolicy('RoundRobin', "SMT Fetch policy")
     smtLSQMode = Param.SMTLSQMode('Independent',
                                   "SMT LSQ mode: per-thread independent or shared quota")

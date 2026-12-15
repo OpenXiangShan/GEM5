@@ -674,6 +674,8 @@ def addFSOptions(parser):
 
 def addXiangshanCommonOptions(parser):
     # Xiangshan related options
+    parser.add_argument("--smt-shared-8", action="store_true",
+                        help="Share eight pre-dispatch lanes in smt_idealkmhv3")
     parser.add_argument("--enable-spmt", action="store_true", default=False,
                         help="Enable strict two-thread SpMT resource partitioning")
     parser.add_argument("--xiangshan-system", action="store_true",
