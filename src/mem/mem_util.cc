@@ -89,15 +89,15 @@ DedupMemory::createSharedReadOnlyRoot(size_t size)
 void
 DedupMemory::initRootFromExistingFile(int fd, const char* file_path)
 {
-    assert(backedFilePath.empty() && rootPMem == nullptr);
-    // tell file size
-    auto file_size = lseek(fd, 0, SEEK_END);
-    memSize = file_size;
-    warn("Memory size set to the same as file size = %lu\n", file_size);
-
-    rootPMem = (uint8_t *)mmap(nullptr, file_size, PROT_READ, MAP_SHARED, fd, 0);
-
-    assert(rootPMem != MAP_FAILED);
+    // Replace the unused anonymous root with the validated read-only
+    // descriptor. All private branches must refer to the same inode.
+    assert(rootPMem && branchPMems.empty());
+    const int image = dup(fd);
+    fatal_if(image < 0, "Cannot duplicate raw image descriptor: %s", file_path);
+    munmap(rootPMem, memSize);
+    rootPMem = nullptr;
+    releaseResources();
+    shmFd = image;
     backedFilePath = file_path;
     fromExistingFile = true;
     namedShmObject = false;
@@ -167,7 +167,8 @@ DedupMemory::releaseResources()
 void
 DedupMemory::syncRootUpdates()
 {
-    msync(rootPMem, memSize, MS_SYNC | MS_INVALIDATE);
+    if (rootPMem)
+        msync(rootPMem, memSize, MS_SYNC | MS_INVALIDATE);
 }
 
 } // namespace mem_util

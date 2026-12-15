@@ -83,9 +83,6 @@ namespace gem5
 namespace memory
 {
 
-static bool hasGzipMagic(int fd);
-static bool hasZSTDMagic(int fd);
-
 PhysicalMemory::PhysicalMemory(const std::string& _name,
                                const std::vector<AbstractMemory*>& _memories,
                                bool mmap_using_noreserve,
@@ -109,13 +106,6 @@ PhysicalMemory::PhysicalMemory(const std::string& _name,
     enableDedup(enable_mem_dedup),
     dedupMemManager(dedup_mem_manager)
 {
-    if (restoreFromXiangshanCpt && !mapToRawCpt) {
-        const int fd = open(xsCptPath.c_str(), O_RDONLY);
-        fatal_if(fd < 0, "Failed to open checkpoint %s", xsCptPath);
-        mapToRawCpt = !hasGzipMagic(fd) && !hasZSTDMagic(fd);
-        close(fd);
-    }
-
     // Register cleanup callback if requested.
     if (auto_unlink_shared_backstore && !sharedBackstore.empty()) {
         registerExitCallback([=]() { shm_unlink(shared_backstore.c_str()); });
@@ -273,31 +263,21 @@ PhysicalMemory::createBackingStore(
         map_flags |= MAP_NORESERVE;
     }
     uint8_t* pmem = nullptr;
-    if (!mapToRawCpt) {
-        if (enableDedup) {
-            if (shm_fd != -1) {
-                panic(
-                    "Dedup mem treates shared backstore as a read-only checkpoint, while original shared backstore is "
-                    "read-write which intends to persist updates from GEM5. They are mutually exclusive.");
-                pmem = (uint8_t*)MAP_FAILED;
-            } else {
-                // Create a common ``root'' memory
-                warn("creating backingstore: Creating a shared read-only root memory for dedup\n");
-                pmem = dedupMemManager->createSharedReadOnlyRoot(range.size());
-            }
-        } else {
-            pmem = (uint8_t*)mmap(NULL, range.size(), PROT_READ | PROT_WRITE, map_flags, shm_fd, map_offset);
-        }
-
-        if (pmem == (uint8_t*)MAP_FAILED) {
-            perror("mmap");
-            fatal("Could not mmap %d bytes for range %s!\n", range.size(),
-                  range.to_string());
-        }
-        // For Difftest copy memory
-        pmemStart = pmem;
-        pmemSize = range.size();
+    // A native checkpoint can supersede the configured GCPT. Keep a
+    // normal backing until we know which image is actually being loaded.
+    if (enableDedup) {
+        fatal_if(shm_fd != -1,
+                 "Dedup memory and shared backstore are mutually exclusive");
+        pmem = dedupMemManager->createSharedReadOnlyRoot(range.size());
+    } else {
+        pmem = static_cast<uint8_t *>(mmap(nullptr, range.size(),
+            PROT_READ | PROT_WRITE, map_flags, shm_fd, map_offset));
+        fatal_if(pmem == MAP_FAILED, "Could not mmap %d bytes for range %s!",
+                 range.size(), range.to_string());
     }
+    // For Difftest copy memory
+    pmemStart = pmem;
+    pmemSize = range.size();
 
     // remember this backing store so we can checkpoint it and unmap
     // it appropriately
@@ -305,19 +285,8 @@ PhysicalMemory::createBackingStore(
                               conf_table_reported, in_addr_map, kvm_map,
                               shm_fd, map_offset, enableDedup);
 
-    if (!mapToRawCpt) {
-        assert(pmem);
-        // point the memories to their backing store
-        for (const auto& m : _memories) {
-            DPRINTF(AddrRanges, "Mapping memory %s to backing store\n",
-                    m->name());
-            m->setBackingStore(pmem);
-        }
-    } else {
-        for (const auto& m : _memories) {
-            DPRINTF(AddrRanges, "Do not create backing store for mmaped memory %s\n", m->name());
-        }
-    }
+    for (const auto& m : _memories)
+        m->setBackingStore(pmem);
 }
 
 PhysicalMemory::~PhysicalMemory()
@@ -550,105 +519,69 @@ PhysicalMemory::unserializeStoreFrom(std::string filepath,
                 "This error typically occurs when the file path specified is "
                 "incorrect.\n",
                 filepath);
-    // mmap memoryfile
-    bool is_gz = hasGzipMagic(fd);
-    bool is_zstd = hasZSTDMagic(fd);
-    close(fd);
-    if (!is_gz && !is_zstd) {  // Restoring from memory image checkpoint
-        fd = open(filepath.c_str(), O_RDONLY);
+    // Native stores carry a range size. Only the GCPT entry point
+    // passes zero and may apply an external restorer.
+    const bool gcpt = range_size == 0;
+    const bool hasRestorer = gcpt && !enableHGcpt &&
+        !gCptRestorerPath.empty() && gCptRestorerPath != "None";
+    const bool gzip = hasGzipMagic(fd);
+    const bool zstd = hasZSTDMagic(fd);
+    fatal_if(gcpt && mapToRawCpt && (gzip || zstd),
+             "Expected an uncompressed raw image: %s", filepath);
 
-        assert(mapToRawCpt &&
-               "When using raw checkpoint, the memory must be directly mapped "
-               "to it to speed up init\n");
-        DPRINTF(Checkpoint, "Checkpoint file is not gz, treate it as raw bin, using mmap\n");
-
-        assert(store_id == 0);
-        fatal_if(fd < 0,
-                 "Failed to open file %s.\n"
-                 "This error typically occurs when the file path specified is "
-                 "incorrect.\n",
-                 filepath);
-        // Find the length of the file by seeking to the end.
-        off_t off = lseek(fd, 0, SEEK_END);
-        fatal_if(off < 0, "Failed to determine size of file %s.\n", filepath);
-        auto file_len = static_cast<size_t>(off);
-
-        assert(backingStore[store_id].pmem == nullptr);
-
-        if (file_len < size) {
-            // For small file, anonymous map + file copy
-            if (enableDedup) {
-                // Create a common ``root'' memory
-                backingStore[store_id].pmem = dedupMemManager->createSharedReadOnlyRoot(size);
-            } else {
-                backingStore[store_id].pmem =
-                    (uint8_t*)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            }
-            assert(backingStore[store_id].pmem != MAP_FAILED);
-
-            // Then copy file into pmem
-            inform("copying %s to pmem %#lx",
-                   filepath, (uint64_t)backingStore[store_id].pmem);
-            lseek(fd, 0, SEEK_SET);
-            auto bytes = read(fd, backingStore[store_id].pmem, file_len);
-            assert(bytes == file_len);
-            if (enableDedup) {
-                backingStore[store_id].pmem = dedupMemManager->createCopyOnWriteBranch();
-            }
-        } else {
-            // For large file, map to file directly
-            if (enableDedup) {
-                // Firstly, create a shared map to this file; then pmem and other branch memories will be created based
-                // on this shared map
-                dedupMemManager->initRootFromExistingFile(fd, filepath.c_str());
-                // Then map pmem to one of a branch memory, whose update is not visable to other branches (PRIVATE) and
-                // not to the backed file
-                backingStore[store_id].pmem = dedupMemManager->createCopyOnWriteBranch();
-            } else {
-                backingStore[store_id].pmem =
-                    (uint8_t*)mmap(NULL, file_len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
-            }
-            assert(backingStore[store_id].pmem != MAP_FAILED);
-            inform("mmap %s to %#lx, setting backing store pointer to it",
-                   filepath, (uint64_t)backingStore[store_id].pmem);
-        }
-
-        // For Difftest copy memory
-        pmemStart = backingStore[store_id].pmem;
-        pmemSize = std::max<uint64_t>(file_len, size);
-
-        inform("First 4 bytes are 0x%x 0x%x 0x%x 0x%x\n",
-            pmemStart[0],pmemStart[1],pmemStart[2],pmemStart[3]);
-
+    auto &pmem = backingStore.at(store_id).pmem;
+    if (gzip || zstd) {
         close(fd);
-        // point the memories to their backing store
-        for (const auto& m : memories) {
-            DPRINTF(AddrRanges, "Mapping memory %s to backing store %#lx\n",
-                    m->name(), (uint64_t)backingStore[store_id].pmem);
-            m->setBackingStore(backingStore[store_id].pmem);
+        if (gzip)
+            unserializeFromGz(filepath, store_id, range_size);
+        else
+            unserializeFromZstd(filepath, store_id, range_size);
+    } else {
+        fatal_if(!gcpt || store_id != 0 || backingStore.size() != 1 ||
+                     backingStore.front().range.size() != size ||
+                     !sharedBackstore.empty(),
+                 "Raw GCPT requires one private backing store covering RAM");
+        const off_t length = lseek(fd, 0, SEEK_END);
+        fatal_if(length < 0 || static_cast<uint64_t>(length) > size,
+                 "Invalid raw image size for %s (RAM size %llu)",
+                 filepath, size);
+        const auto bytes = static_cast<uint64_t>(length);
+
+        // A deduplicated override must reach the common writable root
+        // before DUT, REF and golden take private copies.
+        if (bytes < size || (enableDedup && hasRestorer)) {
+            uint64_t offset = 0;
+            while (offset < bytes) {
+                const auto n = pread(fd, pmem + offset, bytes - offset, offset);
+                if (n < 0 && errno == EINTR)
+                    continue;
+                fatal_if(n <= 0, "Incomplete raw image read: %s", filepath);
+                offset += n;
+            }
+        } else if (enableDedup) {
+            dedupMemManager->initRootFromExistingFile(fd, filepath.c_str());
+            pmem = nullptr;
+        } else {
+            auto *image = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE, fd, 0);
+            fatal_if(image == MAP_FAILED, "Cannot map raw image %s", filepath);
+            munmap(pmem, size);
+            pmem = static_cast<uint8_t *>(image);
         }
-        return;
-    } else if (is_gz) {
-        unserializeFromGz(filepath, store_id, range_size);
-    } else {  // is zstd
-        unserializeFromZstd(filepath, store_id, range_size);
+        close(fd);
     }
 
-    overrideGCptRestorer(store_id);
+    if (hasRestorer)
+        overrideGCptRestorer(store_id);
 
     if (enableDedup) {
-        // After restore and overriding, map pmem to one of a branch memory, whose update is not visable to other
-        // branches (PRIVATE)
-        warn("Checkpoint restored, switch the memory array used for real simulation to PRIVATE");
         dedupMemManager->syncRootUpdates();
-        backingStore[store_id].pmem = dedupMemManager->createCopyOnWriteBranch();
-
-        warn("Has created a copy-on-write branch for the restored memory\n");
-        for (const auto& m : memories) {
-            DPRINTF(AddrRanges, "Remapping memory %s to backing store %#lx\n",
-                    m->name(), (uint64_t)backingStore[store_id].pmem);
-            m->setBackingStore(backingStore[store_id].pmem);
-        }
+        pmem = dedupMemManager->createCopyOnWriteBranch();
+    }
+    if (enableDedup || (!gzip && !zstd)) {
+        pmemStart = pmem;
+        for (const auto& m : memories)
+            m->setBackingStore(pmem);
     }
 }
 
