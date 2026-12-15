@@ -1226,6 +1226,12 @@ def xiangshan_system_init(*, smt=False):
     )
 
     parser.add_argument(
+        "--smt-progress-interval",
+        type=int,
+        default=0,
+        help="Dual-thread progress sampling period in cycles (0 disables sampling)",
+    )
+    parser.add_argument(
         "--smt-iq-policy",
         type=str,
         default="Dynamic",

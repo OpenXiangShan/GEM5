@@ -1,6 +1,6 @@
 # SMT fairness baseline analysis
 
-This tool reports baseline metrics and optional maximum tolerable slowdown:
+This tool reports baseline metrics, optional slowdown limits and dynamic progress.
 
 | Scenario or comparison | Output |
 | --- | --- |
@@ -123,6 +123,65 @@ tail summaries omit undefined values; the sweep still counts the violation.
 The limit criterion follows Ebrahimi et al., *Fairness via Source Throttling*,
 ASPLOS 2010, section 3.4 and Figure 13 (doi:10.1145/1736020.1736058).
 These are offline checks, not runtime throttling.
+
+## Dynamic progress (optional)
+
+Run both Pair configurations of `configs/example/smt_idealkmhv3.py` with
+`--smt-progress-interval=10000` (add `--enable-spmt` for B). Sampling is
+off by default. Each two-thread CPU streams a CSV named after the CPU, e.g.
+`system.cpu.smt_progress.csv`, into the simulation output directory.
+Solo runs only need their usual final ROI statistics.
+
+Add the following settings to the manifest or batch root.
+
+```json
+{
+  "fairness": {
+    "slowdown_limit": 1.5,
+    "progress": {
+      "enabled": true,
+      "interval_cycles": 10000,
+      "baseline": "solo_roi_mean",
+      "include_partial_window": false
+    }
+  }
+}
+```
+
+The analyzer reads the last sample epoch and final stats block. A reset starts
+a fresh epoch with window 0 at cycle 0. Dumping only refreshes the tail.
+The analyzer checks the Pair CSV next to each stats file for contiguous
+`[start_cycle, end_cycle)` windows and verifies that totals match core
+`numCycles` and both `commit.instsCommitted` counters. The analysis interval
+must be an integer multiple of `smtProgressInterval` in the Pair config.
+Larger windows sum counts before computing ratios. Skipped idle cycles count
+toward elapsed cycles. Each no-progress counter counts active cycles without
+a commit for that TID.
+
+- `progress_windows.csv` follows hardware TID order and labels both workloads.
+  For each thread, `S = (window commits / window cycles) / Solo ROI IPC`,
+  `D = 1 / S` and `P = cumulative commits / Solo ROI IPC`. A uses SoloA and
+  B uses SoloB. Window fairness is `min(S) / max(S)`, with `U` its inverse.
+  Cumulative fairness is `min(P) / max(P)`. The gap is `abs(P0 - P1)` in
+  equivalent Solo cycles and `gap_norm` divides it by elapsed ROI cycles.
+- `progress_summary.csv` reports per-mode means, percentiles and extremes.
+  Cumulative metrics use the full ROI at analysis window boundaries, including
+  the tail, so final fairness equals whole-ROI `1/U` when defined.
+  Window distributions and violations only include windows with both threads
+  active throughout. The partial tail is excluded by default. A window with
+  one stalled thread has zero fairness. Two stalled threads count in
+  `both_stalled_windows` and have undefined fairness. Both cases count in
+  `zero_progress_windows` and exceed any finite slowdown limit. Unbounded
+  slowdown participates in percentile ranking and displays as null or blank.
+- `time_violation_rate` divides cycles with `D_max > slowdown_limit` by included
+  cycles. Excluded and passing windows end a violation streak. Without a limit
+  or eligible cycles both time metrics are undefined. Other metrics still work.
+- The ten summary metrics also appear by mode in `summary.csv` and
+  `long_tail.csv`. See `results.json` for all windows and `fairness_report.md`
+  for highlights. With `measurement.target_insts`, `pair_metrics.csv` includes
+  per-mode completion ratios and target flags. Any-thread termination is
+  unchanged. Check the Solo sibling commit counts before interpreting the
+  measured IPC slowdown as relative to an isolated workload.
 
 ## Existing statistics and configuration checks
 

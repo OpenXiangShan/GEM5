@@ -15,6 +15,7 @@ def setSharedLSQParams(args, system):
     setKmhV3IdealParams(args, system)
 
     for cpu in system.cpu:
+        cpu.smtProgressInterval = args.smt_progress_interval
         # Reuse the ideal KMHV3 LSQ-related sizes, but interpret them as a
         # shared SMT-wide pool. For example, LQEntries=128 means both threads
         # compete for a total of 128 load entries instead of 128 each. The

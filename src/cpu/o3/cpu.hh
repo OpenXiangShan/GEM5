@@ -71,6 +71,7 @@
 #include "cpu/o3/rename.hh"
 #include "cpu/o3/rob.hh"
 #include "cpu/o3/scoreboard.hh"
+#include "cpu/o3/smt_progress.hh"
 #include "cpu/o3/tea.hh"
 #include "cpu/o3/thread_state.hh"
 #include "cpu/simple_thread.hh"
@@ -521,6 +522,7 @@ class CPU : public BaseCPU
     /** Optional Timing Event Attribution companion to the ROB. */
     std::unique_ptr<Tea> tea;
     std::unique_ptr<Dip> dip;
+    std::unique_ptr<SmtProgressSampler> smtProgress;
 
     /** Active Threads List */
     std::list<ThreadID> activeThreads;

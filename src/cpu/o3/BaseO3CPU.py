@@ -356,6 +356,8 @@ class BaseO3CPU(BaseCPU):
                                            "SMT shared RARQ allocation policy")
     smtRAWQPolicy   = Param.SMTQueuePolicy('Dynamic',
                                            "SMT shared RAWQ allocation policy")
+    smtProgressInterval = Param.Unsigned(
+        0, "Dual-thread progress sampling interval in cycles (0 disables)")
     smtIQPolicy    = Param.SMTQueuePolicy('Dynamic',
                                           "SMT IQ Sharing Policy")
     smtIQThreshold = Param.Int(100, "SMT IQ Threshold Sharing Parameter")

@@ -754,6 +754,10 @@ public:
         unsigned rob_entries_free);
 
     const CommitStats& getCommitStats() const { return stats; }
+    uint64_t committedInstCount(ThreadID tid)
+    {
+        return stats.instsCommitted[tid].value();
+    }
     uint64_t getTraceCommitIndex(ThreadID tid) const { return traceCommitIndex[tid]; }
 };
 

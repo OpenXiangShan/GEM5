@@ -67,6 +67,7 @@ if env['CONF']['TARGET_ISA'] != 'null':
     Source('fp_wakeup_scheduler.cc')
     Source('perfCCT.cc')
     Source('tea.cc')
+    Source('smt_progress.cc')
     Source('dip.cc')
 
 
@@ -113,6 +114,8 @@ if env['CONF']['TARGET_ISA'] != 'null':
     Source('checker.cc')
 
 # Unit tests for trace reader (ChampSim)
+GTest('smt_progress.test', 'smt_progress.test.cc', 'smt_progress.cc')
+
 # Keep this outside the ISA guard so it can build under NULL for unittests
 if env['CONF']['TARGET_ISA'] == 'null':
     # Generate required debug flag headers for reader in NULL builds

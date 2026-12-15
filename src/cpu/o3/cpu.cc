@@ -47,6 +47,7 @@
 #include <limits>
 
 #include "arch/riscv/regs/misc.hh"
+#include "base/output.hh"
 #include "config/the_isa.hh"
 #include "cpu/activity.hh"
 #include "cpu/checker/cpu.hh"
@@ -144,6 +145,13 @@ CPU::CPU(const BaseO3CPUParams &params)
       cpuStats(this),
       valuePred(params.valuePred)
 {
+    if (params.smtProgressInterval) {
+        fatal_if(numThreads != 2, "SMT progress sampling requires two threads");
+        auto *output = simout.create(name() + ".smt_progress.csv", false, true);
+        smtProgress = std::make_unique<SmtProgressSampler>(
+            params.smtProgressInterval, *output->stream());
+    }
+
     if (!params.switched_out) {
         _status = Running;
     } else {
@@ -612,6 +620,9 @@ void
 CPU::CPUStats::resetStats()
 {
     statistics::Group::resetStats();
+    if (owner.smtProgress) {
+        owner.smtProgress->reset();
+    }
     for (ThreadID tid = 0; tid < owner.numThreads; ++tid) {
         owner.lastCommittedInsts[tid] = 0.0;
         owner.noProgressCurrentCycles[tid] = 0;
@@ -623,6 +634,9 @@ void
 CPU::CPUStats::preDumpStats()
 {
     statistics::Group::preDumpStats();
+    if (owner.smtProgress) {
+        owner.smtProgress->dump();
+    }
 
     auto &iew_stats = owner.iew.getIEWStats();
     auto &commit_stats = owner.commit.getCommitStats();
@@ -707,6 +721,13 @@ CPU::tick()
         lastCommittedInsts[tid] = committed_now;
         cpuStats.noProgressCurrentCycles[tid] =
             noProgressCurrentCycles[tid];
+    }
+
+    if (smtProgress) {
+        // The loop above sets initialized exactly for the active threads.
+        smtProgress->tick({commit.committedInstCount(0),
+                           commit.committedInstCount(1)},
+                          {noProgressInitialized[0], noProgressInitialized[1]});
     }
 
     fetchTimebuffer.advance();
@@ -1739,6 +1760,9 @@ CPU::wakeCPU()
         --cycles;
         cpuStats.idleCycles += cycles;
         baseStats.numCycles += cycles;
+        if (smtProgress) {
+            smtProgress->idle(cycles);
+        }
     }
 
     schedule(tickEvent, clockEdge());

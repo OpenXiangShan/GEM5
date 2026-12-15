@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report SMT fairness, efficiency, causal statistics and optional slowdown limits."""
+"""Report SMT fairness, efficiency, causal statistics, slowdown and progress."""
 
 from __future__ import annotations
 
@@ -15,13 +15,13 @@ from pathlib import Path
 from typing import Any, Iterable
 
 if __package__:
+    from .metrics import FairnessError, percentile as _percentile
+    from .progress import evaluate_progress, progress_settings
     from .slowdown_limits import evaluate_limits, slowdown, threshold_sweep
 else:
+    from metrics import FairnessError, percentile as _percentile
+    from progress import evaluate_progress, progress_settings
     from slowdown_limits import evaluate_limits, slowdown, threshold_sweep
-
-
-class FairnessError(ValueError):
-    """Raised when an input or required statistic is invalid."""
 
 
 COMMITTED_STATS = (
@@ -78,6 +78,7 @@ class ThreadMeasurement:
     cycles: float | None
     ipc: float
     ipc_source: str
+    sibling_commits: float | None = None
 
 
 def _parse_number(value: str, *, where: str) -> float:
@@ -90,12 +91,14 @@ def _parse_number(value: str, *, where: str) -> float:
     return result
 
 
-def read_stats(path: Path) -> dict[str, float]:
+def read_stats(path: Path, *, last_block: bool = False) -> dict[str, float]:
     if not path.is_file():
         raise FairnessError(f"stats file does not exist: {path}")
     values: dict[str, float] = {}
     for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw_line.strip()
+        if last_block and line.startswith("---") and "Begin Simulation Statistics" in line:
+            values.clear()
         if not line or line.startswith("#") or line.startswith("---"):
             continue
         fields = line.split(maxsplit=2)
@@ -134,12 +137,20 @@ def _lookup_vector(
     return None
 
 
-def measure(stats_path: Path, tid: int, workload: str) -> ThreadMeasurement:
-    stats = read_stats(stats_path)
-    committed = _lookup_vector(stats, COMMITTED_STATS, tid)
+def measure(
+    stats_path: Path, tid: int, workload: str, *, progress: bool = False,
+    stats: dict[str, float] | None = None,
+) -> ThreadMeasurement:
+    if stats is None:
+        stats = read_stats(stats_path, last_block=progress)
+    sources = COMMITTED_STATS[:1] if progress else COMMITTED_STATS
+    committed = _lookup_vector(stats, sources, tid)
     # CPU cycles are a core-wide measurement, not a separate per-thread
     # counter. The scalar cycle statistic therefore applies to every tid.
-    cycles = _lookup_vector(stats, CYCLE_STATS, tid, scalar_any_tid=True)
+    if progress:
+        cycles = next(((stats[k], k) for k in CYCLE_STATS if k in stats), None)
+    else:
+        cycles = _lookup_vector(stats, CYCLE_STATS, tid, scalar_any_tid=True)
 
     if committed and cycles and cycles[0] > 0:
         ipc = committed[0] / cycles[0]
@@ -150,8 +161,14 @@ def measure(stats_path: Path, tid: int, workload: str) -> ThreadMeasurement:
             cycles=cycles[0],
             ipc=ipc,
             ipc_source=f"{committed[1]}/{cycles[1]}",
+            sibling_commits=stats.get(f"{COMMITTED_STATS[0]}::{1 - tid}"),
         )
 
+    if progress:
+        raise FairnessError(
+            f"progress requires commit.instsCommitted and positive numCycles "
+            f"for tid {tid} in the final stats block of {stats_path}"
+        )
     reported_ipc = _lookup_vector(stats, IPC_STATS, tid)
     if reported_ipc:
         return ThreadMeasurement(
@@ -225,11 +242,15 @@ def _pair_input(value: Any, field: str, base_dir: Path) -> PairInput:
     return PairInput(path, (tids[0], tids[1]), config_path.resolve())
 
 
-def _slowdown_settings(value: Any, label: str) -> dict[str, Any] | None:
+def _fairness_settings(value: Any, label: str) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         raise FairnessError(f"{label} must be an object")
+    settings = {}
+    progress = progress_settings(value.get("progress", {}), f"{label}.progress")
+    if progress:
+        settings["progress"] = progress
     if "slowdown_limit" not in value and "slowdown_thresholds" not in value:
-        return None
+        return settings or None
 
     def positive_number(number: Any, field: str) -> float:
         if (
@@ -247,7 +268,7 @@ def _slowdown_settings(value: Any, label: str) -> dict[str, Any] | None:
     levels = {limit}
     for index, threshold in enumerate(thresholds):
         levels.add(positive_number(threshold, f"slowdown_thresholds[{index}]"))
-    return {"slowdown_limit": limit, "slowdown_thresholds": sorted(levels)}
+    return {"slowdown_limit": limit, "slowdown_thresholds": sorted(levels), **settings}
 
 
 def _manifest_from_payload(
@@ -320,7 +341,7 @@ def _manifest_from_payload(
             raise FairnessError(
                 f"{label}.measurement.target_insts must be a positive integer"
             )
-    fairness = _slowdown_settings(payload.get("fairness", {}), f"{label}.fairness")
+    fairness = _fairness_settings(payload.get("fairness", {}), f"{label}.fairness")
     if default_fairness and fairness and fairness != default_fairness:
         raise FairnessError(f"{label}.fairness conflicts with manifest.fairness")
     return Manifest(
@@ -346,7 +367,7 @@ def load_manifests(path: Path) -> list[Manifest]:
     raw_pairs = payload["pairs"]
     if not isinstance(raw_pairs, list) or not raw_pairs:
         raise FairnessError("manifest.pairs must be a non-empty list")
-    fairness = _slowdown_settings(payload.get("fairness", {}), "manifest.fairness")
+    fairness = _fairness_settings(payload.get("fairness", {}), "manifest.fairness")
     return [
         _manifest_from_payload(item, base_dir, f"pairs[{index}]", fairness)
         for index, item in enumerate(raw_pairs)
@@ -603,7 +624,9 @@ def causal_attribution(manifest: Manifest) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     metadata = {}
     for scenario, pair_input in (("PairA", manifest.pair_a), ("PairB", manifest.pair_b)):
-        stats = read_stats(pair_input.stats)
+        stats = read_stats(
+            pair_input.stats, last_block="progress" in (manifest.fairness or {})
+        )
         totals = {
             "rename": sum(
                 _thread_stat(stats, ("system.cpu.rename.renamedInsts",), tid) or 0
@@ -662,16 +685,20 @@ def causal_attribution(manifest: Manifest) -> dict[str, Any]:
 
 def compute(manifest: Manifest) -> dict[str, Any]:
     config_audit = audit_pair_configs(manifest)
-    pair_a_stats = read_stats(manifest.pair_a.stats)
-    pair_b_stats = read_stats(manifest.pair_b.stats)
+    fairness = manifest.fairness or {}
+    progress = "progress" in fairness
+    pair_a_stats = read_stats(manifest.pair_a.stats, last_block=progress)
+    pair_b_stats = read_stats(manifest.pair_b.stats, last_block=progress)
 
     thread_rows: list[dict[str, Any]] = []
     for index, thread in enumerate(manifest.threads):
         full1 = measure(thread.full1.stats, thread.full1.tid, thread.name)
-        solo_a = measure(thread.solo_a.stats, thread.solo_a.tid, thread.name)
-        solo_b = measure(thread.solo_b.stats, thread.solo_b.tid, thread.name)
-        pair_a = measure(manifest.pair_a.stats, manifest.pair_a.tids[index], thread.name)
-        pair_b = measure(manifest.pair_b.stats, manifest.pair_b.tids[index], thread.name)
+        solo_a = measure(thread.solo_a.stats, thread.solo_a.tid, thread.name, progress=progress)
+        solo_b = measure(thread.solo_b.stats, thread.solo_b.tid, thread.name, progress=progress)
+        pair_a = measure(manifest.pair_a.stats, manifest.pair_a.tids[index], thread.name,
+                         progress=progress, stats=pair_a_stats)
+        pair_b = measure(manifest.pair_b.stats, manifest.pair_b.tids[index], thread.name,
+                         progress=progress, stats=pair_b_stats)
         no_progress_a = _thread_stat(
             pair_a_stats, ("system.cpu.noProgressMaxCycles",),
             manifest.pair_a.tids[index],
@@ -705,10 +732,19 @@ def compute(manifest: Manifest) -> dict[str, Any]:
                 ),
                 "no_progress_max_cycles_a": no_progress_a,
                 "no_progress_max_cycles_b": no_progress_b,
-                "_pair_a_stats": pair_a_stats,
-                "_pair_b_stats": pair_b_stats,
             }
         )
+        if progress:
+            target = (manifest.measurement or {}).get("target_insts")
+            for key, solo, paired in (("a", solo_a, pair_a), ("b", solo_b, pair_b)):
+                row = thread_rows[-1]
+                row[f"solo_{key}_sibling_commits"] = solo.sibling_commits
+                row[f"target_completion_ratio_{key}"] = (
+                    paired.committed_insts / target if target else None
+                )
+                row[f"target_reached_{key}"] = (
+                    paired.committed_insts >= target if target else None
+                )
 
     no_progress_values_a = [
         row["no_progress_max_cycles_a"]
@@ -725,10 +761,6 @@ def compute(manifest: Manifest) -> dict[str, Any]:
     pair_a_ipc_sum = sum(row["pair_a_ipc"] for row in thread_rows)
     pair_b_ipc_sum = sum(row["pair_b_ipc"] for row in thread_rows)
     solo_b_ipc_sum = sum(row["solo_b_ipc"] for row in thread_rows)
-
-    for row in thread_rows:
-        row.pop("_pair_a_stats", None)
-        row.pop("_pair_b_stats", None)
 
     result = {
         "pair": manifest.pair,
@@ -752,31 +784,41 @@ def compute(manifest: Manifest) -> dict[str, Any]:
         },
         "causal": causal_attribution(manifest),
     }
-    if manifest.fairness:
-        result["fairness"] = manifest.fairness
+    if fairness:
+        result["fairness"] = fairness
+    if "slowdown_limit" in fairness:
         result["slowdown_limits"] = evaluate_limits(
             manifest.pair,
             thread_rows,
             manifest.pair_a.tids,
             manifest.pair_b.tids,
-            manifest.fairness["slowdown_limit"],
+            fairness["slowdown_limit"],
         )
+    if progress:
+        result["progress_summary"] = []
+        result["progress_windows"] = []
+        for mode, ref, stats in (
+            ("A", manifest.pair_a, pair_a_stats), ("B", manifest.pair_b, pair_b_stats)
+        ):
+            config, _ = _read_config(ref.config)
+            period = config.get("smtProgressInterval", "")
+            if not period.isdecimal():
+                raise FairnessError(f"missing or invalid smtProgressInterval in {ref.config}")
+            # Pair samples require both vector entries and one shared cycle count.
+            cycles = next((stats[k] for k in CYCLE_STATS if k in stats), None)
+            counts = [stats.get(f"{COMMITTED_STATS[0]}::{i}") for i in (0, 1)]
+            if not cycles or None in counts:
+                raise FairnessError(f"missing core cycles or per-TID commits in {ref.stats}")
+            summary, windows = evaluate_progress(
+                pair=manifest.pair, mode=mode, stats=ref.stats, tids=ref.tids,
+                threads=thread_rows, period=int(period), cycles=cycles, counts=counts,
+                settings=fairness["progress"], limit=fairness.get("slowdown_limit"),
+            )
+            result["progress_summary"].append(summary)
+            result["progress_windows"].extend(windows)
+            for metric, _ in PROGRESS_METRICS:
+                result["summary"][f"{metric}_{mode.lower()}"] = summary[metric]
     return result
-
-
-def _percentile(values: list[float], quantile: float) -> float:
-    if not values:
-        raise FairnessError("percentile requires at least one value")
-    ordered = sorted(values)
-    if len(ordered) == 1:
-        return ordered[0]
-    rank = (len(ordered) - 1) * quantile
-    lower = math.floor(rank)
-    upper = math.ceil(rank)
-    if lower == upper:
-        return ordered[lower]
-    fraction = rank - lower
-    return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
 
 
 def _bootstrap_mean_ci(values: list[float], seed: int) -> tuple[float, float]:
@@ -819,6 +861,20 @@ def _pareto_frontier(summaries: list[dict[str, Any]]) -> set[str]:
     return frontier
 
 
+PROGRESS_METRICS = (
+    ("window_f_mean", "higher"),
+    ("window_f_p05", "higher"),
+    ("window_f_min", "higher"),
+    ("window_dmax_p95", "lower"),
+    ("window_dmax_p99", "lower"),
+    ("progress_f_final", "higher"),
+    ("max_progress_gap", "lower"),
+    ("time_violation_rate", "lower"),
+    ("max_violation_cycles", "lower"),
+    ("zero_progress_windows", "lower"),
+)
+
+
 LONG_TAIL_METRICS = (
     ("stp_a", "PairA STP", "higher", 1),
     ("f_min_a", "PairA F_min", "higher", 2),
@@ -839,13 +895,24 @@ LONG_TAIL_METRICS = (
 def aggregate_results(results: list[dict[str, Any]]) -> dict[str, Any]:
     if not results:
         raise FairnessError("no pair results to aggregate")
+    fairness = results[0].get("fairness")
+    if any(result.get("fairness") != fairness for result in results):
+        raise FairnessError(
+            "all pairs must use the same slowdown limit and thresholds and progress settings"
+        )
     summaries = [result["summary"] for result in results]
     frontier = _pareto_frontier(summaries)
     for summary in summaries:
         summary["pareto_frontier"] = summary["pair"] in frontier
 
     long_tail = []
-    for key, label, direction, seed in LONG_TAIL_METRICS:
+    metrics = list(LONG_TAIL_METRICS)
+    if fairness and "progress" in fairness:
+        for mode in ("a", "b"):
+            for metric, direction in PROGRESS_METRICS:
+                metrics.append((f"{metric}_{mode}", f"Pair{mode.upper()} {metric}",
+                                direction, len(metrics) + 1))
+    for key, label, direction, seed in metrics:
         entries = [
             (summary["pair"], summary[key])
             for summary in summaries
@@ -885,10 +952,7 @@ def aggregate_results(results: list[dict[str, Any]]) -> dict[str, Any]:
             }
         )
     aggregate = {"pairs": results, "long_tail": long_tail}
-    fairness = results[0].get("fairness")
-    if any(result.get("fairness") != fairness for result in results):
-        raise FairnessError("all pairs must use the same slowdown limit and thresholds")
-    if fairness:
+    if fairness and "slowdown_limit" in fairness:
         rows = [row for result in results for row in result["slowdown_limits"]]
         aggregate["threshold_sweep"] = threshold_sweep(
             rows, fairness["slowdown_thresholds"]
@@ -923,6 +987,9 @@ def write_batch_outputs(results: list[dict[str, Any]], output_dir: Path) -> None
     _write_csv(output_dir / "summary.csv", summaries)
     _write_csv(output_dir / "long_tail.csv", aggregate["long_tail"])
     _write_csv(output_dir / "causal_metrics.csv", causal_rows)
+    if "progress_summary" in results[0]:
+        for name in ("progress_summary", "progress_windows"):
+            _write_csv(output_dir / f"{name}.csv", [row for r in results for row in r[name]])
     if "threshold_sweep" in aggregate:
         limits = [row for result in results for row in result["slowdown_limits"]]
         _write_csv(output_dir / "slowdown_limits.csv", limits)
@@ -1018,6 +1085,36 @@ def write_batch_outputs(results: list[dict[str, Any]], output_dir: Path) -> None
                 f"{row['violated_pairs']} | {row['valid_pairs']} | "
                 f"{row['violation_rate']:.2%} |"
             )
+
+    if "progress_summary" in results[0]:
+        lines.extend([
+            "",
+            "## Dynamic progress",
+            "",
+            "Window statistics cover simultaneous activity. Cumulative progress "
+            "covers the full ROI, including the tail. Gap is in equivalent Solo cycles.",
+            "",
+            "| Pair | Mode | Valid windows | F p05 | F min | Final F | Max gap | "
+            "Time over limit | Longest violation (cycles) | Zero windows |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for result in results:
+            for row in result["progress_summary"]:
+                rate = row["time_violation_rate"]
+                longest = row["max_violation_cycles"]
+                lines.append(
+                    f"| {row['pair']} | {row['mode']} | {row['valid_windows']}/{row['total_windows']} | "
+                    f"{_fmt(row['window_f_p05'])} | {_fmt(row['window_f_min'])} | "
+                    f"{_fmt(row['progress_f_final'])} | {_fmt(row['max_progress_gap'])} | "
+                    f"{format(rate, '.2%') if rate is not None else 'N/A'} | "
+                    f"{longest if longest is not None else 'N/A'} | {row['zero_progress_windows']} |"
+                )
+        if any(t[f"solo_{m}_sibling_commits"] for t in threads for m in ("a", "b")):
+            lines.extend([
+                "",
+                "Warning: a Solo sibling committed instructions during the ROI. "
+                "Check the sibling counts in pair_metrics.csv before interpreting slowdown.",
+            ])
 
     lines.extend(
         [
