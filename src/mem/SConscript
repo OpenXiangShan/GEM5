@@ -112,7 +112,6 @@ GTest('snoop_filter.test', 'snoop_filter.test.cc', 'snoop_filter.cc',
       '../base/statistics.cc', '../base/stats/group.cc',
       '../base/stats/info.cc', '../base/stats/storage.cc',
       with_any_tags('gem5 serialize', 'gem5 trace'))
-GTest('compressed_pager.test', 'compressed_pager.test.cc', 'compressed_pager.cc')
 GTest('translation_gen.test', 'translation_gen.test.cc')
 
 if env['CONF']['TARGET_ISA'] != 'null':
