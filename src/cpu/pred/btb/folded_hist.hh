@@ -72,6 +72,12 @@ class FoldedHistBase
 {
   protected:
     constexpr static int staticMaxShamtLimit = 16;
+    bool twisted = false;
+    // Each odd chunk exchanges adjacent lanes after one twisted wrap.
+    std::size_t lane(std::size_t bit) const
+    {
+        return (bit % foldedLen) ^ (twisted && ((bit / foldedLen) & 1));
+    }
     std::size_t histLen;    // Length of the original history
     std::size_t foldedLen;  // Length of the folded (compressed) history
     std::size_t maxShamt;   // Maximum shift amount for history updates
@@ -93,14 +99,15 @@ class FoldedHistBase
      * @param foldedLen Length of the folded (compressed) history
      * @param maxShamt Maximum number of bits to shift during updates
      */
-    FoldedHistBase(int histLen, int foldedLen, int maxShamt)
-        : histLen(histLen), foldedLen(foldedLen), maxShamt(maxShamt), _folded(0)
+    FoldedHistBase(int histLen, int foldedLen, int maxShamt, bool twist = false)
+        : twisted(twist), histLen(histLen), foldedLen(foldedLen), maxShamt(maxShamt), _folded(0)
     {
+        assert(!twisted || foldedLen % 2 == 0);
         assert(maxShamt <= staticMaxShamtLimit);
         assert(foldedLen + maxShamt < 64);  // Ensure folded history fits in uint64_t
         for (int i = 0; i < maxShamt; i++) {
             posHighestBitsInGhr[i] = histLen - 1 - i;
-            posHighestBitsInOldFoldedHist[i] = (histLen - 1 - i) % foldedLen;
+            posHighestBitsInOldFoldedHist[i] = lane(histLen - 1 - i);
         }
     }
 
@@ -179,7 +186,8 @@ class ImliFoldedHist : public FoldedHistBase
 class PathFoldedHist : public FoldedHistBase
 {
   public:
-    PathFoldedHist(int histLen, int foldedLen, int maxShamt) : FoldedHistBase(histLen, foldedLen, maxShamt) {}
+    PathFoldedHist(int histLen, int foldedLen, int maxShamt, bool twist = false)
+        : FoldedHistBase(histLen, foldedLen, maxShamt, twist) {}
 
     void update(const boost::dynamic_bitset<> &ghr, int shamt, bool taken, Addr pc = 0, Addr target = 0) override;
 };
@@ -196,7 +204,7 @@ class TageFoldedHist
   public:
     TageFoldedHist();
     TageFoldedHist(int histLen, int foldedLen, int maxShamt,
-                   HistoryType historyType);
+                   HistoryType historyType, bool twist = false);
 
     uint64_t get() const;
     boost::dynamic_bitset<> getAsBitset() const;
