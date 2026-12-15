@@ -4,6 +4,7 @@
 #ifndef __MEM_CACHE_PREFETCH_SMSSTRIDE_HH__
 #define __MEM_CACHE_PREFETCH_SMSSTRIDE_HH__
 
+#include <utility>
 #include <vector>
 
 #include <boost/compute/detail/lru_cache.hpp>
@@ -28,7 +29,16 @@ namespace prefetch
 
 class XSStridePrefetcher : public Queued
 {
+  private:
+    InsertRegionCallback insertRegion;
+
   protected:
+    bool
+    xsRtlPfFrameworkEnabled() const override
+    {
+        return static_cast<bool>(insertRegion);
+    }
+
     const unsigned strideHistoryBits;
     const unsigned int regionSize;
     const unsigned int regionBlks;
@@ -58,6 +68,13 @@ class XSStridePrefetcher : public Queued
     boost::compute::detail::lru_cache<Addr, Addr> *filterL2;
     XSStridePrefetcher(const XSStridePrefetcherParams &p);
 
+    /** Connect Stride to the parent's per-destination region arbiter. */
+    void
+    enableXsRtlPfFramework(InsertRegionCallback callback)
+    {
+        insertRegion = std::move(callback);
+    }
+
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addressed) override
     {
         panic("not implemented");
@@ -67,8 +84,6 @@ class XSStridePrefetcher : public Queued
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, bool late,
                            PrefetchSourceType pf_source, bool miss_repeat, bool enter_new_region, bool is_first_shot,
                            Addr &pf_addr, int64_t &learned_bop_offset);
-  PrefetchFilter* stridestream_pfFilter_l1;
-  PrefetchFilter* stridestream_pfFilter_l2l3;
 
   struct XSstrideStats : public statistics::Group
   {

@@ -63,6 +63,17 @@ PrefetcherForwarder::rxHint(BaseMMU::Translation *dpp)
 }
 
 void
+PrefetcherForwarder::recvPrefetchHint(PacketPtr pkt, unsigned destination,
+                                      Tick ready)
+{
+    if (real_pf) {
+        real_pf->recvPrefetchHint(pkt, destination, ready);
+    } else {
+        delete pkt;
+    }
+}
+
+void
 PrefetcherForwarder::notifyIns(int ins_num)
 {
     if (real_pf) {
