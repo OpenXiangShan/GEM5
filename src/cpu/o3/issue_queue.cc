@@ -937,8 +937,8 @@ IssueQue::issueToFu()
 
         if (inst->isLoad()) {
             // Loads selected here enter loadpipe S0 next cycle, so block on
-            // the mainpipe tag-write state predicted for that admission point.
-            if (scheduler->lsq->willDcacheRefillTagWriteNextCycle()) {
+            // the MainPipe next state, already advanced for that admission point.
+            if (scheduler->lsq->isDcacheRefillTagWrite()) {
                 incTagRefillBlockStats = true;
                 break;
             }
@@ -967,9 +967,9 @@ IssueQue::issueToFu()
             continue;
         }
         // Loads selected here enter loadpipe S0 next cycle, so block on
-        // the mainpipe tag-write state predicted for that admission point.
+        // the MainPipe next state, already advanced for that admission point.
         bool blockLoad = inst->isLoad() &&
-            scheduler->lsq->willDcacheRefillTagWriteNextCycle();
+            scheduler->lsq->isDcacheRefillTagWrite();
         if (blockLoad) {
             incTagRefillBlockStats = true;
         }
