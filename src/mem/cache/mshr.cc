@@ -412,6 +412,9 @@ MSHR::canMergeSbufferStore(const Packet *predecessor) const
                        !isPendingModified() || isForward))) {
         return false;
     }
+    if (!predecessor) {
+        return true;
+    }
     // Once refill has consumed the store target, a late CPU response does
     // not keep the merge window open (nor does a reused MSHR for this line).
     return std::any_of(targets.begin(), targets.end(),
