@@ -1487,7 +1487,7 @@ class LSQ
         const StoreBufferEntry &entry,
         DcacheMainPipeS2Callback on_s2_issue = {}) const;
 
-    void markDcacheMainPipeBusyBanks();
+    void snapshotDcacheMainPipeBankPorts();
 
     bool dcacheBankMaskAny(const DcacheBankMask &mask) const;
     bool dcacheBankMaskOverlap(const DcacheBankMask &lhs,
@@ -1505,7 +1505,12 @@ class LSQ
 
     struct NullStruct {};
     boost::compute::detail::lru_cache<uint64_t, NullStruct> recentlyloadAddr;
+    // Write-port reservations and banks already used by loads this tick.
     std::vector<std::vector<bool>> bankOccupied;
+    // The current MainPipe S1 readline port can share a row with a load.
+    DcacheBankMask mainPipeReadBanks;
+    std::optional<uint64_t> mainPipeReadSet;
+    unsigned mainPipeReadDiv = 0;
 
     void notifyDcacheRefill(
         Addr addr, bool need_data_read = true,

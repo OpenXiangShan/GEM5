@@ -980,6 +980,8 @@ LSQ::tick()
 void
 LSQ::clearAddresses()
 {
+    // Sample the current data ports before MainPipe writes its next state.
+    snapshotDcacheMainPipeBankPorts();
     advanceDcacheMainPipe();
     recentlyloadAddr.clear();
 }
@@ -1223,7 +1225,7 @@ LSQ::makeStoreBufferMainPipeRequest(
 }
 
 void
-LSQ::markDcacheMainPipeBusyBanks()
+LSQ::snapshotDcacheMainPipeBankPorts()
 {
     for (unsigned div = 0; div < dcacheSetDivNum; ++div) {
         std::fill(bankOccupied.at(div).begin(), bankOccupied.at(div).end(),
@@ -1244,8 +1246,11 @@ LSQ::markDcacheMainPipeBusyBanks()
     const auto &s4_data_write =
         dcacheMainPipeStage(DcacheMainPipeStage::S4DataWrite);
 
+    mainPipeReadSet.reset();
     if (s1_data_read.valid && s1_data_read.req.needDataRead) {
-        mark_banks(s1_data_read.req, s1_data_read.req.readBanks);
+        mainPipeReadSet = s1_data_read.req.setKey;
+        mainPipeReadDiv = s1_data_read.req.div;
+        mainPipeReadBanks = s1_data_read.req.readBanks;
     }
     if (s4_data_write.valid && s4_data_write.req.needDataWrite) {
         mark_banks(s4_data_write.req, s4_data_write.req.writeBanks);
@@ -1394,6 +1399,7 @@ LSQ::loadBankConflictedCheck(Addr vaddr, unsigned size)
     {
         unsigned bankIndex;
         unsigned div;
+        uint64_t set;
         uint64_t key;
         bool recentlyAccessed;
     };
@@ -1406,6 +1412,7 @@ LSQ::loadBankConflictedCheck(Addr vaddr, unsigned size)
         touched_banks.push_back({
             bankNum(bank_vaddr),
             getDcacheDiv(bank_vaddr),
+            getDcacheSetKey(bank_vaddr),
             getDcacheDivBankSetKey(bank_vaddr),
             false
         });
@@ -1418,8 +1425,13 @@ LSQ::loadBankConflictedCheck(Addr vaddr, unsigned size)
     // multi-bank load will not update bankOccupied and recentlyloadAddr.
     for (auto &bank : touched_banks) {
         bank.recentlyAccessed = recentlyloadAddr.contains(bank.key);
-        if (!bank.recentlyAccessed &&
-            bankOccupied[bank.div][bank.bankIndex]) {
+        // A readline and a load can share the same SRAM row. Writes
+        // and load/load arbitration retain their existing bank checks.
+        const bool readline_conflict = mainPipeReadSet &&
+            bank.div == mainPipeReadDiv && bank.set != *mainPipeReadSet &&
+            mainPipeReadBanks.at(bank.bankIndex);
+        if (readline_conflict || (!bank.recentlyAccessed &&
+            bankOccupied[bank.div][bank.bankIndex])) {
             return true;
         }
     }
@@ -1685,8 +1697,6 @@ LSQ::processWriteback()
     }
 
     storeBufferWriteback();
-    markDcacheMainPipeBusyBanks();
-
 
     // Output backpressure is independent from SQ->SBuffer enqueue ready.
     // Continue offering entries that can allocate or merge; the blocked
