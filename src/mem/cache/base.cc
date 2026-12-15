@@ -73,7 +73,9 @@
 #include "mem/cache/prefetch/associative_set_impl.hh"
 #include "mem/cache/queue_entry.hh"
 #include "mem/cache/tags/compressed_tags.hh"
+#include "mem/cache/tags/indexing_policies/set_associative.hh"
 #include "mem/cache/tags/super_blk.hh"
+#include "mem/cache/tags/vipt_set_assoc.hh"
 #include "mem/packet.hh"
 #include "mem/request.hh"
 #include "params/BaseCache.hh"
@@ -1357,12 +1359,10 @@ BaseCache::recvTimingResp(PacketPtr pkt)
         }
     };
 
-    bool reissue_after_temp_evict = false;
     // We are stopping servicing targets early for the Locked RMW Read until
     // the write comes.
     if (!mshr->hasLockedRMWReadTarget()) {
         if (mshr->promoteDeferredTargets()) {
-            reissue_after_temp_evict = blk == tempBlock && blk->isValid();
             // avoid later read getting stale data while write miss is
             // outstanding.. see comment in timingAccess()
             if (blk) {
@@ -1412,14 +1412,6 @@ BaseCache::recvTimingResp(PacketPtr pkt)
     const Tick forward_time = clockEdge(forwardLatency) + pkt->headerDelay;
     // copy writebacks to write buffer
     doWritebacks(writebacks, forward_time);
-
-    // Promotion restores the target's original order. If the temporary
-    // fill queued an eviction, its release must precede the new request
-    // for the same line in getNextQueueEntry().
-    if (reissue_after_temp_evict &&
-        writeBuffer.findMatch(mshr->blkAddr, mshr->isSecure)) {
-        mshr->order = order++;
-    }
 
     DPRINTF(CacheVerbose, "%s: Leaving with %s\n", __func__, pkt->print());
     delete pkt;
@@ -2755,19 +2747,40 @@ BaseCache::allocateBlock(
         bool secure;
     };
     std::vector<PfBadVictim> pfbad_victims;
-    if (prefetcher && prefetch_fill_source != PrefetchSourceType::PF_NONE) {
-        for (const auto &evict_blk : evict_blks) {
-            if (!evict_blk->isValid()) {
-                continue;
+    const auto *first_victim = victim;
+    unsigned next_way = 0;
+    while (true) {
+        pfbad_victims.clear();
+        if (prefetcher && prefetch_fill_source != PrefetchSourceType::PF_NONE) {
+            for (const auto &blk : evict_blks) {
+                if (blk->isValid()) {
+                    pfbad_victims.push_back(
+                        {regenerateBlkAddr(blk), blk->isSecure()});
+                }
             }
-            pfbad_victims.push_back(
-                {regenerateBlkAddr(evict_blk), evict_blk->isSecure()});
         }
-    }
 
-    // Try to evict blocks; if it fails, give up on allocation
-    if (!handleEvictions(evict_blks, writebacks, evicted_dirty)) {
-        return nullptr;
+        if (handleEvictions(evict_blks, writebacks, evicted_dirty))
+            break;
+
+        // XiangShan retries a blocked L1D refill in way order. Reuse
+        // the selected VIPT set and check each way without replay delay.
+        if (cacheLevel != 1 || isReadOnly || !pkt->isResponse() ||
+            !dynamic_cast<VIPTSetAssoc*>(tags) ||
+            !dynamic_cast<const SetAssociative*>(tags->getIndexingPolicy())) {
+            return nullptr;
+        }
+        if (next_way == first_victim->getWay())
+            ++next_way;
+        const unsigned ways = tags->getWayAllocationMax();
+        if (next_way >= ways)
+            return nullptr;
+
+        victim = static_cast<CacheBlk*>(tags->findBlockBySetAndWay(
+            first_victim->getSet(), next_way++));
+        evict_blks.front() = victim;
+        DPRINTF(CacheRepl, "Retry refill %#llx with set %#x way %u\n",
+                addr, victim->getSet(), victim->getWay());
     }
 
     for (const auto &victim_info : pfbad_victims) {
