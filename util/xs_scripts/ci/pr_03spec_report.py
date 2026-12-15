@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+from http.client import HTTPException
 from pathlib import Path
 
 from repo_status import GitHub, deepseek, neutralize_mentions
@@ -29,7 +31,14 @@ def analyze(evidence, key):
             and text.strip()
         ):
             return neutralize_mentions(text.strip())
-    except (OSError, RuntimeError, ValueError, LookupError, TypeError):
+    except (
+        HTTPException,
+        OSError,
+        RuntimeError,
+        ValueError,
+        LookupError,
+        TypeError,
+    ):
         print("::warning::SPEC06 analysis failed")
     return "AI analysis unavailable. See the measured scores and counters."
 
@@ -40,7 +49,11 @@ def comparison(base, pr, key):
         base["inputs"] != pr["inputs"]
         or base["slices"] != pr["slices"]
         or old.keys() != new.keys()
-        or any(not name.isalnum() for name in old.keys() - SUITES.keys())
+        or any(
+            not re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+            or name in (".", "..")
+            for name in old.keys() - SUITES.keys()
+        )
     ):
         return "Incompatible SPEC06 inputs or coverage. Comparison skipped."
 
