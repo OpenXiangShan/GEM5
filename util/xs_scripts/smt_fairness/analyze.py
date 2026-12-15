@@ -1,21 +1,5 @@
 #!/usr/bin/env python3
-"""Compute the SMT fairness framework's baseline and efficiency rows.
-
-This first implementation intentionally covers only the eight scenario and
-comparison rows requested for the SMT fairness framework:
-
-    Full1
-    SoloA
-    SoloB
-    PairA
-    PairB
-    PairA / Full1
-    PairB / Full1
-    SoloB / Full1
-
-Resource-share, stall, borrow/donor, queue-occupancy, no-progress and tail
-statistics are not part of this tool yet.
-"""
+"""Report SMT fairness, efficiency, causal statistics and optional slowdown limits."""
 
 from __future__ import annotations
 
@@ -29,6 +13,11 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
+
+if __package__:
+    from .slowdown_limits import evaluate_limits, slowdown, threshold_sweep
+else:
+    from slowdown_limits import evaluate_limits, slowdown, threshold_sweep
 
 
 class FairnessError(ValueError):
@@ -78,6 +67,7 @@ class Manifest:
     pair_a: PairInput
     pair_b: PairInput
     measurement: dict[str, Any] | None = None
+    fairness: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -235,7 +225,37 @@ def _pair_input(value: Any, field: str, base_dir: Path) -> PairInput:
     return PairInput(path, (tids[0], tids[1]), config_path.resolve())
 
 
-def _manifest_from_payload(payload: Any, base_dir: Path, label: str) -> Manifest:
+def _slowdown_settings(value: Any, label: str) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        raise FairnessError(f"{label} must be an object")
+    if "slowdown_limit" not in value and "slowdown_thresholds" not in value:
+        return None
+
+    def positive_number(number: Any, field: str) -> float:
+        if (
+            type(number) not in (int, float)
+            or number <= 0
+            or not math.isfinite(number)
+        ):
+            raise FairnessError(f"{label}.{field} must be a positive finite number")
+        return float(number)
+
+    limit = positive_number(value.get("slowdown_limit"), "slowdown_limit")
+    thresholds = value.get("slowdown_thresholds", [])
+    if not isinstance(thresholds, list):
+        raise FairnessError(f"{label}.slowdown_thresholds must be a list")
+    levels = {limit}
+    for index, threshold in enumerate(thresholds):
+        levels.add(positive_number(threshold, f"slowdown_thresholds[{index}]"))
+    return {"slowdown_limit": limit, "slowdown_thresholds": sorted(levels)}
+
+
+def _manifest_from_payload(
+    payload: Any,
+    base_dir: Path,
+    label: str,
+    default_fairness: dict[str, Any] | None = None,
+) -> Manifest:
     if not isinstance(payload, dict):
         raise FairnessError(f"{label} must be an object")
     pair = payload.get("pair")
@@ -300,12 +320,16 @@ def _manifest_from_payload(payload: Any, base_dir: Path, label: str) -> Manifest
             raise FairnessError(
                 f"{label}.measurement.target_insts must be a positive integer"
             )
+    fairness = _slowdown_settings(payload.get("fairness", {}), f"{label}.fairness")
+    if default_fairness and fairness and fairness != default_fairness:
+        raise FairnessError(f"{label}.fairness conflicts with manifest.fairness")
     return Manifest(
         pair=pair,
         threads=(threads[0], threads[1]),
         pair_a=_pair_input(payload.get("pair_a"), f"{label}.pair_a", base_dir),
         pair_b=_pair_input(payload.get("pair_b"), f"{label}.pair_b", base_dir),
         measurement=measurement,
+        fairness=fairness or default_fairness,
     )
 
 
@@ -322,8 +346,9 @@ def load_manifests(path: Path) -> list[Manifest]:
     raw_pairs = payload["pairs"]
     if not isinstance(raw_pairs, list) or not raw_pairs:
         raise FairnessError("manifest.pairs must be a non-empty list")
+    fairness = _slowdown_settings(payload.get("fairness", {}), "manifest.fairness")
     return [
-        _manifest_from_payload(item, base_dir, f"pairs[{index}]")
+        _manifest_from_payload(item, base_dir, f"pairs[{index}]", fairness)
         for index, item in enumerate(raw_pairs)
     ]
 
@@ -448,15 +473,17 @@ def audit_pair_configs(manifest: Manifest) -> dict[str, Any]:
     }
 
 
-def _pair_metrics(values: Iterable[float], name: str) -> dict[str, float]:
+def _pair_metrics(values: Iterable[float], name: str) -> dict[str, float | None]:
     items = tuple(values)
     if len(items) != 2:
         raise FairnessError(f"{name}: expected two per-thread values")
-    slowdowns = tuple(1.0 / value if value > 0 else math.inf for value in items)
+    d_max = slowdown(min(items))
+    d_min = slowdown(max(items))
     return {
         f"stp_{name}": sum(items),
         f"f_min_{name}": min(items),
-        f"d_max_{name}": max(slowdowns),
+        f"d_max_{name}": d_max,
+        f"u_{name}": d_max / d_min if d_max is not None and d_min is not None else None,
     }
 
 
@@ -667,9 +694,9 @@ def compute(manifest: Manifest) -> dict[str, Any]:
                 "pair_a_ipc": pair_a.ipc,
                 "pair_b_ipc": pair_b.ipc,
                 "s_i_a": s_i_a,
-                "d_i_a": 1.0 / s_i_a,
+                "d_i_a": slowdown(s_i_a),
                 "s_i_b": s_i_b,
-                "d_i_b": 1.0 / s_i_b,
+                "d_i_b": slowdown(s_i_b),
                 "e_i_a": _ratio(pair_a.ipc, full1.ipc, f"{thread.name}: E_i^A"),
                 "e_i_b": _ratio(pair_b.ipc, full1.ipc, f"{thread.name}: E_i^B"),
                 "p_i_b": _ratio(solo_b.ipc, full1.ipc, f"{thread.name}: P_i^B"),
@@ -683,14 +710,6 @@ def compute(manifest: Manifest) -> dict[str, Any]:
             }
         )
 
-    stp_a = sum(row["s_i_a"] for row in thread_rows)
-    stp_b = sum(row["s_i_b"] for row in thread_rows)
-    f_min_a = min(row["s_i_a"] for row in thread_rows)
-    f_min_b = min(row["s_i_b"] for row in thread_rows)
-    d_max_a = max(row["d_i_a"] for row in thread_rows)
-    d_max_b = max(row["d_i_b"] for row in thread_rows)
-    u_a = _ratio(d_max_a, min(row["d_i_a"] for row in thread_rows), "PairA: U")
-    u_b = _ratio(d_max_b, min(row["d_i_b"] for row in thread_rows), "PairB: U")
     no_progress_values_a = [
         row["no_progress_max_cycles_a"]
         for row in thread_rows
@@ -711,21 +730,15 @@ def compute(manifest: Manifest) -> dict[str, Any]:
         row.pop("_pair_a_stats", None)
         row.pop("_pair_b_stats", None)
 
-    return {
+    result = {
         "pair": manifest.pair,
         "config_audit": config_audit,
         "measurement": manifest.measurement,
         "threads": thread_rows,
         "summary": {
             "pair": manifest.pair,
-            "stp_a": stp_a,
-            "f_min_a": f_min_a,
-            "d_max_a": d_max_a,
-            "u_a": u_a,
-            "stp_b": stp_b,
-            "f_min_b": f_min_b,
-            "d_max_b": d_max_b,
-            "u_b": u_b,
+            **_pair_metrics((row["s_i_a"] for row in thread_rows), "a"),
+            **_pair_metrics((row["s_i_b"] for row in thread_rows), "b"),
             "max_no_progress_a": (
                 max(no_progress_values_a) if no_progress_values_a else None
             ),
@@ -739,6 +752,16 @@ def compute(manifest: Manifest) -> dict[str, Any]:
         },
         "causal": causal_attribution(manifest),
     }
+    if manifest.fairness:
+        result["fairness"] = manifest.fairness
+        result["slowdown_limits"] = evaluate_limits(
+            manifest.pair,
+            thread_rows,
+            manifest.pair_a.tids,
+            manifest.pair_b.tids,
+            manifest.fairness["slowdown_limit"],
+        )
+    return result
 
 
 def _percentile(values: list[float], quantile: float) -> float:
@@ -861,7 +884,16 @@ def aggregate_results(results: list[dict[str, Any]]) -> dict[str, Any]:
                 "samples": len(values),
             }
         )
-    return {"pairs": results, "long_tail": long_tail}
+    aggregate = {"pairs": results, "long_tail": long_tail}
+    fairness = results[0].get("fairness")
+    if any(result.get("fairness") != fairness for result in results):
+        raise FairnessError("all pairs must use the same slowdown limit and thresholds")
+    if fairness:
+        rows = [row for result in results for row in result["slowdown_limits"]]
+        aggregate["threshold_sweep"] = threshold_sweep(
+            rows, fairness["slowdown_thresholds"]
+        )
+    return aggregate
 
 
 def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -873,8 +905,8 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         writer.writerows(rows)
 
 
-def _fmt(value: float) -> str:
-    return f"{value:.6f}"
+def _fmt(value: float | None) -> str:
+    return f"{value:.6f}" if value is not None else "N/A"
 
 
 def _fmt_optional(value: Any) -> str:
@@ -891,6 +923,10 @@ def write_batch_outputs(results: list[dict[str, Any]], output_dir: Path) -> None
     _write_csv(output_dir / "summary.csv", summaries)
     _write_csv(output_dir / "long_tail.csv", aggregate["long_tail"])
     _write_csv(output_dir / "causal_metrics.csv", causal_rows)
+    if "threshold_sweep" in aggregate:
+        limits = [row for result in results for row in result["slowdown_limits"]]
+        _write_csv(output_dir / "slowdown_limits.csv", limits)
+        _write_csv(output_dir / "threshold_sweep.csv", aggregate["threshold_sweep"])
     (output_dir / "results.json").write_text(
         json.dumps(aggregate, indent=2, ensure_ascii=False, default=str) + "\n",
         encoding="utf-8",
@@ -947,6 +983,41 @@ def write_batch_outputs(results: list[dict[str, Any]], output_dir: Path) -> None
             f"{_fmt(summary['partition_cost_b'])} | "
             f"{'yes' if summary['pareto_frontier'] else 'no'} |"
         )
+
+    if "threshold_sweep" in aggregate:
+        lines.extend([
+            "",
+            "## Maximum tolerable slowdown",
+            "",
+            "Observed IPC slowdown; equality passes. N/A for unbounded slowdown "
+            "(zero progress) counts as FAIL. Excess is a fraction of the limit.",
+            "",
+            "| Pair | Mode | Baseline | D0 | D1 | D_max | Limit | Margin | "
+            "Excess | Status | Worst TID |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+        ])
+        for row in limits:
+            worst = row["worst_tid"]
+            lines.append(
+                f"| {row['pair']} | {row['mode']} | {row['baseline']} | "
+                f"{_fmt(row['d0'])} | {_fmt(row['d1'])} | {_fmt(row['d_max'])} | "
+                f"{row['limit']} | {_fmt(row['margin'])} | {_fmt(row['excess'])} | "
+                f"{row['status']} | {worst if worst is not None else 'tie'} |"
+            )
+        lines.extend([
+            "",
+            "### Slowdown threshold sweep",
+            "",
+            "| Mode | Baseline | Limit | Violated pairs | Valid pairs | "
+            "Violation rate |",
+            "| --- | --- | ---: | ---: | ---: | ---: |",
+        ])
+        for row in aggregate["threshold_sweep"]:
+            lines.append(
+                f"| {row['mode']} | {row['baseline']} | {row['limit']} | "
+                f"{row['violated_pairs']} | {row['valid_pairs']} | "
+                f"{row['violation_rate']:.2%} |"
+            )
 
     lines.extend(
         [

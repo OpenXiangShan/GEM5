@@ -1,3 +1,4 @@
+import csv
 import json
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from analyze import (
     load_manifests,
     measure,
     read_stats,
+    write_batch_outputs,
     write_outputs,
 )
 
@@ -203,6 +205,122 @@ class AnalyzeTest(unittest.TestCase):
             self.assertIn("Per-thread causal attribution", report)
             self.assertIn("Measurement: mode=fixed_work", report)
             self.assertIn("Pair configuration audit: passed", report)
+            self.assertNotIn("slowdown_limits", result)
+            self.assertFalse((output / "threshold_sweep.csv").exists())
+            self.assertFalse((output / "slowdown_limits.csv").exists())
+
+    def test_slowdown_limits_and_swapped_tids(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = self.make_manifest(root)
+            data = json.loads(path.read_text())
+            data["fairness"] = {"slowdown_limit": 1.5}
+            data["pair_a"]["tids"] = [1, 0]
+            path.write_text(json.dumps(data))
+            write_stats(root / "pa.txt", tid0=100, tid1=120)
+            write_stats(root / "pb.txt", tid0=150, tid1=120)
+            result = compute(load_manifest(path))
+            rows = {(r["mode"], r["baseline"]): r for r in result["slowdown_limits"]}
+            self.assertEqual(len(rows), 4)
+            a = rows["A", "SoloA"]
+            self.assertEqual((a["workload0"], a["workload1"]), ("work1", "work0"))
+            self.assertAlmostEqual(a["d0"], 1.6)
+            self.assertEqual(a["d1"], 1.5)
+            self.assertEqual((a["violation_0"], a["violation_1"]), (1, 0))
+            self.assertEqual(
+                (a["pair_violation"], a["status"], a["worst_tid"]), (1, "FAIL", 0)
+            )
+            self.assertAlmostEqual(a["margin"], -0.1)
+            self.assertAlmostEqual(a["excess"], 1.6 / 1.5 - 1)
+            b = rows["B", "SoloB"]
+            self.assertEqual(b["status"], "PASS")
+            self.assertEqual(b["excess"], 0)
+            self.assertAlmostEqual(b["margin"], 0.25)
+            self.assertEqual(rows["B", "Full1"]["status"], "FAIL")
+            self.assertAlmostEqual(rows["B", "Full1"]["d_max"], 200 / 120)
+
+    def test_batch_sweep_and_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = self.make_manifest(root)
+            first = json.loads(path.read_text())
+            second = dict(
+                first, pair="second", pair_a=dict(first["pair_a"], stats="pa2.txt")
+            )
+            write_stats(root / "pa.txt", tid0=90, tid1=80)
+            write_stats(root / "pa2.txt", tid0=120, tid1=160)
+            path.write_text(json.dumps({
+                "fairness": {"slowdown_limit": 1.5, "slowdown_thresholds": [2, 1.1, 2]},
+                "pairs": [first, second],
+            }))
+            results = [compute(item) for item in load_manifests(path)]
+            out = root / "out"
+            write_batch_outputs(results, out)
+            with (out / "slowdown_limits.csv").open() as stream:
+                limits = list(csv.DictReader(stream))
+            self.assertEqual(len(limits), 8)
+            a = [r for r in limits if r["baseline"] == "SoloA"]
+            self.assertEqual(a[0]["worst_tid"], "")  # Both threads slow down by 2.
+            self.assertEqual(a[1]["status"], "PASS")  # Exactly at the limit.
+            self.assertEqual(float(a[1]["margin"]), 0)
+            with (out / "threshold_sweep.csv").open() as stream:
+                sweep = list(csv.DictReader(stream))
+            self.assertEqual(len(sweep), 12)
+            solo_a = [r for r in sweep if r["baseline"] == "SoloA"]
+            self.assertEqual([float(r["limit"]) for r in solo_a], [1.1, 1.5, 2])
+            self.assertEqual([float(r["violation_rate"]) for r in solo_a], [1, 0.5, 0])
+            self.assertEqual(solo_a[1]["violated_pairs"], "1")
+            self.assertEqual(solo_a[1]["valid_pairs"], "2")
+            saved = json.loads((out / "results.json").read_text())
+            self.assertEqual(len(saved["threshold_sweep"]), 12)
+            self.assertIn("50.00%", (out / "fairness_report.md").read_text())
+
+    def test_zero_progress_exceeds_all_finite_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = self.make_manifest(root)
+            data = json.loads(path.read_text())
+            data["fairness"] = {"slowdown_limit": 3}
+            path.write_text(json.dumps(data))
+            write_stats(root / "pa.txt", tid0=0, tid1=100)
+            write_stats(root / "pb.txt", tid0=0, tid1=0)
+            result = compute(load_manifest(path))
+            self.assertIsNone(result["summary"]["u_b"])
+            for row in result["slowdown_limits"]:
+                self.assertIsNone(row["d_max"])
+                self.assertEqual(row["pair_violation"], 1)
+                self.assertEqual(row["worst_tid"], 0 if row["mode"] == "A" else None)
+            write_outputs(result, root / "out")
+            aggregate = json.loads((root / "out/results.json").read_text())
+            json.dumps(aggregate, allow_nan=False)
+            for row in aggregate["threshold_sweep"]:
+                self.assertEqual(row["violation_rate"], 1)
+            write_stats(root / "sa0.txt", tid0=0)
+            with self.assertRaisesRegex(FairnessError, "denominator"):
+                compute(load_manifest(path))
+
+    def test_invalid_slowdown_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = self.make_manifest(Path(temp))
+            data = json.loads(path.read_text())
+            for settings in (
+                False, {"slowdown_limit": True}, {"slowdown_limit": 0},
+                {"slowdown_limit": float("nan")}, {"slowdown_thresholds": [1.5]},
+                {"slowdown_limit": 1.5, "slowdown_thresholds": "2"},
+                {"slowdown_limit": 1.5, "slowdown_thresholds": [1, -2]},
+            ):
+                with self.subTest(settings=settings), self.assertRaisesRegex(
+                    FairnessError, "fairness"
+                ):
+                    path.write_text(json.dumps(dict(data, fairness=settings)))
+                    load_manifest(path)
+
+            data["fairness"] = {"slowdown_limit": 2}
+            path.write_text(json.dumps({
+                "fairness": {"slowdown_limit": 1.5}, "pairs": [data]
+            }))
+            with self.assertRaisesRegex(FairnessError, "conflicts"):
+                load_manifests(path)
 
     def test_multi_pair_aggregate(self) -> None:
         def result(name: str, stp: float, f_min: float, efficiency: float) -> dict:

@@ -1,6 +1,6 @@
 # SMT fairness baseline analysis
 
-This tool implements only the currently approved SMT fairness framework rows:
+This tool reports baseline metrics and optional maximum tolerable slowdown:
 
 | Scenario or comparison | Output |
 | --- | --- |
@@ -79,6 +79,52 @@ For long-tail analysis, pass multiple pair objects in one manifest:
 The per-pair object has the same schema shown above. Percentiles and 95%
 bootstrap confidence intervals are computed over the supplied pair metrics.
 Pareto flags compare PairA STP, F_min, and PairA/Full1 efficiency.
+
+## Maximum tolerable slowdown (optional)
+
+Add this field to a single manifest or alongside `pairs` at the batch root:
+
+```json
+{
+  "fairness": {
+    "slowdown_limit": 1.5,
+    "slowdown_thresholds": [1.1, 1.2, 1.5, 2.0, 2.5, 3.0]
+  }
+}
+```
+
+These are example thresholds, not hardware defaults. Without a limit the
+legacy manifest needs no change. A sweep requires a limit; the optional
+threshold list is sorted and deduplicated with the primary limit included.
+Use positive finite numbers and the same settings for every pair in a batch.
+
+The limit applies to observed IPC slowdown, not elapsed time to finish a
+fixed instruction target. Mode A uses SoloA / PairA and B uses SoloB / PairB.
+Full1 / PairA and Full1 / PairB are separate comparisons that also include
+the cost of operating in the SMT mode. The two baselines are never pooled.
+
+- `slowdown_limits.csv` contains four rows per pair at the primary limit.
+  Slots 0 and 1 follow ascending hardware TID, with the mapped workloads.
+  `violation_0` and `violation_1` are 1 only for D_i > limit. Either sets
+  `pair_violation` to 1 (FAIL); equality passes. A tie leaves `worst_tid` empty.
+  `margin = limit - d_max`; `excess = max(0, d_max / limit - 1)` is a fraction.
+- `threshold_sweep.csv` counts each input pair once per mode, baseline and
+  limit. `violation_rate = violated_pairs / valid_pairs` is a fraction.
+  Invalid configurations and nonpositive baseline IPC fail analysis as
+  before. No samples are silently dropped from the sweep.
+- The same information appears in `results.json` (per-pair `slowdown_limits`
+  and top-level `threshold_sweep`) and `fairness_report.md`.
+
+Zero pair IPC with a valid baseline means unbounded slowdown and violates
+every finite limit. Non-finite slowdown, margin, excess and U are represented
+by JSON null, blank CSV cells and N/A in the report. The existing numerical
+tail summaries omit undefined values; the sweep still counts the violation.
+
+The limit criterion follows Ebrahimi et al., *Fairness via Source Throttling*,
+ASPLOS 2010, section 3.4 and Figure 13 (doi:10.1145/1736020.1736058).
+These are offline checks, not runtime throttling.
+
+## Existing statistics and configuration checks
 
 The CPU exports these per-thread no-progress statistics used by the report:
 
