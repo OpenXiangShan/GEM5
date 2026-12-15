@@ -78,6 +78,9 @@ def setKmhV3Params(args, system):
         cpu.scheduler.disableAllRegArb()
         for iq in cpu.scheduler.IQs:
             iq.deferNewEnqueueSelection = not args.smt
+            iq.enableSharedFpDivSqrt = (
+                not args.enable_spmt and iq.name in ("fpIQ1", "fpIQ2")
+            )
         cpu.scheduler.enableMainRdpOpt = False
         cpu.scheduler.intRegfileBanks = 1
         if args.enable_spmt:

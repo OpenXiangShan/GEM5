@@ -101,6 +101,25 @@ constexpr FdivFormat FdivF32 = {32, 8, 23, 127, -126, 7};
 constexpr FdivFormat FdivF16 = {16, 5, 10, 15, -14, 5};
 constexpr uint32_t FdivFastLatency = 4;
 
+// Calibrated against the scalar FDivSqrtFlt start/finish handshake.
+uint32_t
+classifySqrtLatency(uint64_t raw, unsigned width)
+{
+    const unsigned fractionBits = width == 64 ? 52 : 23;
+    const unsigned exponentBits = width == 64 ? 11 : 8;
+    const uint64_t exponentMask = (uint64_t{1} << exponentBits) - 1;
+    const uint64_t fractionMask = (uint64_t{1} << fractionBits) - 1;
+    const auto exponent = (raw >> fractionBits) & exponentMask;
+    const auto fraction = raw & fractionMask;
+    const bool negative = (raw >> (width - 1)) & 1;
+    const bool unboxed = width == 32 && (raw >> 32) != 0xffffffff;
+    if (negative || unboxed || exponent == exponentMask ||
+        (exponent == 0 && fraction == 0)) {
+        return 2;
+    }
+    return (width == 32 ? 6 : 13) + (exponent == 0);
+}
+
 const FdivFormat*
 fdivFormat(unsigned width)
 {
@@ -354,6 +373,7 @@ IssueQue::IssueQue(const IssueQueParams& params)
       iqsize(params.size),
       scheduleToExecDelay(params.scheduleToExecDelay),
       deferNewEnqueueSelection(params.deferNewEnqueueSelection),
+      enableSharedFpDivSqrt(params.enableSharedFpDivSqrt),
       iqname(params.name),
       vectorSplitUnits(params.vectorSplitUnits),
       nextVectorLoadSplitUnit(0),
@@ -380,6 +400,11 @@ IssueQue::IssueQue(const IssueQueParams& params)
     }
 
     portBusy.resize(outports, 0);
+    if (enableSharedFpDivSqrt) {
+        sharedFpAccept.resize(outports);
+        outputSlots.resize(outports);
+        outputByOwner.resize(outports);
+    }
 
     intRdRfTPI.resize(outports);
     fpRdRfTPI.resize(outports);
@@ -974,6 +999,7 @@ IssueQue::issueToFu()
             (inst->isLoad() && (issuedLoad >= numLoadPipe)) ||
             (inst->isStore() && (issuedStore >= numStorePipe)) || blockLoad;
         if (issueOccupied) {
+            releaseUnissuedFpReservations(inst);
             if (scheduler->enableFpSpecWakeup &&
                 scheduler->fpRecords.count(inst->seqNum)) {
                 scheduler->fpCancel(inst);
@@ -1224,12 +1250,114 @@ IssueQue::cancel(const DynInstPtr& inst)
 
     scheduler->fpCancel(inst);
     inst->setCancel();
+    releaseUnissuedFpReservations(inst);
     if (inst->isScheduled() && !opPipelined[inst->opClass()]) {
         inst->clearScheduled();
-        portBusy[inst->issueportid] = 0;
+        if (!usesSharedFpSlow(inst) && inst->issueportid >= 0) {
+            portBusy[inst->issueportid] = 0;
+        }
     }
 
     iqstats->canceledInst++;
+}
+
+bool
+IssueQue::usesSharedFpSlow(const DynInstPtr& inst)
+{
+    return inst->issueQue && inst->issueQue->enableSharedFpDivSqrt &&
+           !inst->isVector() &&
+           (inst->opClass() == FloatDivOp ||
+            inst->opClass() == FloatSqrtOp);
+}
+
+void
+IssueQue::releaseSharedFpAccept(const DynInstPtr& inst)
+{
+    if (!enableSharedFpDivSqrt || inst->issueportid < 0) {
+        return;
+    }
+    auto& accept = sharedFpAccept.at(inst->issueportid);
+    if (accept.owner == inst) {
+        DPRINTF(Schedule, "FP accept release seq=%llu port=%d\n",
+                inst->seqNum, inst->issueportid);
+        accept = {};
+    }
+}
+
+void
+IssueQue::releaseUnissuedFpReservations(const DynInstPtr& inst)
+{
+    assert(!inst->isIssued());
+    releaseOutputReservation(inst);
+    releaseSharedFpAccept(inst);
+    if (usesSharedFpSlow(inst) && inst->opClass() == FloatDivOp) {
+        inst->setFdivLatency(-1);
+    }
+}
+
+Tick
+IssueQue::outputReservationTick(uint32_t latency) const
+{
+    // Selection precedes AtFU by issueStages + 1 cycles. FU latency counts
+    // the AtFU cycle, so the result is due issueStages + latency cycles after
+    // the selection edge.
+    return cpu->clockEdge(Cycles(scheduleToExecDelay + latency));
+}
+
+void
+IssueQue::updateOutputReservation(const DynInstPtr& inst, uint32_t latency)
+{
+    if (!usesSharedFpSlow(inst) || inst->issueportid < 0 ||
+        inst->numDestRegs() == 0) {
+        return;
+    }
+    auto& slots = outputSlots[inst->issueportid];
+    auto& owners = outputByOwner[inst->issueportid];
+    auto owner = owners.find(inst->seqNum);
+    panic_if(owner == owners.end(),
+             "[sn:%llu] shared DIV/SQRT reached FU without output reservation\n",
+             inst->seqNum);
+    const Tick actualTick = cpu->clockEdge(Cycles(latency - 1));
+    auto reservedSlot = slots.find(owner->second);
+    panic_if(reservedSlot == slots.end() || reservedSlot->second != inst->seqNum,
+             "[sn:%llu] shared DIV/SQRT lost its output reservation\n",
+             inst->seqNum);
+    if (owner->second == actualTick) {
+        return;
+    }
+    DPRINTF(Schedule, "FP output move seq=%llu from=%llu to=%llu\n",
+            inst->seqNum, owner->second, actualTick);
+    auto slot = slots.find(actualTick);
+    panic_if(slot != slots.end() && slot->second != inst->seqNum,
+             "FP writeback collision at tick %llu: owner %llu and %llu\n",
+             actualTick, slot == slots.end() ? 0 : slot->second, inst->seqNum);
+    slots.erase(owner->second);
+    slots[actualTick] = inst->seqNum;
+    owner->second = actualTick;
+}
+
+bool
+IssueQue::releaseOutputReservation(const DynInstPtr& inst)
+{
+    if (!enableSharedFpDivSqrt || inst->issueportid < 0) {
+        return false;
+    }
+    auto& owners = outputByOwner.at(inst->issueportid);
+    auto owner = owners.find(inst->seqNum);
+    if (owner == owners.end()) {
+        return false;
+    }
+    auto& slots = outputSlots[inst->issueportid];
+    auto slot = slots.find(owner->second);
+    assert(slot != slots.end() && slot->second == inst->seqNum);
+    DPRINTF(Schedule, "FP output release seq=%llu port=%d tick=%llu "
+            "issued=%d squashed=%d accept=%llu\n",
+            inst->seqNum, inst->issueportid, owner->second, inst->isIssued(),
+            inst->isSquashed(), sharedFpAccept[inst->issueportid].owner ?
+            sharedFpAccept[inst->issueportid].owner->seqNum : 0);
+    slots.erase(slot);
+    owners.erase(owner);
+    return true;
 }
 
 void
@@ -1252,6 +1380,46 @@ IssueQue::selectInst()
                 continue;
             }
 
+            if (usesSharedFpSlow(inst) &&
+                sharedFpAccept[pi].owner &&
+                sharedFpAccept[pi].owner != inst &&
+                curTick() < sharedFpAccept[pi].nextAccept) {
+                DPRINTF(Schedule, "FP accept blocked seq=%llu owner=%llu "
+                        "port=%d until=%llu\n", inst->seqNum,
+                        sharedFpAccept[pi].owner->seqNum, pi,
+                        sharedFpAccept[pi].nextAccept);
+                ++it;
+                continue;
+            }
+            if (usesSharedFpSlow(inst) && inst->opClass() == FloatSqrtOp &&
+                (inst->staticInst->operWid() == 32 ||
+                 inst->staticInst->operWid() == 64) &&
+                inst->numSrcRegs() > 0) {
+                const auto src = inst->renamedSrcIdx(0);
+                if (!src->isFixedMapping() &&
+                    !scheduler->bypassScoreboard[src->flatIndex()]) {
+                    ++it;
+                    continue;
+                }
+            }
+            // Semantic DIV latency depends on operand bits. Do not make a
+            // result-slot promise from stale values after speculative wakeup.
+            if (usesSharedFpSlow(inst) && inst->opClass() == FloatDivOp) {
+                bool operandsAvailable = true;
+                for (int src_idx = 0; src_idx < inst->numSrcRegs(); ++src_idx) {
+                    const auto src = inst->renamedSrcIdx(src_idx);
+                    if (!src->isFixedMapping() &&
+                        !scheduler->bypassScoreboard[src->flatIndex()]) {
+                        operandsAvailable = false;
+                        break;
+                    }
+                }
+                if (!operandsAvailable) {
+                    ++it;
+                    continue;
+                }
+            }
+
             // The dispatch input becomes selectable only after the enqueue
             // register boundary. Resident entries keep their wakeup timing.
             if (deferNewEnqueueSelection &&
@@ -1265,7 +1433,14 @@ IssueQue::selectInst()
 
             uint32_t lat = scheduler->getOutputDistance(inst);
             uint64_t busy_bit = (lat > 63 ? -1 : (1llu << lat));
-            if (!(portBusy[pi] & busy_bit)) {
+            const Tick outputTick = enableSharedFpDivSqrt ?
+                outputReservationTick(lat) : 0;
+            const auto outputOwner = enableSharedFpDivSqrt ?
+                outputSlots[pi].find(outputTick) :
+                std::unordered_map<Tick, InstSeqNum>::iterator{};
+            const bool ownedOutputBusy = enableSharedFpDivSqrt &&
+                outputOwner != outputSlots[pi].end();
+            if (!(portBusy[pi] & busy_bit) && !ownedOutputBusy) {
                 DPRINTF(Schedule, "[sn %ld] was selected\n", inst->seqNum);
                 // get regfile write port
 #if GEM5_ENABLE_MATRIX
@@ -1325,11 +1500,17 @@ IssueQue::selectInst()
                 }
 
                 scheduler->fpSelected(inst, pi);
-                selectQ.push_back({static_cast<uint32_t>(pi), inst, inst->fpWakeAttempt});
+                selectQ.push_back({static_cast<uint32_t>(pi), inst,
+                                   inst->fpWakeAttempt, outputTick, lat});
                 inst->clearInReadyQ();
                 readyQ->erase(it);
                 break;
             } else {
+                if (ownedOutputBusy) {
+                    DPRINTF(Schedule, "FP output blocked seq=%llu owner=%llu "
+                            "port=%d tick=%llu\n", inst->seqNum,
+                            outputOwner->second, pi, outputTick);
+                }
                 iqstats->portBusy[pi]++;
                 if (scheduler->enableFpSpecWakeup && scheduler->fpProducer(inst))
                     scheduler->stats.fpOutputConflicts++;
@@ -1373,6 +1554,10 @@ IssueQue::scheduleInst()
         } else if (inst->arbFailed()) {
             DPRINTF(Schedule, "[sn:%llu] arbitration failed, retry\n", inst->seqNum);
             iqstats->arbFailed++;
+            if (enableSharedFpDivSqrt) {
+                assert(!outputByOwner[pi].count(inst->seqNum));
+                assert(sharedFpAccept[pi].owner != inst);
+            }
             scheduler->fpArbitrationFailed(inst);
             assert(inst->readyToIssue());
 
@@ -1384,10 +1569,42 @@ IssueQue::scheduleInst()
             toIssue->push(inst);
             inst->issueportid = pi;
 
-            if (!opPipelined[inst->opClass()]) {
+            const auto outputDistance = info.outputDistance;
+            if (enableSharedFpDivSqrt && inst->numDestRegs() > 0) {
+                const Tick outputTick = info.outputTick;
+                auto& slots = outputSlots[pi];
+                auto slot = slots.find(outputTick);
+                panic_if(slot != slots.end(),
+                         "FP writeback collision at tick %llu: owner %llu and %llu\n",
+                         outputTick, slot == slots.end() ? 0 : slot->second,
+                         inst->seqNum);
+                slots[outputTick] = inst->seqNum;
+                [[maybe_unused]] const bool inserted =
+                    outputByOwner[pi].emplace(inst->seqNum, outputTick).second;
+                assert(inserted);
+                DPRINTF(Schedule, "FP output reserve seq=%llu port=%d "
+                        "tick=%llu latency=%u\n",
+                        inst->seqNum, pi, outputTick, outputDistance);
+            }
+
+            if (usesSharedFpSlow(inst)) {
+                // RTL accept interval and GEM5 result latency are distinct.
+                const unsigned gap = inst->opClass() == FloatDivOp ?
+                    std::max(4u, outputDistance) : outputDistance + 2;
+                sharedFpAccept[pi] = {
+                    inst, cpu->clockEdge(Cycles(gap - 1))};
+                DPRINTF(Schedule, "FP accept reserve seq=%llu port=%d "
+                        "next=%llu gap=%u\n", inst->seqNum, pi,
+                        sharedFpAccept[pi].nextAccept, gap);
+            }
+
+            if (!opPipelined[inst->opClass()] &&
+                !usesSharedFpSlow(inst)) {
                 portBusy[pi] = -1ll;
-            } else if (scheduler->getOutputDistance(inst) > 1 && inst->numDestRegs() > 0) {
-                portBusy[pi] |= 1ll << scheduler->getOutputDistance(inst);
+            } else if (outputDistance > 1 &&
+                       inst->numDestRegs() > 0 &&
+                       !enableSharedFpDivSqrt) {
+                portBusy[pi] |= 1ull << outputDistance;
             }
 
             scheduler->fpPublished(inst);
@@ -1415,6 +1632,11 @@ IssueQue::tick()
 
     for (auto& t : portBusy) {
         t = t >> 1;
+    }
+    for (auto& reservation : sharedFpAccept) {
+        if (reservation.owner && curTick() >= reservation.nextAccept) {
+            reservation = {};
+        }
     }
 }
 
@@ -1575,6 +1797,17 @@ IssueQue::doSquash(SquashInfo squashInfo)
 {
     for (auto it = instList.begin(); it != instList.end();) {
         if (((*it)->seqNum > squashInfo.squashSn) && ((*it)->threadNumber == squashInfo.squashTid)) {
+            if (!(*it)->isIssued()) {
+                releaseUnissuedFpReservations(*it);
+            } else if (usesSharedFpSlow(*it)) {
+                // RTL flush makes the unit available. Keep the synthetic
+                // result slot until GEM5 delivers the pending completion.
+                releaseSharedFpAccept(*it);
+                DPRINTF(Schedule, "FP issued squash seq=%llu port=%d "
+                        "pending=%d\n", (*it)->seqNum, (*it)->issueportid,
+                        outputByOwner.at((*it)->issueportid).count(
+                            (*it)->seqNum) != 0);
+            }
             scheduler->fpCancel(*it, true);
             scheduler->fpForget(*it);
             if (!(*it)->isIssued()) {
@@ -1584,7 +1817,9 @@ IssueQue::doSquash(SquashInfo squashInfo)
                 POPINST((*it));
                 (*it)->setIssued();
             }
-            if ((*it)->isScheduled() && (*it)->issueportid >= 0 && !opPipelined[(*it)->opClass()]) {
+            if ((*it)->isScheduled() && (*it)->issueportid >= 0 &&
+                !opPipelined[(*it)->opClass()] &&
+                !usesSharedFpSlow(*it)) {
                 portBusy.at((*it)->issueportid) = 0;
             }
 
@@ -2402,8 +2637,15 @@ Scheduler::specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_que
 void
 Scheduler::specWakeUpFromDiv(const DynInstPtr& inst, uint32_t latency)
 {
-    if ((inst->opClass() != IntDivOp && inst->opClass() != FloatDivOp) ||
-        inst->numDestRegs() == 0 || inst->isSquashed() || inst->canceled()) {
+    if (IssueQue::usesSharedFpSlow(inst) && inst->issueQue &&
+        inst->isIssued() && inst->numDestRegs() > 0) {
+        assert(latency > 0);
+        inst->issueQue->updateOutputReservation(inst, latency);
+    }
+    if (inst->opClass() != IntDivOp && inst->opClass() != FloatDivOp) {
+        return;
+    }
+    if (inst->numDestRegs() == 0 || inst->isSquashed() || inst->canceled()) {
         return;
     }
 
@@ -2691,6 +2933,9 @@ void
 Scheduler::writebackWakeup(const DynInstPtr& inst)
 {
     DPRINTF(Schedule, "[sn:%llu] was writeback\n", inst->seqNum);
+    if (inst->issueQue) {
+        inst->issueQue->releaseOutputReservation(inst);
+    }
     inst->setWriteback();  // clear in issueQue
     cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtWriteVal);
     for (int i = 0; i < inst->numDestRegs(); i++) {
@@ -2722,7 +2967,21 @@ Scheduler::writebackWakeup(const DynInstPtr& inst)
 void
 Scheduler::bypassWriteback(const DynInstPtr& inst)
 {
-    if (!opPipelined[inst->opClass()] && inst->issueportid >= 0) {
+    bool releasedOutput = false;
+    if (inst->issueQue) {
+        releasedOutput = inst->issueQue->releaseOutputReservation(inst);
+    }
+    panic_if(IssueQue::usesSharedFpSlow(inst) && inst->numDestRegs() > 0 &&
+                 inst->issueportid >= 0 && !releasedOutput,
+             "[sn:%llu] shared DIV/SQRT reached writeback without its output reservation\n",
+             inst->seqNum);
+    if (IssueQue::usesSharedFpSlow(inst) && inst->isSquashed()) {
+        // A late completion carries no result and must not mark a
+        // physical register ready after squash has reclaimed it.
+        return;
+    }
+    if (!opPipelined[inst->opClass()] && inst->issueportid >= 0 &&
+        !IssueQue::usesSharedFpSlow(inst)) {
         inst->issueQue->portBusy[inst->issueportid] = 0;
     }
     cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtBypassVal);
@@ -2820,7 +3079,19 @@ Scheduler::getOpLatency(const DynInstPtr& inst)
             return latency.cycles;
         }
     } else if (inst->opClass() == FloatSqrtOp) [[unlikely]] {
-        if (inst->staticInst->operWid() == 32) {
+        const auto width = inst->staticInst->operWid();
+        if (IssueQue::usesSharedFpSlow(inst) &&
+            (width == 32 || width == 64) && inst->numSrcRegs() > 0) {
+            const auto src = inst->renamedSrcIdx(0);
+            if (!src->isFixedMapping() &&
+                !bypassScoreboard[src->flatIndex()]) {
+                // Keep speculative wakeups from classifying stale register
+                // contents. The ordinary path is the conservative fallback.
+                return width == 32 ? 6 : 13;
+            }
+            return classifySqrtLatency(cpu->peekReg(src), width);
+        }
+        if (width == 32) {
             return 13;
         }
     }

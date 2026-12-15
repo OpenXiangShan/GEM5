@@ -577,6 +577,11 @@ InstructionQueue::processFUCompletion(const DynInstPtr &inst, int fu_idx,
     iewStage->wakeCPU();
     if (scheduler->fpSpecWakeupEnabled() &&
         !scheduler->fpAttemptCurrent(inst, attempt)) {
+        // Stale issued completions bypass writeback. Retire their own result
+        // slot here so squash cannot leave an expired reservation behind.
+        if (inst->isIssued() && inst->issueQue) {
+            inst->issueQue->releaseOutputReservation(inst);
+        }
         DPRINTF(Schedule, "FPA discard-complete tid=%u seq=%llu attempt=%llu current=%llu\n",
             inst->threadNumber, inst->seqNum, attempt, inst->fpWakeAttempt);
         return;

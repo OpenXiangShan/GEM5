@@ -55,6 +55,8 @@ struct SelectedInst
     uint32_t first;
     DynInstPtr second;
     uint64_t attempt;
+    Tick outputTick;
+    uint32_t outputDistance;
 };
 using SelectQue = std::vector<SelectedInst>;
 
@@ -117,6 +119,7 @@ class PAgeSelector : public BaseSelector
 class IssueQue : public SimObject
 {
     friend class Scheduler;
+    friend class InstructionQueue;
     friend class BaseSelector;
     friend class PAgeSelector;
 
@@ -127,6 +130,7 @@ class IssueQue : public SimObject
     const int replayQsize = 32;
     const int scheduleToExecDelay;
     const bool deferNewEnqueueSelection;
+    const bool enableSharedFpDivSqrt;
     const std::string iqname;
     std::vector<std::bitset<Num_OpClasses>> portFuDescs;
     std::vector<FUDesc*> fuDescs;
@@ -187,6 +191,22 @@ class IssueQue : public SimObject
 #endif
 
     std::vector<int64_t> portBusy;
+    // DIV/SQRT have two independent resources: the shared unit's next-accept
+    // time and the owner's pending result slot on this issue port.
+    struct SharedFpAccept
+    {
+        DynInstPtr owner;
+        Tick nextAccept = 0;
+    };
+    std::vector<SharedFpAccept> sharedFpAccept;
+    std::vector<std::unordered_map<Tick, InstSeqNum>> outputSlots;
+    std::vector<std::unordered_map<InstSeqNum, Tick>> outputByOwner;
+    static bool usesSharedFpSlow(const DynInstPtr& inst);
+    void releaseSharedFpAccept(const DynInstPtr& inst);
+    void releaseUnissuedFpReservations(const DynInstPtr& inst);
+    Tick outputReservationTick(uint32_t latency) const;
+    void updateOutputReservation(const DynInstPtr& inst, uint32_t latency);
+    bool releaseOutputReservation(const DynInstPtr& inst);
 
     // TX dynamic port optimization control
     bool enableMainRdpOpt = false;

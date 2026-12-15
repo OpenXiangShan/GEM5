@@ -677,9 +677,14 @@ Scheduler::fpCancel(const DynInstPtr& inst, bool recovering)
         victim->setCancel();
         // Nonpipelined reservations do not expire by shifting. Release them
         // before clearing Scheduled, including ordinary dependent attempts.
-        if (!released && victim->isScheduled() && victim->issueportid >= 0 &&
-            !opPipelined[victim->opClass()])
-            victim->issueQue->clearBusy(victim->issueportid);
+        if (!released && victim->issueQue) {
+            victim->issueQue->releaseUnissuedFpReservations(victim);
+            if (victim->isScheduled() && victim->issueportid >= 0 &&
+                !opPipelined[victim->opClass()] &&
+                !IssueQue::usesSharedFpSlow(victim)) {
+                victim->issueQue->clearBusy(victim->issueportid);
+            }
+        }
         if (!released && !victim->isSquashed()) {
             victim->clearScheduled();
             victim->clearArbFailed();

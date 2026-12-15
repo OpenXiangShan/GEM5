@@ -87,6 +87,9 @@ class IssueQue(SimObject):
     deferNewEnqueueSelection = Param.Bool(
         False, "Delay selection of newly enqueued instructions until the next cycle"
     )
+    enableSharedFpDivSqrt = Param.Bool(
+        False, "Track shared scalar DIV/SQRT admission separately from results"
+    )
     vectorSplitUnits = Param.Unsigned(
         2, "Number of independent vector load/store split units per direction")
     oports = VectorParam.IssuePort("")
