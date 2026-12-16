@@ -185,6 +185,9 @@ def addNoISAOptions(parser, configure_xiangshan=False):
                         help="Keep returned pure-FDIP fills from squashed generations")
     parser.add_argument("--l1d-hwp-type", default='XSCompositePrefetcher',
                         choices=ObjectList.hwp_list.get_names(), help="L1 dcache hardware prefetcher")
+    parser.add_argument("--mop-mode", default="full",
+                        choices=["base", "full", "xs", "xs-k"],
+                        help="MoPPrefetcher only: Alecto, MoP, or XS with all/K extensions")
     parser.add_argument("--l2-hwp-type", default='PrefetcherForwarder',
                         choices=ObjectList.hwp_list.get_names(), help="L2 cache hardware prefetcher")
     parser.add_argument("--l2-wrapper-hwp-type", default='L2CompositeWithWorkerPrefetcher',

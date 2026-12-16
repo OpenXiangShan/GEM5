@@ -40,7 +40,7 @@ SimObject('Prefetcher.py', sim_objects=[
     'WorkerPrefetcher', 'DespacitoStreamPrefetcher',
     'BOPPrefetcher', 'SBOOEPrefetcher', 'STeMSPrefetcher', 'PIFPrefetcher', 'IPCPrefetcher',
     'CompositeWithWorkerPrefetcher', 'L2CompositeWithWorkerPrefetcher', 'PrefetcherForwarder',
-    'LLDPrefetcher', 'FDIPPrefetcher'])
+    'LLDPrefetcher', 'FDIPPrefetcher', 'MoPPrefetcher'])
 
 
 DebugFlag('BOPPrefetcher')
@@ -62,6 +62,7 @@ DebugFlag('CMCPrefetcher')
 DebugFlag('DespacitoStreamPrefetcher')
 DebugFlag('LLDPrefetcher')
 DebugFlag('FDIP')
+DebugFlag('MoPTrace')
 
 GTest('context_key.test', 'context_key.test.cc')
 GTest('lldp_logic.test', 'lldp_logic.test.cc')
@@ -76,6 +77,7 @@ Source('indirect_memory.cc')
 Source('pif.cc')
 Source('queued.cc')
 Source('sms.cc')
+Source('mop.cc')
 Source('ipcp.cc')
 Source('xs_stride.cc')
 Source('opt.cc')

@@ -46,4 +46,9 @@ class PrefetchSourceType(Enum):
         "DespacitoStream",
         "LLDP",
         "FDIP",
+        # MoP, in the source order of Table I (arXiv:2608.13027).
+        "MoPPMP", "MoPCS", "MoPGS", "MoPDeep", "MoPRegion",
+        "MoPInterleave", "MoPPage", "MoPNearby", "MoPByte",
+        "MoPPair", "MoPK1", "MoPK2", "MoPK3", "MoPK4", "MoPK5",
+        "MoPK6", "MoPK7",
     ]

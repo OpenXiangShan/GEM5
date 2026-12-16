@@ -9,25 +9,7 @@ from common.Caches import *
 from common import ObjectList
 from m5.objects.Prefetcher import XSPhysicalSmallBOP, XSVirtualLargeBOP
 
-PF_SOURCE_NAMES = [
-    "PF_NONE",
-    "SStream",
-    "SStride",
-    "SPht",
-    "HWP_BOP",
-    "SPP",
-    "CMC",
-    "IPCP",
-    "IPCP_CS",
-    "IPCP_CPLX",
-    "Berti",
-    "StoreStream",
-    "CDP",
-    "SOpt",
-    "DespacitoStream",
-    "LLDP",
-    "FDIP",
-]
+PF_SOURCE_NAMES = list(PrefetchSourceType.vals)
 
 
 def _normalize_pf_source_name(name):
@@ -288,7 +270,7 @@ def _parse_source_pct_table(spec, path):
             raw_source, raw_pct = pair.split('=', 1)
             items.append((raw_source.strip(), raw_pct.strip()))
     elif isinstance(spec, (list, tuple)):
-        if len(spec) in (len(PF_SOURCE_NAMES), len(PF_SOURCE_NAMES) - 1):
+        if len(spec) in (16, 17, len(PF_SOURCE_NAMES)):
             for idx, pct in enumerate(spec):
                 table[idx] = _validate_source_pct(pct, f"{path}.{idx}")
             return table
@@ -699,6 +681,17 @@ def create_prefetcher(cpu, cache_level, options):
         if cache_level == 'l1d':
             prefetcher.training_cpu = cpu
         return prefetcher
+
+    if prefetcher_name == 'MoPPrefetcher':
+        prefetcher.training_cpu = cpu
+        if options.mop_mode.startswith('xs'):
+            _configure_xs_composite(prefetcher, options, pf_buffer_enabled)
+        else:
+            _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
+            prefetcher.enable_train_filter = False
+            prefetcher.prefetch_on_pf_hit = False
+            prefetcher.prefetch_on_access = True
+        prefetcher.mop_mode = options.mop_mode
 
     if prefetcher_name == 'XSCompositePrefetcher':
         _configure_xs_composite(prefetcher, options, pf_buffer_enabled)

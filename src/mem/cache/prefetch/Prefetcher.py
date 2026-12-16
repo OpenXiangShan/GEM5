@@ -1426,6 +1426,15 @@ class XSCompositePrefetcher(QueuedPrefetcher):
                                "LLDP component")
     enable_lldp = Param.Bool(False, "Enable LLDP component")
 
+class MoPPrefetcher(XSCompositePrefetcher):
+    type = 'MoPPrefetcher'
+    cxx_class = 'gem5::prefetch::MoPPrefetcher'
+    cxx_header = 'mem/cache/prefetch/mop.hh'
+
+    training_cpu = Param.BaseCPU(NULL, "Committed conditional branch source")
+    mop_mode = Param.String("full", "base, full, xs or xs-k")
+
+
 class MultiPrefetcher(BasePrefetcher):
     type = 'MultiPrefetcher'
     cxx_class = 'gem5::prefetch::Multi'
