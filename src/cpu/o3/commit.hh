@@ -287,6 +287,9 @@ class Commit
     /** Has the stage drained? */
     bool isDrained() const;
 
+    /** Include trap redirects still travelling to Fetch. */
+    bool hasPendingTrap(ThreadID tid) const;
+
     /** Takes over from another CPU's thread. */
     void takeOverFrom();
 

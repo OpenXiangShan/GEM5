@@ -1043,9 +1043,8 @@ Fetch::isDrained() const
      * drain other components).
      */
     for (ThreadID i = 0; i < numThreads; ++i) {
-        // The WFI squash travels over the commit-to-fetch time buffer. Do not
-        // flush that buffer until fetch has observed the squash.
-        if (cpu->isWfiCleaning(i) && !wfiSquashSeen[i]) {
+        // WFI cleanup must finish before drain can flush the time buffers.
+        if (cpu->isWfiCleaning(i)) {
             return false;
         }
 
@@ -1059,7 +1058,7 @@ Fetch::isDrained() const
         }
     }
 
-    return !cacheBlocked;
+    return !cacheBlocked && !interruptPending;
 }
 
 void
@@ -2905,8 +2904,13 @@ Fetch::handleCommitSignals(ThreadID tid)
                               corr_pc, mispred_inst, mispred_inst->staticInst,
                               mispred_inst->getInstBytes(), fromCommit->commitInfo[tid].branchTaken,
                               mispred_inst->seqNum, tid, mispred_inst->getLoopIteration(), true);
-    } else if (fromCommit->commitInfo[tid].isTrapSquash) {
-        DPRINTF(Fetch, "Treating as trap squash\n", tid);
+    } else if (commit_info.isTrapSquash) {
+        DPRINTF(Fetch, "[tid:%i] Treating as trap squash\n", tid);
+        // WFI already recovered and retired the last FTQ entry. No new
+        // predictions can start until resumeWfi() sets the redirect PC.
+        if (cpu->isWfiBlocked(tid)) {
+            return true;
+        }
         const auto trap_pc = fromCommit->commitInfo[tid].pc->as<RiscvISA::PCState>();
         assert(dbpbtb);
         dbpbtb->trapSquash(fromCommit->commitInfo[tid].squashedTargetId, fromCommit->commitInfo[tid].committedPC,
@@ -2920,6 +2924,10 @@ Fetch::handleCommitSignals(ThreadID tid)
                 fromCommit->commitInfo[tid].squashedTargetId, nc_pc,
                 nc_pc.instAddr(), 0, tid,
                 fromCommit->commitInfo[tid].squashedLoopIter);
+            if (cpu->isWfiCleaning(tid) && !commit_info.committedFetchBlocks.empty()) {
+                dbpbtb->commit(commit_info.squashedTargetId, tid,
+                               commit_info.committedFetchBlocks);
+            }
         } else {
             DPRINTF(Fetch, "Dont squash dbq because no meaningful stream\n");
         }

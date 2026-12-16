@@ -931,6 +931,11 @@ void
 CPU::resumeWfi(ThreadID tid)
 {
     assert(isWfiWaiting(tid));
+    // Keep the wake latched until Fetch has seen the trap redirect and
+    // drain has released the pipeline.
+    if (isDraining() || commit.hasPendingTrap(tid)) {
+        return;
+    }
     wfiState[tid] = WfiState::Running;
     wfiWakePending[tid] = false;
     // Keep the architectural PC advanced past WFI. Interrupt delivery uses
@@ -939,7 +944,6 @@ CPU::resumeWfi(ThreadID tid)
     commit.resumeWfi(tid);
     DPRINTF(Quiesce, "WFI wake: tid=%u PC=%#x\n", tid, pcState(tid).instAddr());
     activityThisCycle();
-    wakeCPU();
 }
 
 void
@@ -1141,9 +1145,7 @@ CPU::serializeThread(CheckpointOut &cp, ThreadID tid) const
     checkMatrixCheckpoint(tid);
 #endif
     thread[tid]->serialize(cp);
-    // The checkpoint is drained, so an in-progress WFI cleanup is also safe
-    // to restore directly as waiting. Keep old checkpoints compatible.
-    paramOut(cp, "wfi_waiting", isWfiBlocked(tid));
+    paramOut(cp, "wfi_waiting", isWfiWaiting(tid));
     paramOut(cp, "wfi_wake_pending", wfiWakePending[tid]);
 }
 
@@ -1881,11 +1883,12 @@ void
 CPU::wakeup(ThreadID tid)
 {
     if (isWfiBlocked(tid)) {
-        // Masked device posts do not end WFI. Latch a valid wake even if
-        // the device deasserts it before the retiring squash has drained.
+        // Latch a valid wake even if the device deasserts it during cleanup.
+        // A drained or switched-out CPU must leave tick scheduling to resume.
         wfiWakePending[tid] = wfiWakePending[tid] ||
             wfiInterruptPending(tid);
-        if (wfiWakePending[tid]) {
+        if (wfiWakePending[tid] && drainState() != DrainState::Drained &&
+            !switchedOut()) {
             // Schedule the tick before recording activity. wakeCPU() treats
             // an active recorder as evidence that a tick is already running.
             wakeCPU();
