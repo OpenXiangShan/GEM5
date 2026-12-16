@@ -440,9 +440,12 @@ class CDP : public Queued
     ByteOrder byteOrder;
 
     using Queued::notifyFill;
-    void notifyFill(const PacketPtr &pkt, std::vector<AddrPriority> &addresses);
+    void notifyFill(const PacketPtr &pkt, std::vector<AddrPriority> &addresses,
+                    icp::Controller *observer = nullptr);
 
-    void notifyWithData(const PacketPtr &pkt, bool is_l1_use, std::vector<AddrPriority> &addresses);
+    void notifyWithData(const PacketPtr &pkt, bool is_l1_use,
+                        std::vector<AddrPriority> &addresses,
+                        icp::Controller *observer = nullptr);
 
     using Queued::pfHitNotify;
     void pfHitNotify(float accuracy, PrefetchSourceType pf_source, const PacketPtr &pkt,

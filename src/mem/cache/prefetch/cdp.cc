@@ -40,6 +40,7 @@
 #include "debug/HWPrefetch.hh"
 #include "debug/WorkerPref.hh"
 #include "mem/cache/base.hh"
+#include "mem/cache/prefetch/icp_controller.hh"
 #include "mem/packet.hh"
 #include "mem/packet_access.hh"
 #include "params/CDP.hh"
@@ -221,14 +222,17 @@ CDP::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addre
 }
 
 void
-CDP::notifyFill(const PacketPtr &pkt, std::vector<AddrPriority> &addresses)
+CDP::notifyFill(const PacketPtr &pkt, std::vector<AddrPriority> &addresses,
+                icp::Controller *observer)
 {
     // on refill
-    notifyWithData(pkt, false, addresses);
+    notifyWithData(pkt, false, addresses, observer);
 }
 
 void
-CDP::notifyWithData(const PacketPtr &pkt, bool is_l1_use, std::vector<AddrPriority> &addresses)
+CDP::notifyWithData(const PacketPtr &pkt, bool is_l1_use,
+                    std::vector<AddrPriority> &addresses,
+                    icp::Controller *observer)
 {
     cdpStats.dataNotifyCalled++;
     assert(pkt);
@@ -296,7 +300,10 @@ CDP::notifyWithData(const PacketPtr &pkt, bool is_l1_use, std::vector<AddrPriori
             }
         }
         unsigned sentCount = 0;
+        auto scan = observer ? observer->pointerScan(pkt->req) : icp::Scan{};
         for (int of = 0; of < max_offset; of++) {
+            if (!scan.allows(of, max_offset))
+                continue;
             test_addr = addrs[of];
             int align_bit = BITS(test_addr, 1, 0);
             if (useAccuracyDependentAlignment) {
@@ -329,7 +336,7 @@ CDP::notifyWithData(const PacketPtr &pkt, bool is_l1_use, std::vector<AddrPriori
                 sendPFWithFilter(pkt, blockAddress(test_addr2), addresses, 29 + next_depth, PrefetchSourceType::CDP,
                                  next_depth);
                 for (int i = 1; i < degree; i++) {
-                    if (shouldIssueDegreeExtension(trueAccuracy)) {
+                    if (scan.extend && shouldIssueDegreeExtension(trueAccuracy)) {
                         Addr next_pf_addr = blockAddress(test_addr2) + (i * 0x40);
                         vpnTable.update(cdpVpnKey(next_pf_addr), enable_thro, isLowConfidence());
                         sendPFWithFilter(pkt, next_pf_addr, addresses, 1, PrefetchSourceType::CDP,

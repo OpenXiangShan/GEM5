@@ -45,6 +45,7 @@
  */
 
 #include "mem/cache/cache.hh"
+#include "mem/cache/prefetch/icp_controller.hh"
 
 #include <cassert>
 #include <cstdio>
@@ -784,8 +785,15 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
     }
 
     MSHR::TargetList targets = mshr->extractServiceableTargets(pkt);
+    auto *observer = prefetcher ? prefetcher->correlationObserver() : nullptr;
     for (auto &target: targets) {
         Packet *tgt_pkt = target.pkt;
+        // Use the original PC and byte offset of each merged target. The
+        // line is only valid here, before the target is serviced or deleted.
+        if (observer && target.source != MSHR::Target::FromSnoop &&
+            !is_error && !mshr->isForward && blk && blk->isValid()) {
+            observer->response(level(), tgt_pkt, blk->data);
+        }
         switch (target.source) {
           case MSHR::Target::FromCPU:
             from_core = true;

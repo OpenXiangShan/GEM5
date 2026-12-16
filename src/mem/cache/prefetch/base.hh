@@ -80,6 +80,8 @@ struct CustomPfInfo
     float coverage;
 };
 
+namespace icp { class Controller; }
+
 class Base : public ClockedObject
 {
     public:
@@ -1037,6 +1039,10 @@ class Base : public ClockedObject
     /** Notify prefetcher of cache fill */
     virtual void notifyFill(const PacketPtr &pkt)
     {}
+
+    // A private L2 can share its L1's correlation detector.
+    icp::Controller *icpObserver = nullptr;
+    virtual icp::Controller *correlationObserver() { return icpObserver; }
 
     // LLDP sideband ports are synchronous at the cache tag/data boundary.
     virtual lldp::Hint loadTrain(const PacketPtr &pkt, bool miss) { return {}; }

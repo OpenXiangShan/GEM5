@@ -27,6 +27,7 @@ PF_SOURCE_NAMES = [
     "DespacitoStream",
     "LLDP",
     "FDIP",
+    "ICP",
 ]
 
 
@@ -288,7 +289,8 @@ def _parse_source_pct_table(spec, path):
             raw_source, raw_pct = pair.split('=', 1)
             items.append((raw_source.strip(), raw_pct.strip()))
     elif isinstance(spec, (list, tuple)):
-        if len(spec) in (len(PF_SOURCE_NAMES), len(PF_SOURCE_NAMES) - 1):
+        # Both pre-FDIP and pre-ICP positional tables keep their old indices.
+        if len(spec) in (16, 17, len(PF_SOURCE_NAMES)):
             for idx, pct in enumerate(spec):
                 table[idx] = _validate_source_pct(pct, f"{path}.{idx}")
             return table
@@ -702,6 +704,8 @@ def create_prefetcher(cpu, cache_level, options):
 
     if prefetcher_name == 'XSCompositePrefetcher':
         _configure_xs_composite(prefetcher, options, pf_buffer_enabled)
+        if cache_level == 'l1d':
+            prefetcher.icp_cpu = cpu
 
     if cache_level == 'l2':
         _configure_l2_prefetcher(prefetcher, prefetcher_name, options,
