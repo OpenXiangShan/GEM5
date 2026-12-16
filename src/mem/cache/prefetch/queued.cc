@@ -196,6 +196,7 @@ Queued::Queued(const QueuedPrefetcherParams &p)
         p.max_prefetch_requests_with_pending_translation),
       latency(p.latency), queueSquash(p.queue_squash),
       queueFilter(p.queue_filter), cacheSnoop(p.cache_snoop),
+      earlySnoop(p.early_snoop),
       tagPrefetch(p.tag_prefetch),
       throttleControlPct(p.throttle_control_percentage),
       pfControl(p.pf_control),
@@ -1351,6 +1352,21 @@ Queued::processMissingTranslations(unsigned max)
     }
 }
 
+bool
+Queued::snoopRedundant(Addr addr, bool secure)
+{
+    if (!cacheSnoop)
+        return false;
+
+    if (!queueFilter) {
+        // A busy probe port lets the candidate follow normal admission.
+        if (!earlySnoop || curTick() < nextProbe)
+            return false;
+        nextProbe = nextCycle();
+    }
+    return inCache(addr, secure) || inMissQueue(addr, secure);
+}
+
 void
 Queued::translationComplete(DeferredPacket *dp, bool failed)
 {
@@ -1383,8 +1399,7 @@ Queued::translationComplete(DeferredPacket *dp, bool failed)
                     it->translationRequest->getPaddr());
             Addr target_paddr = it->translationRequest->getPaddr();
             // check if this prefetch is already redundant
-            if (cacheSnoop && queueFilter && (inCache(target_paddr, it->pfInfo.isSecure()) ||
-                        inMissQueue(target_paddr, it->pfInfo.isSecure()))) {
+            if (snoopRedundant(target_paddr, it->pfInfo.isSecure())) {
                 statsQueued.pfInCache++;
                 DPRINTF(HWPrefetch, "Dropping redundant in "
                         "cache/MSHR prefetch addr:%#x\n", target_paddr);
@@ -1559,9 +1574,7 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
             return;
         }
     }
-    if (has_target_pa && cacheSnoop && queueFilter &&
-            (inCache(target_paddr, new_pfi.isSecure()) ||
-            inMissQueue(target_paddr, new_pfi.isSecure()))) {
+    if (has_target_pa && snoopRedundant(target_paddr, new_pfi.isSecure())) {
         statsQueued.pfInCache++;
         DPRINTF(HWPrefetch, "Dropping redundant in "
                 "cache/MSHR prefetch addr:%#x\n", target_paddr);

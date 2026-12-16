@@ -210,6 +210,11 @@ class Queued : public Base
     /** Snoop the cache before generating prefetch (cheating basically) */
     const bool cacheSnoop;
 
+    /** Optional single probe port when PFQ filtering is disabled. */
+    const bool earlySnoop;
+    Tick nextProbe = 0;
+    bool snoopRedundant(Addr addr, bool secure);
+
     /** Tag prefetch with PC of generating access? */
     const bool tagPrefetch;
 
