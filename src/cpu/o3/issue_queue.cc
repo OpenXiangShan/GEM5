@@ -923,8 +923,11 @@ IssueQue::issueToFu()
     for (; !replayQ.empty() && replayed < outports; replayed++) {
         auto& inst = replayQ.front();
 
-        // Do not let replay requests starve the older issuing requests
-        if (issueHasOlderInsts(inst)) {
+        // Bank fast replay follows the RTL fast-replay priority path;
+        // other retries retain age priority over younger selections.
+        const bool bankFastReplay = inst->needBankConflictReplay() &&
+            inst->getLoadPipeSource() == DynInst::LoadPipeSource::FastReplay;
+        if (!bankFastReplay && issueHasOlderInsts(inst)) {
             DPRINTF(Schedule,
                     "replay [sn:%llu] detected an older issuing request, delay this replay.\n",
                     inst->seqNum);
@@ -932,12 +935,8 @@ IssueQue::issueToFu()
         }
 
         if (inst->isLoad()) {
-            // A queued retry reaccesses the cache in LoadPipe S1. The
-            // advanced S2 refill reaches the tag write stage in that cycle.
-            const auto &refill = scheduler->lsq->dcacheMainPipeStage(
-                LSQ::DcacheMainPipeStage::S2DataResp);
-            if (refill.valid && refill.req.isRefill() &&
-                refill.req.needTagWrite) {
+            // First issue and replay enter the same LoadPipe S0.
+            if (scheduler->lsq->isDcacheRefillTagWrite()) {
                 incTagRefillBlockStats = true;
                 break;
             }
