@@ -385,6 +385,56 @@ TEST(FrontendTopDownTest, SmtOtherThreadRetryDoesNotOverrideOwnMissOrFtqStall)
               StallReason::ICacheStructualConflict);
 }
 
+TEST(FrontendTopDownTest, PredecodePreservedDrainKeepsRedirectBlameUntilRefill)
+{
+    unsigned preserved = 3;
+    bool awaiting_redirect = true;
+    bool awaiting_override = false;
+
+    FetchEmptyStallInput refill_wait;
+    refill_wait.waitingFtq = true;
+    refill_wait.latchedRedirectReason = StallReason::BTBMissBubble;
+
+    // Draining the first 2 preserved pre-redirect entries keeps the latch.
+    consumeDecodedFetchBatch(
+        2, preserved, awaiting_redirect, awaiting_override);
+    EXPECT_EQ(preserved, 1U);
+    EXPECT_TRUE(awaiting_redirect);
+
+    // Zero-instruction cycles leave preserved count and latch untouched.
+    consumeDecodedFetchBatch(
+        0, preserved, awaiting_redirect, awaiting_override);
+    EXPECT_EQ(preserved, 1U);
+    EXPECT_TRUE(awaiting_redirect);
+
+    // Draining the last preserved entry still must not clear the latch.
+    consumeDecodedFetchBatch(
+        1, preserved, awaiting_redirect, awaiting_override);
+    EXPECT_EQ(preserved, 0U);
+    EXPECT_TRUE(awaiting_redirect);
+
+    // Subsequent empty refill cycles continue blaming the predecode redirect.
+    refill_wait.awaitingPostRedirect = awaiting_redirect;
+    EXPECT_EQ(
+        classifyFetchEmptyStall(refill_wait), StallReason::BTBMissBubble);
+
+    // A later post-redirect instruction batch clears the latch.
+    consumeDecodedFetchBatch(
+        1, preserved, awaiting_redirect, awaiting_override);
+    EXPECT_FALSE(awaiting_redirect);
+
+    refill_wait.awaitingPostRedirect = awaiting_redirect;
+    EXPECT_EQ(classifyFetchEmptyStall(refill_wait), StallReason::FTQBubble);
+
+    // Mixed batch with preserved and post-redirect entries also clears it.
+    preserved = 2;
+    awaiting_redirect = true;
+    consumeDecodedFetchBatch(
+        3, preserved, awaiting_redirect, awaiting_override);
+    EXPECT_EQ(preserved, 0U);
+    EXPECT_FALSE(awaiting_redirect);
+}
+
 } // namespace
 } // namespace o3
 } // namespace gem5

@@ -214,6 +214,7 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
         mlpFlushFromInitiated[i] = false;
         deferVsetvlDecode[i] = false;
         postSquashFetchBatchSize[i] = 0;
+        preservedPreRedirectInsts[i] = 0;
         latchedRedirectStall[i] = StallReason::OtherFetchStall;
         tracePenaltyStallReason[i] = StallReason::OtherFetchStall;
         awaitingPostRedirectFetch[i] = false;
@@ -792,6 +793,7 @@ Fetch::clearStates(ThreadID tid)
     clearCacheRequest(tid);
     pendingTraceSupplyValid[tid] = false;
     fetchQueue[tid].clear();
+    preservedPreRedirectInsts[tid] = 0;
     squashIcachePrefetchHints(tid);
     deferVsetvlDecode[tid] = false;
     postSquashFetchBatchSize[tid] = 0;
@@ -850,6 +852,7 @@ Fetch::resetStage()
         ftqEntryFetchedInsts[tid] = 0;
 
         fetchQueue[tid].clear();
+        preservedPreRedirectInsts[tid] = 0;
         clearPredecodePipeline(tid);
 
         priorityList.push_back(tid);
@@ -1393,6 +1396,7 @@ Fetch::doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqN
 
     // Empty fetch queue
     fetchQueue[tid].clear();
+    preservedPreRedirectInsts[tid] = 0;
     deferVsetvlDecode[tid] = true;
     postSquashFetchBatchSize[tid] = 0;
     clearPredecodePipeline(tid);
@@ -2171,8 +2175,9 @@ Fetch::updateStallReasons(unsigned insts_to_decode, ThreadID tid)
         setAllFetchStalls(tid, classifyEmptyFetchStall(tid));
         return;
     }
-    awaitingPostRedirectFetch[tid] = false;
-    awaitingPostOverrideFetch[tid] = false;
+    consumeDecodedFetchBatch(
+        insts_to_decode, preservedPreRedirectInsts[tid],
+        awaitingPostRedirectFetch[tid], awaitingPostOverrideFetch[tid]);
     // fetch partially stalled or no stall: per-lane NoStall/FetchFragStall.
     auto &scratch = stallReason[tid];
     scratch.assign(decodeWidth, StallReason::NoStall);
@@ -3270,6 +3275,8 @@ Fetch::handlePredecodeFault(ThreadID tid, const DynInstPtr &instruction,
     doSquash(target, instruction, instruction->seqNum, tid);
     cpu->removeInstsUntil(instruction->seqNum, tid);
     fetchQueue[tid] = std::move(preservedFetchEntries);
+    preservedPreRedirectInsts[tid] =
+        static_cast<unsigned>(fetchQueue[tid].size());
     delayedCommit[tid] = !fetchQueue[tid].empty() &&
         fetchQueue[tid].back()->isDelayedCommit();
     ++fetchStats.predecodeRedirects;

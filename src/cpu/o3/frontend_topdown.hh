@@ -241,6 +241,29 @@ classifyFetchEmptyStall(const FetchEmptyStallInput &in)
 }
 
 /**
+ * Clear redirect/override stall latches once a dispatch batch delivers at least
+ * one post-redirect instruction. Older entries restored into fetchQueue by
+ * handlePredecodeFault() drain first without clearing awaiting_post_redirect.
+ */
+inline void
+consumeDecodedFetchBatch(unsigned insts_to_decode,
+                         unsigned &preserved_pre_redirect_insts,
+                         bool &awaiting_post_redirect,
+                         bool &awaiting_post_override)
+{
+    if (insts_to_decode == 0) {
+        return;
+    }
+    if (insts_to_decode > preserved_pre_redirect_insts) {
+        preserved_pre_redirect_insts = 0;
+        awaiting_post_redirect = false;
+        awaiting_post_override = false;
+    } else {
+        preserved_pre_redirect_insts -= insts_to_decode;
+    }
+}
+
+/**
  * Propagate upstream per-lane stall reasons across an empty stage (0 output
  * instructions and not locally blocked), replacing any residual NoStall slot
  * with fallback_reason so empty stages never synthesize fake NoStall slots.

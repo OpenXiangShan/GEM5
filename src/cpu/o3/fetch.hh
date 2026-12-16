@@ -1042,6 +1042,7 @@ public:
     /** Sticky TopDown redirect cause until post-redirect instructions issue. */
     StallReason latchedRedirectStall[MaxThreads];
     StallReason tracePenaltyStallReason[MaxThreads];
+    unsigned preservedPreRedirectInsts[MaxThreads]{};
     bool awaitingPostRedirectFetch[MaxThreads];
     bool awaitingPostOverrideFetch[MaxThreads];
     Tick tracePenaltyStallTick[MaxThreads]{};
