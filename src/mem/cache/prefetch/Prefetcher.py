@@ -172,6 +172,8 @@ class QueuedPrefetcher(BasePrefetcher):
     max_prefetch_requests_with_pending_translation = Param.Int(32,
         "Maximum number of queued prefetches that have a missing translation")
     queue_squash = Param.Bool(True, "Squash queued prefetch on demand access")
+    early_snoop = Param.Bool(
+        False, "Probe cache and MSHRs once per cycle without PFQ filtering")
     queue_filter = Param.Bool(True, "Don't queue redundant prefetches")
     cache_snoop = Param.Bool(True, "Snoop cache to eliminate redundant request")
 
@@ -297,6 +299,8 @@ class XSStridePrefetcher(QueuedPrefetcher):
     on_inst = False
     region_size = Param.Int(1024, "region size")
 
+    l1_steps = Param.Unsigned(4, "L1 lookahead in learned strides")
+    l2_steps = Param.Unsigned(32, "L2 lookahead in learned strides")
     stride_history_bits = Param.Unsigned(
         25, "Virtual address history width for the KMH stride predictor")
     stride_entries = Param.MemorySize("10", "Stride Entries")
@@ -640,6 +644,7 @@ class CDP(QueuedPrefetcher):
         "How many blks a region can track")
     filter_entry_granularity = Param.Unsigned(4096,
         "How many bytes a blk in a region can track")
+    single_line = Param.Bool(False, "Prefetch only the CDP pointer target")
     use_dynamic_degree = Param.Bool(
         True,
         "Enable accuracy-based CDP degree control"

@@ -14,6 +14,7 @@ namespace prefetch
 
 XSStridePrefetcher::XSStridePrefetcher(const XSStridePrefetcherParams &p)
     : Queued(p),
+      l1Steps(p.l1_steps), l2Steps(p.l2_steps),
       strideHistoryBits(p.stride_history_bits),
       regionSize(p.region_size),
       regionBlks(p.region_size / p.block_size),
@@ -102,8 +103,8 @@ XSStridePrefetcher::strideLookup(
     // Sending requires an exact match; old and new stride are identical.
     // Use unsigned address arithmetic for decreasing strides as well.
     const Addr offset = static_cast<Addr>(state.stride);
-    const Addr targets[] = {blockAddress(lookupAddr + offset * 4),
-                            blockAddress(lookupAddr + offset * 32)};
+    const Addr targets[] = {blockAddress(lookupAddr + offset * l1Steps),
+                            blockAddress(lookupAddr + offset * l2Steps)};
     for (unsigned level = 1; level <= 2; ++level) {
         const Addr target = targets[level - 1];
         sendPFWithFilter(pfi, target, addresses, 0,

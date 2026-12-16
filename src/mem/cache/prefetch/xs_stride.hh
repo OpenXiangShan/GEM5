@@ -29,6 +29,8 @@ namespace prefetch
 class XSStridePrefetcher : public Queued
 {
   protected:
+    const unsigned l1Steps;
+    const unsigned l2Steps;
     const unsigned strideHistoryBits;
     const unsigned int regionSize;
     const unsigned int regionBlks;

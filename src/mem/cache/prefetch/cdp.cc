@@ -57,7 +57,7 @@ CDP::CDP(const CDPParams &p)
     : Queued(p),
       enableCoordinate(p.enable_coordinate),
       depth_threshold(1),
-      degree(3),
+      degree(p.single_line ? 1 : 3),
       useDynamicDegree(p.use_dynamic_degree),
       accuracyThreshold(p.accuracy_threshold),
       useAccuracyDependentAlignment(p.use_accuracy_dependent_alignment),
