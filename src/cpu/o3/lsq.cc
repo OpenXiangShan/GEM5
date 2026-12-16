@@ -908,7 +908,12 @@ LSQ::isDrained() const
         drained = false;
     }
 
-    return drained && !hasDcachePrefetchInFlight();
+    if (hasDcacheMainPipeWork()) {
+        DPRINTF(Drain, "Not drained, DCache MainPipe work pending.\n");
+        drained = false;
+    }
+
+    return drained;
 }
 
 void
@@ -1429,13 +1434,11 @@ LSQ::readyDcachePrefetch() const
 }
 
 bool
-LSQ::hasDcachePrefetchInFlight() const
+LSQ::hasDcacheMainPipeWork() const
 {
-    return (dcacheMainPipeSkid.valid && dcacheMainPipeSkid.req.isPrefetch()) ||
+    return !dcacheMainPipeRefillQ.empty() || dcacheMainPipeSkid.valid ||
         std::any_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
-                    [](const auto &slot) {
-                        return slot.valid && slot.req.isPrefetch();
-                    });
+                    [](const auto &slot) { return slot.valid; });
 }
 
 void
