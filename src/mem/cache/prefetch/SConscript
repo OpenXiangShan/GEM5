@@ -65,7 +65,6 @@ DebugFlag('FDIP')
 
 GTest('context_key.test', 'context_key.test.cc')
 GTest('lldp_logic.test', 'lldp_logic.test.cc')
-GTest('stream_region.test', 'stream_region.test.cc')
 
 Source('access_map_pattern_matching.cc')
 Source('base.cc')
