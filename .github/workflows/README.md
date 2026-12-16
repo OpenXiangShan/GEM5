@@ -68,6 +68,7 @@ self-hosted runner，并没有分别验证 Ubuntu 20.04/22.04/24.04；README 中
 
 - `perf`: 触发 `idealkmhv3.py` + `spec06-rva23-novec-gcc16-0.3c`
 - `perf-align`: 触发 `kmhv3.py` + `spec06-rva23-novec-gcc16-0.3c`
+- `perf-smt`: 触发 `smt_idealkmhv3.py` + `gcc12-spec06-smt-0.3c`
 - `rvv`: 触发 `idealkmhv3.py` + `spec06int-rvv-0.8c`
 
 ### 权限控制
@@ -150,7 +151,17 @@ workflow 的并行 runner 传递。
 
 ### 性能结果
 
-由现有的性能评论机器人 (`actions_gem5.py`) 自动处理；label workflow 本身不再发送触发提示评论：
+给目标分支为 `xs-dev` 的同仓库 PR 添加 **`perf`**、**`perf-align`** 或 **`perf-smt`**，
+分别对比 Ideal、Align 或 SMT 配置的 PR head 与分叉点（打标签时 PR 和 `xs-dev` 的最近共同祖先）
+的 SPEC06 0.3c 分数。若分叉点没有成功的对应主线 CI，或结果中缺少 `metrics_summary.json`，
+则沿第一父提交向前最多查找 10 个提交。报告会标明回退所用的提交，仍找不到时提示基线缺失并跳过对比。
+提交更新后需重新加标签才能重跑。
+
+PR 评论和 Actions 摘要展示各项分数、变化最大的 6 个 benchmark 的加权分支 MPKI 和
+Topdown 指标，以及 DeepSeek 分析。缺少可比数据时跳过对比，AI 不可用时仍展示数值。
+
+原有评论机器人 `actions_gem5.py` 继续独立运行。
+
 - 📊 与主分支性能对比
 - 📊 与PR上一个commit对比
 - 📊 详细的性能指标表格
@@ -185,15 +196,18 @@ workflow 的并行 runner 传递。
 - ~~L2TLB checkpoint regression~~ → 长期未发现测试本体失败
 
 #### 2. `gem5-ideal-btb-perf.yml` - Ideal BTB 性能测试
-默认跑 `spec06-rva23-novec-gcc16-0.3c`，在 `xs-dev`、`*-perf` 分支和 PR `perf` 标签上自动触发
+默认跑 `spec06-rva23-novec-gcc16-0.3c`，在 `xs-dev`、`*-perf` 分支和 PR `perf` 标签上自动触发并比较结果
 
 #### 3. `gem5-align-btb-0.3c.yml` - Align 性能测试
-默认跑 `spec06-rva23-novec-gcc16-0.3c`，在 `xs-dev`、`*-align` 分支和 PR `perf-align` 标签上自动触发
+默认跑 `spec06-rva23-novec-gcc16-0.3c`，在 `xs-dev`、`*-align` 分支和 PR `perf-align` 标签上自动触发并比较结果
 
-#### 4. `gem5-h-spec06-0.3c.yml` - H SPEC06 性能测试
+#### 4. `gem5-smt-spec06-0.3c.yml` - SMT SPEC06 性能测试
+默认跑 `gcc12-spec06-smt-0.3c`，在 `xs-dev` 和 PR `perf-smt` 标签上自动触发并比较结果
+
+#### 5. `gem5-h-spec06-0.3c.yml` - H SPEC06 性能测试
 使用 `kmhv3.py` 跑 `spec06-gcc16-rv64gcb-h-0.3c` 并自动算分。`xs-dev` push、同仓库且目标为 `xs-dev` 的 PR 加 `h-pref-align` 标签，或手动触发。
 
-#### 5. 其他测试
+#### 6. 其他测试
 - `gem5-vector.yml` - RVV 扩展测试
 - `gem5-ideal-btb-perf-weekly.yml` - 定时任务（每周四），全部 13 个性能任务使用默认共享池，包括 GCC16/XSCC SPEC06、SPEC17 和 SPEC26 的 align 与 ideal 回归、SPEC06/SPEC17 SMT 回归、GCC12 动态预取回归，以及 Google/CBP trace 回归。每个任务沿用模板的每节点 32 个并发。
 
@@ -290,6 +304,8 @@ python actions_gem5.py --token <github-token> --always-on
 - `.github/workflows/gem5.yml` - `xs-dev` 合入后或 `regression` 标签触发的完整功能回归
 - `.github/workflows/gem5-ideal-btb-perf.yml` - `xs-dev` / `*-perf` / `perf` 标签默认性能测试
 - `.github/workflows/gem5-align-btb-0.3c.yml` - `xs-dev` / `*-align` / `perf-align` 标签默认对齐性能测试
+- `.github/workflows/gem5-smt-spec06-0.3c.yml` - `xs-dev` / `perf-smt` 标签默认 SMT 性能测试
+- `.github/workflows/gem5-pr-spec06-report.yml` - SPEC06 性能 PR 分数和计数器对比
 - `.github/workflows/on-demand-spec-rvv.yml` - `rvv` 标签 RVV 性能测试
 - `env-scripts/github/actions_gem5.py` - 性能评论机器人
 
