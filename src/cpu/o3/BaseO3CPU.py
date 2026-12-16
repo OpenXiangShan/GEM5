@@ -483,6 +483,7 @@ class BaseO3CPU(BaseCPU):
         "Enable selective rollback for value prediction misprediction")
 
     enable_loadFusion = Param.Bool(False, "Enable load fusion")
+    enable_instruction_fusion = Param.Bool(True, "Enable instruction fusion")
 
     enableMoveElimination = Param.Bool(True, "Enable register move elimination")
     enableConstantFolding = Param.Bool(False, "Enable Constant Folding (add-immediate elimination)")

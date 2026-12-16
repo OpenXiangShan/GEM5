@@ -80,6 +80,8 @@ class ISA : public BaseISA
 {
   protected:
     std::vector<RegVal> miscRegFile;
+    bool scalarGcb = false;
+    void resetIsaAndDelegation();
     static void validateLegacyMatrixCheckpoint(CheckpointIn &cp);
 #if GEM5_ENABLE_MATRIX
     bool matrixEnabled = false;
@@ -95,6 +97,7 @@ class ISA : public BaseISA
     using Params = RiscvISAParams;
 
     void clear();
+    void setThreadContext(ThreadContext *context) override;
 #if GEM5_ENABLE_MATRIX
     void setMatrixEnabled(bool enable);
     bool isMatrixEnabled() const { return matrixEnabled; }

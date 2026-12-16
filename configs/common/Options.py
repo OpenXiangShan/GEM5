@@ -705,6 +705,10 @@ def addXiangshanCommonOptions(parser):
                         action="store",
                         default=None,
                         help="The shared lib file used to do difftest")
+    parser.add_argument("--difftest-backend", choices=("legacy", "rtl"),
+                        default="legacy", help="Select the DiffTest checker")
+    parser.add_argument("--difftest-rtl-so", default="",
+                        help="Embedded RTL DiffTest checker shared library")
     parser.add_argument("--enable-mem-dedup", action="store_true",
                         help="Share initial memory through COW; requires a "
                              "NEMU REF built with ENABLE_MEM_DEDUP")

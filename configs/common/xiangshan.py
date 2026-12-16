@@ -459,6 +459,35 @@ def config_xiangshan_inputs(args: argparse.Namespace, sys):
     return gcpt_restorer, ref_so
 
 def config_difftest(cpu_list, args, sys):
+    if getattr(args, "enable_trace_mode", False):
+        return
+    if args.difftest_backend == "rtl":
+        if not args.enable_difftest:
+            fatal("RTL DiffTest requires --enable-difftest")
+        if len(cpu_list) != 1 or args.smt:
+            fatal("RTL DiffTest supports one O3 CPU with one hardware thread")
+        if (not args.generic_rv_cpt or args.gcpt_restorer or
+                args.restore_rvv_cpt or args.restore_rvh_cpt or
+                getattr(args, "restore_simpoint_checkpoint", False) or
+                getattr(args, "checkpoint_restore", None) is not None):
+            fatal("RTL DiffTest requires --generic-rv-cpt with a raw image "
+                  "or a scalar GCB checkpoint containing its own restorer")
+        if not args.difftest_rtl_so:
+            fatal("RTL DiffTest requires --difftest-rtl-so")
+        if args.enable_h_gcpt or args.enable_mem_dedup:
+            fatal("RTL DiffTest does not support H checkpoints or memory deduplication")
+        if any(getattr(args, option, None) for option in
+               ("standard_switch", "repeat_switch", "fast_forward")):
+            fatal("RTL DiffTest does not support CPU switching or fast-forwarding")
+        cpu = cpu_list[0]
+        if not isinstance(cpu, BaseO3CPU):
+            fatal("RTL DiffTest requires an O3 CPU")
+        cpu.enable_riscv_vector = False
+        cpu.enable_riscv_h = False
+        cpu.enable_instruction_fusion = False
+        cpu.enable_loadFusion = False
+        cpu.difftest_backend = "rtl"
+        cpu.difftest_rtl_so = args.difftest_rtl_so
     if not args.enable_difftest:
         return
     else:
@@ -1363,6 +1392,7 @@ def xiangshan_system_init(*, smt=False):
     else:
         args.enable_difftest = False
         print("Trace mode: Difftest disabled for trace execution")
-    args.enable_riscv_vector = True
+    args.enable_riscv_vector = not (args.enable_difftest and
+                                    args.difftest_backend == "rtl")
 
     return args

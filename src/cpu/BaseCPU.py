@@ -154,6 +154,8 @@ class BaseCPU(ClockedObject):
     dump_commit = Param.Bool(False,"dump commit log")
     dump_start = Param.Int(0,"dump start num")
     difftest_ref_so = Param.String("", "The reference so for online difftest")
+    difftest_backend = Param.String("legacy", "DiffTest backend: legacy or rtl")
+    difftest_rtl_so = Param.String("", "Embedded RTL DiffTest checker library")
     nemuSDimg = Param.String("", "Nemu MMC img path for diff")
     nemuSDCptBin = Param.String("", "Nemu MMC cpt bin path for diff")
 

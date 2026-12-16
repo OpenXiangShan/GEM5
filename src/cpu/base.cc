@@ -65,6 +65,7 @@
 #include "cpu/checker/cpu.hh"
 #include "cpu/difftest.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/rtl_difftest.hh"
 #include "cpu/thread_context.hh"
 #include "debug/Diff.hh"
 #include "debug/Diff2.hh"
@@ -215,7 +216,18 @@ BaseCPU::BaseCPU(const Params &p, bool is_checker)
     }
 
     diffAllStates.resize(numThreads);
-    if (enableDifftest) {
+    fatal_if(p.difftest_backend != "legacy" && p.difftest_backend != "rtl",
+             "Unknown DiffTest backend %s", p.difftest_backend);
+    if (enableDifftest && p.difftest_backend == "rtl") {
+        fatal_if(numThreads != 1 || system->multiContextDifftest() ||
+                 p.enable_riscv_h || p.enable_riscv_vector,
+                 "RTL DiffTest requires one thread, RV64GC and no H/V extensions");
+        fatal_if(p.difftest_rtl_so.empty() || p.difftest_ref_so.empty(),
+                 "RTL DiffTest requires checker and reference library paths");
+        rtlDifftest = std::make_unique<RtlDifftest>(p.difftest_rtl_so);
+        registerExitCallback([this]() { rtlDifftest->finish(); });
+    }
+    if (enableDifftest && !rtlDifftestEnabled()) {
         assert(params().difftest_ref_so.length() > 2);
         for (ThreadID tid = 0; tid < numThreads; ++tid) {
             diffAllStates[tid] = std::make_shared<DiffAllStates>();
@@ -253,7 +265,8 @@ BaseCPU::BaseCPU(const Params &p, bool is_checker)
             diff_state->diff.will_handle_intr = false;
         }
     } else {
-        warn("Difftest is disabled\n");
+        if (!enableDifftest)
+            warn("Difftest is disabled\n");
         for (ThreadID tid = 0; tid < numThreads; ++tid) {
             diffAllStates[tid] = std::make_shared<DiffAllStates>();
             diffAllStates[tid]->hasCommit = true;
@@ -658,6 +671,8 @@ BaseCPU::switchOut()
 void
 BaseCPU::takeOverFrom(BaseCPU *oldCPU)
 {
+    fatal_if(rtlDifftestEnabled() || oldCPU->rtlDifftestEnabled(),
+             "RTL DiffTest does not support CPU switching");
     assert(threadContexts.size() == oldCPU->threadContexts.size());
     assert(_cpuId == oldCPU->cpuId());
     assert(_switchedOut);
@@ -763,6 +778,8 @@ BaseCPU::serialize(CheckpointOut &cp) const
 void
 BaseCPU::unserialize(CheckpointIn &cp)
 {
+    fatal_if(rtlDifftestEnabled(),
+             "RTL DiffTest does not support checkpoint restoration");
     UNSERIALIZE_SCALAR(instCnt);
 
     if (!_switchedOut) {
@@ -2191,6 +2208,7 @@ BaseCPU::displayGem5Regs(ThreadID tid)
 void
 BaseCPU::difftestRaiseIntr(const Fault &interrupt, ThreadID tid)
 {
+    fatal_if(rtlDifftestEnabled(), "Legacy interrupt hook used by RTL DiffTest");
     const auto riscv_interrupt =
         std::dynamic_pointer_cast<RiscvISA::RiscvFault>(interrupt);
     assert(riscv_interrupt);
@@ -2221,6 +2239,8 @@ BaseCPU::clearGuideExecInfo()
 void
 BaseCPU::enableDiffPrint()
 {
+    if (rtlDifftestEnabled())
+        return;
     for (auto &diffAllStates : this->diffAllStates) {
         diffAllStates->diff.dynamic_config.debug_difftest = true;
         diffAllStates->proxy->update_config(&diffAllStates->diff.dynamic_config);
@@ -2238,6 +2258,7 @@ void
 BaseCPU::setExceptionGuideExecInfo(uint64_t exception_num, uint64_t mtval, uint64_t stval, bool force_set_jump_target,
                                    uint64_t jump_target, ThreadID tid)
 {
+    fatal_if(rtlDifftestEnabled(), "Legacy exception hook used by RTL DiffTest");
     auto diffAllStates = this->diffAllStates[tid];
 
     auto &gd = diffAllStates->diff.guide;
