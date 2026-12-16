@@ -1505,6 +1505,113 @@ TEST_F(RiscvWalkerBarrierTest,
 }
 
 TEST_F(RiscvWalkerBarrierTest,
+       DoesNotLeakPrecheckPmaFlagsWhenFinalL1TranslatePaddrDiffers)
+{
+    constexpr Addr kVaA = kTestVa;
+    constexpr Addr kVaB = kTestVa + 0x100000ULL;
+    constexpr Addr kVaBNextline = kVaB + (8ULL << PageShift);
+    // 1 GiB-aligned leaf PPN (base PA 0x80000000): kVaB resolves via the
+    // resident 1 GiB superpage to 0x80100000 (cacheable), whereas Walk B's
+    // pre-refill snapshot maps kVaB to kPpnAllowed (0x80070000, uncacheable).
+    constexpr Addr kPpn1G = 0x80000ULL;
+    constexpr Addr kL1PhysB = kL1Phys + PageBytes;
+    constexpr Addr kUncacheableVa = kTestVa + (1ULL << 30);
+    constexpr Addr kUncacheableNextlineVa =
+        kUncacheableVa + (8ULL << PageShift);
+
+    for (bool open_nextline : {false, true}) {
+        SCOPED_TRACE(open_nextline ? "open_nextline=true"
+                                   : "open_nextline=false");
+        setupWalker(open_nextline);
+        // Allow [0, 0x80400000) in PMP so pmpCheck exercises real PMP rule
+        // matching (not numRules == 0 fast path) and permits all test PAs.
+        constexpr Addr kPmpAllowTop = 0x80400000ULL;
+        constexpr uint8_t kPmpTorRwx = (1u << 3) | 0x7u;
+        pmp->pmpUpdateAddr(0, kPmpAllowTop >> 2);
+        pmp->pmpUpdateCfg(0, kPmpTorRwx);
+
+        // Mark only kPpnAllowed (0x80070000..0x80071000) as uncacheable.
+        pma->uncacheable = {RangeSize(kPpnAllowed << PageShift, PageBytes)};
+
+        // Map kVaB (and its nextline neighbor) as 4 KiB pages to uncacheable
+        // kPpnAllowed.
+        mapSv39(kRootL2Phys, kL1Phys, kL0PhysA, kVaB, kPpnAllowed);
+        mapSv39(kRootL2Phys, kL1Phys, kL0PhysA, kVaBNextline, kPpnAllowed);
+
+        // Launch Walk B so its L2 read snapshots the non-leaf L2 PTE.
+        auto req_b = makeReq(kVaB, 0xd000);
+        TestTranslation trans_b;
+        l1Tlb->translateTiming(req_b, &tc, &trans_b, BaseMMU::Read);
+        ASSERT_EQ(mem->pending.size(), 1u);
+
+        // Overwrite the root L2 PTE with a 1 GiB superpage (no barrier) and
+        // launch Walk A on a different 4 KiB page inside the same 1 GiB range.
+        const Addr vpn2 = (kVaA >> 30) & 0x1ff;
+        mem->writePte(kRootL2Phys + vpn2 * 8, makeLeafPte(kPpn1G));
+
+        auto req_a = makeReq(kVaA, 0xd004);
+        TestTranslation trans_a;
+        l1Tlb->translateTiming(req_a, &tc, &trans_a, BaseMMU::Read);
+        ASSERT_EQ(mem->pending.size(), 2u); // [Walk B L2, Walk A L2]
+
+        // Complete Walk A first: inserts the 1 GiB superpage into L1 TLB.
+        ASSERT_TRUE(mem->deliverBack());
+        EXPECT_EQ(trans_a.finishCount, 1);
+        EXPECT_EQ(trans_a.lastFault, NoFault);
+        EXPECT_EQ(trans_a.lastPaddr, kPpn1G << PageShift);
+        EXPECT_FALSE(req_a->isUncacheable());
+        EXPECT_FALSE(req_a->isStrictlyOrdered());
+
+        // Complete Walk B: stepWalk() pre-checks uncacheable 0x80070000, then
+        // L1 lookup via translateWithTLB() delivers cacheable 0x80100000.
+        // req_b must not carry stale UNCACHEABLE/STRICT_ORDER flags.
+        ASSERT_TRUE(mem->deliverNext()); // Walk B L2
+        ASSERT_TRUE(mem->deliverNext()); // Walk B L1
+        ASSERT_TRUE(mem->deliverNext()); // Walk B L0 (launches nextline if on)
+        if (open_nextline) {
+            ASSERT_EQ(mem->pending.size(), 1u);
+        } else {
+            EXPECT_EQ(mem->pending.size(), 0u);
+        }
+        EXPECT_EQ(trans_b.finishCount, 1);
+        EXPECT_EQ(trans_b.lastFault, NoFault);
+        EXPECT_EQ(req_b->getPaddr(), (kPpn1G << PageShift) + 0x100000ULL);
+        EXPECT_EQ(trans_b.lastPaddr, (kPpn1G << PageShift) + 0x100000ULL);
+        EXPECT_FALSE(req_b->isUncacheable());
+        EXPECT_FALSE(req_b->isStrictlyOrdered());
+
+        mem->drainAll();
+        EXPECT_EQ(trans_b.finishCount, 1);
+
+        // Also verify a walk whose pre-refill PA matches its final uncacheable
+        // PA (canReusePmp) still receives PMA UNCACHEABLE/STRICT_ORDER
+        // flags on completion.
+        mapSv39(kRootL2Phys, kL1PhysB, kL0PhysB, kUncacheableVa, kPpnAllowed);
+        mapSv39(kRootL2Phys, kL1PhysB, kL0PhysB, kUncacheableNextlineVa,
+                kPpnNew);
+        auto req_u = makeReq(kUncacheableVa, 0xd008);
+        TestTranslation trans_u;
+        l1Tlb->translateTiming(req_u, &tc, &trans_u, BaseMMU::Read);
+        ASSERT_TRUE(mem->deliverNext()); // Walk U L2
+        ASSERT_TRUE(mem->deliverNext()); // Walk U L1
+        ASSERT_TRUE(mem->deliverNext()); // Walk U L0 (launches nextline if on)
+        if (open_nextline) {
+            ASSERT_EQ(mem->pending.size(), 1u);
+        } else {
+            EXPECT_EQ(mem->pending.size(), 0u);
+        }
+        EXPECT_EQ(trans_u.finishCount, 1);
+        EXPECT_EQ(trans_u.lastFault, NoFault);
+        EXPECT_EQ(req_u->getPaddr(), kPpnAllowed << PageShift);
+        EXPECT_TRUE(req_u->isUncacheable());
+        EXPECT_TRUE(req_u->isStrictlyOrdered());
+
+        mem->drainAll();
+        EXPECT_EQ(trans_u.finishCount, 1);
+    }
+}
+
+TEST_F(RiscvWalkerBarrierTest,
        SplitL1DtlbsSharingWalkerRetryStaleL0CoalescedWalksOnOwnSource)
 {
     constexpr Addr kSameL0LineVa = kTestVa + (1ULL << PageShift);

@@ -1875,9 +1875,13 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                 }
                 Addr r_vaddr = VADDR_SEXT(satp.mode, r.req->getVaddr());
                 Addr r_paddr = source->getEntryPaddr(&entry, r_vaddr);
-                r.req->setPaddr(r_paddr);
-                walker->pma->check(r.req);
-                r.fault = walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
+                // Probe PMP on a temporary Request without running pma->check()
+                // so a pre-refill candidate PA cannot taint r.req with stale
+                // PADDR/UNCACHEABLE/STRICT_ORDER flags if final L1 lookup
+                // delivers a different PA.
+                RequestPtr check_req = std::make_shared<Request>(*r.req);
+                check_req->setPaddr(r_paddr);
+                r.fault = walker->pmp->pmpCheck(check_req, mode, pmode, r.tc);
                 r.pmpChecked = true;
                 r.pmpCheckedPaddr = r_paddr;
                 r.pmpCheckedMode = mode;
