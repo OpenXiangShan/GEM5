@@ -868,7 +868,9 @@ CPU::activateContext(ThreadID tid)
         // Be sure to signal that there's some activity so the CPU doesn't
         // deschedule itself.
         activityRec.activity();
-        fetch.wakeFromQuiesce();
+        if (!isWfiBlocked(tid)) {
+            fetch.wakeFromQuiesce();
+        }
 
         Cycles cycles(curCycle() - lastRunningCycle);
         // @todo: This is an oddity that is only here to match the stats
@@ -889,6 +891,12 @@ CPU::suspendContext(ThreadID tid)
 {
     DPRINTF(O3CPU,"[tid:%i] Suspending Thread Context.\n", tid);
     assert(!switchedOut());
+
+    // Keep the thread in the pipeline until Fetch consumes the WFI squash.
+    // updateWfi() completes the suspension if it is still requested then.
+    if (isWfiCleaning(tid)) {
+        return;
+    }
 
     deactivateThread(tid);
 
@@ -933,7 +941,8 @@ CPU::resumeWfi(ThreadID tid)
     assert(isWfiWaiting(tid));
     // Keep the wake latched until Fetch has seen the trap redirect and
     // drain has released the pipeline.
-    if (isDraining() || commit.hasPendingTrap(tid)) {
+    if (thread[tid]->status() != gem5::ThreadContext::Active ||
+        isDraining() || commit.hasPendingTrap(tid)) {
         return;
     }
     wfiState[tid] = WfiState::Running;
@@ -978,8 +987,10 @@ CPU::updateWfi()
             continue;
         }
         fetch.finishWfi(tid);
-        // Keep activeThreads, ThreadContext status and rename ownership.
         wfiState[tid] = WfiState::Waiting;
+        if (thread[tid]->status() == gem5::ThreadContext::Suspended) {
+            suspendContext(tid);
+        }
         if (wfiWakePending[tid]) {
             resumeWfi(tid);
             continue;
@@ -1053,6 +1064,11 @@ void
 CPU::removeThread(ThreadID tid)
 {
     DPRINTF(O3CPU,"[tid:%i] Removing thread context from CPU.\n", tid);
+
+    // A replacement context must not inherit the previous hart's WFI.
+    wfiState[tid] = WfiState::Running;
+    wfiQuietCycles[tid] = 0;
+    wfiWakePending[tid] = false;
 
     // Copy Thread Data From RegFile
     // If thread is suspended, it might be re-allocated
@@ -1889,6 +1905,10 @@ CPU::wakeup(ThreadID tid)
             wfiInterruptPending(tid);
         if (wfiWakePending[tid] && drainState() != DrainState::Drained &&
             !switchedOut()) {
+            if (thread[tid]->status() == gem5::ThreadContext::Suspended) {
+                threadContexts[tid]->activate();
+                return;
+            }
             // Schedule the tick before recording activity. wakeCPU() treats
             // an active recorder as evidence that a tick is already running.
             wakeCPU();

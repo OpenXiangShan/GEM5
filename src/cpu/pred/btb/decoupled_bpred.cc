@@ -332,17 +332,10 @@ DecoupledBPUWithBTB::tick()
     const auto scheduledTids = scheduleThreads();
     bool anyActiveThread = false;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        if (isThreadActive(tid)) {
-            anyActiveThread = true;
-            break;
-        }
-    }
-    if (!anyActiveThread) {
-        return;
-    }
+        anyActiveThread = anyActiveThread || isThreadActive(tid);
 
-    // On squash, reset state if there was a valid prediction.
-    for (int tid = 0; tid < numThreads; tid++) {
+        // Finish the squash even when the last active thread enters WFI,
+        // so the first cycle after wake is available for prediction.
         if (threads[tid].squashing) {
             threads[tid].validprediction = false;
             threads[tid].numOverrideBubbles = 0;
@@ -351,6 +344,9 @@ DecoupledBPUWithBTB::tick()
             DPRINTF(Override, "Squashing, BPU state updated.\n");
             threads[tid].squashing = false;
         }
+    }
+    if (!anyActiveThread) {
+        return;
     }
 
     unsigned predictionsStarted = 0;

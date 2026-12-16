@@ -778,6 +778,7 @@ void
 Fetch::clearStates(ThreadID tid)
 {
     clearResolveQueue(tid);
+    wfiSquashSeen[tid] = false;
     setThreadStatus(tid, Running);
     set(threads[tid].fetchpc, cpu->pcState(tid));
     macroop[tid] = NULL;
@@ -1885,6 +1886,10 @@ Fetch::isThrottlePolicyActive()
     int unblocked_count = 0;
 
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        // A sleeping sibling cannot use the bandwidth freed by throttling.
+        if (cpu->isWfiBlocked(tid)) {
+            continue;
+        }
         bool thread_fetch_throttled = mlpAwareMode[tid] ?
             mlpThreadFetchThrottled[tid] : threadFetchThrottled[tid];
         if (thread_fetch_throttled)
