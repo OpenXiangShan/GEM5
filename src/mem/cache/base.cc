@@ -2293,10 +2293,13 @@ BaseCache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
             PacketPtr wbPkt = wb_entry->getTarget()->pkt;
             assert(wbPkt->isEviction() || wbPkt->cmd == MemCmd::WriteClean);
 
+            // A clean eviction normally updates only holder information.
+            // A queued CleanEvict has no data, so a WritebackClean must
+            // replace it and continue to the normal writeback path.
             if (pkt->isCleanEviction() &&
                 !(wbPkt->cmd == MemCmd::CleanEvict && pkt->isWriteback())) {
-                // Keep the queued data. The arriving eviction tells us
-                // whether the subtree still needs downstream snoops.
+                // A forwarded WritebackClean can still have upper holders.
+                // Clearing the bit unconditionally would hide them.
                 if (pkt->isBlockCached()) {
                     wbPkt->setBlockCached();
                 } else {
@@ -2350,8 +2353,9 @@ BaseCache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
             return true;
         }
 
-        // A clean snapshot from a subtree with a remaining holder
-        // must not overwrite dirty data already owned here.
+        // An owner can write back before a sharer evicts its clean copy.
+        // The resident dirty line already owns the data. Consume the
+        // redundant writeback without changing its bytes or permissions.
         if (pkt->cmd == MemCmd::WritebackClean && pkt->isBlockCached() &&
             blk && blk->isSet(CacheBlk::DirtyBit)) {
             return true;

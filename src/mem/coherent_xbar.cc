@@ -214,6 +214,8 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
 
     // store the old header delay so we can restore it if needed
     Tick old_header_delay = pkt->headerDelay;
+    // On entry BLOCK_CACHED describes the sending port's subtree.
+    // The lookup below may also set it for a peer on another port.
     const bool was_block_cached = pkt->isBlockCached();
 
     // a request sees the frontend and forward latency
@@ -351,8 +353,11 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
 
         // restore the header delay
         pkt->headerDelay = old_header_delay;
-        // Undo only this hop's peer lookup. A retry must not present
-        // a peer's holder bit as one belonging to the sending port.
+
+        // finishRequest() rolls back the filter, but the sender retries
+        // the same packet. If only a peer held the line, carrying its bit
+        // into lookupRequest() would keep the sending port as a holder.
+        // Preserve any bit that was already set by an upstream cache.
         if (!was_block_cached && pkt->cmd == MemCmd::WritebackClean)
             pkt->clearBlockCached();
 

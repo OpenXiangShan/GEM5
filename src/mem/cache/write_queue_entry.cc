@@ -68,8 +68,9 @@ bool
 WriteQueueEntry::TargetList::trySatisfyFunctional(PacketPtr pkt)
 {
     for (auto& t : *this) {
-        // A clean snapshot can be older than an upper writer. Skip it
-        // before marking any read bytes valid, but propagate writes to it.
+        // A functional snoop can reach this queue before the dirty upper
+        // cache. Using its old clean snapshot could complete the read here.
+        // Functional writes still need to update the queued bytes.
         if (pkt->isRead() && t.pkt->cmd == MemCmd::WritebackClean &&
             t.pkt->isBlockCached()) {
             continue;
