@@ -1660,9 +1660,8 @@ Fault
             Vd[i] = OldVd[i];
         }
 
-        uint64_t rVl = 0;
         assert(vlsrcIdx > 0);
-        rVl = xc->getRegOperand(this, vlsrcIdx);
+        const uint64_t rVl = readVectorLength(xc, this, vlsrcIdx);
 
         if (rVl != 0) {
             RiscvISAInst::VecRegContainer tmp_vs1;
@@ -1801,9 +1800,8 @@ Fault
     xc->getRegOperand(this, 0, &tmp_acc);
     auto Acc = tmp_acc.as<vu>();
 
-    uint64_t rVl = 0;
     assert(vlsrcIdx > 0);
-    rVl = xc->getRegOperand(this, vlsrcIdx);
+    const uint64_t rVl = readVectorLength(xc, this, vlsrcIdx);
 
     if (rVl != 0) {
         Vd[0] = Acc[0];

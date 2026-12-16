@@ -81,7 +81,6 @@ def template VConfConstructor {{
 
         SET_VL_SRC();
         // renamed vtype
-        vtypesrcIdx = _numSrcRegs;
         setSrcRegIdx(_numSrcRegs++, VecRenamedVTYPEReg);
         vtypeIsImm = %(vtypeIsImm)s;
         earlyVtype = %(earlyVtype)s;
@@ -116,9 +115,6 @@ def template VConfExecute {{
         %(op_decl)s;
         %(op_rd)s;
         %(code)s;
-
-        assert(vtypesrcIdx > 0);
-        VTYPE current_vtype = xc->getRegOperand(this, vtypesrcIdx);
 
         tc->setMiscReg(MISCREG_VSTART, 0);
 
@@ -159,10 +155,7 @@ def template VConfExecute {{
         xc->setMiscReg(MISCREG_VL, new_vl);
 
         Rd = new_vl;
-        // renamed vl
-        xc->setRegOperand(this, 1, new_vl);
-        // renamed vtype
-        xc->setRegOperand(this, 2, (uint32_t)new_vtype);
+        writeVectorConfig(xc, new_vl, new_vtype);
 
         %(op_wb)s;
         return NoFault;

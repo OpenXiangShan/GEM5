@@ -39,6 +39,8 @@
 namespace gem5
 {
 
+class ThreadContext;
+
 class InstDecoder : public SimObject
 {
   protected:
@@ -65,6 +67,9 @@ class InstDecoder : public SimObject
         instDone = false;
         outOfBytes = true;
     }
+
+    /** Restore decode state derived from committed architectural registers. */
+    virtual void syncFromTC(const ThreadContext &tc) {}
 
     template <class Type>
     Type &

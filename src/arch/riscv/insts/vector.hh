@@ -61,9 +61,9 @@ struct VectorMicroInfo
 
 
 
-/**
- * Base class for Vector Config operations
- */
+RegVal readVectorLength(ExecContext *xc, const StaticInst *inst, int src);
+
+/** Base class for vector configuration instructions. */
 class VConfOp : public RiscvStaticInst
 {
   public:
@@ -71,7 +71,6 @@ class VConfOp : public RiscvStaticInst
     uint8_t earlyVtype = -1;
   protected:
     int vlsrcIdx = -1;
-    int vtypesrcIdx = -1;
     uint64_t bit30;
     uint64_t bit31;
     uint64_t zimm10;
@@ -89,6 +88,7 @@ class VConfOp : public RiscvStaticInst
         Addr pc, const loader::SymbolTable *symtab) const override;
 
     std::string generateZimmDisassembly() const;
+    void writeVectorConfig(ExecContext *xc, RegVal vl, VTYPE vtype) const;
 };
 
 inline uint8_t checked_vtype(bool vill, uint8_t vtype) {
@@ -922,7 +922,7 @@ class Vcompress_vm : public VectorNonSplitInst
         }
         xc->getRegOperand(this, regLength * 2, &vm);
 
-        rVl = xc->getRegOperand(this, regLength * 2 + 1);
+        rVl = readVectorLength(xc, this, regLength * 2 + 1);
 
         for (uint32_t i = 0; i < regLength; i++) {
             vd_array[i] = *(vreg_t *)xc->getWritableRegOperand(this, i);
@@ -1035,7 +1035,7 @@ class Vslideup_vi : public VectorNonSplitInst
         }
 
         xc->getRegOperand(this, regLength * 2, &vm);
-        rVl = xc->getRegOperand(this, regLength * 2 + 1);
+        rVl = readVectorLength(xc, this, regLength * 2 + 1);
 
         for (uint32_t i = 0; i < regLength; i++) {
             vd_array[i] = *(vreg_t *)xc->getWritableRegOperand(this, i);

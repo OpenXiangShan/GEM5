@@ -339,6 +339,8 @@ Fetch2::evaluate()
                 set(fetch_info.pc, line_in->pc);
                 fetch_info.havePC = true;
                 decoder->reset();
+                if (set_pc)
+                    decoder->syncFromTC(*thread);
             }
 
             /* The generated instruction.  Leave as NULL if no instruction

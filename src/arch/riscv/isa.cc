@@ -36,6 +36,7 @@
 #include <set>
 #include <sstream>
 
+#include "arch/riscv/decoder.hh"
 #include "arch/riscv/interrupts.hh"
 #include "arch/riscv/mmu.hh"
 #include "arch/riscv/pagetable.hh"
@@ -368,6 +369,15 @@ ISA::copyRegsFrom(ThreadContext *src)
 #endif
     // Lastly copy PC/NPC
     tc->pcState(src->pcState());
+}
+
+void
+ISA::takeOverFrom(ThreadContext *new_tc, ThreadContext *old_tc)
+{
+    // Resume decoding with the VTYPE committed by the outgoing CPU.
+    const RegVal vtype = old_tc->readMiscRegNoEffect(MISCREG_VTYPE);
+    setMiscRegNoEffect(MISCREG_VTYPE, vtype);
+    new_tc->getDecoderPtr()->as<Decoder>().setVtype(vtype);
 }
 
 void ISA::clear()
@@ -1111,6 +1121,9 @@ ISA::unserialize(CheckpointIn &cp)
 
     validateLegacyMatrixCheckpoint(cp);
 #endif
+    // A switched-out CPU may have no thread context until takeover.
+    if (tc)
+        tc->getDecoderPtr()->syncFromTC(*tc);
 }
 
 const int WARN_FAILURE = 10000;

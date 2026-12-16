@@ -31,6 +31,7 @@
 #include <sstream>
 #include <string>
 
+#include "arch/riscv/decoder.hh"
 #include "arch/riscv/insts/static_inst.hh"
 #include "arch/riscv/utility.hh"
 #include "cpu/o3/dyn_inst.hh"
@@ -41,6 +42,26 @@ namespace gem5
 
 namespace RiscvISA
 {
+
+RegVal
+readVectorLength(ExecContext *xc, const StaticInst *inst, int src)
+{
+    if (dynamic_cast<o3::DynInst *>(xc))
+        return xc->getRegOperand(inst, src);
+    return xc->readMiscReg(MISCREG_VL);
+}
+
+void
+VConfOp::writeVectorConfig(ExecContext *xc, RegVal vl, VTYPE vtype) const
+{
+    if (auto *dyn_inst = dynamic_cast<o3::DynInst *>(xc)) {
+        dyn_inst->setRegOperand(this, 1, vl);
+        dyn_inst->setRegOperand(this, 2, vtype);
+    } else if (!vtypeIsImm) {
+        // The register-sourced VTYPE first becomes available at execution.
+        xc->tcBase()->getDecoderPtr()->as<Decoder>().setVtype(vtype);
+    }
+}
 
 std::string
 VConfOp::generateDisassembly(Addr pc, const loader::SymbolTable *symtab) const

@@ -127,6 +127,7 @@ class ISA : public BaseISA
 
     bool inUserMode() const override;
     void copyRegsFrom(ThreadContext *src) override;
+    void takeOverFrom(ThreadContext *new_tc, ThreadContext *old_tc) override;
 
     void serialize(CheckpointOut &cp) const override;
     void unserialize(CheckpointIn &cp) override;

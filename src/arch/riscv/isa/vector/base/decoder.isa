@@ -2376,7 +2376,7 @@ decode QUADRANT {
                                 uint32_t ignore_this = rVl;
 
                                 Rd_ud = 0;
-                            }}, VectorConfigOp);
+                            }}, VectorConfigOp, IsSquashAfter);
                         }
                         0x1: vsetivli({{
                             uint64_t rd_bits = RD;

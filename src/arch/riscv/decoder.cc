@@ -31,6 +31,7 @@
 #include "arch/riscv/isa.hh"
 #include "arch/riscv/types.hh"
 #include "base/bitfield.hh"
+#include "cpu/thread_context.hh"
 #include "debug/Decode.hh"
 
 namespace gem5
@@ -56,6 +57,12 @@ void Decoder::reset()
     emi = 0;
     instDone = false;
     outOfBytes = true;
+}
+
+void
+Decoder::syncFromTC(const ThreadContext &tc)
+{
+    setVtype(tc.readMiscRegNoEffect(MISCREG_VTYPE));
 }
 
 void

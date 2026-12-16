@@ -34,9 +34,9 @@
 #include <string>
 
 #include "arch/riscv/insts/static_inst.hh"
+#include "arch/riscv/insts/vector.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "arch/riscv/utility.hh"
-#include "cpu/o3/dyn_inst.hh"
 #include "cpu/static_inst.hh"
 
 namespace gem5
@@ -90,10 +90,7 @@ CSROp::readVectorLength(ExecContext *xc) const
     if (csr == CSR_VLENB)
         return VLENB;
 
-    if (dynamic_cast<o3::DynInst *>(xc))
-        return xc->getRegOperand(this, 0);
-
-    return xc->readMiscReg(MISCREG_VL);
+    return RiscvISA::readVectorLength(xc, this, 0);
 }
 
 CSROp::Ordering
