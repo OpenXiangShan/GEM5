@@ -101,6 +101,22 @@ constexpr FdivFormat FdivF32 = {32, 8, 23, 127, -126, 7};
 constexpr FdivFormat FdivF16 = {16, 5, 10, 15, -14, 5};
 constexpr uint32_t FdivFastLatency = 4;
 
+// Scalar SQRT bypass timing from the RTL start/finish handshake.
+uint32_t
+scalarSqrtLatency(uint64_t raw, unsigned width)
+{
+    const unsigned fractionBits = width == 64 ? 52 : 23;
+    const unsigned exponentMask = width == 64 ? 0x7ff : 0xff;
+    const auto exponent = (raw >> fractionBits) & exponentMask;
+    const auto fraction = raw & ((uint64_t{1} << fractionBits) - 1);
+    const bool negative = (raw >> (width - 1)) & 1;
+    const bool unboxed = width == 32 && (raw >> 32) != 0xffffffff;
+    // The RTL also bypasses iteration for a zero fraction (powers of two).
+    if (negative || unboxed || exponent == exponentMask || fraction == 0)
+        return 2;
+    return (width == 64 ? 13 : 6) + (exponent == 0);
+}
+
 const FdivFormat*
 fdivFormat(unsigned width)
 {
@@ -1334,6 +1350,17 @@ IssueQue::selectInst()
                         inst->seqNum);
                 ++it;
                 continue;
+            }
+
+            if (usesSeparateFpDivider(inst) &&
+                inst->opClass() == FloatSqrtOp && inst->numSrcRegs() > 0) {
+                // A result-slot reservation needs the real operand bits.
+                const auto src = inst->renamedSrcIdx(0);
+                if (!src->isFixedMapping() &&
+                    !scheduler->bypassScoreboard[src->flatIndex()]) {
+                    ++it;
+                    continue;
+                }
             }
 
             uint32_t lat = scheduler->getOutputDistance(inst);
@@ -2939,7 +2966,14 @@ Scheduler::getOpLatency(const DynInstPtr& inst)
             return latency.cycles;
         }
     } else if (inst->opClass() == FloatSqrtOp) [[unlikely]] {
-        if (inst->staticInst->operWid() == 32) {
+        const auto width = inst->staticInst->operWid();
+        if (inst->issueQue && inst->issueQue->usesSeparateFpDivider(inst) &&
+            (width == 32 || width == 64) && inst->numSrcRegs() > 0) {
+            const auto src = inst->renamedSrcIdx(0);
+            if (src->isFixedMapping() || bypassScoreboard[src->flatIndex()])
+                return scalarSqrtLatency(cpu->peekReg(src), width);
+        }
+        if (width == 32) {
             return 13;
         }
     }
