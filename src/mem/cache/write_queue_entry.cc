@@ -68,6 +68,12 @@ bool
 WriteQueueEntry::TargetList::trySatisfyFunctional(PacketPtr pkt)
 {
     for (auto& t : *this) {
+        // A clean snapshot can be older than an upper writer. Skip it
+        // before marking any read bytes valid, but propagate writes to it.
+        if (pkt->isRead() && t.pkt->cmd == MemCmd::WritebackClean &&
+            t.pkt->isBlockCached()) {
+            continue;
+        }
         if (pkt->trySatisfyFunctional(t.pkt)) {
             return true;
         }

@@ -244,6 +244,19 @@ def setKmhV3Params(args, system):
         system.l3.prefetch_can_offload = False
         system.l3.num_slices = 4
 
+        # Feed the victim L3 even if an L1 or a peer still holds the line.
+        # Both crossbars on the wrapped path must pass the payload.
+        if system.l3.clusivity.value == 'mostly_excl':
+            system.tol3bus.forward_cached_writeback_clean = True
+            if args.classic_l2:
+                for cache in system.l2_caches:
+                    cache.forward_cached_writeback_clean = True
+            else:
+                for wrapper in system.l2_wrappers:
+                    wrapper.xbar.forward_cached_writeback_clean = True
+                    for bank in wrapper.slices:
+                        bank.inner_cache.forward_cached_writeback_clean = True
+
 if __name__ == '__m5_main__':
     FutureClass = None
 
