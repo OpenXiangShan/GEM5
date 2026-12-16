@@ -225,7 +225,7 @@ Decode::DecodeStats::DecodeStats(CPU *cpu, const BaseO3CPUParams &params,
       ADD_STAT(threadsDecodedPerCycle, statistics::units::Count::get(),
                "Distinct SMT threads decoded in one cycle"),
       ADD_STAT(smtLaneSplit, statistics::units::Cycle::get(),
-               "Shared-8 nonempty cycles indexed by 9 * T0 lanes + T1 lanes"),
+               "Nonempty shared cycles indexed by (width + 1) * T0 + T1"),
       ADD_STAT(instsDecodedPerCycle, statistics::units::Count::get(),
                "Instructions decoded across all SMT threads in one cycle"),
       ADD_STAT(squashedInsts, statistics::units::Count::get(),
@@ -293,7 +293,7 @@ Decode::DecodeStats::DecodeStats(CPU *cpu, const BaseO3CPUParams &params,
     controlMispred.prereq(controlMispred);
     decodedInsts.prereq(decodedInsts);
     threadsDecodedPerCycle.init(0, MaxThreads, 1).flags(statistics::pdf);
-    smtLaneSplit.init(81).flags(statistics::nozero);
+    smtLaneSplit.init(121).flags(statistics::nozero);
     instsDecodedPerCycle.init(0, MaxWidth, 1).flags(statistics::pdf);
     squashedInsts.prereq(squashedInsts);
     mispredictedByPC.flags(statistics::total);
@@ -921,8 +921,10 @@ Decode::tick()
 
     stats.threadsDecodedPerCycle.sample(decoded_threads_this_cycle);
     if (cpu->smtSharedPreDispatch && decoded_this_cycle) {
-        panic_if(decoded_this_cycle > 8, "Exceeded shared decode width");
-        ++stats.smtLaneSplit[9 * t0_lanes + (decoded_this_cycle - t0_lanes)];
+        panic_if(decoded_this_cycle > decodeWidth,
+                 "Exceeded shared decode width");
+        const unsigned t1_lanes = decoded_this_cycle - t0_lanes;
+        ++stats.smtLaneSplit[(decodeWidth + 1) * t0_lanes + t1_lanes];
     }
     stats.instsDecodedPerCycle.sample(decoded_this_cycle);
 

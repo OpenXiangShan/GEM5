@@ -240,7 +240,7 @@ IEW::IEWStats::IEWStats(CPU *cpu)
              "Number of branch mispredicts detected at execute",
              predictedTakenIncorrect + predictedNotTakenIncorrect),
     ADD_STAT(smtLaneSplit, statistics::units::Cycle::get(),
-             "Shared-8 nonempty cycles indexed by 9 * T0 lanes + T1 lanes"),
+             "Nonempty shared cycles indexed by (width + 1) * T0 + T1"),
     ADD_STAT(dispDist, statistics::units::Count::get(),
              "Number of instructions dispatched in one cycle"),
     ADD_STAT(dispatchThreadsPerCycle, statistics::units::Count::get(),
@@ -347,7 +347,7 @@ IEW::IEWStats::IEWStats(CPU *cpu)
         .flags(statistics::total);
 
 
-    smtLaneSplit.init(81).flags(statistics::nozero);
+    smtLaneSplit.init(121).flags(statistics::nozero);
     dispDist.init(0, MaxWidth, 1).flags(statistics::pdf);
     dispatchThreadsPerCycle.init(0, MaxThreads, 1).flags(statistics::pdf);
 
@@ -1784,8 +1784,10 @@ IEW::dispatchInsts()
             iew_info.iqCount = scheduler->getIQInsts(tid);
         }
         if (cpu->smtSharedPreDispatch && dispatched_total) {
-            panic_if(dispatched_total > 8, "Exceeded shared iew width");
-            ++iewStats.smtLaneSplit[9 * t0_lanes + (dispatched_total - t0_lanes)];
+            panic_if(dispatched_total > renameWidth,
+                     "Exceeded shared iew width");
+            const unsigned t1_lanes = dispatched_total - t0_lanes;
+            ++iewStats.smtLaneSplit[(renameWidth + 1) * t0_lanes + t1_lanes];
         }
         if (!enableDispatchStage) {
             iewStats.dispDist.sample(dispatched_total);

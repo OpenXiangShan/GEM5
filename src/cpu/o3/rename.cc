@@ -137,7 +137,7 @@ Rename::RenameStats::RenameStats(CPU *cpu, Rename *rename)
       ADD_STAT(threadsRenamedPerCycle, statistics::units::Count::get(),
                "Distinct SMT threads renamed in one cycle"),
       ADD_STAT(smtLaneSplit, statistics::units::Cycle::get(),
-               "Shared-8 nonempty cycles indexed by 9 * T0 lanes + T1 lanes"),
+               "Nonempty shared cycles indexed by (width + 1) * T0 + T1"),
       ADD_STAT(instsRenamedPerCycle, statistics::units::Count::get(),
                "Instructions renamed across all SMT threads in one cycle"),
       ADD_STAT(squashedInsts, statistics::units::Count::get(),
@@ -208,7 +208,7 @@ Rename::RenameStats::RenameStats(CPU *cpu, Rename *rename)
     threadsRenamedPerCycle
         .init(0, rename->numPreDispatchThreads, 1)
         .flags(statistics::pdf);
-    smtLaneSplit.init(81).flags(statistics::nozero);
+    smtLaneSplit.init(121).flags(statistics::nozero);
     instsRenamedPerCycle
         .init(0, rename->aggregateRenameWidth, 1)
         .flags(statistics::pdf);
@@ -649,8 +649,10 @@ Rename::tick()
 
     stats.threadsRenamedPerCycle.sample(threads_renamed);
     if (cpu->smtSharedPreDispatch && renamed_this_cycle) {
-        panic_if(renamed_this_cycle > 8, "Exceeded shared rename width");
-        ++stats.smtLaneSplit[9 * t0_lanes + (renamed_this_cycle - t0_lanes)];
+        panic_if(renamed_this_cycle > renameWidth,
+                 "Exceeded shared rename width");
+        const unsigned t1_lanes = renamed_this_cycle - t0_lanes;
+        ++stats.smtLaneSplit[(renameWidth + 1) * t0_lanes + t1_lanes];
     }
     stats.instsRenamedPerCycle.sample(renamed_this_cycle);
 

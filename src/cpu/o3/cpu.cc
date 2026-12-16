@@ -160,14 +160,15 @@ CPU::CPU(const BaseO3CPUParams &params)
 {
     fatal_if(smtSharedPreDispatch &&
              (params.numThreads != 2 || params.smtNumPreDispatchThreads != 2 ||
-              params.decodeWidth != 8 || params.renameWidth != 8 ||
+              (params.decodeWidth != 8 && params.decodeWidth != 10) ||
+              params.renameWidth != params.decodeWidth ||
               params.renameToROBDelay != 1 || params.renameToIEWDelay != 1 ||
               params.decodeToRenameDelay != 1 || params.enableDispatchStage),
-             "Shared-8 requires two SMT paths, equal widths of eight, "
+             "Shared lanes require two SMT paths, equal widths of 8 or 10, "
              "one-cycle rename links and direct dispatch");
 #if GEM5_ENABLE_MATRIX
     fatal_if(smtSharedPreDispatch && params.enableMatrixBackend,
-             "Shared-8 does not support the matrix backend");
+             "Lane sharing does not support the matrix backend");
 #endif
 
     if (!params.switched_out) {

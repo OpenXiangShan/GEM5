@@ -621,7 +621,7 @@ struct StallSignals
     bool blockDecode[MaxThreads];// rename to decode
     bool blockRename[MaxThreads];// iew to rename (if iew is stalling, rename all threads would be stalled)
     bool blockIEW[MaxThreads];// commit to iew
-    // Shared-8 may leave a tail in the ROB input while IEW drains the
+    // Lane sharing may leave a tail in the ROB input while IEW drains the
     // already allocated prefix. A trap or squash still blocks both.
     bool allowRobDrain[MaxThreads]{};
     unsigned lsqRenameLimit[MaxThreads]{};
