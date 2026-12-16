@@ -918,8 +918,6 @@ IssueQue::issueToFu()
     int issuedLoad = 0;
     int issuedStore = 0;
 
-    bool incTagRefillBlockStats = false;
-
     for (; !replayQ.empty() && replayed < outports; replayed++) {
         auto& inst = replayQ.front();
 
@@ -932,12 +930,6 @@ IssueQue::issueToFu()
         }
 
         if (inst->isLoad()) {
-            // Loads selected here enter loadpipe S0 next cycle, so block on
-            // the MainPipe next state, already advanced for that admission point.
-            if (scheduler->lsq->isDcacheRefillTagWrite()) {
-                incTagRefillBlockStats = true;
-                break;
-            }
             if (issuedLoad >= numLoadPipe) {
                 break;
             }
@@ -961,18 +953,10 @@ IssueQue::issueToFu()
         if (!inst) {
             continue;
         }
-        // Loads selected here enter loadpipe S0 next cycle, so block on
-        // the MainPipe next state, already advanced for that admission point.
-        bool blockLoad = inst->isLoad() &&
-            scheduler->lsq->isDcacheRefillTagWrite();
-        if (blockLoad) {
-            incTagRefillBlockStats = true;
-        }
-
         const bool issueOccupied =
             (issued >= outports) ||
             (inst->isLoad() && (issuedLoad >= numLoadPipe)) ||
-            (inst->isStore() && (issuedStore >= numStorePipe)) || blockLoad;
+            (inst->isStore() && (issuedStore >= numStorePipe));
         if (issueOccupied) {
             if (scheduler->enableFpSpecWakeup &&
                 scheduler->fpRecords.count(inst->seqNum)) {
@@ -1007,9 +991,6 @@ IssueQue::issueToFu()
     }
     if (replayed) {
         iqstats->issueOccupy += replayed;
-    }
-    if (incTagRefillBlockStats) {
-        iqstats->tagRefillBlock++;
     }
 }
 

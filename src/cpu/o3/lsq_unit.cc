@@ -3112,6 +3112,15 @@ bool
 LSQUnit::trySendPacket(bool isLoad, PacketPtr data_pkt, bool &bank_conflict, bool &tag_read_fail,
                         bool &mshr_used, bool &mshr_alias_fail, bool &hit_in_write_buffer)
 {
+    // LoadPipe S1 is where GEM5 actually requests the L1D tag. Check the
+    // current S3 write before reserving banks or submitting the packet.
+    // The request's tag-read retry path handles a transient denial.
+    if (isLoad && !data_pkt->req->isUncacheable() &&
+        lsq->dcacheMainPipeS0TagWrite && !lsq->cacheBlocked() &&
+        lsq->cachePortAvailable(true)) {
+        tag_read_fail = true;
+        return false;
+    }
     bool ret = true;
     bool cache_got_blocked = false;
     LSQRequest *request = dynamic_cast<LSQRequest *>(data_pkt->senderState);
