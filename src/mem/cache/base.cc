@@ -1481,6 +1481,10 @@ BaseCache::recvAtomic(PacketPtr pkt)
     doWritebacksAtomic(writebacks);
     assert(writebacks.empty());
 
+    if (satisfied && blk && blk->isValid() && blk->needInvalidate()) {
+        invalidateBlock(blk);
+    }
+
     if (!satisfied) {
         lat += handleAtomicReqMiss(pkt, blk, writebacks);
     }
