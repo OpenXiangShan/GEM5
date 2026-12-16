@@ -1,5 +1,5 @@
 name: Manual Performance Test
-run-name: ${{ format('{0} - {1} - {2}{3} - {4} - {5} [{6}]', inputs.note || 'Manual Performance Test', inputs.configuration, startsWith(inputs.benchmark_type, 'custom') && inputs.checkpoint_path && format('{0} [{1}]', inputs.benchmark_type, inputs.checkpoint_path) || inputs.benchmark_type, inputs.specific_benchmarks && format(' ({0})', inputs.specific_benchmarks) || '', inputs.branch || github.ref_name, inputs.extra_args || 'no-extra-args', inputs.distributed_servers && 'distributed' || 'local') }}
+run-name: ${{ format('{0} - {1} - {2}{3} - {4} - {5} [{6}]', inputs.note || 'Manual Performance Test', inputs.configuration, startsWith(inputs.benchmark_type, 'custom') && inputs.checkpoint_path && format('{0} [{1}]', inputs.benchmark_type, inputs.checkpoint_path) || inputs.benchmark_type, inputs.specific_benchmarks && format(' ({0})', inputs.specific_benchmarks) || '', inputs.branch || github.ref_name, inputs.extra_args || 'no-extra-args', (inputs.distributed_servers || inputs.benchmark_type == 'gap-1.0c') && 'distributed' || 'local') }}
 
 on:
   workflow_dispatch:
@@ -49,8 +49,7 @@ on:
           - custom-spec06
           - custom-spec17
           - custom-spec26
-          - gap-pickle-smoke
-          - gap-pickle-1.0c
+          - gap-1.0c
       checkpoint_path:
         description: 'Custom profile/checkpoint directory (custom auto-detects SPEC06/17/26 from path; all JSON points run by default)'
         required: false
@@ -89,15 +88,15 @@ on:
         type: string
         default: ''
       distributed_servers:
-        description: 'GAP requires explicit nodes, e.g. node038,node039. Other profiles accept default for the shared pool or empty for local execution'
+        description: 'Optional servers. For GAP, leave empty or use default for automatic node selection. Other profiles run locally when empty.'
         required: false
         type: string
         default: ''
       distributed_jobs_per_server:
-        description: 'Distributed jobs per server (GAP caps this at 4 and checks available memory before each launch)'
+        description: 'Maximum jobs per server. GAP allows up to 16, subject to idle cores and available memory.'
         required: false
         type: number
-        default: 32
+        default: 16
       branch:
         description: 'Branch, tag or SHA to test (leave empty for current branch)'
         required: false
@@ -118,7 +117,7 @@ jobs:
       extra_args: ${{ inputs.extra_args }}
       gcbv_ref_so: ${{ inputs.gcbv_ref_so }}
       distributed_servers: ${{ inputs.distributed_servers }}
-      distributed_jobs_per_server: ${{ fromJSON(github.event.inputs.distributed_jobs_per_server || '32') }}
+      distributed_jobs_per_server: ${{ fromJSON(github.event.inputs.distributed_jobs_per_server || '16') }}
       pr_sha: ${{ inputs.branch || github.sha }}
       check_result: true
       timeout_minutes: 720

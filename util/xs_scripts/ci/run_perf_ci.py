@@ -16,6 +16,7 @@ from .benchmarks import (
     resolve_benchmark,
     workloads,
 )
+from .hosts import parse_server_list
 from .runner import (
     CHECKPOINT_ENV,
     Job,
@@ -27,10 +28,33 @@ from .runner import (
 
 # Guest RAM (GiB) -> host budget per gem5 process including DiffTest.
 GAP_HOST_GIB = {4: 7, 8: 12}
-GAP_MAX_JOBS_PER_NODE = 4
-GAP_NODES = {
-    f"node{i:03d}" for i in (*range(4, 10), *range(20, 29), *range(36, 41))
-}
+GAP_MAX_JOBS_PER_NODE = 16
+GAP_SERVERS = "node004-node009,node020-node028,node036-node040"
+
+
+def runner_config(args, profile):
+    if min(args.distributed_jobs_per_server, args.local_jobs) < 1:
+        raise ValueError("parallelism must be positive")
+    servers = args.distributed_servers.strip()
+    slots = args.distributed_jobs_per_server
+    if profile.mode == "gap":
+        if servers in ("", "default"):
+            servers = GAP_SERVERS
+        elif not set(parse_server_list(servers)).issubset(
+            parse_server_list(GAP_SERVERS)
+        ):
+            raise ValueError(f"GAP servers must be within {GAP_SERVERS}")
+        return RunnerConfig(
+            servers=servers,
+            jobs_per_server=min(slots, GAP_MAX_JOBS_PER_NODE),
+            # Start with any idle physical core and grow up to the cap.
+            require_idle_cpus=1,
+        )
+    return RunnerConfig(
+        servers=servers,
+        jobs_per_server=slots if servers else args.local_jobs,
+        probe_interval=0,
+    )
 
 
 def run(args):
@@ -39,24 +63,18 @@ def run(args):
         args.benchmark_type, args.checkpoint_path, args.json_path
     )
     is_gap = profile.mode == "gap"
-    servers = args.distributed_servers.strip()
-    if is_gap:
-        if args.workload_list:
-            raise ValueError("GAP requires the profile's own point list")
-        if not set(servers.split(",")) <= GAP_NODES:
-            raise ValueError("GAP requires an explicit list of approved nodes")
+    config = runner_config(args, profile)
     if args.workload_list:
+        if is_gap:
+            raise ValueError("GAP requires the profile's own point list")
         profile = replace(profile, listing=args.workload_list)
     selected = list(workloads(profile, args.specific_benchmarks))
     cmd, extra, env, ref = prepare_command(repo, profile, args)
     if args.report_simulator_speed:
         # The last argument is the gem5 configuration script.
         cmd.insert(-1, str(Path(__file__).resolve().with_name("perf_stat.py")))
-    if min(args.distributed_jobs_per_server, args.local_jobs) < 1:
-        raise ValueError("parallelism must be positive")
-    slots = args.distributed_jobs_per_server if servers else args.local_jobs
+    slots = config.jobs_per_server
     if is_gap:
-        slots = min(slots, GAP_MAX_JOBS_PER_NODE)
         weights = json.loads(profile.weights.read_text())
 
     def job_spec(w):
@@ -74,11 +92,6 @@ def run(args):
         ]
         return cmd + extra + options, GAP_HOST_GIB[guest]
 
-    config = RunnerConfig(
-        servers=servers,
-        jobs_per_server=slots,
-        probe_interval=15 if is_gap else 0,
-    )
     nodes = config.names()
     if args.dry_run:
         print(

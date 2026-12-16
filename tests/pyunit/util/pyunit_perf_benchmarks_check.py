@@ -15,7 +15,7 @@ sys.path.insert(
     0, str(Path(__file__).resolve().parents[3] / "util/xs_scripts")
 )
 from ci import benchmarks as MODULE
-from ci.run_perf_ci import prepare_command
+from ci.run_perf_ci import prepare_command, runner_config
 from ci.perf_archive import (
     complete_stats,
     verify_results,
@@ -240,6 +240,43 @@ class CustomBenchmarkTest(unittest.TestCase):
             list(MODULE.select_workloads(rows, self.base, "not-found"))
 
 
+class GapSchedulingTest(unittest.TestCase):
+    def config(self, servers="", jobs=32, benchmark="gap-1.0c"):
+        args = Namespace(
+            distributed_servers=servers,
+            distributed_jobs_per_server=jobs,
+            local_jobs=3,
+        )
+        return runner_config(args, MODULE.resolve_benchmark(benchmark))
+
+    def test_full_profile_and_automatic_pool(self):
+        profiles = [p for p in MODULE.CATALOG.values() if p.mode == "gap"]
+        self.assertEqual([p.benchmark_type for p in profiles], ["gap-1.0c"])
+        self.assertEqual(profiles[0].weights.name, "checkpoints_all.json")
+        config = self.config()
+        self.assertEqual(config, self.config("default"))
+        numbers = [*range(4, 10), *range(20, 29), *range(36, 41)]
+        self.assertEqual(config.names(), [f"node{i:03d}" for i in numbers])
+        self.assertEqual(config.jobs_per_server, 16)
+        self.assertEqual(config.require_idle_cpus, 1)
+        self.assertGreater(config.probe_interval, 0)
+
+    def test_optional_limits_and_server_validation(self):
+        config = self.config("node038,node039", 5)
+        self.assertEqual(config.names(), ["node038", "node039"])
+        self.assertEqual(config.jobs_per_server, 5)
+        for servers in ("local", "node003", "node028-node029"):
+            with self.assertRaises(ValueError):
+                self.config(servers)
+
+    def test_spec_keeps_its_own_defaults(self):
+        spec = "gcc12-spec06-1.0c"
+        self.assertEqual(self.config(benchmark=spec).names(), ["local"])
+        remote = self.config("default", benchmark=spec)
+        self.assertEqual(remote.jobs_per_server, 32)
+        self.assertEqual(remote.probe_interval, 0)
+
+
 class RunnerTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -420,6 +457,41 @@ class RunnerTest(unittest.TestCase):
             )
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.server_name, "node037")
+
+    def test_gap_rechecks_partial_capacity_and_skips_low_memory(self):
+        cfg = RunnerConfig(
+            servers="node004,node005",
+            jobs_per_server=16,
+            require_idle_cpus=1,
+            probe_interval=0.01,
+            launch_interval=0.05,
+        )
+        jobs = [
+            replace(self.job(name, "pass"), host_memory_gib=7)
+            for name in ("a", "b")
+        ]
+
+        def headroom(node, *_):
+            return (6 if node == "node004" else 20), ""
+
+        with patch(
+            "ci.hosts.probe_idle_cpus", return_value=(2, "")
+        ) as probe, patch(
+            "ci.hosts.memory_headroom_gib", side_effect=headroom
+        ), patch(
+            "ci.runner.start",
+            side_effect=lambda *_: Mock(stdin=None, poll=lambda: 0),
+        ):
+            results = run_jobs(
+                jobs,
+                cfg,
+                32,
+                deadline=time.monotonic() + 3,
+                log=lambda _: None,
+            )
+        self.assertGreaterEqual(probe.call_count, 4)
+        self.assertEqual([r.server_name for r in results], ["node005"] * 2)
+        self.assertTrue(all(r.status == "completed" for r in results))
 
     def test_cancel_before_launch(self):
         (result,) = run_jobs(

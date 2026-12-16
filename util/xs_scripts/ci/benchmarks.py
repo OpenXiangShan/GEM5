@@ -101,14 +101,7 @@ CATALOG = {
     p.benchmark_type: p
     for p in (
         BenchmarkProfile(
-            "gap-pickle-smoke",
-            GAP / "checkpoint",
-            GAP / "json/checkpoints_smoke.json",
-            suite="gap",
-            mode="gap",
-        ),
-        BenchmarkProfile(
-            "gap-pickle-1.0c",
+            "gap-1.0c",
             GAP / "checkpoint",
             GAP / "json/checkpoints_all.json",
             suite="gap",

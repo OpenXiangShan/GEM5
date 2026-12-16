@@ -385,21 +385,13 @@ def run_jobs(
                     "completed" if code == 0 else "failed",
                 )
             occupied = Counter(item[1] for item in active.values())
-            # A memory-blocked node must not prevent CPU probes of other
-            # nodes in a remote-only run.
-            free_slot = any(
-                cap > occupied[n]
-                and (
-                    not budgeted
-                    or fallback_to_local
-                    or now >= memory_retry_after.get(n, 0)
-                )
-                for n, cap in capacities.items()
-            )
+            # Recheck idle cores during large GAP launches, even while the
+            # previous probe still reports slots on some nodes.
+            free_slot = any(cap > occupied[n] for n, cap in capacities.items())
             if (
                 queue
                 and len(active) < parallelism
-                and not free_slot
+                and (budgeted or not free_slot)
                 and now >= next_probe
                 and nodes != ["local"]
                 and (config.probe_interval or not any(capacities.values()))
