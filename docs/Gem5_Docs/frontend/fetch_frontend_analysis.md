@@ -201,9 +201,9 @@ stateDiagram-v2
 - 现状：sendNextCacheRequest 只在 performInstructionFetch 尾触发（src/cpu/o3/fetch.cc:2080）
 - 建议：可在“遇到 predicted branch/usedUp”即时触发下一 FTQ 的 ICache 访问，进一步隐藏 miss 延迟；或在 fetch 完成前半拍预取下一流
 
-6) vsetvl 抑制策略更细粒度
-- 现状：通过 waitForVsetvl + emptyROB 清除（src/cpu/o3/fetch.cc:1206）
-- 建议：结合后端 rename/IEW 压力、decode 阻塞信号，给予更细粒度门控，避免过度保守
+6) vsetvl 提交后的重取指
+- 现状：寄存器型 vsetvl 提交后 squash younger instructions，并从下一条指令重新取指
+- 建议：保留该重取指时序，并检查 squash 后的 VTYPE 与架构 CSR 保持同步
 
 7) 统计与可观测性
 - 现状：已有 TopDown 前端气泡与 stall 分类统计（src/cpu/o3/fetch.cc:1360、1381）

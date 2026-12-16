@@ -1315,16 +1315,6 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
 StallReason
 Decode::processInstControl(const DynInstPtr &inst, ThreadID tid)
 {
-    if (inst->staticInst->isVectorConfig()) {
-        inst->setSerializeBefore();
-        inst->setSerializeAfter();
-        DPRINTF(Decode,
-                "[tid:%i] [sn:%llu] Vector config decoded, set serialize barrier and stop decoding younger "
-                "instructions.\n",
-                tid, inst->seqNum);
-        return StallReason::SerializeStall;
-    }
-
     // Ensure that if it was predicted as a branch, it really is a
     // branch.
     if (inst->readPredTaken() && !inst->isControl() &&

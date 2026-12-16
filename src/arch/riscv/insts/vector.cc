@@ -51,16 +51,91 @@ readVectorLength(ExecContext *xc, const StaticInst *inst, int src)
     return xc->readMiscReg(MISCREG_VL);
 }
 
-void
-VConfOp::writeVectorConfig(ExecContext *xc, RegVal vl, VTYPE vtype) const
+RegVal
+readVectorStart(ExecContext *xc)
 {
-    if (auto *dyn_inst = dynamic_cast<o3::DynInst *>(xc)) {
-        dyn_inst->setRegOperand(this, 1, vl);
-        dyn_inst->setRegOperand(this, 2, vtype);
+    const RegVal vstart = xc->readMiscReg(MISCREG_VSTART);
+    if (vstart == 0)
+        return 0;
+
+    // Vector configuration instructions clear vstart at commit. Their
+    // consumers can execute while an older instruction delays retirement.
+    if (auto *inst = dynamic_cast<o3::DynInst *>(xc)) {
+        const auto begin = inst->cpu->instList.begin();
+        for (auto it = inst->getInstListIt(); it != begin;) {
+            const auto &older = *--it;
+            if (older->threadNumber == inst->threadNumber &&
+                !older->isSquashed() && older->staticInst->isVectorConfig()) {
+                return 0;
+            }
+        }
+    }
+    return vstart;
+}
+
+VTYPE
+VConfOp::decodedVtype() const
+{
+    VTYPE vtype = 0;
+    vtype.vtype8 = machInst.vtype8;
+    vtype.vill = machInst.vill;
+    return vtype;
+}
+
+constexpr RegVal IllegalVtype = 1ULL << (XLEN - 1);
+
+VTYPE
+VConfOp::legalizeVtype(VTYPE requested)
+{
+    const float lmul = getVflmul(requested.vlmul);
+    if ((requested >> 8) != 0 || requested.vsew > 3 ||
+        lmul < 0.125f || getSew(requested.vsew) > std::min(lmul, 1.0f) * ELEN) {
+        return IllegalVtype;
+    }
+    return requested;
+}
+
+VTYPE
+VConfOp::vtypeForKeepVl(VTYPE old_vtype, VTYPE requested)
+{
+    if (old_vtype.vill || vtype_VLMAX(old_vtype) != vtype_VLMAX(requested))
+        return IllegalVtype;
+    return requested;
+}
+
+RegVal
+VConfOp::setVectorConfig(ExecContext *xc, VTYPE vtype, RegVal avl) const
+{
+    auto *dyn_inst = dynamic_cast<o3::DynInst *>(xc);
+    if (vlsrcIdx >= 0) {
+        // O3 carries the preceding speculative VTYPE with the instruction.
+        const VTYPE old_vtype = dyn_inst ?
+            decodedVtype() : VTYPE(xc->readMiscReg(MISCREG_VTYPE));
+        vtype = vtypeForKeepVl(old_vtype, vtype);
+    }
+
+    xc->setMiscReg(MISCREG_VSTART, 0);
+    xc->setMiscReg(MISCREG_VTYPE, vtype);
+    RegVal vl = 0;
+    if (vlDestIdx >= 0) {
+        if (vlsrcIdx >= 0 && !vtype.vill) {
+            // The keep-VL form forwards the old length without clamping it.
+            vl = readVectorLength(xc, this, vlsrcIdx);
+        } else if (!vtype.vill) {
+            const uint32_t vlen = xc->readMiscReg(MISCREG_VLENB) * 8;
+            vl = std::min<RegVal>(avl, getVlmax(vtype, vlen));
+        }
+        xc->setMiscReg(MISCREG_VL, vl);
+        if (dyn_inst)
+            dyn_inst->setRegOperand(this, vlDestIdx, vl);
+    }
+    if (dyn_inst) {
+        dyn_inst->setRegOperand(this, numDestRegs() - 1, vtype);
     } else if (!vtypeIsImm) {
         // The register-sourced VTYPE first becomes available at execution.
         xc->tcBase()->getDecoderPtr()->as<Decoder>().setVtype(vtype);
     }
+    return vl;
 }
 
 std::string
@@ -86,6 +161,10 @@ VConfOp::generateZimmDisassembly() const
     // VSETIVLI uses ZIMM10 and VSETVLI uses ZIMM11
     uint64_t zimm = (bit31 && bit30) ? zimm10 : zimm11;
 
+    if (earlyVtype.vill) {
+        s << csprintf("%#x", zimm);
+        return s.str();
+    }
     bool frac_lmul = bits(zimm, 2);
     int sew = 1 << (bits(zimm, 5, 3) + 3);
     int lmul = bits(zimm, 1, 0);

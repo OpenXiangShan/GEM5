@@ -62,15 +62,18 @@ struct VectorMicroInfo
 
 
 RegVal readVectorLength(ExecContext *xc, const StaticInst *inst, int src);
+RegVal readVectorStart(ExecContext *xc);
 
 /** Base class for vector configuration instructions. */
 class VConfOp : public RiscvStaticInst
 {
   public:
     bool vtypeIsImm = false;
-    uint8_t earlyVtype = -1;
+    VTYPE earlyVtype = 0;
+    bool isVsetivli() const { return bit31 && bit30; }
   protected:
     int vlsrcIdx = -1;
+    int vlDestIdx = -1;
     uint64_t bit30;
     uint64_t bit31;
     uint64_t zimm10;
@@ -88,7 +91,10 @@ class VConfOp : public RiscvStaticInst
         Addr pc, const loader::SymbolTable *symtab) const override;
 
     std::string generateZimmDisassembly() const;
-    void writeVectorConfig(ExecContext *xc, RegVal vl, VTYPE vtype) const;
+    VTYPE decodedVtype() const;
+    static VTYPE legalizeVtype(VTYPE requested);
+    static VTYPE vtypeForKeepVl(VTYPE old_vtype, VTYPE requested);
+    RegVal setVectorConfig(ExecContext *xc, VTYPE vtype, RegVal avl) const;
 };
 
 inline uint8_t checked_vtype(bool vill, uint8_t vtype) {
@@ -571,7 +577,7 @@ template<typename ElemType>
 class VMaskMergeMicroInst : public VectorArithMicroInst
 {
   private:
-    RegId srcRegIdxArr[NumVecInternalRegs];
+    RegId srcRegIdxArr[NumVecInternalRegs + 1];
     RegId destRegIdxArr[1];
 
   public:
@@ -594,6 +600,8 @@ class VMaskMergeMicroInst : public VectorArithMicroInst
         for (uint8_t i=0; i<_numSrcs; i++) {
             setSrcRegIdx(_numSrcRegs++, RegId(VecRegClass, VecTempReg0 + i));
         }
+        vlsrcIdx = _numSrcRegs;
+        setSrcRegIdx(_numSrcRegs++, VecRenamedVLReg);
     }
 
     Fault execute(ExecContext* xc, Trace::InstRecord* traceData)
@@ -610,7 +618,7 @@ class VMaskMergeMicroInst : public VectorArithMicroInst
 
         // cp the first result and tail
         memcpy(Vd, s, VLENB);
-        for (uint8_t i = 1; i < this->_numSrcRegs; i++) {
+        for (int i = 1; i < vlsrcIdx; ++i) {
             xc->getRegOperand(this, i, &tmp_s);
             s = tmp_s.as<uint8_t>();
             if constexpr (elems_per_vreg < 8) {
@@ -627,8 +635,8 @@ class VMaskMergeMicroInst : public VectorArithMicroInst
         }
         // Fill mask destination tail bits with ones.
         // Mask-producing instructions always treat their tail as agnostic.
-        const uint64_t rVl = xc->readMiscReg(MISCREG_VL);
-        const uint64_t vstart = xc->readMiscReg(MISCREG_VSTART);
+        const uint64_t rVl = readVectorLength(xc, this, vlsrcIdx);
+        const uint64_t vstart = readVectorStart(xc);
 
         // If vstart >= vl, no destination elements, including tail
         // elements, may be updated.
@@ -649,7 +657,7 @@ class VMaskMergeMicroInst : public VectorArithMicroInst
             Addr pc, const loader::SymbolTable *symtab) const override {
         std::stringstream ss;
         ss << mnemonic << ' ' << registerName(destRegIdx(0));
-        for (uint8_t i = 0; i < this->_numSrcRegs; i++) {
+        for (int i = 0; i < vlsrcIdx; ++i) {
             ss << ", " << registerName(srcRegIdx(i));
         }
         ss << ", offset:" << VLENB / sizeof(ElemType);

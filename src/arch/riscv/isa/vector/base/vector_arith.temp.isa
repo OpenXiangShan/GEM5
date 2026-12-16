@@ -493,13 +493,16 @@ Fault
 
 }};
 
+// Fetch can still see the old SEW until a register-sourced vsetvl
+// redirects it. Return Unknown for unsupported widths so the instruction
+// can be squashed or raise a precise illegal-instruction fault.
 def template VectorIntWideningDecodeBlock {{
 
 switch(machInst.vtype8.vsew) {
 case 0b000: return new %(class_name)s<uint8_t>(machInst);
 case 0b001: return new %(class_name)s<uint16_t>(machInst);
 case 0b010: return new %(class_name)s<uint32_t>(machInst);
-default: GEM5_UNREACHABLE;
+default: return new Unknown(machInst);
 }
 
 }};
@@ -602,7 +605,7 @@ def template VectorFloatDecodeBlock {{
 switch(machInst.vtype8.vsew) {
 case 0b010: return new %(class_name)s<float32_t>(machInst);
 case 0b011: return new %(class_name)s<float64_t>(machInst);
-default: GEM5_UNREACHABLE;
+default: return new Unknown(machInst);
 }
 
 }};
@@ -731,7 +734,7 @@ def template VectorFloatWideningDecodeBlock {{
 
 switch(machInst.vtype8.vsew) {
 case 0b010: return new %(class_name)s<float32_t>(machInst);
-default: GEM5_UNREACHABLE;
+default: return new Unknown(machInst);
 }
 
 }};
@@ -867,8 +870,7 @@ Fault
     // i is the local element index within its physical destination
     // register. This covers normal tails, fractional-LMUL physical
     // tails, and masked-off body elements.
-    const uint64_t viota_vstart =
-        xc->readMiscReg(MISCREG_VSTART);
+    const uint64_t viota_vstart = readVectorStart(xc);
 
     if ((rVl != 0) && (viota_vstart < rVl)) {
         for (uint32_t i = 0;
@@ -2203,8 +2205,7 @@ Fault
     // for different vs2 source registers. Apply destination
     // agnostic policy only after the last source-register
     // micro-op for this destination chunk.
-    const uint64_t gather_vstart =
-        xc->readMiscReg(MISCREG_VSTART);
+    const uint64_t gather_vstart = readVectorStart(xc);
 
     // Only architectural destination-register chunks may
     // receive tail/mask agnostic updates. Gather decomposition

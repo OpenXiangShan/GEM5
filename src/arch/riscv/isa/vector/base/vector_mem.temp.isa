@@ -22,8 +22,6 @@ validVecMemGroups(ExtMachInst inst)
     if (inst.mop == 0 && inst.lumop == 0x0b) // Mask transfer
         return fields == 1;
 
-    if (inst.vtype8.vsew > 3)
-        return false;
     const float lmul = getVflmul(inst.vtype8.vlmul);
     const float emul = lmul * width_EEW(inst.width) / getSew(inst.vtype8.vsew);
     if (inst.mop & 1) {
