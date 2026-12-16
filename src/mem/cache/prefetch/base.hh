@@ -911,6 +911,22 @@ class Base : public ClockedObject
             contextKey(addr, context_id) : addr;
     }
 
+    Addr
+    sharedBlockFilterKey(const PrefetchInfo &pfi, Addr addr) const
+    {
+        ContextID context_id = pfi.hasContextId() ?
+            pfi.contextId() : InvalidContextID;
+        return blockFilterKey(addr, blkSize, context_id,
+                              sharedFilterContextQualified);
+    }
+
+    Addr
+    sharedBlockFilterKey(Addr addr, ContextID context_id) const
+    {
+        return blockFilterKey(addr, blkSize, context_id,
+                              sharedFilterContextQualified);
+    }
+
     /**
      * Determine if this access should be observed
      * @param pkt The memory request causing the event

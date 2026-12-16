@@ -441,7 +441,7 @@ class WorkerPrefetcher(QueuedPrefetcher):
     cxx_header = "mem/cache/prefetch/worker.hh"
 
     on_inst = False
-    on_data = True
+    on_data = False
     on_miss = False
 
     prefetch_on_access = True

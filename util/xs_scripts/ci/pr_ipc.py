@@ -44,7 +44,7 @@ if __name__ == "__main__":
         print(f"| Geometric mean | {geometric_mean(current):.6f} |")
         sys.exit(0)
     base, baseline = read_sample(Path(sys.argv[1]), slices)
-    for key in ("ref_so", "checkpoint_root", "config_path", "extra_args"):
+    for key in ("checkpoint_root", "config_path"):
         if pr[key] != base[key]:
             raise ValueError(f"Different {key} for PR and base")
     print("### SPEC06 IPC\n")
@@ -52,6 +52,18 @@ if __name__ == "__main__":
         f"Base `{base['commit'][:12]}`, tested merge `{pr['commit'][:12]}`, "
         f"{len(slices)} regular slices\n"
     )
+    if pr["ref_so"] != base["ref_so"]:
+        print(
+            f"NEMU reference changed: base `{base['ref_so']}`, "
+            f"PR `{pr['ref_so']}`.\n"
+        )
+    if pr["extra_args"] != base["extra_args"]:
+        print(
+            "Simulation arguments changed, so the IPC difference may also "
+            "reflect different run settings.\n"
+            f"Base arguments: `{base['extra_args']}`\n\n"
+            f"PR arguments: `{pr['extra_args']}`\n"
+        )
     print(
         "| Slice | Base IPC | PR IPC | Change |\n| --- | ---: | ---: | ---: |"
     )

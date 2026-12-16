@@ -104,7 +104,7 @@ jobs:
           mkdir -p $GEM5_HOME/util/xs_scripts/test_multi_core
           cd $GEM5_HOME/util/xs_scripts/test_multi_core
           "$GEM5_HOME/build/RISCV_CHI/gem5.opt" "$GEM5_HOME/configs/example/kmhv2.py" \
-            --ruby --num-cpus=2 --mem-type=DDR4_2400_8x8 --generic-rv-cpt=/nfs/home/share/gem5_ci/checkpoints/multi_core_test.gz --mem-size=16GB --disable-tea --disable-dip
+            --ruby --num-cpus=2 --mem-type=DDR4_2400_8x8 --generic-rv-cpt=/nfs/home/share/gem5_ci/checkpoints/multi_core_test.gz --mem-size=16GB
 
   new_sim_script_test_gcbh:
     if: |
@@ -140,8 +140,7 @@ jobs:
             "$GEM5_HOME/util/xs_scripts/test_h" \
             --binary "$GEM5_HOME/build/RISCV/gem5.fast" \
             --jobs 29 \
-            --restore-rvh-cpt --gcpt-restorer= \
-            --disable-dip --disable-tea
+            --restore-rvh-cpt --gcpt-restorer=
 
   trace_micro_corpus_test:
     if: |

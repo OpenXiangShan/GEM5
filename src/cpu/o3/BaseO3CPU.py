@@ -230,7 +230,7 @@ class BaseO3CPU(BaseCPU):
     dipSamplePeriod = Param.Unsigned(1,
         "DIP sampling period in CPU cycles; zero samples every cycle")
 
-    enableTea = Param.Bool(True,
+    enableTea = Param.Bool(False,
         "Enable Timing Event Attribution sampling")
     teaSamplePeriod = Param.Unsigned(1,
         "TEA sampling period in CPU cycles; zero samples every cycle")
