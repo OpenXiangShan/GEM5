@@ -215,7 +215,8 @@ struct TlbEntry : public Serializable
 
     TlbEntryTrie::Handle trieHandle = nullptr;
 
-    // L1 compressed lookup order (serialized), also used by prefetch buffers.
+    // Compressed L1 lookups prefer the most recently accessed match.
+    // Prefetch buffers evict the least recently accessed entry.
     uint64_t lruSeq;
 
     uint64_t level;

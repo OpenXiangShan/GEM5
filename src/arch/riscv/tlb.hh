@@ -88,6 +88,8 @@ class TLB : public BaseTLB
     uint64_t regulationNum;
     std::vector<TlbEntry> tlb;  // our TLB
     TlbEntryTrie trie;          // for quick access
+    // lruSeq: Orders hits and fills within this TLB, even in the same tick.
+    // The configured replacement policy decides how to use this order.
     uint64_t lruSeq;
     bool  hitInSp;
     uint64_t hitPreEntry;
