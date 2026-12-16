@@ -248,8 +248,11 @@ Packet::getAddrRange() const
 
 bool
 Packet::trySatisfyFunctional(Printable *obj, Addr addr, bool is_secure, int size,
-                        uint8_t *_data)
+                             uint8_t *_data, bool sideband)
 {
+    if (sideband != isSidebandMetadata()) {
+        return false;
+    }
     const Addr func_start = getAddr();
     const Addr func_end   = getAddr() + getSize() - 1;
     const Addr val_start  = addr;

@@ -229,7 +229,9 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     // the request
     const bool is_destination = isDestination(pkt);
 
-    const bool snoop_caches = !system->bypassCaches() &&
+    const bool sideband = pkt->req && pkt->req->isSidebandMetadata();
+    const bool snoop_caches = !M5_UNLIKELY(sideband) &&
+                             !system->bypassCaches() &&
         pkt->cmd != MemCmd::WriteClean;
     if (snoop_caches) {
         assert(pkt->snoopDelay == 0);
@@ -292,7 +294,7 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     const bool expect_snoop_resp = !cache_responding && pkt->cacheResponding();
     bool expect_response = pkt->needsResponse() && !pkt->cacheResponding();
 
-    const bool sink_packet = sinkPacket(pkt);
+    const bool sink_packet = !M5_UNLIKELY(sideband) && sinkPacket(pkt);
 
     // in certain cases the crossbar is responsible for responding
     bool respond_directly = false;
@@ -305,7 +307,7 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     } else {
         // determine if we are forwarding the packet, or responding to
         // it
-        if (forwardPacket(pkt)) {
+        if (M5_UNLIKELY(sideband) || forwardPacket(pkt)) {
             // if we are passing on, rather than sinking, a packet to
             // which an upstream cache has committed to responding,
             // the line was needs writable, and the responding only
@@ -535,7 +537,8 @@ CoherentXBar::recvTimingResp(PacketPtr pkt, PortID mem_side_port_id)
     Tick packetFinishTime = clockEdge(headerLatency) + pkt->payloadDelay;
     DPRINTF(CoherentXBar, "Payload delay: %lu, header delay: %lu\n", pkt->payloadDelay, clockEdge(headerLatency));
 
-    if (snoopFilter && !system->bypassCaches()) {
+    const bool sideband = pkt->req && pkt->req->isSidebandMetadata();
+    if (snoopFilter && !system->bypassCaches() && !M5_UNLIKELY(sideband)) {
         // let the snoop filter inspect the response and update its state
         snoopFilter->updateResponse(pkt, *cpuSidePorts[cpu_side_port_id]);
     }

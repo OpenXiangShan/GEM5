@@ -1559,6 +1559,10 @@ class Packet : public Printable
     bool
     trySatisfyFunctional(PacketPtr other)
     {
+        const bool sideband = isSidebandMetadata();
+        if (sideband != other->isSidebandMetadata()) {
+            return false;
+        }
         if (other->isMaskedWrite()) {
             // Do not forward data if overlapping with a masked write
             if (_isSecure == other->isSecure() &&
@@ -1575,7 +1579,7 @@ class Packet : public Printable
         return trySatisfyFunctional(other, other->getAddr(), other->isSecure(),
                                     other->getSize(),
                                     other->hasData() ?
-                                    other->getPtr<uint8_t>() : NULL);
+                                    other->getPtr<uint8_t>() : NULL, sideband);
     }
 
     /**
@@ -1613,7 +1617,15 @@ class Packet : public Printable
      */
     bool
     trySatisfyFunctional(Printable *obj, Addr base, bool is_secure, int size,
-                         uint8_t *_data);
+                         uint8_t *_data, bool sideband = false);
+
+  private:
+    bool isSidebandMetadata() const
+    {
+        return req && req->isSidebandMetadata();
+    }
+
+  public:
 
     /**
      * Push label for PrintReq (safe to call unconditionally).

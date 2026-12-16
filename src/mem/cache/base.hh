@@ -994,6 +994,24 @@ class BaseCache : public ClockedObject, public CacheAccessor
      */
     void invalidateBlock(CacheBlk *blk);
 
+    bool hasSidebandMetadata = false;
+
+    static bool
+    isSidebandMetadataBlock(const CacheBlk *blk)
+    {
+        return blk && blk->isSidebandMetadata();
+    }
+
+    CacheBlk *
+    findDataBlock(Addr addr, bool is_secure) const
+    {
+        auto *blk = tags->findBlock(addr, is_secure);
+        return blk && !(M5_UNLIKELY(hasSidebandMetadata) &&
+                        isSidebandMetadataBlock(blk)) ? blk : nullptr;
+    }
+
+    void accessSidebandMetadata(PacketPtr pkt);
+
     /**
      * Create a writeback request for the given block.
      *
@@ -1743,6 +1761,12 @@ public:
 
     bool probeHit(const PacketPtr pkt) const;
 
+    static bool
+    isSidebandMetadataRequest(const PacketPtr pkt)
+    {
+        return pkt && pkt->req && pkt->req->isSidebandMetadata();
+    }
+
     /** Paired Data SRAM read constraint; no tag-port or replacement update. */
     bool icacheDataConflict(const std::array<std::vector<icache_banks::ReadRange>, 2> &ranges) const;
     bool supportsICacheBanks() const { return cacheLevel == 1 && isReadOnly && blkSize == 64; }
@@ -1751,13 +1775,16 @@ public:
 
     // CacheAccessor overrided function
 
-    bool inCache(Addr addr, bool is_secure) const override { return tags->findBlock(addr, is_secure); }
+    bool inCache(Addr addr, bool is_secure) const override
+    {
+        return findDataBlock(addr, is_secure);
+    }
 
     unsigned level() const override { return cacheLevel; }
 
     bool hasBeenPrefetched(Addr addr, bool is_secure) const override
     {
-        CacheBlk *block = tags->findBlock(addr, is_secure);
+        CacheBlk *block = findDataBlock(addr, is_secure);
         if (block) {
             return block->wasPrefetched();
         } else {
@@ -1772,7 +1799,7 @@ public:
 
     bool hasEverBeenPrefetched(Addr addr, bool is_secure) const override
     {
-        CacheBlk *block = tags->findBlock(addr, is_secure);
+        CacheBlk *block = findDataBlock(addr, is_secure);
         if (block) {
             return block->wasEverPrefetched();
         } else {
@@ -1815,8 +1842,8 @@ public:
     double getMshrOccupancyRatio() const;
 
     const uint8_t* findBlock(Addr addr, bool is_secure) const override {
-        auto blk = tags->findBlock(addr, is_secure);
-        return blk ? blk->data: nullptr;
+        auto *blk = findDataBlock(addr, is_secure);
+        return blk ? blk->data : nullptr;
     }
     private:
     const bool Prefetch_CanOffload;

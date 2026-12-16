@@ -78,6 +78,10 @@ class L2MainPipe
      * @return True if the task is available, false otherwise.
      */
     bool isTaskAvailable(PacketPtr pkt, TaskSource source) const;
+    bool isTaskAvailable(PacketPtr pkt, TaskSource source,
+                         PipelineResources resources) const;
+    PipelineResources getPipelineResources(PacketPtr pkt,
+                                            TaskSource source) const;
 
     /**
      * Build a task in the start stage.
@@ -85,6 +89,8 @@ class L2MainPipe
      * @param source The task source to build.
      */
     void buildTask(PacketPtr pkt, TaskSource source);
+    void buildTask(PacketPtr pkt, TaskSource source,
+                   PipelineResources resources);
 
     /**
      * Send the MSHR grant packet from the pipeline.
@@ -102,14 +108,6 @@ class L2MainPipe
      * @return The stage of directory write.
      */
     inline uint64_t getDirWriteStage() const;
-
-    /**
-     * Get the pipeline resources for a task.
-     * @param pkt The packet to get the resources.
-     * @param source The task source.
-     * @return The pipeline resources for the task.
-     */
-    inline PipelineResources getPipelineResources(PacketPtr pkt, TaskSource source) const;
 
   private:
     struct PipelineTask
