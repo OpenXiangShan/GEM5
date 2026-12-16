@@ -406,6 +406,14 @@ class BertiPrefetcher(QueuedPrefetcher):
     trigger_pht = Param.Bool(True, "Use Berti's prediction to trigger PHT")
     dump_top_deltas = Param.Bool(True, "Dump top deltas on exit")
 
+
+class BertiCoveragePrefetcher(BertiPrefetcher):
+    type = "BertiCoveragePrefetcher"
+    cxx_class = "gem5::prefetch::BertiCoveragePrefetcher"
+    cxx_header = "mem/cache/prefetch/berti.hh"
+    min_coverage = Param.UInt8("Minimum coverage to issue the best delta")
+
+
 class StridePrefetcherHashedSetAssociative(SetAssociative):
     type = 'StridePrefetcherHashedSetAssociative'
     cxx_class = 'gem5::prefetch::StridePrefetcherHashedSetAssociative'
