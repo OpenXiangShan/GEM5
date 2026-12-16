@@ -3859,26 +3859,24 @@ BaseCache::CpuSidePort::recvTimingReq(PacketPtr pkt)
         pkt->clearMshrAliasFailed();
         pkt->clearHitInWriteBuffer();
         pkt->sbufferMergeFailed = false;
-        if (pkt->sbufferMergeTarget) {
+        if (pkt->isDcacheMainPipeSbufferReq()) {
             assert(cache.level() == 1 && !cache.isReadOnly);
-            assert(pkt->isDcacheMainPipeSbufferReq());
             auto *mshr = cache.mshrQueue.findMatch(
                 pkt->getBlockAddr(cache.blkSize), pkt->isSecure());
-            pkt->sbufferMergeFailed =
-                !mshr || !mshr->canMergeSbufferStore(pkt->sbufferMergeTarget);
+            const auto *predecessor = pkt->sbufferMergeTarget;
+            // After refill, wait for the previous store's CPU response
+            // before allowing a fresh hit on the same line.
+            const bool can_issue = mshr ?
+                mshr->canMergeSbufferStore(predecessor) : !predecessor;
+            if (!can_issue) {
+                // Replay locally from S0 before access() can update the line.
+                pkt->sbufferMergeFailed = true;
+                DPRINTF(Cache, "Replay SBuffer store %s on MSHR conflict\n",
+                        pkt->print());
+                return false;
+            }
         }
-        // Reject before access() can satisfy a late same-line store as a
-        // cache hit while an older target still awaits its CPU response.
-        if (!pkt->sbufferMergeFailed) {
-            cache.recvTimingReq(pkt);
-        }
-        // A same-line SBuffer store may be unable to merge into the
-        // predecessor MSHR even though the cache port itself accepted the
-        // request.  The LSQ owns replay for this case; do not schedule a
-        // cache-port retry that would unnecessarily block unrelated sends.
-        if (pkt->sbufferMergeFailed) {
-            return false;
-        }
+        cache.recvTimingReq(pkt);
         if (pkt->mshrArbFailed() || pkt->mshrAliasFailed() ||
             pkt->isHitInWriteBuffer()) {
             // If the MSHR arbitration failed, we need to retry later.
