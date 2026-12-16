@@ -73,7 +73,9 @@
 #include "mem/cache/prefetch/associative_set_impl.hh"
 #include "mem/cache/queue_entry.hh"
 #include "mem/cache/tags/compressed_tags.hh"
+#include "mem/cache/tags/indexing_policies/set_associative.hh"
 #include "mem/cache/tags/super_blk.hh"
+#include "mem/cache/tags/vipt_set_assoc.hh"
 #include "mem/packet.hh"
 #include "mem/request.hh"
 #include "params/BaseCache.hh"
@@ -2745,19 +2747,40 @@ BaseCache::allocateBlock(
         bool secure;
     };
     std::vector<PfBadVictim> pfbad_victims;
-    if (prefetcher && prefetch_fill_source != PrefetchSourceType::PF_NONE) {
-        for (const auto &evict_blk : evict_blks) {
-            if (!evict_blk->isValid()) {
-                continue;
+    const auto *first_victim = victim;
+    unsigned next_way = 0;
+    while (true) {
+        pfbad_victims.clear();
+        if (prefetcher && prefetch_fill_source != PrefetchSourceType::PF_NONE) {
+            for (const auto &blk : evict_blks) {
+                if (blk->isValid()) {
+                    pfbad_victims.push_back(
+                        {regenerateBlkAddr(blk), blk->isSecure()});
+                }
             }
-            pfbad_victims.push_back(
-                {regenerateBlkAddr(evict_blk), evict_blk->isSecure()});
         }
-    }
 
-    // Try to evict blocks; if it fails, give up on allocation
-    if (!handleEvictions(evict_blks, writebacks, evicted_dirty)) {
-        return nullptr;
+        if (handleEvictions(evict_blks, writebacks, evicted_dirty))
+            break;
+
+        // XiangShan retries a blocked L1D refill in way order. Reuse
+        // the selected VIPT set and check each way without replay delay.
+        if (cacheLevel != 1 || isReadOnly || !pkt->isResponse() ||
+            !dynamic_cast<VIPTSetAssoc*>(tags) ||
+            !dynamic_cast<const SetAssociative*>(tags->getIndexingPolicy())) {
+            return nullptr;
+        }
+        if (next_way == first_victim->getWay())
+            ++next_way;
+        const unsigned ways = tags->getWayAllocationMax();
+        if (next_way >= ways)
+            return nullptr;
+
+        victim = static_cast<CacheBlk*>(tags->findBlockBySetAndWay(
+            first_victim->getSet(), next_way++));
+        evict_blks.front() = victim;
+        DPRINTF(CacheRepl, "Retry refill %#llx with set %#x way %u\n",
+                addr, victim->getSet(), victim->getWay());
     }
 
     for (const auto &victim_info : pfbad_victims) {
