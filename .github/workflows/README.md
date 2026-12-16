@@ -316,7 +316,7 @@ python actions_gem5.py --token <github-token> --always-on
 **Q: 哪些 PR 会自动收到 SPEC IPC 对比？**
 A: 目标为 `xs-dev` 的同仓库 PR 改动模型源码、KMHv3 配置或相关 CI 文件时，Quick Check 会在 PR 评论中报告 SPEC06 IPC。
 
-CI 用 PR 的测试合并提交对比主线基线。缺少基线时，可沿主线跳过连续的 `[skip ci]` 提交继续查找。仍找不到时，评论只报告本次 IPC，并注明缺少基线。
+CI 将 PR 的测试合并提交与主线基线对比，展示几何平均 IPC 的变化和各子项的变化率柱状图（红色虚线标出 ±1%，明细默认折叠）。缺少基线时，可沿主线跳过连续的 `[skip ci]` 提交继续查找。仍找不到时，评论只报告本次 IPC，并注明缺少基线。
 
 选片、运行切片或生成报告失败时，`Quick Build & Unit Tests` 标红，评论附 Actions 日志链接。
 
