@@ -1516,7 +1516,7 @@ class LSQ
         std::function<bool()> ready,
         std::function<DcacheMainPipeRequest()> take);
     bool readyDcachePrefetch() const;
-    bool hasDcachePrefetchInFlight() const;
+    bool hasDcacheMainPipeWork() const;
 
     std::queue<DcacheMainPipeRequest> dcacheMainPipeRefillQ;
     DcacheMainPipeBufferedPipe dcacheMainPipe = {};
