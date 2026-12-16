@@ -1481,6 +1481,8 @@ BaseCache::recvAtomic(PacketPtr pkt)
     doWritebacksAtomic(writebacks);
     assert(writebacks.empty());
 
+    // As in the timing hit path, drop a mostly-exclusive clean line
+    // after serving the upper cache. access() only marks it for removal.
     if (satisfied && blk && blk->isValid() && blk->needInvalidate()) {
         invalidateBlock(blk);
     }
