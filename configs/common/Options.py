@@ -172,11 +172,18 @@ def addNoISAOptions(parser, configure_xiangshan=False):
 
     parser.add_argument("--no-pf", default=False,
                         action="store_true", help="L1 icache hardware prefetcher")
-    parser.add_argument("--l1i-hwp-type", default=None,
-                        choices=ObjectList.hwp_list.get_names(), help="L1 icache hardware prefetcher")
-    parser.add_argument("--enable-fdip", default=False,
-                        action="store_true",
-                        help="Enable RTL-aligned FDIP L1 icache prefetcher")
+    parser.add_argument(
+        "--l1i-hwp-type", default=None,
+        choices=list(ObjectList.hwp_list.get_names()) + ['None'],
+        help="L1 icache hardware prefetcher (use 'None' to disable)")
+    parser.set_defaults(enable_fdip=None)
+    parser.add_argument(
+        "--enable-fdip", dest="enable_fdip", action="store_true",
+        help="Enable RTL-aligned FDIP L1 icache prefetcher "
+             "(default on in kmhv3.py and smt_idealkmhv3.py)")
+    parser.add_argument(
+        "--disable-fdip", dest="enable_fdip", action="store_false",
+        help="Disable RTL-aligned FDIP L1 icache prefetcher")
     parser.add_argument("--fdip-lookahead-entries", type=int, default=32,
                         help="Maximum FTQ entries FDIP may run ahead of demand fetch")
     parser.add_argument("--disable-fdip-drop-stale-refill",
