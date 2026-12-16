@@ -936,9 +936,12 @@ IssueQue::issueToFu()
         }
 
         if (inst->isLoad()) {
-            // Loads selected here enter loadpipe S0 next cycle, so block on
-            // the MainPipe next state, already advanced for that admission point.
-            if (scheduler->lsq->isDcacheRefillTagWrite()) {
+            // A queued retry reaccesses the cache in LoadPipe S1. The
+            // advanced S2 refill reaches the tag write stage in that cycle.
+            const auto &refill = scheduler->lsq->dcacheMainPipeStage(
+                LSQ::DcacheMainPipeStage::S2DataResp);
+            if (refill.valid && refill.req.isRefill() &&
+                refill.req.needTagWrite) {
                 incTagRefillBlockStats = true;
                 break;
             }
