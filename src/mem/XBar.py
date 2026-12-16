@@ -142,7 +142,7 @@ class CoherentXBar(BaseXBar):
                                     "point of coherency")
 
     forward_cached_writeback_clean = Param.Bool(
-        False, "Forward clean victim data even when another copy is cached"
+        True, "Forward clean victim data even when another copy is cached"
     )
 
     # Specify whether this crossbar is the point of unification.

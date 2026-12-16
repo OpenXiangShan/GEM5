@@ -207,7 +207,7 @@ class Cache(BaseCache):
     cxx_class = 'gem5::Cache'
 
     forward_cached_writeback_clean = Param.Bool(
-        False, "Send clean victim data even when an upper cache holds the line"
+        True, "Send clean victim data even when an upper cache holds the line"
     )
 
 class NoncoherentCache(BaseCache):
