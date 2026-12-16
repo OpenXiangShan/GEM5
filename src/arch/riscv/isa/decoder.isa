@@ -600,7 +600,7 @@ decode QUADRANT {
                                 "cbo.zero disabled by envcfg", machInst);
                         }
                         if (virt && (!hen || (pm == PRV_U && !sen))) {
-                            return std::make_shared<HVFault>(machInst);
+                            return std::make_shared<HVFault>();
                         }
                         Mem = 0;
                     }}, mem_flags=[CACHE_BLOCK_ZERO]);
