@@ -1373,8 +1373,13 @@ IssueQue::selectInst()
                     cpu->clockEdge(Cycles(scheduleToExecDelay + lat));
                 const bool collision = divider.owner &&
                     divider.writebackTick == resultTick;
+                // A selected instruction reaches the FU after the issue
+                // pipeline. The old result must precede that arrival.
+                const bool dividerAtArrival = separate_divider &&
+                    divider.writebackTick >=
+                        cpu->clockEdge(Cycles(scheduleToExecDelay + 1));
                 const bool unavailable = divider.owner &&
-                    (separate_divider || !divider.writebackTick || collision);
+                    (dividerAtArrival || !divider.writebackTick || collision);
                 const bool unresolvedDiv = separate_divider &&
                     inst->opClass() == FloatDivOp && inst->getFdivLatency() < 0;
                 if (unavailable || (busy && unresolvedDiv)) {
@@ -1507,7 +1512,12 @@ IssueQue::scheduleInst()
             inst->issueportid = pi;
 
             if (usesSeparateFpDivider(inst)) {
-                assert(!fpDividers[pi].owner);
+                // The old result precedes the replacement's FU entry.
+                // All selections after this one target later result slots.
+                assert(!fpDividers[pi].owner ||
+                       (fpDividers[pi].writebackTick &&
+                        fpDividers[pi].writebackTick <
+                            cpu->clockEdge(Cycles(scheduleToExecDelay))));
                 fpDividers[pi] = {inst, inst->fpWakeAttempt, 0};
                 DPRINTF(Schedule, "FP divider reserve seq=%llu port=%u op=%s\n",
                         inst->seqNum, pi, enums::OpClassStrings[inst->opClass()]);
