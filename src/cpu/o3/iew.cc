@@ -2536,7 +2536,7 @@ IEW::executeInsts()
             // commit any squashed instructions.  I like the latter a bit more.
             inst->setCanCommit();
 
-            // avoid "not a load cancel" for using the squashed instruction's data
+            // Release any outstanding issue port without publishing a value.
             scheduler->bypassWriteback(inst);
 
             ++iewStats.executedInstStats.numSquashedInsts;
