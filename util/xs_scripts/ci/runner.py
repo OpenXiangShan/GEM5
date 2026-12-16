@@ -79,6 +79,7 @@ class Job:
     work_dir: Path
     command: list[str]
     env: dict[str, str]
+    host_memory_gib: int = 0
 
 
 @dataclass(frozen=True)
@@ -223,12 +224,14 @@ def run_jobs(
     )
     limit = slots if config.jobs_per_server else min(parallelism, slots * 4)
     queue = deque((job, 0, 0.0) for job in jobs)
+    budgeted = any(job.host_memory_gib for job, _, _ in queue)
     active = {}
     results = []
     failed = assigned = 0
     capacities = {"local": slots} if nodes == ["local"] else {}
     retry_after = {}
     memory_retry_after = {}
+    memory_capacity_gib = {}
     next_probe = next_launch = 0
     total = len(queue)
 
@@ -252,7 +255,37 @@ def run_jobs(
         capacity = occupied[node] + idle
         return min(limit, capacity) if capacity >= minimum else 0
 
-    def select_node():
+    def check_memory(node, new_gib):
+        target = (
+            node,
+            config.ssh_config,
+            list(config.ssh_options),
+            config.ssh_user,
+        )
+        if not new_gib:
+            return hosts.probe_memory(*target)
+        headroom, detail = hosts.memory_headroom_gib(*target)
+        if headroom <= 0:
+            return False, detail
+        running_gib = sum(
+            job.host_memory_gib
+            for job, host, _, _ in active.values()
+            if host == node
+        )
+        # Cap concurrent reservations at the headroom before the first
+        # launch, even while jobs are still loading their checkpoints.
+        if not running_gib:
+            memory_capacity_gib[node] = headroom
+        capacity = memory_capacity_gib[node]
+        # MemAvailable already reflects resident pages of running jobs.
+        # Only the new job must fit in the current headroom.
+        enough = headroom >= new_gib and running_gib + new_gib <= capacity
+        return enough, (
+            f"{detail}, new={new_gib} GiB, "
+            f"running+new={running_gib + new_gib}/{capacity:.2f} GiB"
+        )
+
+    def select_node(job):
         nonlocal now
         for node in sorted(
             nodes, key=lambda n: capacities[n] - occupied[n], reverse=True
@@ -266,16 +299,13 @@ def run_jobs(
                 return node
             if now < next_launch:
                 return None
-            enough, detail = hosts.probe_memory(
-                node,
-                config.ssh_config,
-                list(config.ssh_options),
-                config.ssh_user,
-            )
+            enough, detail = check_memory(node, job.host_memory_gib)
             now = time.monotonic()
             if cancelled() or (deadline is not None and now >= deadline):
                 return None
             if enough:
+                if job.host_memory_gib:
+                    log(f"{node}: admitting {job.workload_name}; {detail}")
                 return node
             # Keep CPU capacity so memory rejection cannot trigger fallback.
             memory_retry_after[node] = now + MEMORY_RETRY_DELAY
@@ -355,7 +385,17 @@ def run_jobs(
                     "completed" if code == 0 else "failed",
                 )
             occupied = Counter(item[1] for item in active.values())
-            free_slot = any(cap > occupied[n] for n, cap in capacities.items())
+            # A memory-blocked node must not prevent CPU probes of other
+            # nodes in a remote-only run.
+            free_slot = any(
+                cap > occupied[n]
+                and (
+                    not budgeted
+                    or fallback_to_local
+                    or now >= memory_retry_after.get(n, 0)
+                )
+                for n, cap in capacities.items()
+            )
             if (
                 queue
                 and len(active) < parallelism
@@ -384,7 +424,7 @@ def run_jobs(
                 if ready > now:
                     queue.rotate(-1)
                     continue
-                node = select_node()
+                node = select_node(job)
                 if node is None:
                     break
                 queue.popleft()

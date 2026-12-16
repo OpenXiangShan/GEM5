@@ -9,7 +9,13 @@ import subprocess
 import sys
 
 from .perf_archive import ARCHIVES, create_archive, verify_results
-from .benchmarks import CHECKPOINT_MODES, resolve_benchmark, workloads
+from .benchmarks import (
+    CHECKPOINT_MODES,
+    GAP_MAX_INSTS,
+    GAP_WARMUP,
+    resolve_benchmark,
+    workloads,
+)
 from .runner import (
     CHECKPOINT_ENV,
     Job,
@@ -19,12 +25,26 @@ from .runner import (
     simulation_env,
 )
 
+# Guest RAM (GiB) -> host budget per gem5 process including DiffTest.
+GAP_HOST_GIB = {4: 7, 8: 12}
+GAP_MAX_JOBS_PER_NODE = 4
+GAP_NODES = {
+    f"node{i:03d}" for i in (*range(4, 10), *range(20, 29), *range(36, 41))
+}
+
 
 def run(args):
     repo = args.repo.resolve()
     profile = resolve_benchmark(
         args.benchmark_type, args.checkpoint_path, args.json_path
     )
+    is_gap = profile.mode == "gap"
+    servers = args.distributed_servers.strip()
+    if is_gap:
+        if args.workload_list:
+            raise ValueError("GAP requires the profile's own point list")
+        if not set(servers.split(",")) <= GAP_NODES:
+            raise ValueError("GAP requires an explicit list of approved nodes")
     if args.workload_list:
         profile = replace(profile, listing=args.workload_list)
     selected = list(workloads(profile, args.specific_benchmarks))
@@ -34,37 +54,61 @@ def run(args):
         cmd.insert(-1, str(Path(__file__).resolve().with_name("perf_stat.py")))
     if min(args.distributed_jobs_per_server, args.local_jobs) < 1:
         raise ValueError("parallelism must be positive")
-    servers = args.distributed_servers.strip()
     slots = args.distributed_jobs_per_server if servers else args.local_jobs
+    if is_gap:
+        slots = min(slots, GAP_MAX_JOBS_PER_NODE)
+        weights = json.loads(profile.weights.read_text())
+
+    def job_spec(w):
+        options = w.arguments(profile.trace_format)
+        if not is_gap:
+            return cmd + options + extra, 0
+        key = w.name.rsplit("_", 1)[0]
+        guest = weights[key].get("guest_ram_gib")
+        if type(guest) is not int or guest not in GAP_HOST_GIB:
+            raise ValueError(f"Invalid guest_ram_gib for {key}: {guest}")
+        options += [
+            f"--mem-size={guest}GB",
+            f"--warmup-insts-no-switch={GAP_WARMUP}",
+            f"--maxinsts={GAP_MAX_INSTS}",
+        ]
+        return cmd + extra + options, GAP_HOST_GIB[guest]
+
     config = RunnerConfig(
-        servers=servers, jobs_per_server=slots, probe_interval=0
+        servers=servers,
+        jobs_per_server=slots,
+        probe_interval=15 if is_gap else 0,
     )
     nodes = config.names()
     if args.dry_run:
         print(
             f"{profile.benchmark_type}: {len(selected)} workloads; hosts={','.join(nodes)}"
         )
-        print(
-            shlex.join(
-                cmd + selected[0].arguments(profile.trace_format) + extra
+        command, host_gib = job_spec(selected[0])
+        if is_gap:
+            print(
+                f"Max jobs/node={slots}, first job host budget={host_gib} GiB"
             )
-        )
+        print(shlex.join(command))
         return 0
 
     directory = create_archive(
         args, repo, profile, selected, extra, ref, nodes
     )
-    jobs = [
-        Job(
-            "",
-            w.name,
-            w.image,
-            directory / "spec_all" / w.name,
-            cmd + w.arguments(profile.trace_format) + extra,
-            env,
+    jobs = []
+    for w in selected:
+        command, host_gib = job_spec(w)
+        jobs.append(
+            Job(
+                "",
+                w.name,
+                w.image,
+                directory / "spec_all" / w.name,
+                command,
+                env,
+                host_memory_gib=host_gib,
+            )
         )
-        for w in selected
-    ]
     config = replace(
         config,
         ssh_options=(
@@ -85,7 +129,7 @@ def run(args):
             jobs,
             config,
             slots * len(nodes),
-            fallback_to_local=args.local_jobs,
+            fallback_to_local=0 if is_gap else args.local_jobs,
             cancelled=event.is_set,
             log=log,
         )
@@ -112,6 +156,25 @@ def prepare_command(repo, profile, args):
         or config.name == "smt_idealkmhv3.py"
         or "--smt" in extra
     )
+    if profile.mode == "gap":
+        fixed = {
+            "--mem-size",
+            "--num-cpus",
+            "--smt",
+            "--enable-mem-dedup",
+            "--generic-rv-cpt",
+            "--maxinsts",
+            "--warmup-insts",
+            "--warmup-insts-no-switch",
+            "--disable-difftest",
+            "--difftest-ref-so",
+            "--enable-trace-mode",
+        }
+        if smt or any(
+            a.startswith(("-I", "-n", "-W")) or a.split("=", 1)[0] in fixed
+            for a in extra
+        ):
+            raise ValueError("GAP requires fixed single-core replay settings")
     ruby = "--ruby" in extra
     for flag, enabled, supported in (
         ("--enable-dip", args.enable_dip, not smt and not ruby),
@@ -150,6 +213,10 @@ def prepare_command(repo, profile, args):
         ref = mode.reference
     else:
         resolver = repo / "util/nemu_ref/resolve.py"
+        if mode_name == "gap" and not resolver.is_file():
+            # Match the PGO build when the tested commit predates REF locks.
+            util = Path(__file__).resolve().parents[2]
+            resolver = util / "nemu_ref/resolve.py"
         output = subprocess.check_output(
             [sys.executable, resolver, mode.reference], text=True
         )

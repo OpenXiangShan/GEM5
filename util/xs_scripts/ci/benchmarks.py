@@ -22,6 +22,8 @@ class BenchmarkProfile:
 
     @property
     def score_script(self):
+        if self.mode == "gap":
+            return ""
         suffix = "" if self.suite == "06" else "-" + self.suite
         return f"gem5-score-ci{suffix}.sh"
 
@@ -39,6 +41,7 @@ class CheckpointMode:
 
 
 CHECKPOINT_MODES = {
+    "gap": CheckpointMode("normal", "GCBV_REF_SO", ("--enable-difftest",)),
     "single": CheckpointMode(
         "normal-dedup", "GCBV_REF_SO", ("--enable-mem-dedup",)
     ),
@@ -90,10 +93,27 @@ SPEC26 = PROFILES / "spec26_rate_gcc15_rv64gcb_260718/checkpoint"
 SPEC26_WEIGHTS = CI / "spec26_cpts/rv64gcb_260718"
 GOOGLE = CI / "gem5_trace/google_trace"
 CBP = CI / "gem5_trace/cbp_traces"
+GAP = PROFILES / "gap_pickle_20261214T111044Z"
+GAP_WARMUP = 20_001_024
+GAP_MAX_INSTS = 40_001_152
 
 CATALOG = {
     p.benchmark_type: p
     for p in (
+        BenchmarkProfile(
+            "gap-pickle-smoke",
+            GAP / "checkpoint",
+            GAP / "json/checkpoints_smoke.json",
+            suite="gap",
+            mode="gap",
+        ),
+        BenchmarkProfile(
+            "gap-pickle-1.0c",
+            GAP / "checkpoint",
+            GAP / "json/checkpoints_all.json",
+            suite="gap",
+            mode="gap",
+        ),
         BenchmarkProfile(
             "gcc12-spec06-0.8c", GCC12, SPEC06_JSON / "spec06_0.8c_int.json"
         ),

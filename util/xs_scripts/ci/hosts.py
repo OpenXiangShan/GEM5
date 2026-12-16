@@ -185,7 +185,10 @@ def probe_idle_cpus(
         return None, f"idle probe failed: {error}"
 
 
-def probe_memory(server_name, ssh_config, ssh_options, ssh_user, timeout=10):
+def memory_headroom_gib(
+    server_name, ssh_config, ssh_options, ssh_user, timeout=10
+):
+    """Return usable GiB above the node reserve, or zero on probe failure."""
     command = ["cat", "/proc/meminfo"]
     if server_name != "local":
         command = build_ssh_command(
@@ -207,11 +210,11 @@ def probe_memory(server_name, ssh_config, ssh_options, ssh_user, timeout=10):
         )
     except subprocess.CalledProcessError as error:
         return (
-            False,
+            0.0,
             f"memory probe exited {error.returncode}: {error.stderr.strip()}",
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        return False, f"memory probe failed: {error}"
+        return 0.0, f"memory probe failed: {error}"
 
     fields = dict(
         re.findall(
@@ -221,16 +224,23 @@ def probe_memory(server_name, ssh_config, ssh_options, ssh_user, timeout=10):
         )
     )
     if "MemTotal" not in fields or "MemAvailable" not in fields:
-        return False, "memory probe missing valid MemTotal or MemAvailable"
+        return 0.0, "memory probe missing valid MemTotal or MemAvailable"
     total = int(fields["MemTotal"]) * 1024
     available = int(fields["MemAvailable"]) * 1024
     if total <= 0 or available > total:
-        return False, "memory probe returned invalid MemTotal or MemAvailable"
+        return 0.0, "memory probe returned invalid MemTotal or MemAvailable"
 
     reserve = max(total * MEMORY_RESERVED_RATIO, MEMORY_RESERVED_ABS)
     detail = (
         f"MemAvailable={available / 1024**3:.2f} GiB, "
         f"MemTotal={total / 1024**3:.2f} GiB, "
-        f"require>{reserve / 1024**3:.2f} GiB"
+        f"reserve={reserve / 1024**3:.2f} GiB"
     )
-    return available > reserve, detail
+    return max(0.0, (available - reserve) / 1024**3), detail
+
+
+def probe_memory(server_name, ssh_config, ssh_options, ssh_user, timeout=10):
+    headroom, detail = memory_headroom_gib(
+        server_name, ssh_config, ssh_options, ssh_user, timeout
+    )
+    return headroom > 0, detail

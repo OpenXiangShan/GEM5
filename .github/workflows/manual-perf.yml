@@ -49,6 +49,8 @@ on:
           - custom-spec06
           - custom-spec17
           - custom-spec26
+          - gap-pickle-smoke
+          - gap-pickle-1.0c
       checkpoint_path:
         description: 'Custom profile/checkpoint directory (custom auto-detects SPEC06/17/26 from path; all JSON points run by default)'
         required: false
@@ -82,17 +84,17 @@ on:
         type: string
         default: ''
       gcbv_ref_so:
-        description: 'Custom single-core REF (empty: pinned REF with memdedup; custom dedup REF also needs --enable-mem-dedup in extra_args)'
+        description: 'Custom single-core REF (leave empty for the pinned REF, normal for GAP). Custom dedup REF needs --enable-mem-dedup in extra_args'
         required: false
         type: string
         default: ''
       distributed_servers:
-        description: 'Optional distributed server list. Use default for the shared CI pool; leave empty to run locally'
+        description: 'GAP requires explicit nodes, e.g. node038,node039. Other profiles accept default for the shared pool or empty for local execution'
         required: false
         type: string
         default: ''
       distributed_jobs_per_server:
-        description: 'Distributed jobs per server'
+        description: 'Distributed jobs per server (GAP caps this at 4 and checks available memory before each launch)'
         required: false
         type: number
         default: 32

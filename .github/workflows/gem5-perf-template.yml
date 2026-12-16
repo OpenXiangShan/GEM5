@@ -105,14 +105,23 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .perf-workflow
-          sparse-checkout: util/xs_scripts/ci
+          sparse-checkout: |
+            util/xs_scripts/ci
+            util/nemu_ref
           persist-credentials: false
 
       - uses: ./.github/actions/build-dramsim
       - name: Build GEM5 fast
+        env:
+          BENCHMARK_TYPE: ${{ inputs.benchmark_type }}
         run: |
           export GEM5_HOME="$PWD"
-          GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py normal)"
+          resolver=util/nemu_ref/resolve.py
+          if [[ "$BENCHMARK_TYPE" == gap-pickle-* && ! -f "$resolver" ]]; then
+            resolver=".perf-workflow/$resolver"
+            echo "Using the workflow's pinned normal REF for this legacy checkout"
+          fi
+          GCBV_REF_SO="$(python3 "$resolver" normal)"
           export GCBV_REF_SO
           bash util/pgo/basic_pgo_new.sh
 
@@ -188,6 +197,8 @@ jobs:
               val_args+=(--require-complete)
             fi
             python3 -m util.xs_scripts.ci.trace_metrics "${val_args[@]}"
+          elif [[ "$BENCHMARK_TYPE" == gap-pickle-* ]]; then
+            python3 -m util.xs_scripts.ci.gap_report "$ARCHIVE" > "$score"
           else
             tmp=$(mktemp -d)
             trap 'rm -rf -- "$tmp"' EXIT
@@ -207,7 +218,11 @@ jobs:
           {
             echo "### ${PARTIAL:-Performance result}"
             echo '```'
-            if [[ -n "$TRACE_FORMAT" ]]; then cat "$score"; else tail -n 42 "$score"; fi
+            if [[ -n "$TRACE_FORMAT" || "$BENCHMARK_TYPE" == gap-pickle-* ]]; then
+              cat "$score"
+            else
+              tail -n 42 "$score"
+            fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
