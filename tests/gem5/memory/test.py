@@ -76,6 +76,16 @@ for pipelined in (0, 1):
         valid_isas=(constants.riscv_tag,),
     )
 
+for layout, options in [('classic', []), ('wrapped', ['--wrapped'])]:
+    for mode, flags in [('default', []), ('forward', ['--forward'])]:
+        gem5_verify_config(
+            name=f'clean_writeback_{layout}_{mode}',
+            verifiers=(),
+            config=joinpath(getcwd(), 'clean-writeback-run.py'),
+            config_args=options + flags,
+            valid_isas=(constants.riscv_tag,),
+        )
+
 null_tests = [
     ('garnet_synth_traffic', None, ['--sim-cycles', '5000000']),
     ('memcheck', None, ['--maxtick', '2000000000', '--prefetchers']),
