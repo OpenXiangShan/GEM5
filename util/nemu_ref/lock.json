@@ -1,6 +1,6 @@
 {
-  "release": "af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc",
-  "commit": "af9d4ce51fc2087156b09f26d64a8e1cfb83332f",
+  "release": "bec5a55198fb-gem5-r5-20261214",
+  "commit": "bec5a55198fbca79b3b2dec011dd19ee9d95240d",
   "repository": "https://github.com/OpenXiangShan/NEMU.git",
   "base_defconfig": "riscv64-gem5-ref_defconfig",
   "dependencies": {
