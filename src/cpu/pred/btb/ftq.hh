@@ -103,6 +103,7 @@ public:
     void insert(FetchTarget&& target);
     void finishTarget(ThreadID tid);
     void commitTarget(ThreadID tid);
+    void truncateAfterInFlight(FetchTargetId targetId, ThreadID tid);
     void squashAfter(FetchTargetId targetId, ThreadID tid);
     void clear(ThreadID tid);
 };

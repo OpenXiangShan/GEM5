@@ -44,6 +44,7 @@ from pathlib import Path
 from os import getcwd
 from os.path import join as joinpath
 
+from common.BtbPrefetcherConfig import configure_btb_prefetcher
 from common import CpuConfig
 from common import ObjectList
 
@@ -691,6 +692,7 @@ def run(options, root, testsys, cpu_class):
         cpt_starttick, checkpoint_dir = findCptDir(options, cptdir, testsys)
     root.apply_config(options.param)
     validate_dip_ruby_compatibility(testsys)
+    configure_btb_prefetcher(options, testsys, final=True)
     m5.instantiate(checkpoint_dir)
 
     # Initialization is complete.  If we're not in control of simulation
@@ -867,6 +869,7 @@ def run_vanilla(options, root, testsys, cpu_class):
     checkpoint_dir = None
     root.apply_config(options.param)
     validate_dip_ruby_compatibility(testsys)
+    configure_btb_prefetcher(options, testsys, final=True)
     m5.instantiate(checkpoint_dir)
 
     # Handle the max tick settings now that tick frequency was resolved

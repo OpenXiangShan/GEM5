@@ -124,6 +124,7 @@ struct BTBEntry
     bool valid;
     int ctr;
     Addr tag;
+    bool fromPrefetchSideBuffer = false;
     int source;//only use for countering the source of the entry
     // Addr offset; // retrived from lowest bits of pc
     BTBEntry() : valid(false), ctr(0), tag(0), source(-1) {}
@@ -147,6 +148,7 @@ struct BranchPrediction
     bool taken{false};
     bool baseTaken{false};
     int source{-1};
+    bool fromPrefetchSideBuffer{false};
 
     BranchPrediction() = default;
     BranchPrediction(const BranchInfo &branch)
@@ -156,7 +158,8 @@ struct BranchPrediction
         : branch(entry.branch), valid(entry.valid),
           taken(!entry.branch.isCond || entry.ctr >= 0),
           baseTaken(entry.ctr >= 0),
-          source(entry.source)
+          source(entry.source),
+          fromPrefetchSideBuffer(entry.fromPrefetchSideBuffer)
     {}
 };
 

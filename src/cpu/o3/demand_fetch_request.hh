@@ -9,9 +9,11 @@
 #include <algorithm>
 #include <array>
 #include <iterator>
+#include <optional>
 #include <vector>
 
 #include "arch/riscv/page_size.hh"
+#include "mem/cache/prefetch/fdip_types.hh"
 #include "mem/request.hh"
 #include "sim/faults.hh"
 
@@ -111,6 +113,11 @@ struct DemandFetchRequest
         CacheRequestStatus status = TlbWait;
         Fault fault = NoFault;
         uint16_t teaPsv = 0;
+        bool demandObserved = false;
+        bool demandLineDelivered = false;
+        bool cacheHit = false;
+        bool prefetchHit = false;
+        bool isSplitContinuation = false;
 
         void fail(const Fault &failure)
         {
@@ -121,6 +128,8 @@ struct DemandFetchRequest
 
     std::vector<Line> lines;
     unsigned totalSize = 0;
+    uint64_t ftqId = 0;
+    std::optional<prefetch::FdipTargetContext> prediction;
 
     void add(const RequestPtr &req)
     {
@@ -132,6 +141,8 @@ struct DemandFetchRequest
     {
         lines.clear();
         totalSize = 0;
+        ftqId = 0;
+        prediction.reset();
     }
 
     Line *find(const RequestPtr &req)
