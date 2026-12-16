@@ -1419,10 +1419,12 @@ IEW::updateActivate()
     // and there's no stores waiting to write back, and dispatch is not
     // unblocking, then there is no internal activity for the IEW stage.
     instQueue.iqIOStats.intInstQueueReads++;
+    const bool pendingDiv = scheduler->divTokenDecouplingEnabled() &&
+                            scheduler->hasPendingDivGrants();
     if (_status == Active && !instQueue.hasReadyInsts() &&
         !ldstQueue.willWB() && delayedVectorMemCompletionQ.empty() &&
         readyLatePredictions.empty() && latePredictionByCycle.empty() &&
-        !any_unblocking) {
+        !pendingDiv && !any_unblocking) {
         DPRINTF(IEW, "IEW switching to idle\n");
 
         deactivateStage();
@@ -1433,7 +1435,7 @@ IEW::updateActivate()
                                        !delayedVectorMemCompletionQ.empty() ||
                                        !readyLatePredictions.empty() ||
                                        !latePredictionByCycle.empty() ||
-                                       any_unblocking)) {
+                                       pendingDiv || any_unblocking)) {
         // Otherwise there is internal activity.  Set to active.
         DPRINTF(IEW, "IEW switching to active\n");
 
@@ -2606,6 +2608,10 @@ IEW::executeInsts()
             if (inst->getFault() == NoFault) {
                 if (scheduler->fpSpecWakeupEnabled() &&
                     !scheduler->fpExecutionReady(inst)) {
+                    if (inst->divResGen) {
+                        inst->issueQue->releasePortReservation(
+                            inst, /*rollback=*/true);
+                    }
                     continue;
                 }
                 inst->execute();
@@ -2845,6 +2851,11 @@ IEW::tick()
     }
 
     checkSquash();
+    // Reservations from the previous selection and the current squash
+    // are visible. Current-cycle selection has yet to use the calendar.
+    if (scheduler->divTokenDecouplingEnabled()) {
+        scheduler->processDivOutputGrants();
+    }
     dispatchInsts();
 
     for (int i = 0;i < dispatchStalls.size();i++) {

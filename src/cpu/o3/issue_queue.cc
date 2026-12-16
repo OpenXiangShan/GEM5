@@ -28,6 +28,7 @@
 #include "cpu/reg_class.hh"
 #include "debug/Counters.hh"
 #include "debug/Dispatch.hh"
+#include "debug/Drain.hh"
 #include "debug/EgDiff.hh"
 #include "debug/Schedule.hh"
 #include "enums/OpClass.hh"
@@ -101,6 +102,11 @@ constexpr FdivFormat FdivF32 = {32, 8, 23, 127, -126, 7};
 constexpr FdivFormat FdivF16 = {16, 5, 10, 15, -14, 5};
 constexpr uint32_t FdivFastLatency = 4;
 
+constexpr FdivFormat FsqrtF64 = {64, 11, 52, 1023, -1022, 15};
+constexpr FdivFormat FsqrtF32 = {32, 8, 23, 127, -126, 8};
+constexpr FdivFormat FsqrtF16 = {16, 5, 10, 15, -14, 5};
+constexpr uint32_t FsqrtFastLatency = 4;
+
 const FdivFormat*
 fdivFormat(unsigned width)
 {
@@ -111,6 +117,21 @@ fdivFormat(unsigned width)
         return &FdivF32;
       case 16:
         return &FdivF16;
+      default:
+        return nullptr;
+    }
+}
+
+const FdivFormat*
+fsqrtFormat(unsigned width)
+{
+    switch (width) {
+      case 64:
+        return &FsqrtF64;
+      case 32:
+        return &FsqrtF32;
+      case 16:
+        return &FsqrtF16;
       default:
         return nullptr;
     }
@@ -213,6 +234,31 @@ classifyFdivLatency(uint64_t rawOpa, uint64_t rawOpb,
     return {latency, latencyClass};
 }
 
+FdivLatency
+classifyFsqrtLatency(uint64_t rawOpa, const FdivFormat& format)
+{
+    const uint64_t valueMask = lowBitsMask(format.width);
+    const uint64_t exponentMask = lowBitsMask(format.exponentBits);
+    const uint64_t fractionMask = lowBitsMask(format.fractionBits);
+    const uint64_t opa = rawOpa & valueMask;
+    const bool opaSign = (opa >> (format.width - 1)) & 1;
+    const uint64_t opaExp = (opa >> format.fractionBits) & exponentMask;
+    const uint64_t opaFrac = opa & fractionMask;
+    const bool opaBoxed = isNanBoxed(rawOpa, format);
+
+    // Matches yunsuan fpsqrt_r16: non-canonical NaN-boxed inputs, NaN/Inf,
+    // +/-0, negative non-zero inputs (invalid -> NaN), and exact powers of 2
+    // (opaFrac == 0) bypass the iterative loop and finish in 4 cycles.
+    if (!opaBoxed || opaExp == exponentMask || opaFrac == 0 || opaSign) {
+        return {FsqrtFastLatency, "fast"};
+    }
+
+    // Positive finite subnormal inputs need an extra FSM_PRE_1 init cycle.
+    const bool inputSubnormal = opaExp == 0;
+    const uint32_t latency = format.normalLatency + inputSubnormal;
+    return {latency, inputSubnormal ? "input-subnormal" : "normal"};
+}
+
 } // anonymous namespace
 
 IssuePort::IssuePort(const IssuePortParams& params) : SimObject(params), rp(params.rp), fu(params.fu)
@@ -300,21 +346,36 @@ IssueQue::select_policy::operator()(const DynInstPtr& a, const DynInstPtr& b) co
 }
 
 void
-IssueQue::IssueStream::push(const DynInstPtr& inst)
+IssueQue::IssueStream::push(const DynInstPtr &inst, bool div_sibling)
 {
     assert(size < 8);
-    attempts[size] = inst->fpWakeAttempt;
+    if (inst->divResGen) {
+        divReservations.set(size);
+        divSiblings.set(size, div_sibling);
+        attempts[size] = inst->divResGen;
+    } else {
+        attempts[size] = inst->fpWakeAttempt;
+    }
     insts[size++] = inst;
 }
 
 DynInstPtr
-IssueQue::IssueStream::pop()
+IssueQue::IssueStream::pop(bool &div_sibling)
 {
     assert(size > 0);
     --size;
     auto inst = std::move(insts[size]);
-    if (inst && inst->fpWakeAttempt != attempts[size])
+    if (!inst) {
         return nullptr;
+    }
+    if (divReservations.test(size)) {
+        if (inst->divResGen != attempts[size] || inst->canceled()) {
+            return nullptr;
+        }
+        div_sibling = divSiblings.test(size);
+    } else if (inst->fpWakeAttempt != attempts[size]) {
+        return nullptr;
+    }
     return inst;
 }
 
@@ -345,6 +406,35 @@ IssueQue::IssueQueStats::IssueQueStats(statistics::Group* parent, IssueQue* que,
     arbFailed.flags(statistics::nozero);
     issueOccupy.flags(statistics::nozero);
     instsNum.flags(statistics::nozero);
+}
+
+IssueQue::DividerStats::DividerStats(statistics::Group *parent)
+    : Group(parent),
+      ADD_STAT(divTokenBusyCycles, statistics::units::Count::get(),
+               "port cycles with the divider token held at selection"),
+      ADD_STAT(divBusyReadySiblingCycles, statistics::units::Count::get(),
+               "busy-token port cycles with a ready independent pipelined sibling"),
+      ADD_STAT(divSiblingIssued, statistics::units::Count::get(),
+               "independent siblings sent to FU after selection while the token was held"),
+      ADD_STAT(divTokenDenied, statistics::units::Count::get(),
+               "port cycles with a ready divider or sqrt while the token was held"),
+      ADD_STAT(divOutputGrantConflict, statistics::units::Count::get(),
+               "divider attempts that found their native output slot occupied"),
+      ADD_STAT(divOutputDelayDist, statistics::units::Count::get(),
+               "cycles from native writeback to the granted slot"),
+      ADD_STAT(divReservationRollback, statistics::units::Count::get(),
+               "attempts whose port reservation was rolled back"),
+      ADD_STAT(divStaleCompletionDiscard, statistics::units::Count::get(),
+               "obsolete granted divider completions discarded before execution")
+{
+    divTokenBusyCycles.flags(statistics::nozero);
+    divBusyReadySiblingCycles.flags(statistics::nozero);
+    divSiblingIssued.flags(statistics::nozero);
+    divTokenDenied.flags(statistics::nozero);
+    divOutputGrantConflict.flags(statistics::nozero);
+    divOutputDelayDist.init(0, 32, 1).flags(statistics::nozero);
+    divReservationRollback.flags(statistics::nozero);
+    divStaleCompletionDiscard.flags(statistics::nozero);
 }
 
 IssueQue::IssueQue(const IssueQueParams& params)
@@ -905,6 +995,7 @@ IssueQue::processVectorReadyQ()
 
     releaseVectorDelayedReadyQ();
     tryStartVectorMemSplit();
+
     scheduleVectorReadyQEvent();
 }
 
@@ -957,7 +1048,8 @@ IssueQue::issueToFu()
     }
 
     for (int i = 0; i < size; i++) {
-        auto inst = toFu->pop();
+        bool divSibling = false;
+        auto inst = toFu->pop(divSibling);
         if (!inst) {
             continue;
         }
@@ -979,6 +1071,9 @@ IssueQue::issueToFu()
                 scheduler->fpCancel(inst);
                 addIfReady(inst);
             } else {
+                if (inst->divResGen != 0) {
+                    releasePortReservation(inst, /*rollback=*/true);
+                }
                 inst->clearScheduled();
                 // Only load/store queues normally encounter occupied issues.
                 READYQ_PUSH(inst);
@@ -987,7 +1082,24 @@ IssueQue::issueToFu()
                     inst->seqNum);
             continue;
         }
-        if (!scheduler->fpAdmission(inst) || !checkScoreboard(inst)) {
+        if (!scheduler->fpAdmission(inst)) {
+            if (inst->divResGen ||
+                (!opPipelined[inst->opClass()] && inst->isScheduled() &&
+                 (inst->opClass() == FloatDivOp ||
+                  inst->opClass() == FloatSqrtOp))) {
+                // A faulted binding can fail admission without canceling
+                // its attempt. Withdraw speculative wakes and wait for the
+                // precise trap to squash this instruction.
+                scheduler->fpCancel(inst, /*recovering=*/true);
+                releasePortReservation(inst, /*rollback=*/true);
+            }
+            continue;
+        }
+        if (!checkScoreboard(inst)) {
+            if (inst->divResGen) {
+                releasePortReservation(inst, /*rollback=*/true);
+                inst->clearScheduled();
+            }
             continue;
         }
 
@@ -998,6 +1110,9 @@ IssueQue::issueToFu()
             issuedStore++;
         }
         addToFu(inst);
+        if (divSibling) {
+            divStats->divSiblingIssued++;
+        }
         cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtIssueReadReg);
         issued++;
     }
@@ -1224,12 +1339,334 @@ IssueQue::cancel(const DynInstPtr& inst)
 
     scheduler->fpCancel(inst);
     inst->setCancel();
-    if (inst->isScheduled() && !opPipelined[inst->opClass()]) {
+    if (inst->divResGen != 0) {
+        releasePortReservation(inst, /*rollback=*/true);
+        inst->clearScheduled();
+    } else if (inst->isScheduled() && !opPipelined[inst->opClass()] &&
+               !isDecoupledPort(inst->issueportid)) {
         inst->clearScheduled();
         portBusy[inst->issueportid] = 0;
     }
 
     iqstats->canceledInst++;
+}
+
+bool
+IssueQue::configureDecoupledPorts()
+{
+    for (int pi = 0; pi < outports; ++pi) {
+        const auto& opbits = portFuDescs[pi];
+        const bool hasIntDiv = opbits.test(IntDivOp) && !opPipelined[IntDivOp];
+        const bool hasFloatDiv =
+            opbits.test(FloatDivOp) && !opPipelined[FloatDivOp];
+        if (!hasIntDiv && !hasFloatDiv) {
+            continue;
+        }
+
+        std::bitset<Num_OpClasses> divOps;
+        divOps.set(IntDivOp, hasIntDiv);
+        divOps.set(FloatDivOp, hasFloatDiv);
+        divOps.set(FloatSqrtOp,
+                   hasFloatDiv && opbits.test(FloatSqrtOp) &&
+                       !opPipelined[FloatSqrtOp]);
+        bool hasSibling = false;
+        for (int op = 0; op < Num_OpClasses; ++op) {
+            if (opbits.test(op) && opPipelined[op]) {
+                hasSibling = true;
+                break;
+            }
+        }
+        if (!hasSibling) {
+            continue;
+        }
+
+        panic_if(scheduleToExecDelay < 1,
+                 "%s port %d: divider decoupling needs at least one issue stage",
+                 iqname, pi);
+        // Memory replays and variable-latency siblings have no predictable
+        // output cycle. Only the supported scalar FU classes may share.
+        auto supported = divOps;
+        for (auto op : {IntAluOp, IntMultOp, No_OpClass, VectorConfigOp,
+                        FloatAddOp, FloatMultOp, FloatMultAccOp, FloatMiscOp,
+                        FloatCvtOp, FloatCmpOp, FloatMvOp, FloatSqrtOp}) {
+            supported.set(op);
+        }
+        panic_if((opbits & ~supported).any(),
+                 "%s port %d: unsupported sibling on decoupled divider port",
+                 iqname, pi);
+        for (int op = 0; op < Num_OpClasses; ++op) {
+            if (!opbits.test(op) || divOps.test(op)) {
+                continue;
+            }
+            const auto lat = scheduler->opExecTimeTable[op];
+            panic_if(lat == 0 || lat >= 64,
+                     "%s port %d: invalid sibling latency %u for %s", iqname, pi,
+                     lat, enums::OpClassStrings[op]);
+        }
+        if (divPorts.empty()) {
+            divPorts.resize(outports);
+        }
+        auto& port = divPorts[pi].emplace();
+        port.divOps = divOps;
+        DPRINTF(Schedule, "%s port %d: enabled decoupled divider port\n",
+                iqname, pi);
+    }
+    if (!divPorts.empty()) {
+        divStats = std::make_unique<DividerStats>(iqstats);
+    }
+    return !divPorts.empty();
+}
+
+bool
+IssueQue::hasPendingDivGrants() const
+{
+    return std::any_of(divPorts.begin(), divPorts.end(), [](const auto& port) {
+        return port && port->output.hasPending();
+    });
+}
+
+bool
+IssueQue::isDivStateDrained() const
+{
+    return std::all_of(divPorts.begin(), divPorts.end(), [](const auto& port) {
+        return !port || (port->output.isDrained() && !port->tokenInst);
+    });
+}
+
+void
+IssueQue::recordStaleCompletionDiscard()
+{
+    assert(divStats);
+    divStats->divStaleCompletionDiscard++;
+}
+
+void
+IssueQue::releasePortReservation(const DynInstPtr& inst, bool rollback)
+{
+    if (!inst->divResGen) {
+        return;
+    }
+    const int pi = inst->divResPortId;
+    assert(isDecoupledPort(pi));
+    releasePortReservation(*divPorts[pi],
+                           {inst->threadNumber, inst->seqNum, inst->divResGen,
+                            pi},
+                           rollback);
+    inst->divResGen = 0;
+    inst->divResPortId = -1;
+}
+
+void
+IssueQue::releasePortReservation(DivPort& port, const DivResOwner& owner,
+                                 bool rollback)
+{
+    if (!rollback) {
+        assert(port.output.owns(static_cast<uint64_t>(cpu->curCycle()), owner));
+    }
+    if (port.output.tokenOwner() == owner) {
+        assert(port.tokenInst);
+        if (port.output.hasPending()) {
+            assert(rollback);
+            port.tokenInst->instQueue->decWbOutstanding();
+        }
+        port.tokenInst = nullptr;
+    }
+    const bool released = port.output.release(owner);
+    if (released) {
+        if (rollback) {
+            divStats->divReservationRollback++;
+        }
+        DPRINTF(Schedule,
+                "%s port %d: released %s reservation for [sn:%llu] gen=%llu\n",
+                iqname, owner.port, rollback ? "rollback" : "writeback",
+                owner.seqNum, owner.generation);
+    }
+}
+
+void
+IssueQue::registerDivOutputGrant(const DynInstPtr& inst,
+                                 uint64_t native_data_cycle)
+{
+    const int pi = inst->divResPortId;
+    assert(isDecoupledDivOp(pi, inst->opClass()));
+    auto& port = *divPorts[pi];
+    const DivResOwner owner{inst->threadNumber, inst->seqNum, inst->divResGen,
+                            pi};
+    const bool isInt = inst->opClass() == IntDivOp;
+    const bool accepted = port.output.request(owner, native_data_cycle, isInt);
+    panic_if(port.tokenInst != inst || !accepted,
+             "%s port %d: invalid divider grant request [sn:%llu] gen=%llu",
+             iqname, pi, inst->seqNum, owner.generation);
+    port.nativeDataCycle = native_data_cycle;
+    DPRINTF(Schedule,
+            "%s port %d: registered pending div grant [sn:%llu] gen=%llu "
+            "nativeDataCycle=%llu preReserve=%d\n",
+            iqname, pi, inst->seqNum, owner.generation, native_data_cycle,
+            isInt);
+
+    // Very short dividers can reach D-3 or D-2 at AtFU. Last cycle's
+    // selections have already landed, and current selection is still ahead.
+    const uint64_t now = static_cast<uint64_t>(cpu->curCycle());
+    if (now + (isInt ? DividerOutput::IntReserveLead
+                     : DividerOutput::GrantLead) >=
+        native_data_cycle) {
+        processDivOutputGrant(port, now);
+    }
+}
+
+void
+IssueQue::processDivOutputGrants()
+{
+    const uint64_t now = static_cast<uint64_t>(cpu->curCycle());
+    for (auto& port : divPorts) {
+        if (port && port->output.hasPending()) {
+            processDivOutputGrant(*port, now);
+        }
+    }
+}
+
+void
+IssueQue::processDivOutputGrant(DivPort& port, uint64_t now)
+{
+    const auto& inst = port.tokenInst;
+    const auto owner = port.output.tokenOwner();
+    assert(inst);
+    if (inst->divResGen != owner.generation) {
+        releasePortReservation(port, owner, /*rollback=*/true);
+        return;
+    }
+    if (inst->isSquashed() || inst->canceled() ||
+        (scheduler->enableFpSpecWakeup && !scheduler->fpExecutionReady(inst))) {
+        // An older faulting producer will squash this work at the precise
+        // trap. Retire its pending writeback charge and withhold the wake.
+        // Keep the instruction alive while clearing port.tokenInst.
+        const auto victim = inst;
+        releasePortReservation(victim, /*rollback=*/true);
+        return;
+    }
+
+    const uint64_t probe = port.output.probeCycle();
+    const auto decision = port.output.arbitrate(now);
+    if (decision.preReserved) {
+        DPRINTF(Schedule,
+                "%s port %d: [sn:%llu] pre-reserved wb cycle %llu at D-3\n",
+                iqname, owner.port, inst->seqNum, probe);
+    }
+    if (decision.nativeConflict) {
+        divStats->divOutputGrantConflict++;
+        DPRINTF(Schedule,
+                "%s port %d: [sn:%llu] output conflict at cycle %llu; "
+                "retrying next cycle\n",
+                iqname, owner.port, inst->seqNum, probe);
+    }
+    if (decision.grantedCycle) {
+        const uint64_t grant = *decision.grantedCycle;
+        const uint64_t delay = grant - port.nativeDataCycle;
+        divStats->divOutputDelayDist.sample(delay);
+        DPRINTF(Schedule,
+                "%s port %d: granted div output [sn:%llu] at cycle %llu "
+                "(native %llu, delay %llu)\n",
+                iqname, owner.port, inst->seqNum, grant, port.nativeDataCycle,
+                delay);
+        inst->instQueue->scheduleDivCompletion(inst, Cycles(grant - now));
+        scheduler->wakeUpFromDivGrant(inst, grant);
+    }
+}
+
+bool
+IssueQue::selectionDeferred(const DynInstPtr& inst) const
+{
+    return deferNewEnqueueSelection &&
+           std::find(enqueuedThisCycle.begin(), enqueuedThisCycle.end(),
+                     inst->seqNum) != enqueuedThisCycle.end();
+}
+
+uint64_t
+IssueQue::siblingOutputCycle(const DynInstPtr& inst,
+                             uint64_t selection_cycle) const
+{
+    return selection_cycle + scheduleToExecDelay +
+           scheduler->getOutputDistance(inst);
+}
+
+bool
+IssueQue::DivPort::independentOfDivider(const DynInstPtr& inst) const
+{
+    // Grant wakes may put a direct consumer on the ready list while the
+    // token is still held. Do not attribute that wake to sibling overlap.
+    assert(tokenInst);
+    if (tokenInst->threadNumber != inst->threadNumber ||
+        inst->seqNum < tokenInst->seqNum) {
+        return true;
+    }
+    for (int d = 0; d < tokenInst->numDestRegs(); ++d) {
+        const auto dst = tokenInst->renamedDestIdx(d);
+        if (!dst->isFixedMapping()) {
+            for (int i = 0; i < inst->numSrcRegs(); ++i) {
+                if (inst->renamedSrcIdx(i) == dst) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+void
+IssueQue::sampleDivIssueOpportunity(int pi, const ReadyQue& ready)
+{
+    const auto& port = *divPorts[pi];
+    assert(port.output.tokenBusy());
+    divStats->divTokenBusyCycles++;
+
+    bool sibling = false, divider = false;
+    for (const auto& inst : ready) {
+        if (inst->canceled() || selectionDeferred(inst)) {
+            continue;
+        }
+        if (port.divOps.test(inst->opClass())) {
+            divider = true;
+        } else if (opPipelined[inst->opClass()]) {
+            sibling = sibling || port.independentOfDivider(inst);
+        }
+        if (sibling && divider) {
+            break;
+        }
+    }
+    if (sibling) {
+        divStats->divBusyReadySiblingCycles++;
+    }
+    if (divider) {
+        divStats->divTokenDenied++;
+    }
+}
+
+void
+IssueQue::reserveDivPort(const DynInstPtr& inst, int pi)
+{
+    auto& port = *divPorts[pi];
+    assert(!inst->divResGen);
+    const uint64_t generation = ++scheduler->nextDivResGen;
+    panic_if(!generation, "Divider reservation generation overflow");
+    const DivResOwner owner{inst->threadNumber, inst->seqNum, generation, pi};
+    const uint64_t now = static_cast<uint64_t>(cpu->curCycle());
+    const bool isDiv = port.divOps.test(inst->opClass());
+    const bool acquired =
+        isDiv ? port.output.acquire(owner)
+              : port.output.reserve(siblingOutputCycle(inst, now - 1), owner,
+                                    !opPipelined[inst->opClass()]);
+    panic_if(!acquired,
+             "%s port %d: conflicting reservation [sn:%llu] gen=%llu", iqname,
+             pi, inst->seqNum, generation);
+    if (isDiv) {
+        port.tokenInst = inst;
+    }
+    inst->divResGen = generation;
+    inst->divResPortId = pi;
+    DPRINTF(Schedule,
+            "%s port %d: reserved output resources [sn:%llu] gen=%llu op=%s\n",
+            iqname, pi, inst->seqNum, generation,
+            enums::OpClassStrings[inst->opClass()]);
 }
 
 void
@@ -1243,6 +1680,14 @@ IssueQue::selectInst()
                     (*it)->genDisassembly(), (*it)->threadNumber);
         }
 
+        const auto *port = isDecoupledPort(pi) ? &*divPorts[pi] : nullptr;
+        const bool divBusy = port && port->output.tokenBusy();
+        const uint64_t curCycle =
+            port ? static_cast<uint64_t>(cpu->curCycle()) : 0;
+        if (divBusy) {
+            sampleDivIssueOpportunity(pi, *readyQ);
+        }
+
         selector->begin(readyQ);
         for (auto it = selector->select(readyQ->begin(), pi); it != readyQ->end(); it = selector->select(it, pi)) {
             auto& inst = *it;
@@ -1254,18 +1699,27 @@ IssueQue::selectInst()
 
             // The dispatch input becomes selectable only after the enqueue
             // register boundary. Resident entries keep their wakeup timing.
-            if (deferNewEnqueueSelection &&
-                std::find(enqueuedThisCycle.begin(), enqueuedThisCycle.end(),
-                          inst->seqNum) != enqueuedThisCycle.end()) {
+            if (selectionDeferred(inst)) {
                 DPRINTF(Schedule, "[sn:%llu] defer selection after enqueue\n",
                         inst->seqNum);
                 ++it;
                 continue;
             }
 
-            uint32_t lat = scheduler->getOutputDistance(inst);
-            uint64_t busy_bit = (lat > 63 ? -1 : (1llu << lat));
-            if (!(portBusy[pi] & busy_bit)) {
+            bool canSelect;
+            if (!port) {
+                const uint32_t lat = scheduler->getOutputDistance(inst);
+                const uint64_t busy_bit = (lat > 63 ? -1 : (1llu << lat));
+                canSelect = !(portBusy[pi] & busy_bit);
+            } else if (port->divOps.test(inst->opClass())) {
+                canSelect = !divBusy && !port->output.portLocked();
+            } else {
+                canSelect = port->output.canReserve(
+                    siblingOutputCycle(inst, curCycle),
+                    !opPipelined[inst->opClass()]);
+            }
+
+            if (canSelect) {
                 DPRINTF(Schedule, "[sn %ld] was selected\n", inst->seqNum);
                 // get regfile write port
 #if GEM5_ENABLE_MATRIX
@@ -1325,7 +1779,9 @@ IssueQue::selectInst()
                 }
 
                 scheduler->fpSelected(inst, pi);
-                selectQ.push_back({static_cast<uint32_t>(pi), inst, inst->fpWakeAttempt});
+                selectQ.push_back({static_cast<uint32_t>(pi), inst,
+                                   inst->fpWakeAttempt,
+                                   divBusy && port->independentOfDivider(inst)});
                 inst->clearInReadyQ();
                 readyQ->erase(it);
                 break;
@@ -1346,9 +1802,7 @@ IssueQue::selectInst()
             for (const auto& inst : **it) {
                 if (inst->isControl() && !inst->canceled() &&
                     !inst->isSquashed() &&
-                    !(deferNewEnqueueSelection &&
-                      std::find(enqueuedThisCycle.begin(), enqueuedThisCycle.end(),
-                                inst->seqNum) != enqueuedThisCycle.end())) {
+                    !selectionDeferred(inst)) {
                     dip->readyBranchWaiting();
                 }
             }
@@ -1368,6 +1822,7 @@ IssueQue::scheduleInst()
             inst->clearArbFailed();
             continue;
         }
+        const bool decoupled = isDecoupledPort(pi);
         if (inst->canceled()) {
             DPRINTF(Schedule, "[sn:%llu] was canceled\n", inst->seqNum);
         } else if (inst->arbFailed()) {
@@ -1381,15 +1836,17 @@ IssueQue::scheduleInst()
             DPRINTF(Schedule, "[sn:%llu] no conflict, scheduled\n", inst->seqNum);
             iqstats->portissued[pi]++;
             inst->setScheduled();
-            toIssue->push(inst);
             inst->issueportid = pi;
 
-            if (!opPipelined[inst->opClass()]) {
+            if (decoupled) {
+                reserveDivPort(inst, pi);
+            } else if (!opPipelined[inst->opClass()]) {
                 portBusy[pi] = -1ll;
             } else if (scheduler->getOutputDistance(inst) > 1 && inst->numDestRegs() > 0) {
                 portBusy[pi] |= 1ll << scheduler->getOutputDistance(inst);
             }
 
+            toIssue->push(inst, info.independentDivSibling);
             scheduler->fpPublished(inst);
             scheduler->specWakeUpDependents(inst, this);
             cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtIssueArb);
@@ -1555,6 +2012,7 @@ IssueQue::doCommit(const InstSeqNum seqNum, ThreadID tid)
         }
         if (inst->threadNumber == tid && inst->seqNum <= seqNum) {
             assert(inst->isIssued());
+            assert(inst->divResGen == 0);
             scheduler->fpForget(inst);
             vectorReadyQSeqs.erase(inst->seqNum);
             eraseVectorSplitBlocker(inst->seqNum);
@@ -1577,6 +2035,9 @@ IssueQue::doSquash(SquashInfo squashInfo)
         if (((*it)->seqNum > squashInfo.squashSn) && ((*it)->threadNumber == squashInfo.squashTid)) {
             scheduler->fpCancel(*it, true);
             scheduler->fpForget(*it);
+            if ((*it)->divResGen != 0) {
+                releasePortReservation(*it, /*rollback=*/true);
+            }
             if (!(*it)->isIssued()) {
                 if (hasInstsCounter()) {
                     decInIQInstsCounter((*it)->threadNumber);
@@ -1584,7 +2045,9 @@ IssueQue::doSquash(SquashInfo squashInfo)
                 POPINST((*it));
                 (*it)->setIssued();
             }
-            if ((*it)->isScheduled() && (*it)->issueportid >= 0 && !opPipelined[(*it)->opClass()]) {
+            if ((*it)->isScheduled() && (*it)->issueportid >= 0 &&
+                !opPipelined[(*it)->opClass()] &&
+                !isDecoupledPort((*it)->issueportid)) {
                 portBusy.at((*it)->issueportid) = 0;
             }
 
@@ -1622,6 +2085,14 @@ IssueQue::doSquash(SquashInfo squashInfo)
         }
     }
 
+    for (const auto &port : divPorts) {
+        panic_if(port && port->output.hasYounger(squashInfo.squashTid,
+                                                 squashInfo.squashSn),
+                 "%s: leaked divider/output reservation after squash of "
+                 "thread %u past [sn:%llu]", iqname, squashInfo.squashTid,
+                 squashInfo.squashSn);
+    }
+
     scheduleVectorReadyQEvent();
 }
 
@@ -1648,7 +2119,8 @@ IssueQue::decInIQInstsCounter(ThreadID tid)
 
 Scheduler::SpecWakeupCompletion::SpecWakeupCompletion(const DynInstPtr& inst, IssueQue* to,
                                                       PendingWakeEventsType* owner)
-    : Event(Stat_Event_Pri, AutoDelete), inst(inst), owner(owner), to_issue_queue(to), attempt(inst->fpWakeAttempt)
+    : Event(Stat_Event_Pri, AutoDelete), inst(inst), owner(owner),
+      to_issue_queue(to), attempt(inst->fpWakeAttempt), divResGen(inst->divResGen)
 {
 }
 
@@ -1657,7 +2129,8 @@ Scheduler::SpecWakeupCompletion::process()
 {
     // Reject stale notifications even when FP speculative wakeup is disabled.
     if (!inst->isSquashed() && !inst->canceled() &&
-        inst->fpWakeAttempt == attempt) {
+        inst->fpWakeAttempt == attempt &&
+        (!divResGen || divResGen == inst->divResGen)) {
         to_issue_queue->wakeUpDependents(inst, true);
     }
     auto it = owner->find(inst->seqNum);
@@ -2034,6 +2507,7 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
         opPipelined[FloatDivOp] = true;
         opPipelined[FloatSqrtOp] = true;
     }
+    decoupledIQs.clear();
     for (auto it : issueQues) {
         if (enableFpDivSqrtPipelining) {
             // Keep IQ reservations and scheduler wakeups on the same policy.
@@ -2052,6 +2526,9 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
                  "FP speculative wakeup requires two issue stages");
         it->setCPU(cpu);
         it->selector->setparent(this, it);
+        if (it->configureDecoupledPorts()) {
+            decoupledIQs.push_back(it);
+        }
     }
 }
 
@@ -2102,7 +2579,7 @@ Scheduler::addToFU(const DynInstPtr& inst)
         if (meta.lldpChain.valid)
             cpu->ppLldpDependenceTrain->notify(inst->xsMeta);
     }
-    instsToFu.push_back({inst, inst->fpWakeAttempt});
+    instsToFu.push_back({inst, inst->fpWakeAttempt, inst->divResGen});
 }
 
 void
@@ -2402,36 +2879,94 @@ Scheduler::specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_que
 void
 Scheduler::specWakeUpFromDiv(const DynInstPtr& inst, uint32_t latency)
 {
-    if ((inst->opClass() != IntDivOp && inst->opClass() != FloatDivOp) ||
+    const auto op = inst->opClass();
+    if ((op != IntDivOp && op != FloatDivOp &&
+         !(op == FloatSqrtOp && !opPipelined[FloatSqrtOp])) ||
         inst->numDestRegs() == 0 || inst->isSquashed() || inst->canceled()) {
         return;
     }
 
     assert(latency > 0);
-    // FU latency includes the current AtFU cycle.
-    const uint32_t cyclesToBypass = latency - 1;
-    auto from_issue_queue = inst->issueQue;
-    const Tick dataTick = cpu->clockEdge(Cycles(cyclesToBypass));
-    for (auto to : wakeMatrix[from_issue_queue->getId()]) {
-        // Consumers must reach the bypass check no earlier than the result.
-        const uint32_t lead = std::min(2, to->getIssueStages());
-        // Clamp short latencies to this cycle without unsigned underflow.
-        const uint32_t wakeDelay =
-            cyclesToBypass > lead ? cyclesToBypass - lead : 0;
-        const Tick wakeTick = cpu->clockEdge(Cycles(wakeDelay));
+    // The native latency includes the current AtFU cycle.
+    wakeDivDependents(inst, latency - 1);
+}
+
+void
+Scheduler::wakeUpFromDivGrant(const DynInstPtr &inst, uint64_t grant_cycle)
+{
+    const uint64_t now = static_cast<uint64_t>(cpu->curCycle());
+    assert(grant_cycle == now + DividerOutput::GrantLead);
+    if (inst->numDestRegs() > 0 && !inst->isSquashed() && !inst->canceled()) {
+        wakeDivDependents(inst, grant_cycle - now);
+    }
+}
+
+void
+Scheduler::wakeDivDependents(const DynInstPtr &inst, uint32_t cycles_to_bypass)
+{
+    for (auto to : wakeMatrix[inst->issueQue->getId()]) {
+        // A consumer must not reach the bypass check before the result.
+        const unsigned lead = std::min<unsigned>(DividerOutput::GrantLead,
+                                                  to->getIssueStages());
+        const unsigned delay = cycles_to_bypass > lead ?
+            cycles_to_bypass - lead : 0;
         DPRINTF(Schedule,
-                "[sn:%llu] div wakeup to %s, latency %u, lead %u, "
-                "delay %u, wake %llu, data %llu\n",
-                inst->seqNum, to->getName(), latency, lead, wakeDelay,
-                wakeTick, dataTick);
-        if (wakeDelay == 0) {
+                "[sn:%llu] div wakeup to %s, lead %u, delay %u, "
+                "wake %llu, data %llu\n",
+                inst->seqNum, to->getName(), lead, delay,
+                cpu->clockEdge(Cycles(delay)),
+                cpu->clockEdge(Cycles(cycles_to_bypass)));
+        if (!delay) {
             to->wakeUpDependents(inst, true);
         } else {
-            auto wakeEvent = new SpecWakeupCompletion(inst, to, &specWakeEvents);
-            specWakeEvents[inst->seqNum].insert(wakeEvent);
-            // Run one tick before the edge so IQ selection sees the wakeup.
-            cpu->schedule(wakeEvent, wakeTick - 1);
+            auto *event = new SpecWakeupCompletion(inst, to, &specWakeEvents);
+            specWakeEvents[inst->seqNum].insert(event);
+            cpu->schedule(event, cpu->clockEdge(Cycles(delay)) - 1);
         }
+    }
+}
+
+bool
+Scheduler::isDecoupledDivInst(const DynInstPtr& inst) const
+{
+    if (!inst || !inst->issueQue) {
+        return false;
+    }
+    return inst->issueQue->isDecoupledDivOp(inst->issueportid, inst->opClass());
+}
+
+bool
+Scheduler::hasPendingDivGrants() const
+{
+    for (auto iq : decoupledIQs) {
+        if (iq->hasPendingDivGrants()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void
+Scheduler::registerDivOutputGrant(const DynInstPtr& inst,
+                                  uint64_t native_data_cycle)
+{
+    assert(inst && inst->issueQue);
+    inst->issueQue->registerDivOutputGrant(inst, native_data_cycle);
+    cpu->activityThisCycle();
+}
+
+void
+Scheduler::processDivOutputGrants()
+{
+    bool hadPending = false;
+    for (auto iq : decoupledIQs) {
+        if (iq->hasPendingDivGrants()) {
+            hadPending = true;
+            iq->processDivOutputGrants();
+        }
+    }
+    if (hadPending) {
+        cpu->activityThisCycle();
     }
 }
 
@@ -2488,8 +3023,13 @@ Scheduler::getInstToFU()
     while (!instsToFu.empty()) {
         auto ret = std::move(instsToFu.back());
         instsToFu.pop_back();
-        if (fpAttemptCurrent(ret.inst, ret.attempt))
+        if (ret.divResGen &&
+            (ret.inst->divResGen != ret.divResGen || ret.inst->canceled())) {
+            continue;
+        }
+        if (fpAttemptCurrent(ret.inst, ret.attempt)) {
             return ret.inst;
+        }
     }
     return DynInstPtr(nullptr);
 }
@@ -2617,6 +3157,10 @@ Scheduler::loadCancel(const DynInstPtr& inst)
         auto top = dfs.top();
         dfs.pop();
         needSquashFallback |= fpCancel(top, inst->vpMisprediction);
+        if (top->canceled() && top->divResGen) {
+            // An issued VP consumer can have no FP cancellation record.
+            top->issueQue->releasePortReservation(top, /*rollback=*/true);
+        }
         // clear pending wake events scheduled by top
         auto& pendingEvents = specWakeEvents[top->seqNum];
         for (auto it = pendingEvents.begin(); it != pendingEvents.end(); it++) {
@@ -2722,7 +3266,17 @@ Scheduler::writebackWakeup(const DynInstPtr& inst)
 void
 Scheduler::bypassWriteback(const DynInstPtr& inst)
 {
-    if (!opPipelined[inst->opClass()] && inst->issueportid >= 0) {
+    if (inst->divResGen) {
+        inst->issueQue->releasePortReservation(
+            inst, /*rollback=*/inst->isSquashed() || inst->canceled());
+    } else if (!opPipelined[inst->opClass()] && inst->issueportid >= 0 &&
+               !inst->issueQue->isDecoupledPort(inst->issueportid)) {
+        // Ignore a squashed non-pipelined completion whose reservation was
+        // already cleared before a younger divider acquired the port.
+        if (inst->isSquashed() && !inst->isScheduled() &&
+            (inst->opClass() == FloatDivOp || inst->opClass() == FloatSqrtOp)) {
+            return;
+        }
         inst->issueQue->portBusy[inst->issueportid] = 0;
     }
     cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtBypassVal);
@@ -2820,6 +3374,35 @@ Scheduler::getOpLatency(const DynInstPtr& inst)
             return latency.cycles;
         }
     } else if (inst->opClass() == FloatSqrtOp) [[unlikely]] {
+        if (!opPipelined[FloatSqrtOp]) {
+            const auto* format = fsqrtFormat(inst->staticInst->operWid());
+            if (format) {
+                const int cached = inst->getFdivLatency();
+                if (cached >= 0) {
+                    return cached;
+                }
+                for (int i = 0; i < inst->numSrcRegs(); ++i) {
+                    const auto src = inst->renamedSrcIdx(i);
+                    if (!src->isFixedMapping() &&
+                        !bypassScoreboard[src->flatIndex()]) {
+                        return format->normalLatency;
+                    }
+                }
+                if (inst->numSrcRegs() > 0 &&
+                    inst->renamedSrcIdx(0)->isFloatReg()) {
+                    const uint64_t rawOpa = cpu->peekReg(inst->renamedSrcIdx(0));
+                    const auto latency = classifyFsqrtLatency(rawOpa, *format);
+                    inst->setFdivLatency(latency.cycles);
+                    DPRINTF(Schedule,
+                            "[sn:%llu] semantic fsqrt width=%u class=%s "
+                            "opLat=%u (AtFU->bypass=%u), raw_opa=%#lx\n",
+                            inst->seqNum, format->width, latency.latencyClass,
+                            latency.cycles, latency.cycles - 1, rawOpa);
+                    return latency.cycles;
+                }
+                return format->normalLatency;
+            }
+        }
         if (inst->staticInst->operWid() == 32) {
             return 13;
         }
@@ -2848,6 +3431,13 @@ Scheduler::hasReadyInsts()
 bool
 Scheduler::isDrained()
 {
+    for (auto iq : decoupledIQs) {
+        if (!iq->isDivStateDrained()) {
+            DPRINTF(Drain, "%s divider port not drained (pending=%d)\n",
+                    iq->getName(), iq->hasPendingDivGrants());
+            return false;
+        }
+    }
     for (auto it : issueQues) {
         if (!it->instList.empty()) {
             return false;

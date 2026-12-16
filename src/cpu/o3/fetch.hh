@@ -701,12 +701,8 @@ class Fetch
     /** Tracks how many instructions has been fetched this cycle. */
     int numInst;
 
-    /** Source of possible stalls. */
-    struct Stalls
-    {
-        bool decode; // stall due to decode
-        bool drain; // stall due to drain
-    };
+    /** Wait for the commit drain squash before marking Fetch idle. */
+    std::array<bool, MaxThreads> drainStalled{};
 
     /** Tracks which stages are telling fetch to stall. */
     StallSignals* stallSig;

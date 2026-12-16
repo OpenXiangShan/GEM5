@@ -79,7 +79,9 @@ namespace o3
 InstructionQueue::FUCompletion::FUCompletion(const DynInstPtr &_inst,
     int fu_idx, InstructionQueue *iq_ptr)
     : Event(Stat_Event_Pri, AutoDelete),
-      inst(_inst), attempt(_inst->fpWakeAttempt), fuIdx(fu_idx),
+      inst(_inst), attempt(_inst->fpWakeAttempt),
+      divResGen(_inst->divResGen),
+      fuIdx(fu_idx),
       iqPtr(iq_ptr), freeFU(false)
 {
 }
@@ -87,7 +89,7 @@ InstructionQueue::FUCompletion::FUCompletion(const DynInstPtr &_inst,
 void
 InstructionQueue::FUCompletion::process()
 {
-    iqPtr->processFUCompletion(inst, -1, attempt);
+    iqPtr->processFUCompletion(inst, -1, attempt, divResGen);
     inst = NULL;
 }
 
@@ -413,7 +415,6 @@ InstructionQueue::resetState()
     }
     blockedMemInsts.clear();
     retryMemInsts.clear();
-    wbOutstanding = 0;
 }
 
 void
@@ -468,6 +469,7 @@ InstructionQueue::drainSanityCheck() const
 void
 InstructionQueue::takeOverFrom()
 {
+    assert(isDrained());
     resetState();
 }
 
@@ -544,6 +546,9 @@ InstructionQueue::getInstToExecute()
     auto pending = std::move(instsToExecute.front());
     instsToExecute.pop_front();
     DynInstPtr inst = std::move(pending.inst);
+    if (pending.divResGen && discardStaleReservation(inst, pending.divResGen)) {
+        return nullptr;
+    }
     if (scheduler->fpSpecWakeupEnabled() &&
         !scheduler->fpAttemptCurrent(inst, pending.attempt)) {
         DPRINTF(Schedule, "FPA discard-execute tid=%u seq=%llu attempt=%llu current=%llu\n",
@@ -560,21 +565,77 @@ InstructionQueue::getInstToExecute()
     return inst;
 }
 
+bool
+InstructionQueue::discardStaleReservation(const DynInstPtr &inst,
+                                          uint64_t generation)
+{
+    // Discard only after the reservation was actually rolled back by cancel
+    // or IEW doSquash. If Commit already set isSquashed() while the squash
+    // signal is still crossing commitToIEWDelay, IEW::executeInsts() must
+    // still run its squashed bypassWriteback() path so already-woken
+    // squashed consumers do not observe a missing bypassScoreboard entry.
+    if (inst->divResGen == generation && !inst->canceled()) {
+        return false;
+    }
+    if (scheduler->isDecoupledDivInst(inst)) {
+        inst->issueQue->recordStaleCompletionDiscard();
+        DPRINTF(Schedule,
+                "Div discard-complete tid=%u seq=%llu resGen=%llu "
+                "current=%llu squashed=%d canceled=%d\n",
+                inst->threadNumber, inst->seqNum, generation,
+                inst->divResGen, inst->isSquashed(), inst->canceled());
+    }
+    return true;
+}
+
+void
+InstructionQueue::registerDivResult(const DynInstPtr &inst, uint32_t latency)
+{
+    assert(inst->divResGen && !inst->isSquashed() && !inst->canceled());
+    // Even a result discovered at AtFU needs two cycles for grant and wake.
+    // RISC-V scalar dividers have at least four cycles of execution latency.
+    panic_if(latency <= DividerOutput::GrantLead || latency >= 64,
+             "Unsupported decoupled divider latency %u [sn:%llu]",
+             latency, inst->seqNum);
+    const uint64_t native =
+        static_cast<uint64_t>(cpu->curCycle()) + latency - 1;
+    ++wbOutstanding;
+    scheduler->registerDivOutputGrant(inst, native);
+}
+
+void
+InstructionQueue::scheduleDivCompletion(const DynInstPtr &inst, Cycles delay)
+{
+    assert(wbOutstanding > 0);
+    assert(delay > Cycles(0));
+    FUCompletion *execution = new FUCompletion(inst, 0, this);
+    cpu->schedule(execution, cpu->clockEdge(delay) - 1);
+}
+
+void
+InstructionQueue::decWbOutstanding()
+{
+    assert(wbOutstanding > 0);
+    --wbOutstanding;
+}
+
 void
 InstructionQueue::processFUCompletion(const DynInstPtr &inst, int fu_idx,
-                                      uint64_t attempt)
+                                      uint64_t attempt, uint64_t div_res_gen)
 {
     DPRINTF(IQ, "Processing FU completion [sn:%llu]\n", inst->seqNum);
     assert(!cpu->switchedOut());
     // The CPU could have been sleeping until this op completed (*extremely*
     // long latency op).  Wake it if it was.  This may be overkill.
     // Each event owns exactly one outstanding charge, including stale events.
-    assert(wbOutstanding > 0);
-    --wbOutstanding;
+    decWbOutstanding();
     if (scheduler->fpSpecWakeupEnabled())
         DPRINTF(Schedule, "FPA settle tid=%u seq=%llu attempt=%llu outstanding=%d\n",
             inst->threadNumber, inst->seqNum, attempt, wbOutstanding);
     iewStage->wakeCPU();
+    if (div_res_gen && discardStaleReservation(inst, div_res_gen)) {
+        return;
+    }
     if (scheduler->fpSpecWakeupEnabled() &&
         !scheduler->fpAttemptCurrent(inst, attempt)) {
         DPRINTF(Schedule, "FPA discard-complete tid=%u seq=%llu attempt=%llu current=%llu\n",
@@ -586,7 +647,7 @@ InstructionQueue::processFUCompletion(const DynInstPtr &inst, int fu_idx,
     // of a cycle, otherwise they could add too many instructions to
     // the queue.
     issueToExecuteQueue->access(0)->size++;
-    instsToExecute.push_back({inst, attempt});
+    instsToExecute.push_back({inst, attempt, div_res_gen});
 }
 
 bool
@@ -743,12 +804,16 @@ InstructionQueue::scheduleReadyInsts()
         }
         const bool defer_fp_read = scheduler->fpSpecWakeupEnabled() &&
             scheduler->fpNeedsDeferredRead(issued_inst);
+        const bool decoupledDiv = issued_inst->divResGen &&
+            scheduler->isDecoupledDivInst(issued_inst);
         uint32_t op_latency = defer_fp_read ? 0 :
             scheduler->getOpLatency(issued_inst);
         if (!defer_fp_read) {
             execLatencyCheck(issued_inst, op_latency);
             // Use the final latency after operand-dependent corrections.
-            scheduler->specWakeUpFromDiv(issued_inst, op_latency);
+            if (!decoupledDiv) {
+                scheduler->specWakeUpFromDiv(issued_inst, op_latency);
+            }
         }
         assert(op_latency < 64);
         if (defer_fp_read) {
@@ -760,12 +825,21 @@ InstructionQueue::scheduleReadyInsts()
         cpu->perfCCT->updateInstPos(issued_inst->seqNum, PerfRecord::AtFU);
         if (defer_fp_read) {
             deferredFpReads.push_back(
-                {{issued_inst, issued_inst->fpWakeAttempt}, curTick()});
+                {{issued_inst, issued_inst->fpWakeAttempt,
+                   issued_inst->divResGen}, curTick()});
+        } else if (decoupledDiv) {
+            if (issued_inst->isSquashed() || issued_inst->canceled()) {
+                issued_inst->issueQue->releasePortReservation(
+                    issued_inst, /*rollback=*/true);
+            } else {
+                registerDivResult(issued_inst, op_latency);
+            }
         } else if (op_latency <= 1 || issued_inst->isLoad() ||
                    issued_inst->isStore()) {
             i2e_info->size++;
             instsToExecute.push_back(
-                {issued_inst, issued_inst->fpWakeAttempt});
+                {issued_inst, issued_inst->fpWakeAttempt,
+                 issued_inst->divResGen});
         }
         else {
             ++wbOutstanding;
@@ -801,11 +875,17 @@ InstructionQueue::finishFpDeferredReads()
 {
     for (const auto &read : deferredFpReads) {
         const auto &inst = read.pending.inst;
-        if (!scheduler->fpAttemptCurrent(inst, read.pending.attempt) ||
-            inst->isSquashed()) {
+        const uint64_t generation = read.pending.divResGen;
+        if (generation && generation != inst->divResGen) {
             continue;
         }
-        if (!scheduler->fpExecutionReady(inst)) {
+        if (!scheduler->fpAttemptCurrent(inst, read.pending.attempt) ||
+            inst->isSquashed() || !scheduler->fpExecutionReady(inst)) {
+            if (generation) {
+                DPRINTF(Schedule, "[sn:%llu] dropped deferred FP read\n",
+                        inst->seqNum);
+                inst->issueQue->releasePortReservation(inst, /*rollback=*/true);
+            }
             continue;
         }
         // This phase runs in the original AtFU tick, after real completions.
@@ -814,14 +894,21 @@ InstructionQueue::finishFpDeferredReads()
         uint32_t op_latency = scheduler->getOpLatency(inst);
         execLatencyCheck(inst, op_latency);
         assert(op_latency > 1 && op_latency < 64);
-        // Deferred reads schedule their wake here instead of the regular path.
-        scheduler->specWakeUpFromDiv(inst, op_latency);
-        DPRINTF(Schedule, "[sn:%llu] deferred FP read: native latency %u cycles\n",
-                inst->seqNum, op_latency);
-        ++wbOutstanding;
-        auto *execution = new FUCompletion(inst, 0, this);
-        cpu->schedule(execution,
-                      cpu->clockEdge(Cycles(op_latency - 1)) - 1);
+        if (generation && scheduler->isDecoupledDivInst(inst)) {
+            DPRINTF(Schedule,
+                    "[sn:%llu] deferred FP read: decoupled div native "
+                    "latency %u cycles\n", inst->seqNum, op_latency);
+            registerDivResult(inst, op_latency);
+        } else {
+            // Deferred reads schedule their wake here instead of the regular path.
+            scheduler->specWakeUpFromDiv(inst, op_latency);
+            DPRINTF(Schedule, "[sn:%llu] deferred FP read: native latency %u cycles\n",
+                    inst->seqNum, op_latency);
+            ++wbOutstanding;
+            auto *execution = new FUCompletion(inst, 0, this);
+            cpu->schedule(execution,
+                          cpu->clockEdge(Cycles(op_latency - 1)) - 1);
+        }
     }
     deferredFpReads.clear();
 }

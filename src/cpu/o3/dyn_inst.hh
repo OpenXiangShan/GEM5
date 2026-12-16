@@ -594,6 +594,10 @@ class DynInst : public ExecContext, public RefCounted
     InstructionQueue* instQueue = nullptr;
     int issueportid = -1;
     int iqtag = -1;
+    // Immutable per-attempt port reservation generation for decoupled
+    // divider/output-calendar ownership. Zero means no active reservation.
+    uint64_t divResGen = 0;
+    int divResPortId = -1;
 
     // Cached semantic latency for a dynamic floating-point divide.  The
     // value is computed after the renamed source operands are available and

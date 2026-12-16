@@ -121,6 +121,9 @@ class InstructionQueue
         /** Attempt that owned this event when it was created. */
         uint64_t attempt;
 
+        /** Decoupled divider reservation generation captured at creation. */
+        uint64_t divResGen;
+
         /** Index of the FU used for executing. */
         int fuIdx;
 
@@ -241,7 +244,16 @@ class InstructionQueue
 
     /** Process FU completion event. */
     void processFUCompletion(const DynInstPtr &inst, int fu_idx,
-                             uint64_t attempt);
+                             uint64_t attempt, uint64_t div_res_gen = 0);
+
+    /**
+     * Schedule completion after a grant, transferring the pending charge to
+     * the event without incrementing wbOutstanding again.
+     */
+    void scheduleDivCompletion(const DynInstPtr &inst, Cycles delay);
+
+    /** Release a wbOutstanding charge held by a canceled pending div grant. */
+    void decWbOutstanding();
 
     bool execLatencyCheck(const DynInstPtr& inst, uint32_t& op_latency);
 
@@ -357,6 +369,7 @@ class InstructionQueue
     {
         DynInstPtr inst;
         uint64_t attempt;
+        uint64_t divResGen;
     };
     std::list<PendingExecute> instsToExecute;
 
@@ -469,7 +482,10 @@ class InstructionQueue
     unsigned numPhysRegs;
 
     /** Number of instructions currently in flight to FUs */
-    int wbOutstanding;
+    int wbOutstanding = 0;
+
+    void registerDivResult(const DynInstPtr &inst, uint32_t latency);
+    bool discardStaleReservation(const DynInstPtr &inst, uint64_t generation);
 
     /** Delay between commit stage and the IQ.
      *  @todo: Make there be a distinction between the delays within IEW.

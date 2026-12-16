@@ -463,7 +463,9 @@ Scheduler::fpAtFU(const DynInstPtr& inst)
 bool
 Scheduler::fpNeedsDeferredRead(const DynInstPtr& inst) const
 {
-    if (!enableFpSpecWakeup || inst->opClass() != FloatDivOp)
+    if (!enableFpSpecWakeup ||
+        (inst->opClass() != FloatDivOp &&
+         !(inst->opClass() == FloatSqrtOp && !opPipelined[FloatSqrtOp])))
         return false;
     auto it = fpRecords.find(inst->seqNum);
     if (it == fpRecords.end())
@@ -671,6 +673,12 @@ Scheduler::fpCancel(const DynInstPtr& inst, bool recovering)
             fpWakeState.erase(record->output->producer);
             record->output.reset();
         }
+        // Release this victim's output reservation before advancing its
+        // FP attempt. The reservation generation is independent of FP wakes.
+        if (victim->issueQue && victim->divResGen != 0) {
+            victim->issueQue->releasePortReservation(
+                victim, /*rollback=*/true);
+        }
         ++victim->fpWakeAttempt;
         if (record)
             record->attempt = victim->fpWakeAttempt;
@@ -678,7 +686,8 @@ Scheduler::fpCancel(const DynInstPtr& inst, bool recovering)
         // Nonpipelined reservations do not expire by shifting. Release them
         // before clearing Scheduled, including ordinary dependent attempts.
         if (!released && victim->isScheduled() && victim->issueportid >= 0 &&
-            !opPipelined[victim->opClass()])
+            !opPipelined[victim->opClass()] &&
+            !victim->issueQue->isDecoupledPort(victim->issueportid))
             victim->issueQue->clearBusy(victim->issueportid);
         if (!released && !victim->isSquashed()) {
             victim->clearScheduled();

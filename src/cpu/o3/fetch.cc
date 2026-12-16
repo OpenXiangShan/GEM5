@@ -777,6 +777,7 @@ Fetch::startupStage()
 void
 Fetch::clearStates(ThreadID tid)
 {
+    drainStalled[tid] = false;
     clearResolveQueue(tid);
     setThreadStatus(tid, Running);
     set(threads[tid].fetchpc, cpu->pcState(tid));
@@ -816,6 +817,7 @@ Fetch::clearStates(ThreadID tid)
 void
 Fetch::resetStage()
 {
+    drainStalled.fill(false);
     numInst = 0;
     interruptPending = false;
     retryPkt.clear();
@@ -980,6 +982,11 @@ void
 Fetch::drainResume()
 {
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        if (drainStalled[tid]) {
+            drainStalled[tid] = false;
+            setThreadStatus(tid, Running);
+            switchToActive();
+        }
         icachePrefetchNeedsResync[tid] = true;
     }
 }
@@ -1033,6 +1040,9 @@ Fetch::takeOverFrom()
 void
 Fetch::drainStall(ThreadID tid)
 {
+    // Commit's squash still needs to flush the fetch queue and redirect
+    // the decoupled predictor to the architectural resume PC.
+    drainStalled[tid] = true;
 }
 
 void
@@ -2142,7 +2152,14 @@ Fetch::checkSignalsAndUpdate(ThreadID tid)
     bool commitSquashed = handleCommitSignals(tid);
 
     if (commitSquashed) {
+        if (drainStalled[tid] &&
+            fromCommit->commitInfo[tid].squashCause == SquashCause::SquashAfter) {
+            setThreadStatus(tid, Idle);
+        }
         return true;
+    }
+    if (fetchStatus[tid] == Idle && drainStalled[tid]) {
+        return false;
     }
 
     if (handleDecodeSquash(tid)) {
