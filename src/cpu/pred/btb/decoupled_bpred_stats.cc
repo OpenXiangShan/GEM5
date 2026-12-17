@@ -621,7 +621,7 @@ DecoupledBPUWithBTB::commitPredWrongSource(
     int mbtbid = mbtb->getComponentIdx();
     int tageid = tage->getComponentIdx();
     int ittageid = ittage->getComponentIdx();
-    int rasid = ras->getComponentIdx();
+    int rasComponentIdx = ras->getComponentIdx();
 
     int s1PredSource = entry.s1Source;
     int s3PredSource = entry.s3Source;
@@ -646,7 +646,7 @@ DecoupledBPUWithBTB::commitPredWrongSource(
     dbpBtbStats.s1PredWrongBySourceAndReason
         [s1SourceBucket][overrideReasonBucket(entry.overrideReason)]++;
 
-    if (s3PredSource == rasid) {
+    if (s3PredSource == rasComponentIdx) {
         if (actualBranch.isCond) {
             dbpBtbStats.s3PredWrongTage++;
         } else if (actualBranch.isReturn) {

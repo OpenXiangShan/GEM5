@@ -315,9 +315,8 @@ MBTB::putPCHistory(Addr startAddr,
     const ThreadID tid = stagePreds.empty() ? 0 : stagePreds.front().tid;
     assert(tid < threadMeta.size());
     threadMeta[tid] = std::make_shared<BTBMeta>();
-    const uint8_t asidHash = stagePreds.empty() ? 0 : stagePreds.front().asidHash;
     // Lookup all matching entries in BTB
-    auto find_entries = lookup(startAddr, tid, asidHash, threadMeta[tid]);
+    auto find_entries = lookup(startAddr, tid, threadMeta[tid]);
 
     // Process BTB entries
     auto processed_entries = processEntries(find_entries, startAddr);
@@ -330,10 +329,9 @@ MBTB::putPCHistory(Addr startAddr,
 }
 
 std::vector<BranchPrediction>
-MBTB::getPredictedEntriesNoSideEffect(Addr startAddr, ThreadID tid,
-                                      uint8_t asidHash) const
+MBTB::getPredictedEntriesNoSideEffect(Addr startAddr, ThreadID tid) const
 {
-    auto found_entries = lookupNoSideEffect(startAddr, tid, asidHash);
+    auto found_entries = lookupNoSideEffect(startAddr, tid);
     auto processed_entries = processEntriesNoSideEffect(found_entries, startAddr);
 
     std::vector<BranchPrediction> entries;
@@ -363,7 +361,7 @@ MBTB::refreshPredictionMeta(Addr startAddr,
     threadMeta[pred.tid] = std::make_shared<BTBMeta>();
     auto &meta = threadMeta[pred.tid];
     auto found_entries = lookupNoSideEffect(
-        startAddr, pred.tid, pred.asidHash);
+        startAddr, pred.tid);
     auto processed_entries = processEntriesNoSideEffect(found_entries, startAddr);
     for (const auto &entry : processed_entries) {
         meta->hit_entries.push_back(BTBEntry(entry));
@@ -376,7 +374,7 @@ MBTB::refreshPredictionMeta(Addr startAddr,
  * @return Vector of matching BTB entries
  */
 std::vector<MBTB::TickedBTBEntry>
-MBTB::lookupSingleBlock(Addr block_pc, ThreadID tid, uint8_t asidHash)
+MBTB::lookupSingleBlock(Addr block_pc, ThreadID tid)
 {
     std::vector<TickedBTBEntry> res;
     if (block_pc & 0x1) {
@@ -387,11 +385,11 @@ MBTB::lookupSingleBlock(Addr block_pc, ThreadID tid, uint8_t asidHash)
     auto& target_sram = (sram_id == 0) ? sram0 : sram1;
     auto& target_mru = (sram_id == 0) ? mru0 : mru1;
     
-    Addr btb_idx = getIndex(block_pc, asidHash, tid);
+    Addr btb_idx = getIndex(block_pc, tid);
     auto& btb_set = target_sram[btb_idx];
     assert(btb_idx < numSets);
 
-    Addr current_tag = getTag(block_pc, asidHash);
+    Addr current_tag = getTag(block_pc, tid);
     DPRINTF(BTB, "BTB: Doing tag comparison for SRAM%d index 0x%lx tag %#lx\n",
         sram_id, btb_idx, current_tag);
         
@@ -406,8 +404,7 @@ MBTB::lookupSingleBlock(Addr block_pc, ThreadID tid, uint8_t asidHash)
 }
 
 std::vector<MBTB::TickedBTBEntry>
-MBTB::lookupSingleBlockNoSideEffect(Addr block_pc, ThreadID tid,
-                                    uint8_t asidHash) const
+MBTB::lookupSingleBlockNoSideEffect(Addr block_pc, ThreadID tid) const
 {
     std::vector<TickedBTBEntry> res;
     if (block_pc & 0x1) {
@@ -417,11 +414,11 @@ MBTB::lookupSingleBlockNoSideEffect(Addr block_pc, ThreadID tid,
     int sram_id = getSRAMId(block_pc);
     const auto& target_sram = (sram_id == 0) ? sram0 : sram1;
 
-    Addr btb_idx = getIndex(block_pc, asidHash, tid);
+    Addr btb_idx = getIndex(block_pc, tid);
     const auto& btb_set = target_sram[btb_idx];
     assert(btb_idx < numSets);
 
-    Addr current_tag = getTag(block_pc, asidHash);
+    Addr current_tag = getTag(block_pc, tid);
     DPRINTF(BTB, "BTB no-side-effect lookup for SRAM%d index 0x%lx tag %#lx\n",
         sram_id, btb_idx, current_tag);
 
@@ -434,7 +431,7 @@ MBTB::lookupSingleBlockNoSideEffect(Addr block_pc, ThreadID tid,
 }
 
 std::vector<MBTB::TickedBTBEntry>
-MBTB::lookup(Addr block_pc, ThreadID tid, uint8_t asidHash,
+MBTB::lookup(Addr block_pc, ThreadID tid,
              std::shared_ptr<BTBMeta> meta)
 {
     std::vector<TickedBTBEntry> res;
@@ -446,17 +443,17 @@ MBTB::lookup(Addr block_pc, ThreadID tid, uint8_t asidHash,
     // Calculate 32B aligned address
     Addr alignedPC = block_pc & ~(blockSize - 1);
     // Lookup first 32B block
-    res = lookupSingleBlock(alignedPC, tid, asidHash);
+    res = lookupSingleBlock(alignedPC, tid);
     const Addr next = alignedPC + blockSize;
     if (next - block_pc < predictionBlockEnd(block_pc, predictWidth) -
                           block_pc) {
-        auto next_entries = lookupSingleBlock(next, tid, asidHash);
+        auto next_entries = lookupSingleBlock(next, tid);
         res.insert(res.end(), next_entries.begin(), next_entries.end());
     }
 
     // lookup victim cache if victim cache is enabled
     if (victimCacheSize > 0) {
-        auto victimResults = lookupVictimCache(block_pc, tid, asidHash);
+        auto victimResults = lookupVictimCache(block_pc, tid);
         if (!victimResults.empty()) {
             DPRINTF(BTB, "Victim cache hit for lookup at %#lx\n", block_pc);
             btbStats.victimCacheHit++;
@@ -476,8 +473,7 @@ MBTB::lookup(Addr block_pc, ThreadID tid, uint8_t asidHash,
 }
 
 std::vector<MBTB::TickedBTBEntry>
-MBTB::lookupNoSideEffect(Addr block_pc, ThreadID tid,
-                         uint8_t asidHash) const
+MBTB::lookupNoSideEffect(Addr block_pc, ThreadID tid) const
 {
     std::vector<TickedBTBEntry> res;
     if (block_pc & 0x1) {
@@ -485,17 +481,17 @@ MBTB::lookupNoSideEffect(Addr block_pc, ThreadID tid,
     }
 
     Addr alignedPC = block_pc & ~(blockSize - 1);
-    res = lookupSingleBlockNoSideEffect(alignedPC, tid, asidHash);
+    res = lookupSingleBlockNoSideEffect(alignedPC, tid);
     const Addr next = alignedPC + blockSize;
     if (next - block_pc < predictionBlockEnd(block_pc, predictWidth) -
                           block_pc) {
-        auto next_entries = lookupSingleBlockNoSideEffect(next, tid, asidHash);
+        auto next_entries = lookupSingleBlockNoSideEffect(next, tid);
         res.insert(res.end(), next_entries.begin(), next_entries.end());
     }
 
     if (victimCacheSize > 0) {
         auto victimResults =
-            lookupVictimCacheNoSideEffect(block_pc, tid, asidHash);
+            lookupVictimCacheNoSideEffect(block_pc, tid);
         res.insert(res.end(), victimResults.begin(), victimResults.end());
     }
 
@@ -555,13 +551,14 @@ MBTB::updateBTBEntry(
     auto& target_mru = (sram_id == 0) ? mru0 : mru1;
     
     // Calculate index and tag for this entry
-    Addr btb_idx = getIndex(entry.branch.pc, stream.asidHash, stream.tid);
+    const Addr btb_idx = getIndex(entry.branch.pc, stream.tid);
+    const Addr tag = getTag(entry.branch.pc, stream.tid);
 
     // Look for matching entry in the target SRAM
     bool found = false;
     auto it = target_sram[btb_idx].begin();
     for (; it != target_sram[btb_idx].end(); it++) {
-        if (it->branch.pc == entry.branch.pc) {
+        if (it->valid && it->branch.pc == entry.branch.pc && it->tag == tag) {
             found = true;
             break;
         }
@@ -572,7 +569,8 @@ MBTB::updateBTBEntry(
     auto &victimCache = victimCaches[stream.tid];
     for (unsigned i = 0; i < victimCache.size(); ++i) {
         auto &vc_entry = victimCache[i];
-        if (vc_entry.valid && vc_entry.branch.pc == entry.branch.pc) {
+        if (vc_entry.valid && vc_entry.branch.pc == entry.branch.pc &&
+            vc_entry.tag == tag) {
             found_in_vc = true;
             vc_idx = i;
             break;
@@ -587,8 +585,8 @@ MBTB::updateBTBEntry(
     }
 
     auto entry_to_write = buildUpdatedEntry(
-        entry, actual_taken, actual_target, existing_ptr, stream);
-    auto ticked_entry = TickedBTBEntry(entry_to_write, curTick());
+        entry, actual_taken, actual_target, existing_ptr, tag);
+    auto ticked_entry = TickedBTBEntry(entry_to_write, curTick(), stream.tid);
 
     if (found) {
         // Update in-place in SRAM set
@@ -609,13 +607,12 @@ BTBEntry
 MBTB::buildUpdatedEntry(const BTBEntry &entry,
                         bool actual_taken,
                         Addr actual_target,
-                        const BTBEntry* existing_entry,
-                        const PredictionUpdateContext &stream)
+                        const BTBEntry* existing_entry, Addr tag)
 {
     // Execution facts replace old attributes; only the live counter survives.
     auto entry_to_write = entry;
     // Always recalculate tag based on the actual PC being written
-    entry_to_write.tag = getTag(entry_to_write.branch.pc, stream.asidHash);
+    entry_to_write.tag = tag;
     // Keep a newly allocated conditional weakly taken, matching RTL.
     if (entry_to_write.branch.isCond) {
         if (existing_entry) {
@@ -688,7 +685,7 @@ MBTB::replaceOldestInSRAMSet(int sram_id,
         btbStats.updateReplaceValidOne++;
 
         // Insert evicted entry into victim cache
-        insertVictimCache(*entry_in_btb_now, tid);
+        insertVictimCache(*entry_in_btb_now);
     }
     btbStats.updateReplace++;
     DPRINTF(BTB, "BTB: Replacing entry with tag %#lx, pc %#lx in set %#lx\n",
@@ -769,7 +766,7 @@ MBTB::update(
  * Victim cache operations implementation
  */
 std::vector<MBTB::TickedBTBEntry>
-MBTB::lookupVictimCache(Addr block_pc, ThreadID tid, uint8_t asidHash)
+MBTB::lookupVictimCache(Addr block_pc, ThreadID tid)
 {
     std::vector<TickedBTBEntry> results;
     const Addr end = predictionBlockEnd(block_pc, predictWidth);
@@ -779,7 +776,7 @@ MBTB::lookupVictimCache(Addr block_pc, ThreadID tid, uint8_t asidHash)
         if (!entry.valid) continue;
 
         if (entry.branch.pc >= block_pc && entry.branch.pc < end) {
-            Addr current_tag = getTag(entry.branch.pc, asidHash);
+            Addr current_tag = getTag(entry.branch.pc, tid);
             if (entry.tag == current_tag) {
                 results.push_back(entry);
                 DPRINTF(BTB, "Victim cache hit for pc %#lx\n", entry.branch.pc);
@@ -793,8 +790,7 @@ MBTB::lookupVictimCache(Addr block_pc, ThreadID tid, uint8_t asidHash)
 }
 
 std::vector<MBTB::TickedBTBEntry>
-MBTB::lookupVictimCacheNoSideEffect(Addr block_pc, ThreadID tid,
-                                   uint8_t asidHash) const
+MBTB::lookupVictimCacheNoSideEffect(Addr block_pc, ThreadID tid) const
 {
     std::vector<TickedBTBEntry> results;
     const Addr end = predictionBlockEnd(block_pc, predictWidth);
@@ -805,7 +801,7 @@ MBTB::lookupVictimCacheNoSideEffect(Addr block_pc, ThreadID tid,
         }
 
         if (entry.branch.pc >= block_pc && entry.branch.pc < end) {
-            Addr current_tag = getTag(entry.branch.pc, asidHash);
+            Addr current_tag = getTag(entry.branch.pc, tid);
             if (entry.tag == current_tag) {
                 results.push_back(entry);
             }
@@ -819,31 +815,21 @@ MBTB::lookupVictimCacheNoSideEffect(Addr block_pc, ThreadID tid,
 bool
 MBTB::eraseFromVictimCacheByPC(Addr pc, Addr tag, ThreadID tid)
 {
-    // Shared SRAM writes are visible to every thread, so invalidate matching
-    // entries in all private VCs. Partitioned SRAM writes affect only this tid.
-    // Match the ASID-derived tag too, preserving other address spaces' entries.
-    const unsigned firstTid = usesTidPartitionedStorage() ? tid : 0;
-    const unsigned endTid = usesTidPartitionedStorage() ?
-        tid + 1 : victimCaches.size();
-    bool erased = false;
-    for (unsigned cacheTid = firstTid; cacheTid < endTid; ++cacheTid) {
-        for (auto &entry : victimCaches[cacheTid]) {
-            if (entry.valid && entry.branch.pc == pc && entry.tag == tag) {
-                entry.valid = false;
-                erased = true;
-                break;
-            }
+    for (auto &entry : victimCaches[tid]) {
+        if (entry.valid && entry.branch.pc == pc && entry.tag == tag) {
+            entry.valid = false;
+            return true;
         }
     }
-    return erased;
+    return false;
 }
 
 void
-MBTB::insertVictimCache(const TickedBTBEntry& evicted_entry, ThreadID tid)
+MBTB::insertVictimCache(const TickedBTBEntry& evicted_entry)
 {
     if (victimCacheSize == 0) return;
 
-    auto &victimCache = victimCaches[tid];
+    auto &victimCache = victimCaches[evicted_entry.owner];
 
     // 1) If same PC exists, update and refresh tick
     for (auto &entry : victimCache) {

@@ -168,7 +168,7 @@ BTBMGSC::BTBMGSC()
       pTableIdxWidth(6),
       pHistLen({4}),
       biasTableNum(1),
-      biasTableIdxWidth(5),
+      biasTableIdxWidth(6),
       scCountersWidth(6),
       thresholdTablelogSize(4),
       updateThresholdWidth(12),
@@ -348,19 +348,13 @@ BTBMGSC::calculatePercsum(const std::vector<std::vector<std::vector<int16_t>>> &
 /**
  * Find weight in a weight table for a given PC
  * @param weightTable The weight table to search
- * @param tableIndex Index to use for the table
  * @param pc PC to match against
  * @return Found weight or 0 if not found
  */
 int
-BTBMGSC::findWeight(const std::vector<int16_t> &weightTable, Addr pc,
-                    uint8_t asidHash)
+BTBMGSC::findWeight(const std::vector<int16_t> &weightTable, Addr pc)
 {
-    auto mask = (1 << weightTableIdxWidth) - 1;
-    auto pcHash = ((pc >> instShiftAmt) ^ ((pc >> instShiftAmt) >> 2)) & mask;
-    pcHash = xorAsidHashIntoIndex(pcHash, weightTableIdxWidth, asidHash);
-    auto &entry = weightTable[pcHash];
-    return entry;
+    return weightTable[getPcIndex(pc, weightTableIdxWidth)];
 }
 
 
@@ -373,20 +367,13 @@ BTBMGSC::calculateScaledPercsum(int weight, int percsum)
 /**
  * Find threshold in a threshold table for a given PC
  * @param thresholdTable The threshold table to search
- * @param tableIndex Index to use for the table
  * @param pc PC to match against
- * @param defaultValue Default value to return if not found
  * @return Found threshold or default value if not found
  */
 int
-BTBMGSC::findThreshold(const std::vector<int16_t> &thresholdTable, Addr pc,
-                       uint8_t asidHash)
+BTBMGSC::findThreshold(const std::vector<int16_t> &thresholdTable, Addr pc)
 {
-    auto mask = (1 << thresholdTablelogSize) - 1;
-    auto pcHash = ((pc >> instShiftAmt) ^ ((pc >> instShiftAmt) >> 2)) & mask;
-    pcHash = xorAsidHashIntoIndex(pcHash, thresholdTablelogSize, asidHash);
-    auto &entry = thresholdTable[pcHash];
-    return entry;
+    return thresholdTable[getPcIndex(pc, thresholdTablelogSize)];
 }
 
 /**
@@ -415,7 +402,7 @@ BTBMGSC::calculateWeightScaleDiff(int total_sum, int scale_percsum, int percsum)
 BTBMGSC::MgscPrediction
 BTBMGSC::generateSinglePrediction(const BranchPrediction &btb_entry, const Addr &startPC,
                                   const TageInfoForMGSC &tage_info,
-                                  ThreadID tid, uint8_t asidHash)
+                                  ThreadID tid)
 {
     DPRINTF(MGSC, "generateSinglePrediction for btbEntry: %#lx\n",
             btb_entry.branch.pc);
@@ -424,16 +411,14 @@ BTBMGSC::generateSinglePrediction(const BranchPrediction &btb_entry, const Addr 
     // Calculate indices for all tables
     for (unsigned int i = 0; i < bwTableNum; ++i) {
         bwIndex[i] = getHistIndex(startPC, bwTableIdxWidth - numCtrsPerLineBits,
-                                  state.indexBwFoldedHist[i].get(), asidHash,
-                                  tid);
+                                  state.indexBwFoldedHist[i].get(), tid);
     }
 
     const Addr localHistoryIndex =
-        getPcIndex(startPC, log2(numEntriesFirstLocalHistories), asidHash);
+        getPcIndex(startPC, log2(numEntriesFirstLocalHistories));
     for (unsigned int i = 0; i < lTableNum; ++i) {
         lIndex[i] = getHistIndex(startPC, lTableIdxWidth - numCtrsPerLineBits,
-                                 state.indexLFoldedHist[localHistoryIndex][i].get(),
-                                 asidHash, tid);
+                                 state.indexLFoldedHist[localHistoryIndex][i].get(), tid);
     }
     // std::string buf;
     // boost::to_string(indexLFoldedHist[getPcIndex(startPC, log2(numEntriesFirstLocalHistories))][0].getAsBitset(), buf);
@@ -441,50 +426,47 @@ BTBMGSC::generateSinglePrediction(const BranchPrediction &btb_entry, const Addr 
 
     for (unsigned int i = 0; i < iTableNum; ++i) {
         iIndex[i] = getHistIndex(startPC, iTableIdxWidth - numCtrsPerLineBits,
-                                 state.indexIFoldedHist[i].get(), asidHash,
-                                 tid);
+                                 state.indexIFoldedHist[i].get(), tid);
     }
 
     for (unsigned int i = 0; i < gTableNum; ++i) {
         gIndex[i] = getHistIndex(startPC, gTableIdxWidth - numCtrsPerLineBits,
-                                 state.indexGFoldedHist[i].get(), asidHash,
-                                 tid);
+                                 state.indexGFoldedHist[i].get(), tid);
     }
 
     for (unsigned int i = 0; i < pTableNum; ++i) {
         pIndex[i] = getHistIndex(startPC, pTableIdxWidth - numCtrsPerLineBits,
-                                 state.indexPFoldedHist[i].get(), asidHash,
-                                 tid);
+                                 state.indexPFoldedHist[i].get(), tid);
     }
 
     for (unsigned int i = 0; i < biasTableNum; ++i) {
         biasIndex[i] = getBiasIndex(startPC, biasTableIdxWidth - numCtrsPerLineBits, tage_info.tage_main_taken,
-                                    tage_info.tage_pred_conf_low, asidHash,
+                                    tage_info.tage_pred_conf_low,
                                     tid);
     }
 
     int bw_percsum = enableBwTable ? calculatePercsum(bwTable, bwIndex, bwTableNum, btb_entry.branch.pc) : 0;
-    int bw_weight = findWeight(bwWeightTable, btb_entry.branch.pc, asidHash);
+    int bw_weight = findWeight(bwWeightTable, startPC);
     int bw_scaled_percsum = calculateScaledPercsum(bw_weight, bw_percsum);
 
     int l_percsum = enableLTable ? calculatePercsum(lTable, lIndex, lTableNum, btb_entry.branch.pc) : 0;
-    int l_weight = findWeight(lWeightTable, btb_entry.branch.pc, asidHash);
+    int l_weight = findWeight(lWeightTable, startPC);
     int l_scaled_percsum = calculateScaledPercsum(l_weight, l_percsum);
 
     int i_percsum = enableITable ? calculatePercsum(iTable, iIndex, iTableNum, btb_entry.branch.pc) : 0;
-    int i_weight = findWeight(iWeightTable, btb_entry.branch.pc, asidHash);
+    int i_weight = findWeight(iWeightTable, startPC);
     int i_scaled_percsum = calculateScaledPercsum(i_weight, i_percsum);
 
     int g_percsum = enableGTable ? calculatePercsum(gTable, gIndex, gTableNum, btb_entry.branch.pc) : 0;
-    int g_weight = findWeight(gWeightTable, btb_entry.branch.pc, asidHash);
+    int g_weight = findWeight(gWeightTable, startPC);
     int g_scaled_percsum = calculateScaledPercsum(g_weight, g_percsum);
 
     int p_percsum = enablePTable ? calculatePercsum(pTable, pIndex, pTableNum, btb_entry.branch.pc) : 0;
-    int p_weight = findWeight(pWeightTable, btb_entry.branch.pc, asidHash);
+    int p_weight = findWeight(pWeightTable, startPC);
     int p_scaled_percsum = calculateScaledPercsum(p_weight, p_percsum);
 
     int bias_percsum = enableBiasTable ? calculatePercsum(biasTable, biasIndex, biasTableNum, btb_entry.branch.pc) : 0;
-    int bias_weight = findWeight(biasWeightTable, btb_entry.branch.pc, asidHash);
+    int bias_weight = findWeight(biasWeightTable, startPC);
     int bias_scaled_percsum = calculateScaledPercsum(bias_weight, bias_percsum);
 
     // Calculate total sum of all weighted percsums
@@ -494,7 +476,7 @@ BTBMGSC::generateSinglePrediction(const BranchPrediction &btb_entry, const Addr 
     // Find thresholds
     // pc-indexed threshold table (only if enabled)
     int p_update_thres =
-        enablePCThreshold ? findThreshold(pUpdateThreshold, btb_entry.branch.pc, asidHash) : 0;
+        enablePCThreshold ? findThreshold(pUpdateThreshold, startPC) : 0;
 
     int total_thres = (updateThreshold / 8) + p_update_thres;
     // Threshold is used as a confidence gate; avoid negative values which
@@ -551,7 +533,7 @@ BTBMGSC::generateSinglePrediction(const BranchPrediction &btb_entry, const Addr 
 void
 BTBMGSC::lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEntries,
                       const std::unordered_map<Addr, TageInfoForMGSC> &tageInfoForMgscs,
-                      ThreadID tid, uint8_t asidHash)
+                      ThreadID tid)
 {
     DPRINTF(MGSC, "lookupHelper startAddr: %#lx\n", startPC);
 
@@ -562,14 +544,13 @@ BTBMGSC::lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEnt
             auto tage_info = tageInfoForMgscs.find(btb_entry.branch.pc);
             panic_if(tage_info == tageInfoForMgscs.end() && !allowMissingTageInfo,
                      "MGSC missing TAGE info for conditional branch pc %#lx "
-                     "startPC %#lx tid %u asidHash %#x",
-                     btb_entry.branch.pc, startPC, static_cast<unsigned>(tid),
-                     static_cast<unsigned>(asidHash));
+                     "startPC %#lx tid %u",
+                     btb_entry.branch.pc, startPC, static_cast<unsigned>(tid));
 
             const TageInfoForMGSC missing_tage_info;
             const auto &info =
                 tage_info != tageInfoForMgscs.end() ? tage_info->second : missing_tage_info;
-            auto pred = generateSinglePrediction(btb_entry, startPC, info, tid, asidHash);
+            auto pred = generateSinglePrediction(btb_entry, startPC, info, tid);
             btb_entry.taken = pred.taken;
             threadMeta[tid]->preds.insert_or_assign(
                 btb_entry.branch.pc, std::move(pred));
@@ -595,7 +576,6 @@ BTBMGSC::putPCHistory(Addr stream_start, const boost::dynamic_bitset<> &history,
 {
     const ThreadID tid = predictorTid(stagePreds);
     const auto &state = historyState(tid);
-    const uint8_t asidHash = stagePreds.empty() ? 0 : stagePreds.front().asidHash;
     DPRINTF(MGSC, "putPCHistory startAddr: %#lx\n", stream_start);
 
     // IMPORTANT: when this function is called,
@@ -618,8 +598,7 @@ BTBMGSC::putPCHistory(Addr stream_start, const boost::dynamic_bitset<> &history,
         // TODO: only lookup once for one btb entry in different stages
         auto &stage_pred = stagePreds[s];
         lookupHelper(stream_start, stage_pred.btbEntries,
-                     stage_pred.tageInfoForMgscs, tid,
-                     asidHash);
+                     stage_pred.tageInfoForMgscs, tid);
     }
 }
 
@@ -664,7 +643,7 @@ BTBMGSC::refreshPredictionMeta(Addr startAddr,
 
         meta->preds[btb_entry.branch.pc] =
             generateSinglePrediction(btb_entry, startAddr, tage_info->second,
-                                     pred.tid, pred.asidHash);
+                                     pred.tid);
     }
 }
 
@@ -707,18 +686,15 @@ BTBMGSC::updatePredTable(std::vector<std::vector<std::vector<int16_t>>> &table,
  * - Allow adaptive tuning of the prediction mechanism
  *
  * @param weightTable The weight table to update
- * @param tableIndex Index to use for the table (typically derived from PC)
  * @param pc PC to match against for finding the right entry
  * @param weight_scale_diff Whether weight scaling affects prediction outcome
  * @param percsum_matches_actual Whether the raw percsum correctly predicted the outcome
  */
 void
-BTBMGSC::updateWeightTable(std::vector<int16_t> &weightTable, Addr tableIndex, Addr pc, bool weight_scale_diff,
+BTBMGSC::updateWeightTable(std::vector<int16_t> &weightTable, Addr pc, bool weight_scale_diff,
                            bool percsum_matches_actual)
 {
-    auto mask = (1 << weightTableIdxWidth) - 1;
-    auto pcHash = ((pc >> instShiftAmt) ^ ((pc >> instShiftAmt) >> 2)) & mask;
-    auto &entry = weightTable[pcHash];
+    auto &entry = weightTable[getPcIndex(pc, weightTableIdxWidth)];
     // Only update if weight scale could affect prediction
     if (weight_scale_diff) {
         // Increase weight if percsum was correct, decrease if incorrect
@@ -737,18 +713,14 @@ BTBMGSC::updateWeightTable(std::vector<int16_t> &weightTable, Addr tableIndex, A
  * - Control the confidence level required to override TAGE prediction
  * - Are initialized to a default value when newly allocated
  *
- * @param tableIndex Index to use for the table (typically derived from PC)
  * @param pc PC to match against for finding the right entry
  * @param update_condition Whether to update the counter (typically when TAGE and SC disagree)
  * @param update_direction Direction to update (true=increment, false=decrement)
  */
 void
-BTBMGSC::updatePCThresholdTable(Addr pc, uint8_t asidHash, bool update_direction)
+BTBMGSC::updatePCThresholdTable(Addr pc, bool update_direction)
 {
-    auto mask = (1 << thresholdTablelogSize) - 1;
-    auto pcHash = ((pc >> instShiftAmt) ^ ((pc >> instShiftAmt) >> 2)) & mask;
-    pcHash = xorAsidHashIntoIndex(pcHash, thresholdTablelogSize, asidHash);
-    auto &entry = pUpdateThreshold[pcHash];
+    auto &entry = pUpdateThreshold[getPcIndex(pc, thresholdTablelogSize)];
     updateCounter(update_direction, pUpdateThresholdWidth, entry);
 }
 
@@ -918,9 +890,7 @@ BTBMGSC::updateSinglePredictor(
 
         // Only update tables if prediction was wrong or confidence was low
     if (sc_pred_taken != actual_taken || abs(total_sum) < (total_thres / 2)) {
-        // get weight table index from startPC
-        Addr weightTableIdx = getPcIndex(stream.startPC, weightTableIdxWidth,
-                                         stream.asidHash);
+        const Addr startPC = stream.startPC;
         bool threshold_inc = (sc_pred_taken != actual_taken);
         if (threshold_inc) {
             mgscStats.pcThresholdInc++;
@@ -932,37 +902,37 @@ BTBMGSC::updateSinglePredictor(
 
         // Update BW tables
         updatePredTable(bwTable, pred.bwIndex, bwTableNum, pc, actual_taken);
-        updateWeightTable(bwWeightTable, weightTableIdx, pc, pred.bw_weight_scale_diff,
+        updateWeightTable(bwWeightTable, startPC, pred.bw_weight_scale_diff,
                           (pred.bw_percsum >= 0) == actual_taken);
 
         // Update L tables
         updatePredTable(lTable, pred.lIndex, lTableNum, pc, actual_taken);
-        updateWeightTable(lWeightTable, weightTableIdx, pc, pred.l_weight_scale_diff,
+        updateWeightTable(lWeightTable, startPC, pred.l_weight_scale_diff,
                           (pred.l_percsum >= 0) == actual_taken);
 
         // Update I tables
         updatePredTable(iTable, pred.iIndex, iTableNum, pc, actual_taken);
-        updateWeightTable(iWeightTable, weightTableIdx, pc, pred.i_weight_scale_diff,
+        updateWeightTable(iWeightTable, startPC, pred.i_weight_scale_diff,
                           (pred.i_percsum >= 0) == actual_taken);
 
         // Update G tables
         updatePredTable(gTable, pred.gIndex, gTableNum, pc, actual_taken);
-        updateWeightTable(gWeightTable, weightTableIdx, pc, pred.g_weight_scale_diff,
+        updateWeightTable(gWeightTable, startPC, pred.g_weight_scale_diff,
                           (pred.g_percsum >= 0) == actual_taken);
 
         // Update P tables
         updatePredTable(pTable, pred.pIndex, pTableNum, pc, actual_taken);
-        updateWeightTable(pWeightTable, weightTableIdx, pc, pred.p_weight_scale_diff,
+        updateWeightTable(pWeightTable, startPC, pred.p_weight_scale_diff,
                           (pred.p_percsum >= 0) == actual_taken);
 
         // Update bias tables
         updatePredTable(biasTable, pred.biasIndex, biasTableNum, pc, actual_taken);
-        updateWeightTable(biasWeightTable, weightTableIdx, pc, pred.bias_weight_scale_diff,
+        updateWeightTable(biasWeightTable, startPC, pred.bias_weight_scale_diff,
                           (pred.bias_percsum >= 0) == actual_taken);
 
         // Update PC-indexed threshold table (only if enabled)
         if (enablePCThreshold) {
-            updatePCThresholdTable(pc, stream.asidHash,
+            updatePCThresholdTable(startPC,
                                    sc_pred_taken != actual_taken);
         }
 
@@ -1050,8 +1020,7 @@ BTBMGSC::updateCounter<uint64_t>(bool taken, unsigned width, uint64_t &counter);
 
 
 Addr
-BTBMGSC::getHistIndex(Addr pc, unsigned tableIndexBits, uint64_t foldedHist,
-                      uint8_t asidHash, ThreadID tid)
+BTBMGSC::getHistIndex(Addr pc, unsigned tableIndexBits, uint64_t foldedHist, ThreadID tid)
 {
     const unsigned localIndexBits = partitionIndexBits(tableIndexBits);
     Addr mask = (1ULL << localIndexBits) - 1;
@@ -1060,14 +1029,13 @@ BTBMGSC::getHistIndex(Addr pc, unsigned tableIndexBits, uint64_t foldedHist,
     Addr pcBits = (pc >> blockSizeShift) & mask;
     Addr foldedBits = foldedHist & mask;
 
-    const Addr localIndex = xorAsidHashIntoIndex(
-        pcBits ^ foldedBits, localIndexBits, asidHash);
+    const Addr localIndex = pcBits ^ foldedBits;
     return partitionIndex(localIndex, 1ULL << tableIndexBits, tid);
 }
 
 Addr
 BTBMGSC::getBiasIndex(Addr pc, unsigned tableIndexBits, bool lowbit0,
-                      bool lowbit1, uint8_t asidHash, ThreadID tid)
+                      bool lowbit1, ThreadID tid)
 {
     const unsigned localIndexBits = partitionIndexBits(tableIndexBits);
     assert(localIndexBits >= 2);
@@ -1076,20 +1044,17 @@ BTBMGSC::getBiasIndex(Addr pc, unsigned tableIndexBits, bool lowbit0,
     // Extract lower bits of PC directly and combine with low bits
     Addr pcBits = (pc >> blockSizeShift) & mask;
     unsigned index = (pcBits << 2) + (lowbit1 << 1) + lowbit0;
-    const Addr localIndex = xorAsidHashIntoIndex(
-        index, localIndexBits, asidHash);
-    return partitionIndex(localIndex, 1ULL << tableIndexBits, tid);
+    return partitionIndex(index, 1ULL << tableIndexBits, tid);
 }
 
 Addr
-BTBMGSC::getPcIndex(Addr pc, unsigned tableIndexBits, uint8_t asidHash)
+BTBMGSC::getPcIndex(Addr pc, unsigned tableIndexBits)
 {
     // Create mask to extract tableIndexBits from PC
     Addr mask = (1ULL << tableIndexBits) - 1;
 
     // Extract lower bits of PC directly without bitset
-    Addr baseIndex = (pc >> blockSizeShift) & mask;
-    return xorAsidHashIntoIndex(baseIndex, tableIndexBits, asidHash);
+    return (pc >> blockSizeShift) & mask;
 }
 
 template<typename T>
@@ -1249,7 +1214,7 @@ BTBMGSC::specUpdateLHist(const std::vector<boost::dynamic_bitset<>> &history,
 {
     auto &state = historyState(pred.tid);
     const Addr localHistoryIndex =
-        getPcIndex(pred.bbStart, log2(numEntriesFirstLocalHistories), pred.asidHash);
+        getPcIndex(pred.bbStart, log2(numEntriesFirstLocalHistories));
     doUpdateHist(history[localHistoryIndex], update.shamt, update.taken,
                  state.indexLFoldedHist[localHistoryIndex]);
 }
@@ -1421,8 +1386,7 @@ BTBMGSC::recoverLHist(
         }
     }
     const Addr localHistoryIndex =
-        getPcIndex(context.startPC, log2(numEntriesFirstLocalHistories),
-                   context.asidHash);
+        getPcIndex(context.startPC, log2(numEntriesFirstLocalHistories));
     doUpdateHist(history[localHistoryIndex], update.shamt, update.taken,
                  state.indexLFoldedHist[localHistoryIndex]);
 }

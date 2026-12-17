@@ -179,6 +179,12 @@ class TimedBaseBTBPredictor: public SimObject
             totalEntries;
     }
 
+    // Only shared tables need a thread discriminator in their tags.
+    Addr taggedKey(Addr tag, ThreadID tid) const
+    {
+        return usesTidPartitionedStorage() ? tag : tag ^ tid;
+    }
+
     bool usesTidPartitionedStorage() const { return smtTidPartitioned; }
 
 private:

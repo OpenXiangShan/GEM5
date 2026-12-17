@@ -21,7 +21,6 @@ namespace test
 FetchTarget createStream(Addr startPC, FullBTBPrediction &pred, AheadBTB *abtb) {
     FetchTarget stream;
     stream.tid = pred.tid;
-    stream.asidHash = pred.asidHash;
     stream.startPC = startPC;
     Addr fallThroughAddr = pred.getFallThrough(abtb->predictWidth);
     stream.isHit = pred.btbEntries.size() > 0; // TODO: fix isHit and falseHit
@@ -48,11 +47,10 @@ makeBranchOutcome(bool taken, Addr brPc, Addr target, bool isCond,
 }
 
 FullBTBPrediction makePrediction(Addr startPC, AheadBTB *abtb,
-                                 ThreadID tid = 0, uint8_t asidHash = 0) {
+                                 ThreadID tid = 0) {
     std::vector<FullBTBPrediction> stagePreds(2);  // 2 stages
     for (int i = 0; i < stagePreds.size(); i++) {
         stagePreds[i].tid = tid;
-        stagePreds[i].asidHash = asidHash;
         stagePreds[i].bbStart = startPC;
         stagePreds[i].predSource = i;
     }
@@ -103,6 +101,28 @@ protected:
         return stream;
     }
 };
+
+TEST_F(ABTBTest, SharedSetKeepsSamePcTargetsSeparate)
+{
+    AheadBTB shared(16, 20, 4, 0, 2);
+    const Addr previous = 0x1000;
+    const Addr start = 0x2000;
+    for (ThreadID tid : {0, 1}) {
+        makePrediction(previous, &shared, tid);
+        auto pred = makePrediction(start, &shared, tid);
+        ASSERT_TRUE(pred.btbEntries.empty());
+        auto stream = createStream(start, pred, &shared);
+        stream.previousPCs.push(previous);
+        updateABTB(stream, &shared, makeBranchOutcome(
+            true, start + 4, 0x3000 + tid * 0x100, false));
+    }
+    for (ThreadID tid : {0, 1}) {
+        makePrediction(previous, &shared, tid);
+        auto pred = makePrediction(start, &shared, tid);
+        ASSERT_EQ(pred.btbEntries.size(), 1);
+        EXPECT_EQ(pred.btbEntries.front().branch.target, 0x3000 + tid * 0x100);
+    }
+}
 
 TEST_F(ABTBTest, LookupHitProtectsOldestWayFromEviction)
 {
