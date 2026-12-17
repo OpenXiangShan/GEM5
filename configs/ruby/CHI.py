@@ -94,7 +94,7 @@ def create_system(
     if options.chi_config:
         chi_defs = read_config_file(options.chi_config)
     elif options.topology == "CustomMesh":
-        m5.fatal("--noc-config must be provided if topology is CustomMesh")
+        m5.fatal("--chi-config must be provided if topology is CustomMesh")
     else:
         # Use the defaults from CHI_config
         from . import CHI_config as chi_defs
