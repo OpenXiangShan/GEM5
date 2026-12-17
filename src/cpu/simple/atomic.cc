@@ -394,7 +394,8 @@ AtomicSimpleCPU::readMem(Addr addr, uint8_t *data, unsigned size,
                                                  BaseMMU::Read);
         }
 
-        if (predicate && fault == NoFault && size > 1 && addr % size != 0) {
+        if (predicate && fault == NoFault && size > 1 && addr % size != 0 &&
+            !curStaticInst->isVector()) {
             fault = thread->getIsaPtr()->checkMemoryAlignment(req, addr, size, true);
         }
 
@@ -484,7 +485,8 @@ AtomicSimpleCPU::writeMem(uint8_t *data, unsigned size, Addr addr,
             fault = thread->mmu->translateAtomic(req, thread->getTC(),
                                                  BaseMMU::Write);
 
-        if (predicate && fault == NoFault && size > 1 && addr % size != 0) {
+        if (predicate && fault == NoFault && size > 1 && addr % size != 0 &&
+            !curStaticInst->isVector()) {
             fault = thread->getIsaPtr()->checkMemoryAlignment(req, addr, size, false);
         }
 
@@ -737,6 +739,10 @@ AtomicSimpleCPU::tick()
         }
         if (fault != NoFault || !t_info.stayAtPC)
             advancePC(fault);
+
+        // A sibling can keep the CPU running after this hart executes WFI.
+        if (thread->status() != ThreadContext::Active)
+            break;
     }
 
     if (tryCompleteDrain())

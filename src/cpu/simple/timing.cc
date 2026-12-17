@@ -656,7 +656,7 @@ TimingSimpleCPU::finishTranslation(WholeTranslationState *state)
     Fault fault = state->getFault();
     const auto &req = state->mainReq;
     if (fault == NoFault && req->getSize() > 1 &&
-        req->getVaddr() % req->getSize() != 0) {
+        req->getVaddr() % req->getSize() != 0 && !curStaticInst->isVector()) {
         auto check = [&](const RequestPtr &fragment) {
             return threadInfo[curThread]->thread->getIsaPtr()->checkMemoryAlignment(
                 fragment, req->getVaddr(), req->getSize(),
