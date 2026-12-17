@@ -620,9 +620,11 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
 
     // update stats here as we know the forwarding will succeed
     unsigned int pkt_size = pkt->hasData() ? pkt->getSize() : 0;
-    transDist[pkt->cmdToIndex()]++;
-    snoops++;
-    snoopTraffic += pkt_size;
+    if (!pkt->isVictimProbe()) {
+        transDist[pkt->cmdToIndex()]++;
+        snoops++;
+        snoopTraffic += pkt_size;
+    }
 
     // we should only see express snoops from caches
     assert(pkt->isExpressSnoop());
@@ -648,16 +650,20 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
         }
         auto [probe, latency] = snoopFilter->lookupVictimProbe(pkt, port);
         pkt->headerDelay += latency * clockPeriod();
-        snoopFanout.sample(probe ? 1 : 0);
         if (!probe) {
             return;
         }
 
+        const auto request_cmd = pkt->cmdToIndex();
         port.sendTimingSnoopReq(pkt);
         if (pkt->needsVictimProbeRetry()) {
             return;
         }
         assert(pkt->isResponse());
+        // Count only accepted probes, excluding filter checks and retries.
+        transDist[request_cmd]++;
+        ++snoops;
+        snoopFanout.sample(1);
         snoopFilter->finishVictimProbe(pkt, port);
         // The L1D returns the coherence result in place. Charge both
         // directions before the L2 can release the victim.
