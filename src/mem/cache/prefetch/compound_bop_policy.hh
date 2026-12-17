@@ -517,7 +517,7 @@ marginalCoverage(uint32_t extra_coverage, uint32_t overlap)
 template <typename Overlap>
 size_t
 pickMarginal(const std::vector<StudentEntry> &entries, size_t primary,
-             size_t runner, Overlap overlap)
+             size_t runner, Overlap overlap, bool break_ties = false)
 {
     const auto score = [&](size_t i) {
         return marginalCoverage(entries[i].currentCoverage, overlap(primary, i));
@@ -530,7 +530,8 @@ pickMarginal(const std::vector<StudentEntry> &entries, size_t primary,
             continue;
         }
         const auto value = score(i);
-        if (value > gain) {
+        if (value > gain || (break_ties && value == gain &&
+                selectionKey(entries[i]) > selectionKey(entries[best]))) {
             best = i;
             gain = value;
         }
@@ -549,6 +550,30 @@ inline bool
 meetsThreshold(uint32_t count, unsigned pct, uint32_t total)
 {
     return uint64_t(count) * 100 >= uint64_t(pct) * total;
+}
+
+// The V total winner can differ from the best V marginal. On a flip
+// the old P primary becomes the only extra considered for this phase.
+inline bool
+flipPrimary(uint32_t p_coverage, uint32_t v_coverage, uint32_t overlap,
+            uint32_t samples, unsigned primary_pct, unsigned extra_pct)
+{
+    return samples && meetsThreshold(p_coverage, primary_pct, samples) &&
+        meetsThreshold(v_coverage, primary_pct, samples) &&
+        !meetsThreshold(marginalCoverage(v_coverage, overlap),
+                        extra_pct, samples);
+}
+
+inline std::optional<Family>
+globalPort(Family logical, std::optional<Family> first, bool borrow)
+{
+    if (!first || *first != logical) {
+        return logical;
+    }
+    if (!borrow) {
+        return std::nullopt;
+    }
+    return logical == Family::VBOP ? Family::PBOP : Family::VBOP;
 }
 
 // Compare against the original two domain winners. Keep the old pair on
@@ -697,6 +722,7 @@ class OverwriteFifo
         return value;
     }
 
+    bool full() const { return queue.size() == capacity; }
     bool empty() const { return queue.empty(); }
     size_t size() const { return queue.size(); }
 

@@ -83,6 +83,7 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     const bool offloadLowAccuracy;
 
     uint64_t activeAccessSeq{0};
+    bool activePrefetchMerge{false};
 
     std::pair<bool, PrefetchSourceType> probeLateInPFQ(
         const PrefetchInfo &pfi) const;

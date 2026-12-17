@@ -916,6 +916,20 @@ class CompoundBOPPrefetcher(QueuedPrefetcher):
         for x in (magnitude, -magnitude)
     ] + [-32], "PBOP family offsets merged into the sorted Teacher body")
 
+    delivery_model = Param.Bool(
+        False, "Model delivery Compound BOP ports, queues and phase fences")
+    delivery_borrow_port = Param.Bool(
+        False, "Let Global use the free physical input after logical gating")
+    delivery_global_feedback = Param.Unsigned(
+        0, "Global voting targets: 0 miss, 1 also BOP hits, 2 all trained hits")
+    delivery_hold_pct = Param.Unsigned(
+        0, "Give a strong winner one retest ahead of a different nominee")
+    delivery_global_fallback = Param.Bool(
+        False, "Allow a verified Global when fixed Student falls back to Teacher")
+    delivery_second_chance = Param.Bool(
+        True, "Give a strong overlapping VBOP winner a second chance")
+    delivery_repeat_hits = Param.Bool(
+        False, "Also train on repeated ever-prefetched gem5 hits")
     teacher_tests_per_access = Param.Unsigned(
         2, "Number of ordered Teacher offset tests per demand access")
     teacher_score_max = Param.Unsigned(20, "Teacher score phase threshold")

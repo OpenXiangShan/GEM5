@@ -517,6 +517,42 @@ def configure_l2_compound_bop(prefetcher):
         is_sub_prefetcher=True)
 
 
+def _configure_delivery_bop(prefetcher, profile):
+    # XSCache de1bc28f6f. The fixed and Global profiles share the same
+    # Teacher, Student phase boundary, gate and domain buffer resources.
+    prefetcher.enable_bop = True
+    prefetcher.use_compound_bop = True
+    bop = prefetcher.compound_bop
+    bop.delivery_model = True
+    bop.teacher_score_max = 24
+    bop.teacher_round_max = 33
+    bop.student_vbop_slots = 2
+    bop.student_pbop_slots = 6
+    bop.student_broadcast_vbop = True
+    bop.student_marginal_extra = True
+    bop.student_primary_coverage_threshold_pct = 33
+    bop.student_extra_marginal_threshold_pct = 3
+    bop.recent_filter_entries = 0
+    if profile == "global":
+        # Repurpose two P planes for the trial and its delayed Extra mirror.
+        bop.student_pbop_slots = 4
+        bop.student_global_mode = 2
+        bop.student_global_route = 3
+        bop.student_global_min_votes = 3
+        bop.student_global_miss_only = True
+        bop.student_global_early = True
+        bop.student_global_source_depth = 16
+        bop.student_global_region_bits = 8
+        bop.student_global_verify = 7
+        bop.student_global_min_gain_pct = 2
+        bop.student_global_delay_entries = 0
+        bop.student_global_primary_policy = 2
+        bop.student_global_retest = True
+        bop.student_global_renew_pct = 4
+        bop.student_global_pair_reset = 3
+        bop.delivery_borrow_port = True
+
+
 def _configure_l2_composite_kmh_align(prefetcher):
     # RTL-aligned L2CompositeWithWorker profile.
     prefetcher.enable_cmc = False
@@ -546,6 +582,9 @@ def _configure_l2_composite(prefetcher, prefetcher_name, options):
     if options.kmh_align:
         assert prefetcher_name == 'L2CompositeWithWorkerPrefetcher'
         _configure_l2_composite_kmh_align(prefetcher)
+        profile = getattr(options, "compound_bop_profile", None)
+        if profile:
+            _configure_delivery_bop(prefetcher, profile)
     elif prefetcher_name == 'L2CompositeWithWorkerPrefetcher':
         _configure_l2_composite_default(prefetcher)
 

@@ -103,7 +103,8 @@ L2CompositeWithWorkerPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std:
                     bop_late, static_cast<int>(pf_source), pc, pfi.hasPC(),
                     context_id, pfi.hasContextId());
             }
-            compoundBOP->calculatePrefetch(pfi, addresses, bop_late);
+            compoundBOP->calculatePrefetch(
+                pfi, addresses, bop_late, activePrefetchMerge);
         } else {
             if (archDBer && archDBer->dumpBopInputTrace &&
                 activeAccessSeq != 0) {
@@ -210,7 +211,9 @@ L2CompositeWithWorkerPrefetcher::notify(const PacketPtr &pkt, const PrefetchInfo
     }
 
     WorkerPrefetcher::notify(pkt, pfi);
+    activePrefetchMerge = pkt->missOnLatePf;
     Queued::notify(pkt, pfi);
+    activePrefetchMerge = false;
     activeAccessSeq = 0;
 }
 

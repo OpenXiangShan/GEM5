@@ -353,6 +353,11 @@ def addCommonOptions(parser, configure_xiangshan=False):
                         help="Use KunminghuV3 ideal params, which take priority over command-line arguments.")
 
     parser.add_argument(
+        "--compound-bop-profile",
+        choices=("delivery", "global"),
+        help="Select the delivery or Global Compound BOP in aligned kmhv3")
+
+    parser.add_argument(
         "--ideal-l2-bop-mode",
         choices=("compound", "dual"),
         default="compound",

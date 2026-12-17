@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -31,7 +32,7 @@ class CompoundBOP : public Queued
         std::vector<AddrPriority> &addresses) override;
     using Queued::calculatePrefetch;
     void calculatePrefetch(const PrefetchInfo &pfi,
-        std::vector<AddrPriority> &addresses, bool late);
+        std::vector<AddrPriority> &addresses, bool late, bool merged = false);
 
     bool hasPFRequestsInBuffer() override;
     bool GetPFRequestsFromBuffer(
@@ -87,11 +88,15 @@ class CompoundBOP : public Queued
         Addr addr;
         ContextID context;
         bool secure;
+        Addr originPage = 0;
+        RequestorID source = 0;
+        bool write = false;
 
         bool operator==(const RecentKey &other) const
         {
             return addr == other.addr && context == other.context &&
-                secure == other.secure;
+                secure == other.secure && originPage == other.originPage &&
+                source == other.source && write == other.write;
         }
     };
 
@@ -116,6 +121,21 @@ class CompoundBOP : public Queued
             unsigned round_max, unsigned student_slots,
             unsigned student_delay_entries);
 
+        statistics::Scalar deliveryMerges;
+        statistics::Scalar deliveryHeld;
+        statistics::Scalar deliveryCommits;
+        statistics::Scalar deliveryHitCommits;
+        statistics::Scalar deliverySkippedHits;
+        statistics::Scalar deliveryTrainFull;
+        statistics::Scalar deliveryWriteStalls;
+        statistics::Scalar deliveryRrConflicts;
+        statistics::Scalar deliveryRrRetries;
+        statistics::Scalar deliveryFlips;
+        statistics::Scalar deliveryFull;
+        statistics::Scalar deliveryBorrowed;
+        statistics::Scalar deliveryBlocked;
+        statistics::Scalar deliveryHitVotes;
+        statistics::Scalar deliveryFallback;
         statistics::Scalar teacherPhaseCount;
         statistics::Scalar teacherTestCount;
         statistics::Scalar teacherRoundCount;
@@ -201,6 +221,13 @@ class CompoundBOP : public Queued
         statistics::Scalar extraQueueDelayMax;
     };
 
+    const bool delivery;
+    const bool borrowPort;
+    const unsigned globalFeedback;
+    const unsigned holdPct;
+    const bool globalFallback;
+    const bool secondChance;
+    const bool repeatHits;
     const unsigned teacherTestsPerAccess;
     const unsigned teacherScoreMax;
     const unsigned teacherRoundMax;
@@ -282,6 +309,25 @@ class CompoundBOP : public Queued
     uint64_t rrInsertCount = 0;
     EventFunctionWrapper rrDelayQueueEvent;
 
+    // The delivery scheduler advances only cycles with useful work. The
+    // DQ prefix already inserted in RR still occupies physical slots.
+    struct TrainEntry
+    {
+        std::unique_ptr<PrefetchInfo> pfi;
+        bool merged;
+    };
+    std::deque<TrainEntry> trainBuffer;
+    std::deque<StudentDelayQueueEntry> filterWrites;
+    std::vector<bool> rrValid;
+    size_t rrDone = 0;
+    unsigned rrReadMask = 0;
+    Tick nextTrain = 0;
+    Tick phaseFreeze = 0;
+    Tick phaseCommit = 0;
+    std::unique_ptr<PrefetchInfo> tail;
+    std::vector<int64_t> tailWinners;
+    EventFunctionWrapper deliveryEvent;
+
     std::vector<StudentEntry> studentEntries;
     std::vector<uint64_t> studentFilter;
     std::vector<uint32_t> crossFamilyOverlap;
@@ -351,7 +397,8 @@ class CompoundBOP : public Queued
     void insertIntoRR(const RREntry &entry);
     void enqueueRR(Addr addr, std::optional<uint8_t> source);
     void observeRoute(Addr line, std::optional<uint8_t> source, bool miss);
-    void scoreGlobalTrial(Addr line, const PrefetchInfo &pfi, uint64_t hits);
+    void scoreGlobalTrial(Addr line, const PrefetchInfo &pfi,
+                          uint64_t hits, bool merged);
     void enqueueFilterTrial(Addr addr);
     void writeDelayedSource(Addr addr);
     void clearFilterBits(uint64_t mask);
@@ -360,6 +407,11 @@ class CompoundBOP : public Queued
     void routeExtra(const PrefetchInfo &pfi, uint8_t source,
                     std::vector<SelectedOffset> &selected);
     void rrDelayQueueEventWrapper();
+    void scheduleDelivery(Tick when);
+    void deliveryStep();
+    void commitTraining(const PrefetchInfo &pfi, bool merged = false);
+    void issueOffsets(const PrefetchInfo &pfi, std::optional<uint8_t> source);
+    void consumeHistory(const DelayQueueEntry &ready);
     bool runTeacherTest(Addr addr, const PrefetchInfo &pfi,
         std::vector<int64_t> &qualified_winners);
     bool runTeacherTests(Addr addr, const PrefetchInfo &pfi,
@@ -386,7 +438,7 @@ class CompoundBOP : public Queued
     RecentKey recentKey(const PrefetchInfo &pfi, Addr addr) const;
     bool recentFilterAccept(const RecentKey &key);
     void enqueueCandidate(const PrefetchInfo &pfi, int64_t offset,
-        Role role, bool global);
+        Role role, bool global, Family port);
     void observeLocalFifoLate(const PrefetchInfo &pfi);
     void recordDownstreamLate(Addr addr);
     void recordRoleEvent(Addr addr, statistics::Scalar &primary_stat,

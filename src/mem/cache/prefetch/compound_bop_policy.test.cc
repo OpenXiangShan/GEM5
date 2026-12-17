@@ -8,6 +8,45 @@ namespace gem5::prefetch::compound_bop
 namespace
 {
 
+TEST(Delivery, SecondChanceUsesTheTotalWinnerAndReverseMarginal)
+{
+    EXPECT_TRUE(flipPrimary(45, 33, 31, 100, 33, 3));
+    EXPECT_FALSE(flipPrimary(45, 33, 30, 100, 33, 3));
+    EXPECT_FALSE(flipPrimary(45, 32, 32, 100, 33, 3));
+    EXPECT_FALSE(flipPrimary(32, 32, 32, 100, 33, 3));
+    EXPECT_FALSE(flipPrimary(0, 0, 0, 0, 0, 3));
+    EXPECT_TRUE(meetsThreshold(marginalCoverage(45, 31), 3, 100));
+    EXPECT_FALSE(meetsThreshold(marginalCoverage(34, 32), 3, 100));
+}
+
+TEST(Delivery, MarginalTiesUseTotalCoverageThenConfidence)
+{
+    std::vector<StudentEntry> entries{
+        {true, Family::VBOP, 64, 0, 0, 50},
+        {true, Family::PBOP, 1, 0, 0, 45},
+        {true, Family::PBOP, 2, 1, 0, 30},
+        {true, Family::PBOP, 3, 0, 0, 31},
+        {true, Family::PBOP, 4, 1, 0, 31},
+        {true, Family::PBOP, 7, 1, 0, 48, true},
+    };
+    const auto overlap = [](size_t, size_t i) {
+        return std::array<uint32_t, 6>{0, 45, 10, 11, 11, 0}.at(i);
+    };
+    EXPECT_EQ(pickMarginal(entries, 0, 1, overlap), 2);
+    EXPECT_EQ(pickMarginal(entries, 0, 1, overlap, true), 4);
+}
+
+TEST(Delivery, BorrowOnlyAnUnusedPhysicalPort)
+{
+    using F = Family;
+    EXPECT_EQ(globalPort(F::PBOP, std::nullopt, true), F::PBOP);
+    EXPECT_EQ(globalPort(F::VBOP, F::PBOP, false), F::VBOP);
+    EXPECT_EQ(globalPort(F::VBOP, F::PBOP, true), F::VBOP);
+    EXPECT_EQ(globalPort(F::PBOP, F::PBOP, true), F::VBOP);
+    EXPECT_EQ(globalPort(F::VBOP, F::VBOP, true), F::PBOP);
+    EXPECT_FALSE(globalPort(F::PBOP, F::PBOP, false));
+}
+
 TEST(VerifiedExtra, RequireEvidenceAndChargePreviousExtra)
 {
     EXPECT_FALSE(verifyExtra(0, 0, 512, 0, false));

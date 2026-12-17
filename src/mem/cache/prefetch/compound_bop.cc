@@ -82,6 +82,13 @@ CompoundBOP::familyIndex(Family family)
 
 CompoundBOP::CompoundBOP(const CompoundBOPPrefetcherParams &p)
     : Queued(p),
+      delivery(p.delivery_model),
+      borrowPort(p.delivery_borrow_port),
+      globalFeedback(p.delivery_global_feedback),
+      holdPct(p.delivery_hold_pct),
+      globalFallback(p.delivery_global_fallback),
+      secondChance(p.delivery_second_chance),
+      repeatHits(p.delivery_repeat_hits),
       teacherTestsPerAccess(p.teacher_tests_per_access),
       teacherScoreMax(p.teacher_score_max),
       teacherRoundMax(p.teacher_round_max),
@@ -150,6 +157,8 @@ CompoundBOP::CompoundBOP(const CompoundBOPPrefetcherParams &p)
       recentFilterEntries(p.recent_filter_entries),
       rrDelayQueueEvent(
           [this] { rrDelayQueueEventWrapper(); }, name() + ".rrDelay"),
+      rrValid(delivery ? rrEntries : 0),
+      deliveryEvent([this] { deliveryStep(); }, name() + ".delivery"),
       extraChoice(globalChoice),
       trainingTags(std::min<unsigned>(p.student_global_recent_entries, 256)),
       choiceInterval(p.student_global_choice_skip, p.student_global_choice_span),
@@ -160,6 +169,19 @@ CompoundBOP::CompoundBOP(const CompoundBOPPrefetcherParams &p)
           firstGlobal + (globalMode == GlobalMode::Off ? 0 : GlobalSlots),
           p.student_vbop_delay_queue_size)
 {
+    fatal_if(delivery && (!broadcastVBOP || timedPBOPOverlap ||
+            !marginalExtra || teacherTestsPerAccess != 2 || rrEntries < 4 ||
+            globalFeedback > 2 || recentFilterEntries ||
+            firstGlobal + (globalMode == GlobalMode::Off ? 0 : GlobalSlots) > 8 ||
+            (globalMode != GlobalMode::Off &&
+             (globalVerify != Verification::FilterFromRR || globalRoute != 3 ||
+              globalPrimaryPolicy == PrimaryPolicy::Mirror))),
+        "%s: delivery requires two lanes, four RR banks, shared V broadcast, "
+        "marginal selection, at most eight planes and buffer-only dedup", name());
+    fatal_if(holdPct && (!delivery || !globalRetest || holdPct > 100),
+        "%s: hold requires delivery retesting and at most 100%%", name());
+    fatal_if(!delivery && (borrowPort || globalFeedback || globalFallback ||
+            repeatHits), "%s: enable delivery_model for delivery options", name());
     fatal_if(teacherTestsPerAccess == 0,
         "%s: teacher_tests_per_access must be non-zero", name());
     fatal_if(teacherScoreMax == 0 || teacherRoundMax == 0,
@@ -199,7 +221,7 @@ CompoundBOP::CompoundBOP(const CompoundBOPPrefetcherParams &p)
              (globalPairReset > PairReset::ScoresOnly ||
               globalVerify != Verification::FilterFromRR ||
               globalPrimaryPolicy == PrimaryPolicy::Mirror ||
-              timedPBOPOverlap || broadcastVBOP),
+              timedPBOPOverlap || (broadcastVBOP && !delivery)),
         "%s: paired reset requires RR-fed scoring without a separate "
         "Primary mirror or delayed fixed broadcasts", name());
     fatal_if((globalPairReset == PairReset::CurrentExtra ||
@@ -427,6 +449,9 @@ CompoundBOP::testRR(Addr addr) const
 {
     const unsigned index = rrIndex(addr);
     const Addr tag = rrTag(addr);
+    if (delivery) {
+        return rrValid[index] && rrLeft[index].hashAddr == tag;
+    }
     return rrLeft[index].hashAddr == tag || rrRight[index].hashAddr == tag;
 }
 
@@ -434,6 +459,9 @@ void
 CompoundBOP::insertIntoRR(const RREntry &entry)
 {
     rrLeft[rrIndex(entry.fullAddr)] = entry;
+    if (delivery) {
+        rrValid[rrIndex(entry.fullAddr)] = true;
+    }
     rrInsertCount++;
     if (globalResidualTap) {
         if (residualHistory.size() == globalResidualTap) {
@@ -462,10 +490,27 @@ CompoundBOP::enqueueRR(Addr addr, std::optional<uint8_t> source)
         return;
     }
 
-    const Tick ready_tick = curTick() + rrDelayTicks;
+    const Tick ready_tick = (delivery ? nextCycle() : curTick()) + rrDelayTicks;
     rrDelayQueue.push_back({{addr, rrTag(addr)}, source, ready_tick});
-    if (!rrDelayQueueEvent.scheduled()) {
+    if (!delivery && !rrDelayQueueEvent.scheduled()) {
         schedule(rrDelayQueueEvent, ready_tick);
+    }
+}
+
+void
+CompoundBOP::consumeHistory(const DelayQueueEntry &ready)
+{
+    if (regionHistory && ready.source) {
+        regionHistory->insert(ready.rrEntry.fullAddr >> lBlkSize,
+                              *ready.source);
+    }
+    if (globalRoute && globalSourceDepth && ready.source &&
+            (!regionHistory || globalSourceDepth > 1)) {
+        if (routeHistory.size() == globalSourceDepth) {
+            routeHistory.pop_front();
+        }
+        routeHistory.push_back({
+            uint16_t(ready.rrEntry.fullAddr >> lBlkSize), *ready.source});
     }
 }
 
@@ -483,18 +528,7 @@ CompoundBOP::rrDelayQueueEventWrapper()
         } else if (skipExtraSources) {
             --skipExtraSources;
         }
-        if (regionHistory && ready.source) {
-            regionHistory->insert(ready.rrEntry.fullAddr >> lBlkSize,
-                                  *ready.source);
-        }
-        if (globalRoute && globalSourceDepth && ready.source &&
-                (!regionHistory || globalSourceDepth > 1)) {
-            if (routeHistory.size() == globalSourceDepth) {
-                routeHistory.pop_front();
-            }
-            routeHistory.push_back({
-                uint16_t(ready.rrEntry.fullAddr >> lBlkSize), *ready.source});
-        }
+        consumeHistory(ready);
         insertIntoRR(ready.rrEntry);
         rrDelayQueue.pop_front();
     }
@@ -551,8 +585,23 @@ CompoundBOP::runTeacherTests(Addr addr, const PrefetchInfo &pfi,
         std::vector<int64_t> &qualified_winners)
 {
     for (unsigned test = 0; test < teacherTestsPerAccess; ++test) {
+        if (delivery) {
+            const auto offset = teacherOffsets[teacherOffsetIndex].offset;
+            const unsigned bank = rrIndex(addr - offset * blkSize) & 3;
+            if (rrReadMask & (1U << bank)) {
+                stats.deliveryRrConflicts++;
+                break;
+            }
+            rrReadMask |= 1U << bank;
+        }
         if (runTeacherTest(addr, pfi, qualified_winners)) {
             return true;
+        }
+        if (delivery && !teacherOffsetIndex) {
+            // Two cycles for RR responses. Do not start the next round
+            // in the unused lane of the current demand.
+            nextTrain = clockEdge(Cycles(3));
+            break;
         }
     }
     return false;
@@ -655,7 +704,11 @@ CompoundBOP::studentHashIndex(Addr line_addr) const
 void
 CompoundBOP::studentInsertFilterMask(unsigned index, uint64_t mask)
 {
-    studentFilter[index] |= mask;
+    if (delivery) {
+        filterWrites.push_back({clockEdge(Cycles(2)), index, mask});
+    } else {
+        studentFilter[index] |= mask;
+    }
 }
 
 void
@@ -916,6 +969,7 @@ CompoundBOP::clearFilterBits(uint64_t mask)
     };
     invalidate(studentDelayQueue);
     invalidate(globalDelayQueue);
+    invalidate(filterWrites);
 }
 
 void
@@ -1036,7 +1090,8 @@ CompoundBOP::enqueueFilterTrial(Addr addr)
 }
 
 void
-CompoundBOP::scoreGlobalTrial(Addr line, const PrefetchInfo &pfi, uint64_t hits)
+CompoundBOP::scoreGlobalTrial(Addr line, const PrefetchInfo &pfi,
+                              uint64_t hits, bool merged)
 {
     // At most one verification sample per cycle, including filter modes.
     const auto &trial = studentEntries[firstGlobal + 1];
@@ -1044,8 +1099,9 @@ CompoundBOP::scoreGlobalTrial(Addr line, const PrefetchInfo &pfi, uint64_t hits)
         return;
     }
     const bool alternate = compound_bop::alternatingVerification(globalVerify);
-    if (!pfi.isCacheMiss() && !(globalVerify >= Verification::AlternateRR &&
-            pfi.isPfFirstHit() &&
+    const bool miss = pfi.isCacheMiss() && !merged;
+    if (!miss && !(globalVerify >= Verification::AlternateRR &&
+            (pfi.isPfFirstHit() || merged) &&
             pfi.getXsMetadata().prefetchSource == PrefetchSourceType::HWP_BOP)) {
         return;
     }
@@ -1057,12 +1113,12 @@ CompoundBOP::scoreGlobalTrial(Addr line, const PrefetchInfo &pfi, uint64_t hits)
             bool(hits & (1ULL << (firstGlobal + GlobalSlots))) :
             bool((timedHits | (hits & lowMask(studentVBOPSlots))) & primaryMask);
         const bool primary = compound_bop::primaryOverlap(
-            globalPrimaryPolicy, hits & primaryMask, delayed, pfi.isCacheMiss());
+            globalPrimaryPolicy, hits & primaryMask, delayed, miss);
         const bool matched = hits & (1ULL << (firstGlobal + 1));
         const bool extra = hits & (globalVerify == Verification::FilterNative ?
             extraMask : 1ULL << firstGlobal);
         const auto credit = compound_bop::filterCredit(
-            primary, matched, extra, pfi.isCacheMiss(), retained);
+            primary, matched, extra, miss, retained);
         verifyMatches += credit.trial;
         verifyCost += credit.extra;
         if (extraChoice.tracksCredits()) {
@@ -1149,10 +1205,16 @@ CompoundBOP::finishGlobalTrial()
     DPRINTF(CompoundBOP, "V %d %d %d %d %d %d %d\n",
             trial.valid ? trial.offset : 0, verifyMatches, verifyCost,
             pass, next.offset, unsigned(next.count), valid);
+    const bool hold = holdPct && pass && valid && !retesting &&
+        next.offset != trial.offset && compound_bop::verifyExtra(
+            verifyMatches, verifyCost, globalWindow, holdPct, false);
+    if (hold) {
+        stats.deliveryHeld++;
+    }
     verifyMatches = verifyCost = 0;
-    // Discovery has priority. Use an otherwise idle trial slot to recheck
-    // the winner from scratch. No failed candidate can extend its lifetime.
-    retesting = compound_bop::retestWinner(globalRetest, pass, valid);
+    // A strong fresh winner may defer one challenger. Retesting always
+    // starts from zero and never extends a failed candidate's lifetime.
+    retesting = hold || compound_bop::retestWinner(globalRetest, pass, valid);
     if (retesting) {
         stats.globalRetested++;
     } else {
@@ -1296,6 +1358,12 @@ CompoundBOP::routeExtra(const PrefetchInfo &pfi, uint8_t source,
     }
     if (slot) {
         const auto &entry = studentEntries[firstGlobal + *slot];
+        const bool same_domain = !selected.empty() &&
+            selected.front().family == entry.family;
+        if (delivery && same_domain && !borrowPort) {
+            stats.deliveryBlocked++;
+            return;
+        }
         const bool live = selected.size() == 2 && !recent(selected[1].offset);
         const auto inRR = [&](int64_t offset) {
             const Addr target = base + offset * static_cast<int64_t>(blkSize);
@@ -1317,6 +1385,12 @@ CompoundBOP::routeExtra(const PrefetchInfo &pfi, uint8_t source,
                 uint64_t(stats.globalTrainCount.value()), selected[1].offset,
                 entry.offset);
             return;
+        }
+        if (delivery && same_domain) {
+            stats.deliveryBorrowed++;
+        }
+        if (delivery && studentSelectedValid && !studentSelectedEnable) {
+            stats.deliveryFallback++;
         }
         if (routeBudget[*slot]) {
             --*routeBudget[*slot];
@@ -1475,11 +1549,22 @@ CompoundBOP::finishStudentPhase(
             if (marginalExtra) {
                 const size_t winner = compound_bop::pickMarginal(
                     studentEntries, primary, *extra,
-                    [this](size_t a, size_t b) { return overlapFor(a, b); });
+                    [this](size_t a, size_t b) { return overlapFor(a, b); },
+                    delivery);
                 if (winner != *extra) {
                     stats.studentMarginalChanges++;
                     extra = winner;
                 }
+            }
+            if (delivery && secondChance && primary == *pbop_best &&
+                    compound_bop::flipPrimary(
+                        studentEntries[primary].currentCoverage,
+                        studentEntries[*vbop_best].currentCoverage,
+                        overlapFor(primary, *vbop_best), studentPhaseTrainCount,
+                        studentPrimaryThresholdPct, studentExtraThresholdPct)) {
+                extra = primary;
+                primary = *vbop_best;
+                stats.deliveryFlips++;
             }
         }
 
@@ -1669,7 +1754,7 @@ CompoundBOP::clearStudentPhase(bool extra_changed)
             mayReplace = false;
         }
     }
-    if (broadcastVBOP || timedPBOPOverlap ||
+    if ((broadcastVBOP && !delivery) || timedPBOPOverlap ||
             (globalVerify == Verification::FilterFromRR && clear.extra)) {
         skipExtraSources = rrDelayQueue.size();
     }
@@ -1700,7 +1785,10 @@ CompoundBOP::recentKey(const PrefetchInfo &pfi, Addr addr) const
     return {
         blockAddress(addr),
         pfi.hasContextId() ? pfi.contextId() : InvalidContextID,
-        pfi.isSecure()};
+        pfi.isSecure(),
+        delivery ? pfi.getPaddr() >> 12 : 0,
+        delivery ? pfi.getRequestorId() : RequestorID(0),
+        delivery && pfi.isWrite()};
 }
 
 bool
@@ -1723,7 +1811,7 @@ CompoundBOP::recentFilterAccept(const RecentKey &key)
 
 void
 CompoundBOP::enqueueCandidate(const PrefetchInfo &pfi, int64_t offset,
-        Role role, bool global)
+        Role role, bool global, Family port)
 {
     const Addr train_addr = blockAddress(pfi.getAddr());
     const Addr prefetch_addr = train_addr + static_cast<Addr>(
@@ -1740,13 +1828,17 @@ CompoundBOP::enqueueCandidate(const PrefetchInfo &pfi, int64_t offset,
         stats.extraGeneratedCount++;
     }
 
-    if (!crossPage && !samePage(train_addr, prefetch_addr)) {
+    if ((delivery && ((offset < 0 && prefetch_addr > train_addr) ||
+                      (offset > 0 && prefetch_addr < train_addr))) ||
+            (!crossPage && !samePage(train_addr, prefetch_addr))) {
         prefetchStats.pfFiltered++;
         return;
     }
 
     const RecentKey key = recentKey(pfi, prefetch_addr);
-    if (!recentFilterAccept(key)) {
+    const bool duplicate = delivery ? recentFilterSet.count(key) != 0 :
+        !recentFilterAccept(key);
+    if (duplicate) {
         prefetchStats.pfFiltered++;
         if (role == Role::Primary) {
             stats.primaryRecentFilteredCount++;
@@ -1756,6 +1848,16 @@ CompoundBOP::enqueueCandidate(const PrefetchInfo &pfi, int64_t offset,
         return;
     }
 
+    if (delivery) {
+        // The delivery buffers only deduplicate live requests, across
+        // both queues. A full queue drops the newcomer.
+        auto &fifo = port == Family::VBOP ? primaryFifo : extraFifo;
+        if (fifo.full()) {
+            stats.deliveryFull++;
+            return;
+        }
+        recentFilterSet.insert(key);
+    }
     PendingRequest pending{
         AddrPriority(prefetch_addr, 32, PrefetchSourceType::HWP_BOP,
             pfi.trigger_info),
@@ -1763,7 +1865,15 @@ CompoundBOP::enqueueCandidate(const PrefetchInfo &pfi, int64_t offset,
         key,
         curTick(),
         false, global};
-    if (role == Role::Primary) {
+    if (delivery) {
+        auto &fifo = port == Family::VBOP ? primaryFifo : extraFifo;
+        fifo.push(std::move(pending));
+        if (role == Role::Primary) {
+            stats.primaryEnqueuedCount++;
+        } else {
+            stats.extraEnqueuedCount++;
+        }
+    } else if (role == Role::Primary) {
         const auto overwritten = primaryFifo.push(std::move(pending));
         stats.primaryEnqueuedCount++;
         if (overwritten) {
@@ -1782,16 +1892,16 @@ void
 CompoundBOP::observeLocalFifoLate(const PrefetchInfo &pfi)
 {
     const RecentKey demand = recentKey(pfi, pfi.getAddr());
-    for (auto &entry : primaryFifo.entries()) {
-        if (!entry.lateObserved && entry.key == demand) {
-            entry.lateObserved = true;
-            stats.primaryLocalLateCount++;
-        }
-    }
-    for (auto &entry : extraFifo.entries()) {
-        if (!entry.lateObserved && entry.key == demand) {
-            entry.lateObserved = true;
-            stats.extraLocalLateCount++;
+    for (auto *fifo : {&primaryFifo, &extraFifo}) {
+        for (auto &entry : fifo->entries()) {
+            if (!entry.lateObserved && entry.key == demand) {
+                entry.lateObserved = true;
+                if (entry.role == Role::Primary) {
+                    stats.primaryLocalLateCount++;
+                } else {
+                    stats.extraLocalLateCount++;
+                }
+            }
         }
     }
 }
@@ -1858,7 +1968,7 @@ CompoundBOP::calculatePrefetch(const PrefetchInfo &pfi,
 
 void
 CompoundBOP::calculatePrefetch(const PrefetchInfo &pfi,
-        std::vector<AddrPriority> &addresses, bool late)
+        std::vector<AddrPriority> &addresses, bool late, bool merged)
 {
     (void)addresses;
     const Addr addr = blockAddress(pfi.getAddr());
@@ -1867,6 +1977,140 @@ CompoundBOP::calculatePrefetch(const PrefetchInfo &pfi,
         recordDownstreamLate(addr);
     }
 
+    if (!delivery) {
+        commitTraining(pfi);
+        return;
+    }
+    // A normal acquire consumes the prefetched bit in delivery. gem5
+    // retains ever-prefetched, so use the first hit as the default proxy.
+    if (!pfi.isCacheMiss() && !pfi.isPfFirstHit() && !repeatHits) {
+        stats.deliverySkippedHits++;
+        return;
+    }
+    if (trainBuffer.size() == 4) {
+        stats.deliveryTrainFull++;
+        return;
+    }
+    // Do not copy data pointers owned by the caller's transient PFI.
+    auto copy = std::make_unique<PrefetchInfo>(pfi, pfi.getAddr());
+    copy->setXsMetadata(pfi.getXsMetadata());
+    copy->setEverPrefetched(pfi.isEverPrefetched());
+    copy->setPfHit(pfi.isPfHit());
+    copy->setPfFirstHit(pfi.isPfFirstHit());
+    if (pfi.trigger_info.pfi_old) {
+        copy->trigger_info = pfi.trigger_info;
+    }
+    trainBuffer.push_back({std::move(copy), merged && pfi.isCacheMiss()});
+    scheduleDelivery(nextCycle());
+}
+
+void
+CompoundBOP::scheduleDelivery(Tick when)
+{
+    if (!deliveryEvent.scheduled()) {
+        schedule(deliveryEvent, when);
+    } else if (deliveryEvent.when() > when) {
+        reschedule(deliveryEvent, when);
+    }
+}
+
+void
+CompoundBOP::deliveryStep()
+{
+    const Tick now = curTick();
+    rrReadMask = 0;
+    bool writing = false;
+    while (!filterWrites.empty() && filterWrites.front().readyTick <= now) {
+        const auto &cmd = filterWrites.front();
+        studentFilter[cmd.filterIndex] |= cmd.mask;
+        filterWrites.pop_front();
+        writing = true;
+    }
+
+    if (tail && !phaseFreeze && now >= nextTrain) {
+        issueOffsets(*tail, globalRoute ? std::optional<uint8_t>(0) :
+                     std::nullopt);
+        tail.reset();
+    }
+    const bool frozen = tail && phaseFreeze && now >= phaseFreeze;
+    if (frozen) {
+        // Freeze bases, drain old s1/s2 writes and then rank and retire.
+        if (phaseCommit && now >= phaseCommit) {
+            finishStudentPhase(tailWinners);
+            firstTeacherDone = true;
+            issueOffsets(*tail, globalRoute ? std::optional<uint8_t>(0) :
+                        std::nullopt);
+            updateFamilyIssueConfidence();
+            tailWinners.clear();
+            tail.reset();
+            phaseCommit = 0;
+        } else if (!writing && filterWrites.empty()) {
+            phaseCommit = nextCycle();
+        }
+    } else if (!tail && !trainBuffer.empty() && now >= nextTrain) {
+        if (writing) {
+            stats.deliveryWriteStalls++;
+        } else {
+            auto &train = trainBuffer.front();
+            commitTraining(*train.pfi, train.merged);
+            trainBuffer.pop_front();
+        }
+    }
+
+    // Enqueue uses start-of-cycle capacity. RR and Student advance
+    // independently, with at least one edge between the two consumers.
+    const bool release = rrDone && !frozen;
+    if (rrDone < rrDelayQueue.size() &&
+            rrDelayQueue[rrDone].readyTick <= now) {
+        const auto &ready = rrDelayQueue[rrDone];
+        const unsigned bank = rrIndex(ready.rrEntry.fullAddr) & 3;
+        if (rrReadMask & (1U << bank)) {
+            stats.deliveryRrRetries++;
+        } else {
+            insertIntoRR(ready.rrEntry);
+            consumeHistory(ready);
+            ++rrDone;
+        }
+    }
+    if (release) {
+        const Addr addr = rrDelayQueue.front().rrEntry.fullAddr;
+        writeDelayedFixed(addr);
+        if (globalVerify == Verification::FilterFromRR) {
+            writeDelayedSource(addr);
+        }
+        --rrDone;
+        rrDelayQueue.pop_front();
+    }
+    if (!trainBuffer.empty() || tail || rrDone) {
+        scheduleDelivery(nextCycle());
+    } else {
+        if (!filterWrites.empty()) {
+            scheduleDelivery(filterWrites.front().readyTick);
+        }
+        if (!rrDelayQueue.empty()) {
+            scheduleDelivery(std::max(nextCycle(), rrDelayQueue.front().readyTick));
+        }
+    }
+}
+
+void
+CompoundBOP::commitTraining(const PrefetchInfo &pfi, bool merged)
+{
+    const Addr addr = blockAddress(pfi.getAddr());
+    // A demand merged into an outstanding prefetch approximates mergeA:
+    // it trains like a hit, while its parent cache still records a miss.
+    const bool miss = pfi.isCacheMiss() && !merged;
+    if (delivery) {
+        stats.deliveryCommits++;
+        if (merged) {
+            stats.deliveryMerges++;
+        }
+        if (!miss) {
+            stats.deliveryHitCommits++;
+        }
+        DPRINTF(CompoundBOP, "D %#x %u %u %u %u\n", addr,
+            miss, pfi.isPfFirstHit() || merged, rrDone, rrDelayQueue.size());
+    }
     std::optional<uint8_t> source;
     if (globalRoute >= 3) {
         source = 0;
@@ -1892,7 +2136,7 @@ CompoundBOP::calculatePrefetch(const PrefetchInfo &pfi,
             enqueueFilterTrial(addr);
         }
         bool covered = hits & primaryMask;
-        if (covered && pfi.isCacheMiss()) {
+        if (covered && miss) {
             stats.globalPrimaryMissMatches++;
             // Reuse the discovery FIFO for one comparison per cycle.
             // A second marked miss in that cycle keeps the original mark.
@@ -1910,21 +2154,43 @@ CompoundBOP::calculatePrefetch(const PrefetchInfo &pfi,
         }
         if (globalVerify) {
             scoreGlobalTrial(addr >> lBlkSize, pfi,
-                covered ? hits : hits & ~primaryMask);
+                covered ? hits : hits & ~primaryMask, merged);
         }
-        observeRoute(addr >> lBlkSize, source, pfi.isCacheMiss() &&
-            !(globalResidualVote && covered));
+        const bool feedback = globalFeedback && !miss &&
+            (globalFeedback == 2 || pfi.getXsMetadata().prefetchSource ==
+             PrefetchSourceType::HWP_BOP);
+        if (feedback) {
+            stats.deliveryHitVotes++;
+        }
+        observeRoute(addr >> lBlkSize, source,
+            (miss || feedback) && !(globalResidualVote && covered));
     } else if (!discovery.empty()) {
         observeGlobal(addr >> lBlkSize, pfi.isCacheMiss());
     }
     if (!read_filter) {
         studentObserve(addr);
     }
+    if (delivery && teacherOffsetIndex == 0) {
+        tailWinners = std::move(teacher_winners);
+        tail = std::move(trainBuffer.front().pfi);
+        phaseFreeze = phase_end ? clockEdge(Cycles(3)) : 0;
+        return;
+    }
     if (phase_end) {
         finishStudentPhase(teacher_winners);
         firstTeacherDone = true;
     }
 
+    issueOffsets(pfi, source);
+    if (phase_end) {
+        updateFamilyIssueConfidence();
+    }
+}
+
+void
+CompoundBOP::issueOffsets(const PrefetchInfo &pfi, std::optional<uint8_t> source)
+{
+    const Addr addr = blockAddress(pfi.getAddr());
     const bool student_issue =
         studentSelectedValid && studentSelectedEnable;
     std::vector<SelectedOffset> selected;
@@ -1965,35 +2231,43 @@ CompoundBOP::calculatePrefetch(const PrefetchInfo &pfi,
     const bool early = globalEarly && !studentSelectedValid &&
         (!globalWaitTeacher || firstTeacherDone);
     const bool spare = !globalColdOnly && student_issue && !gated.empty();
-    if (source && (spare || early)) {
+    const bool fallback = globalFallback && studentSelectedValid &&
+        !studentSelectedEnable;
+    if (source && (spare || early || fallback)) {
         routeExtra(pfi, *source, gated);
     }
     trainingTags.insert(addr >> lBlkSize);
     choiceInterval.advance();
     assert(gated.size() <= 2);
     for (size_t rank = 0; rank < gated.size(); ++rank) {
-        enqueueCandidate(
-            pfi, gated[rank].offset,
-            rank == 0 ? Role::Primary : Role::Extra, gated[rank].global);
-    }
-
-    if (phase_end) {
-        updateFamilyIssueConfidence();
+        Family port = gated[rank].family;
+        if (delivery && rank && gated[rank].global) {
+            const auto physical = compound_bop::globalPort(
+                port, gated.front().family, borrowPort);
+            assert(physical);
+            port = *physical;
+        }
+        enqueueCandidate(pfi, gated[rank].offset,
+            rank == 0 ? Role::Primary : Role::Extra, gated[rank].global, port);
     }
 }
 
 bool
 CompoundBOP::hasPFRequestsInBuffer()
 {
-    return !primaryFifo.empty() || !extraFifo.empty();
+    return !primaryFifo.empty() || !extraFifo.empty() ||
+        !trainBuffer.empty() || bool(tail);
 }
 
 bool
 CompoundBOP::GetPFRequestsFromBuffer(
         std::vector<AddrPriority> &addresses)
 {
-    const auto role = outputArbiter.choose(
-        !primaryFifo.empty(), !extraFifo.empty());
+    const auto ready = [this](const auto &fifo) {
+        return !fifo.empty() && (!delivery ||
+            fifo.entries().front().enqueueTick < curTick());
+    };
+    const auto role = outputArbiter.choose(ready(primaryFifo), ready(extraFifo));
     if (!role) {
         return false;
     }
@@ -2003,7 +2277,10 @@ CompoundBOP::GetPFRequestsFromBuffer(
     assert(pending);
     const uint64_t delay = static_cast<uint64_t>(
         ticksToCycles(curTick() - pending->enqueueTick));
-    if (*role == Role::Primary) {
+    if (delivery) {
+        recentFilterSet.erase(pending->key);
+    }
+    if (pending->role == Role::Primary) {
         stats.primaryDequeuedCount++;
         stats.primaryQueueDelayCycles += delay;
         stats.primaryQueueDelayMax = std::max<uint64_t>(
@@ -2019,7 +2296,7 @@ CompoundBOP::GetPFRequestsFromBuffer(
         stats.globalDequeued++;
     }
     const Addr addr = blockAddress(pending->request.addr);
-    dequeuedRoleByAddress[addr] = *role;
+    dequeuedRoleByAddress[addr] = pending->role;
     downstreamLateRecorded.erase(addr);
     addresses.push_back(std::move(pending->request));
     return true;
@@ -2029,6 +2306,36 @@ CompoundBOP::CompoundBOPStats::CompoundBOPStats(
         statistics::Group *parent, unsigned round_max,
         unsigned student_slots, unsigned student_delay_entries)
     : statistics::Group(parent),
+      ADD_STAT(deliveryMerges, statistics::units::Count::get(),
+          "Committed demands merged with an outstanding prefetch"),
+      ADD_STAT(deliveryHeld, statistics::units::Count::get(),
+          "Strong winners retested ahead of a different nominee"),
+      ADD_STAT(deliveryCommits, statistics::units::Count::get(),
+          "Accepted Teacher and Student training events"),
+      ADD_STAT(deliveryHitCommits, statistics::units::Count::get(),
+          "Committed prefetch-hit training events"),
+      ADD_STAT(deliverySkippedHits, statistics::units::Count::get(),
+          "Repeated ever-prefetched hits excluded at training input"),
+      ADD_STAT(deliveryTrainFull, statistics::units::Count::get(),
+          "Training offers dropped at the four-entry input"),
+      ADD_STAT(deliveryWriteStalls, statistics::units::Count::get(),
+          "Cycles with a waiting demand blocked by a filter write"),
+      ADD_STAT(deliveryRrConflicts, statistics::units::Count::get(),
+          "Teacher second lanes deferred by a bank conflict"),
+      ADD_STAT(deliveryRrRetries, statistics::units::Count::get(),
+          "RR delayed writes blocked by a Teacher read"),
+      ADD_STAT(deliveryFlips, statistics::units::Count::get(),
+          "Second-chance VBOP promotions"),
+      ADD_STAT(deliveryFull, statistics::units::Count::get(),
+          "Candidates dropped on full domain queues"),
+      ADD_STAT(deliveryBorrowed, statistics::units::Count::get(),
+          "Global offers using the other physical port"),
+      ADD_STAT(deliveryBlocked, statistics::units::Count::get(),
+          "Global offers blocked on same-domain pairs"),
+      ADD_STAT(deliveryHitVotes, statistics::units::Count::get(),
+          "Prefetch hits enabled as global discovery targets"),
+      ADD_STAT(deliveryFallback, statistics::units::Count::get(),
+          "Verified Global offers during Teacher fallback"),
       ADD_STAT(teacherPhaseCount, statistics::units::Count::get(),
           "Number of shared Teacher phases"),
       ADD_STAT(teacherTestCount, statistics::units::Count::get(),
