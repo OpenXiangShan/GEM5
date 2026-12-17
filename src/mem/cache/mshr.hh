@@ -362,6 +362,13 @@ class MSHR : public QueueEntry, public Printable
         return pkt->isClean();
     }
 
+    bool matchesWriteClean(const Packet *pkt) const
+    {
+        return pkt->cmd == MemCmd::WriteClean && hasTargets() &&
+            isCleaning() && targets.front().pkt->id == pkt->id &&
+            pkt->matchAddr(blkAddr, isSecure);
+    }
+
     bool isPendingModified() const {
         assert(inService); return pendingModified;
     }

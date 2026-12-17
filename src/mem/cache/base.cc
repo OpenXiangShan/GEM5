@@ -3989,8 +3989,7 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
             auto *mshr = cache.mshrQueue.findMatch(
                 pkt->getBlockAddr(cache.blkSize), pkt->isSecure());
             const bool companion = mshr && mshr->inService &&
-                mshr->isCleaning() && pkt->cmd == MemCmd::WriteClean &&
-                mshr->getTarget()->pkt->id == pkt->id;
+                mshr->matchesWriteClean(pkt);
             // A resident release needs neither an MSHR nor a new write
             // buffer entry; let it update the line while the cache is
             // blocked by another cause.
@@ -4030,8 +4029,7 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
         auto *mshr = cache.mshrQueue.findMatch(
             pkt->getBlockAddr(cache.blkSize), pkt->isSecure());
         const bool companion = mshr && mshr->inService &&
-            mshr->isCleaning() && pkt->cmd == MemCmd::WriteClean &&
-            mshr->getTarget()->pkt->id == pkt->id;
+            mshr->matchesWriteClean(pkt);
         if (mshr && !companion) {
             mustSendRetry = true;
             cache.reschedule(sendRetryEvent, cache.nextCycle(), true);
