@@ -125,8 +125,24 @@ L2CacheSlice::processResponses()
         ready_responses.pop_front();
     }
 
-    // Reschedule for the next cycle if there is more work to do
-    if (!ready_responses.empty() && !processResponsesEvent.scheduled()) {
+    if (!pendingReleases.empty()) {
+        auto *mshr = pendingReleases.front();
+        pendingReleases.pop_front();
+        PacketPtr release = mshr->releaseBuffer.get();
+        if (cache_accessor->canDrainWriteClean(*mshr) &&
+            reqArb.arbitrate(TaskSource::L1WQ, curCycle()) &&
+            mainPipe.isTaskAvailable(release, TaskSource::L1WQ)) {
+            DPRINTF(L2CacheSlice, "Draining companion %s\n", release->print());
+            mainPipe.buildTask(release, TaskSource::L1WQ);
+            scheduleTickMainPipe();
+            cache_accessor->drainWriteClean(*mshr);
+        } else {
+            pendingReleases.push_back(mshr);
+        }
+    }
+
+    if ((!ready_responses.empty() || !pendingReleases.empty()) &&
+        !processResponsesEvent.scheduled()) {
         schedule(processResponsesEvent, nextCycle());
     }
 }
@@ -174,6 +190,15 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
     // If the request is from write_queue(WriteBackClean/CleanEvict etc.),
     // we cannot buffer it and just forward it to inner cache
     if (!pkt->needsResponse() && !is_prefetch) {
+        if (auto *mshr = cache_accessor->bufferWriteClean(pkt)) {
+            DPRINTF(L2CacheSlice, "Accepted companion %s blocked=%d buffered=%d\n",
+                    pkt->print(), inner_cache_blocked, requestBuffer.size());
+            pendingReleases.push_back(mshr);
+            if (!processResponsesEvent.scheduled()) {
+                schedule(processResponsesEvent, nextCycle());
+            }
+            return true;
+        }
         if (inner_cache_blocked || !requestBuffer.empty()) {
             DPRINTF(L2CacheSlice, "Inner cache busy, rejecting WQ request from CPU side\n");
             pending_l1_retry = true;

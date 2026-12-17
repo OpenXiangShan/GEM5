@@ -72,8 +72,9 @@ class L2CacheSlice : public CacheWrapper
 
     // For response pipeline logic
     std::deque<PacketPtr> ready_responses;
+    std::deque<MSHR *> pendingReleases;
 
-    CacheAccessor* cache_accessor = nullptr;
+    BaseCache* cache_accessor = nullptr;
 
     // lower priority events are scheduled earlier in the same tick
     const Event::Priority processResponsesPri = Event::Minimum_Pri;
