@@ -85,6 +85,7 @@ class PerfCCT
 
   public:
     PerfCCT(bool enable, ArchDBer* db);
+    bool enabled() const { return enableCCT; }
 
     void createMeta(const DynInstPtr inst);
 

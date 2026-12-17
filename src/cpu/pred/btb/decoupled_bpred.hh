@@ -384,7 +384,6 @@ class DecoupledBPUWithBTB : public BPredUnit
     }
 
     void setCpu(CPU *_cpu) { cpu = _cpu; }
-    uint8_t getThreadAsidHash(ThreadID tid) const;
 
     void consumeFetchTarget(unsigned fetched_inst_num, ThreadID tid);
 
@@ -406,7 +405,8 @@ class DecoupledBPUWithBTB : public BPredUnit
             _uint64_data["source"] = source;
             _uint64_data["target"] = target;
         }
-        BpTrace(uint64_t fsqId, FetchTarget &target, const DynInstPtr &inst, bool mispred);
+        BpTrace(uint64_t fsqId, const FetchTarget &target,
+                const DynInstPtr &inst, bool mispred);
     };
 
     // Prediction trace record for tracking prediction-time information
@@ -499,14 +499,27 @@ class DecoupledBPUWithBTB : public BPredUnit
 
     // Fetch-facing interface: read the current FTQ fetch head.
     bool ftqHasFetching(ThreadID tid) const { return ftq.hasTarget(ftq.fetchId(tid), tid); }
-    FetchBlockPrediction ftqFetchBlock(ThreadID tid, unsigned offset = 0) const
+    bool ftqHasTarget(ThreadID tid, FetchTargetId id) const
     {
-        const FetchTargetId id = ftq.fetchId(tid) + offset;
+        return ftq.hasTarget(id, tid);
+    }
+    FetchTargetId ftqFetchId(ThreadID tid) const { return ftq.fetchId(tid); }
+    FetchTargetId ftqBpuPtr(ThreadID tid) const
+    {
+        return ftq.empty(tid) ? 0 : ftq.backId(tid) + 1;
+    }
+    FetchBlockPrediction ftqFetchBlockById(ThreadID tid,
+                                           FetchTargetId id) const
+    {
         assert(ftq.hasTarget(id, tid));
         const auto &target = ftq.get(id, tid);
         return {id, target.startPC, target.predEndPC, target.predTaken,
                 target.predBranchInfo.pc, target.predBranchInfo.target,
                 static_cast<unsigned>(target.predBranchInfo.size)};
+    }
+    FetchBlockPrediction ftqFetchBlock(ThreadID tid, unsigned offset = 0) const
+    {
+        return ftqFetchBlockById(tid, ftq.fetchId(tid) + offset);
     }
     bool ftqHasNext(ThreadID tid) const
     {

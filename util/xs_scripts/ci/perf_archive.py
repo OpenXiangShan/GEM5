@@ -14,6 +14,7 @@ ARCHIVES = Path("/nfs/home/share/gem5_ci/performance_data")
 ARTIFACTS = {
     "kmhv2": "score",
     "kmhv3": "score",
+    "kmhv5_forward": "score",
     "idealkmhv3": "score-ideal",
     "smt_idealkmhv3": "score-smt-ideal",
 }

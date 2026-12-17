@@ -131,22 +131,21 @@ class BTBITTAGE : public TimedBaseBTBPredictor
   private:
 
     // return provided
-    void lookupHelper(Addr stream_start, std::vector<BranchPrediction> &btbEntries, ThreadID tid, uint8_t asidHash);
+    void lookupHelper(Addr stream_start, std::vector<BranchPrediction> &btbEntries, ThreadID tid);
 
     // use blockPC
-    Addr getTageIndex(Addr pc, int table, uint8_t asidHash = 0,
+    Addr getTageIndex(Addr pc, int table,
                       ThreadID tid = 0);
 
     // use blockPC (uint64_t version for performance)
-    Addr getTageIndex(Addr pc, int table, uint64_t foldedHist,
-                      uint8_t asidHash = 0, ThreadID tid = 0);
+    Addr getTageIndex(Addr pc, int table, uint64_t foldedHist, ThreadID tid);
 
     // use blockPC
-    Addr getTageTag(Addr pc, int table, uint8_t asidHash = 0);
+    Addr getTageTag(Addr pc, int table, ThreadID tid = 0);
 
     // use blockPC (uint64_t version for performance)
     Addr getTageTag(Addr pc, int table, uint64_t foldedHist, uint64_t altFoldedHist,
-                    uint8_t asidHash = 0);
+                    ThreadID tid = 0);
 
     Addr getOffset(Addr pc) {
         return (pc & (blockSize - 1)) >> 1;

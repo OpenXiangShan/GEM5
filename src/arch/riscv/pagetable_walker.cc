@@ -533,6 +533,12 @@ Walker::recvTimingResp(PacketPtr pkt)
         delete senderWalk;
         for (auto &requestor : staleRequestors) {
             if (!requestor.fromForwardPreReq && !requestor.fromBackPreReq) {
+                if (requestor.translation &&
+                    requestor.translation->squashed()) {
+                    requestor.translation->finish(
+                        NoFault, requestor.req, requestor.tc, retryMode);
+                    continue;
+                }
                 source->retryTimingPtwMiss(requestor.tc, requestor.translation,
                                            requestor.req, retryMode, true);
             }
@@ -846,6 +852,12 @@ Walker::dol2TLBHit()
                                           dol2TLBHitrequestors.tc,
                                           dol2TLBHitrequestors.req,
                                           dol2TLBHitrequestors.mode)) {
+            if (dol2TLBHitrequestors.translation->squashed()) {
+                dol2TLBHitrequestors.translation->finish(
+                    NoFault, dol2TLBHitrequestors.req,
+                    dol2TLBHitrequestors.tc, dol2TLBHitrequestors.mode);
+                continue;
+            }
             DPRINTF(PageTableWalker2,
                     "stale delayed L2 hit for vaddr %#lx, retranslate\n",
                     dol2TLBHitrequestors.req->getVaddr());
@@ -1118,9 +1130,6 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
                             walker->l2tlb->L2TLBInsert(inl2Entry.gpaddr, inl2Entry, l2_level, L_L2L2, l2_i, false,
                                                      gstage);
                         } else if (l2_level == 1) {
-                            inl2Entry.index =
-                                (gPaddr >> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                    (walker->l2tlb->L2TLB_L1_MASK);
                             walker->l2tlb->L2TLBInsert(inl2Entry.gpaddr, inl2Entry, l2_level, L_L2L1, l2_i, false,
                                                      gstage);
                         }
@@ -1209,15 +1218,11 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
                         inl2Entry.paddr = l2pte.ppn;
                         inl2Entry.pte = l2pte;
                         if (l2_level == 0) {
-                            inl2Entry.index =
-                                (inl2Entry.gpaddr >> (L2TLB_BLK_OFFSET + PageShift)) & walker->l2tlb->L2TLB_L0_MASK;
                             walker->l2tlb->L2TLBInsert(inl2Entry.gpaddr, inl2Entry, l2_level, L_L2L0, l2_i, false,
                                                      gstage);
                         }
 
                         else if (l2_level == 1) {
-                            inl2Entry.index = (inl2Entry.gpaddr >> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                              (walker->l2tlb->L2TLB_L1_MASK);
                             walker->l2tlb->L2TLBInsert(inl2Entry.gpaddr, inl2Entry, l2_level, L_L2sp1, l2_i, false,
                                                      gstage);
                         }  // hit level =1
@@ -1417,14 +1422,9 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
                                         "pte %#x, ppn %#x, level %d\n",
                                         l2pte, l2pte.ppn, level);
                                 if (l2_level == 0) {
-                                    inl2Entry.index = (inl2Entry.vaddr >> (L2TLB_BLK_OFFSET + PageShift)) &
-                                                      walker->l2tlb->L2TLB_L0_MASK;
                                     walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level,
                                                                 L_L2L0, l2_i, false, vsstage);
                                 } else if (l2_level == 1) {
-                                    inl2Entry.index =
-                                        (inl2Entry.vaddr >> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                        walker->l2tlb->L2TLB_L1_MASK;
                                     walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp1, l2_i,
                                                              false, vsstage);
                                 } else if (l2_level == 2) {
@@ -1522,8 +1522,6 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
                                 walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L2, l2_i, false,
                                                          vsstage);
                             } else if (l2_level == 1) {
-                                inl2Entry.index = (inl2Entry.vaddr>> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                                  (walker->l2tlb->L2TLB_L1_MASK);
                                 walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L1, l2_i, false,
                                                          vsstage);
                             }
@@ -1744,8 +1742,6 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                                                      direct);
                         }
                         if (l2_level == 1) {
-                            inl2Entry.index = (inl2Entry.vaddr >> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                              (walker->l2tlb->L2TLB_L1_MASK);
                             walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L1, l2_i, false,
                                                      direct);
                         }
@@ -1857,20 +1853,14 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                     inl2Entry.paddr = l2pte.ppn;
                     inl2Entry.pte = l2pte;
                     if (l2_level == 0) {
-                        inl2Entry.index = (entry.vaddr >> (L2TLB_BLK_OFFSET + PageShift)) &
-                                            walker->l2tlb->L2TLB_L0_MASK;
                         walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L0, l2_i, false, direct);
                     }
 
                     else if (l2_level == 1)  {
-                        inl2Entry.index = (inl2Entry.vaddr >> (LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                                              (walker->l2tlb->L2TLB_L1_MASK);
                         walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp1, l2_i, false, direct);
                     }// hit level =1
 
                     else if (l2_level == 2)  {
-                        // inl2Entry.index = (inl2Entry.vaddr >> (2 * LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)) &
-                        //                     (walker->l2tlb->L2TLB_L2_MASK);
                         walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp2, l2_i, false, direct);
                     }
 
@@ -1959,8 +1949,6 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                 nextlineEntry.paddr = l2pte.ppn;
                 nextlineEntry.pte = l2pte;
                 if (nextlineEntry.level == 0) {
-                    nextlineEntry.index =
-                        (nextlineEntry.vaddr >> (PageShift + L2TLB_BLK_OFFSET)) & (walker->l2tlb->L2TLB_L0_MASK);
                     walker->l2tlb->L2TLBInsert(nextlineEntry.vaddr, nextlineEntry,
                                                 nextlineLevel, L_L2L0, n_l2_i, false, direct);
                 } else if (nextlineEntry.level == 1) {
@@ -2561,30 +2549,31 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
-                    // do pmp check if any checking condition is met.
-                    // mainFault will be NoFault if pmp checks are
-                    // passed, otherwise an address fault will be returned.
-                    mainFault =
+                    // Check PMP per requestor so a single fault cannot taint
+                    // sibling requestors or leak the completed walker state.
+                    Fault requestFault =
                         walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
-                    if (mainFault != NoFault) {
-                        // Prefetched assert is ignored
+                    if (requestFault != NoFault) {
                         if (entry.fromForwardPreReq || entry.fromBackPreReq) {
-                            // TLB are not finished to prevent memory leaks
                             warn("tlb-req paddr overflow "
                                 "vaddr: %lx paddr: %lx\n", vaddr, paddr);
-                            return true;
                         } else {
                             warn("paddr overflow "
                                 "vaddr: %lx paddr: %lx\n", vaddr, paddr);
-                            r.translation->finish(mainFault, r.req, r.tc, mode);
-                            return false;
                         }
+                        if (r.translation != nullptr) {
+                            r.translation->finish(
+                                requestFault, r.req, r.tc, mode);
+                        }
+                        continue;
                     }
                     // Let the CPU continue.
                     DPRINTF(PageTableWalker,
                             "Finished walk for %#lx (pc=%#lx) Paddr %#x\n",
                             r.req->getVaddr(), r.req->getPC(), paddr);
-                    r.translation->finish(mainFault, r.req, r.tc, mode);
+                    if (r.translation != nullptr) {
+                        r.translation->finish(NoFault, r.req, r.tc, mode);
+                    }
                 } else {
                     // There was a fault during the walk. Let the CPU know.
                     DPRINTF(PageTableWalker,
@@ -2637,20 +2626,20 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
-                    // do pmp check if any checking condition is met.
-                    // mainFault will be NoFault if pmp checks are
-                    // passed, otherwise an address fault will be returned.
-                    mainFault =
+                    // Check PMP per requestor and propagate faults cleanly
+                    // even when nextline pre-read is active (e.g. wrong-path
+                    // FDIP prefetch to a PMP-denied physical range).
+                    Fault requestFault =
                         walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
-                    assert(mainFault == NoFault);
 
                     // Let the CPU continue.
                     DPRINTF(PageTableWalker,
-
                             "Finished walk for %#lx (pc=%#lx), requestors size: %lu, ws: %p\n",
                             r.req->getVaddr(), r.req->getPC(), requestors.size(), this);
 
-                    r.translation->finish(mainFault, r.req, r.tc, mode);
+                    if (r.translation != nullptr) {
+                        r.translation->finish(requestFault, r.req, r.tc, mode);
+                    }
                 } else {
                     // There was a fault during the walk. Let the CPU know.
                     DPRINTF(PageTableWalker,

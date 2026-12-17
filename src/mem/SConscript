@@ -104,6 +104,13 @@ Source('serial_link.cc')
 Source('mem_delay.cc')
 Source('port_terminator.cc')
 
+GTest('snoop_filter.test', 'snoop_filter.test.cc', 'snoop_filter.cc',
+      'packet.cc', 'port.cc', 'packet_queue.cc', 'protocol/atomic.cc',
+      'protocol/functional.cc', 'protocol/timing.cc', '../sim/port.cc',
+      '../sim/bufval.cc', '../sim/sim_object.cc', '../sim/tags.cc',
+      '../base/statistics.cc', '../base/stats/group.cc',
+      '../base/stats/info.cc', '../base/stats/storage.cc',
+      with_any_tags('gem5 serialize', 'gem5 trace'))
 GTest('translation_gen.test', 'translation_gen.test.cc')
 
 if env['CONF']['TARGET_ISA'] != 'null':

@@ -106,6 +106,7 @@ class TraceRTLTraceReader : public TraceReader
     static constexpr uint32_t OP_LOAD_FP        = 0x07;
     static constexpr uint32_t OP_STORE          = 0x23;
     static constexpr uint32_t OP_STORE_FP       = 0x27;
+    static constexpr uint32_t OP_AMO            = 0x2F;
     static constexpr uint32_t OP_FP_ARITH       = 0x53;
     static constexpr uint32_t OP_VECTOR         = 0x57; // RVV: commit side
                                                         // classifies isVector
@@ -199,12 +200,8 @@ class TraceRTLTraceReader : public TraceReader
      *  (zstd/gzip/xz; anything else is treated as raw). */
     static TraceStream::Mode detectCompression(const std::string &filename);
 
-    /** Decide which encoding to publish for this record. RVC records
-     *  suppress the raw bits (synthetic fallback); exception-marker
-     *  records whose encoding is a control-flow opcode are sanitized to
-     *  a real NOP so the decoded classification matches the trace-side
-     *  type without entering the synthetic path. */
-    uint32_t sanitizeEncoding(const TraceRTLInstr &rec, bool &publish);
+    /** Publish the executable encoding and keep its trace type consistent. */
+    void setEncoding(const TraceRTLInstr &rec, TraceInstruction &instr);
 };
 
 } // namespace o3

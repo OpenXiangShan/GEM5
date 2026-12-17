@@ -60,12 +60,14 @@
 #include "cpu/nop_static_inst.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/fdip_two_prefetch.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/trace/TraceFetch.hh"
 #include "cpu/pred/btb/decoupled_bpred.hh"
 #include "cpu/valuepred/example_value_predictor_metadata.hh"
 #include "debug/Activity.hh"
 #include "debug/Drain.hh"
+#include "debug/FDIP.hh"
 #include "debug/FastFetch.hh"
 #include "debug/Fetch.hh"
 #include "debug/FetchFault.hh"
@@ -73,6 +75,7 @@
 #include "debug/O3CPU.hh"
 #include "debug/O3PipeView.hh"
 #include "debug/TraceReader.hh"
+#include "mem/cache/prefetch/fdip.hh"
 #include "mem/packet.hh"
 #include "params/BaseO3CPU.hh"
 #include "sim/full_system.hh"
@@ -831,6 +834,7 @@ Fetch::clearStates(ThreadID tid)
     clearCacheRequest(tid);
     pendingTraceSupplyValid[tid] = false;
     fetchQueue[tid].clear();
+    squashIcachePrefetchHints(tid);
     deferVsetvlDecode[tid] = false;
     postSquashFetchBatchSize[tid] = 0;
     clearPredecodePipeline(tid);
@@ -919,6 +923,7 @@ Fetch::resetStage()
     assert(dbpbtb);
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         dbpbtb->resetPC(tid, threads[tid].fetchpc->instAddr());
+        squashIcachePrefetchHints(tid);
     }
 }
 
@@ -1023,6 +1028,9 @@ Fetch::clearCacheRequest(ThreadID tid)
 void
 Fetch::drainResume()
 {
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        icachePrefetchNeedsResync[tid] = true;
+    }
 }
 
 void
@@ -1177,6 +1185,9 @@ Fetch::lookupAndUpdateNextPC(const DynInstPtr &inst, PCStateBase &next_pc,
                 prediction.ftqId, prediction.startPC, prediction.endPC,
                 prediction.controlPC, prediction.target,
                 curr_pc, next_pc);
+        // nonControlSquash mutates the FTQ without entering Fetch::doSquash;
+        // advance FDIP generation so wrong-path hints and fills are dropped.
+        squashIcachePrefetchHints(tid);
         dbpbtb->nonControlSquash(prediction.ftqId, next_pc,
                                  next_pc.instAddr(), inst->seqNum, tid,
                                  currentLoopIter);
@@ -1427,6 +1438,7 @@ Fetch::doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqN
     delayedCommit[tid] = true;
 
     ftqEntryFetchedInsts[tid] = 0;
+    squashIcachePrefetchHints(tid);
 
     if (traceFetch) {
         traceFetch->handleTraceSquash(tid, new_pc, squashInst, seqNum);
@@ -1440,6 +1452,7 @@ Fetch::flushFetchBuffer()
 {
     for (ThreadID i = 0; i < numThreads; ++i) {
         clearCacheRequest(i);
+        squashIcachePrefetchHints(i);
         if (fetchStatus[i] == WaitingCache)
             setThreadStatus(i, Running);
     }
@@ -1529,9 +1542,129 @@ Fetch::tick()
     // - then run fetch using the supplied FTQ entry (if any)
     assert(dbpbtb);
     dbpbtb->tick();
+    issueIcachePrefetchHints();
 
     // Perform fetch operations and instruction delivery
     fetchAndProcessInstructions(status_change);
+}
+
+void
+Fetch::squashIcachePrefetchHints(ThreadID tid)
+{
+    icachePrefetchNeedsResync[tid] = true;
+    if (cpu->fdipPrefetcher) {
+        cpu->fdipPrefetcher->squashThread(tid);
+        icachePrefetchLastGen[tid] =
+            cpu->fdipPrefetcher->currentGeneration(tid);
+    }
+}
+
+void
+Fetch::issueIcachePrefetchHints()
+{
+    if (cpu->fdipPrefetcher == nullptr || dbpbtb == nullptr ||
+        cpu->drainState() != DrainState::Running) {
+        return;
+    }
+
+    const unsigned max_ahead = cpu->fdipPrefetcher->lookaheadEntriesLimit();
+    if (max_ahead == 0 || activeThreads->empty()) {
+        return;
+    }
+
+    const bool trace_mode = isTraceMode();
+    using branch_prediction::btb_pred::FetchTargetId;
+    // Arbitrate at most one FDIP bundle per cycle across active threads on
+    // the shared L1I S0 port, rotating round-robin.
+    for (ThreadID step = 0; step < numThreads; ++step) {
+        const ThreadID tid = (icachePrefetchRrTid + step) % numThreads;
+        if (std::find(activeThreads->begin(), activeThreads->end(), tid) ==
+            activeThreads->end()) {
+            continue;
+        }
+        if ((tid == 0 && interruptPending) || fetchStatus[tid] == Idle ||
+            fetchStatus[tid] == Squashing ||
+            fetchStatus[tid] == TrapPending) {
+            continue;
+        }
+        if (trace_mode && traceFetch->isInputExhausted(tid)) {
+            continue;
+        }
+        if (!dbpbtb->ftqHasFetching(tid)) {
+            continue;
+        }
+
+        const uint64_t cur_gen = cpu->fdipPrefetcher->currentGeneration(tid);
+        if (cur_gen != icachePrefetchLastGen[tid]) {
+            icachePrefetchLastGen[tid] = cur_gen;
+            icachePrefetchNeedsResync[tid] = true;
+        }
+
+        const FetchTargetId demand = dbpbtb->ftqFetchId(tid);
+        if (icachePrefetchNeedsResync[tid] ||
+            icachePrefetchPtr[tid] < demand) {
+            icachePrefetchPtr[tid] = demand;
+            icachePrefetchNeedsResync[tid] = false;
+        }
+
+        const FetchTargetId bpu = dbpbtb->ftqBpuPtr(tid);
+        const FetchTargetId first_id = icachePrefetchPtr[tid];
+        if (bpu == 0 || first_id >= bpu ||
+            !fdipWithinLookahead(first_id, demand, max_ahead) ||
+            !dbpbtb->ftqHasTarget(tid, first_id)) {
+            continue;
+        }
+
+        const auto first_pred = dbpbtb->ftqFetchBlockById(tid, first_id);
+        const auto first_lines = fdipTargetLines(
+            first_pred, cacheBlkSize, fetchBufferSize, trace_mode);
+
+        FdipTargetLines second_lines;
+        const FdipTargetLines *second_ptr = nullptr;
+        const FetchTargetId next_id = first_id + 1;
+        if (next_id < bpu &&
+            fdipWithinLookahead(next_id, demand, max_ahead) &&
+            dbpbtb->ftqHasTarget(tid, next_id)) {
+            const auto second_pred = dbpbtb->ftqFetchBlockById(tid, next_id);
+            second_lines = fdipTargetLines(
+                second_pred, cacheBlkSize, fetchBufferSize, trace_mode);
+            second_ptr = &second_lines;
+        }
+
+        const FdipBundlePlan plan = planFdipBundle(
+            first_lines, second_ptr, cacheBlkSize);
+        std::vector<prefetch::FDIPPrefetchHint> hints;
+        hints.reserve(plan.lineCount);
+        for (unsigned i = 0; i < plan.lineCount; ++i) {
+            prefetch::FDIPPrefetchHint hint;
+            hint.tid = tid;
+            hint.ftqId = plan.lines[i].ftqId;
+            hint.generation = cur_gen;
+            hint.vaddr = plan.lines[i].vaddr;
+            hint.pc = plan.lines[i].pc;
+            hint.contextId = cpu->thread[tid]->contextId();
+            // Equal priority preserves strict FIFO (ascending FTQ age) order
+            // in Queued::pfq without inversion as demand advances.
+            hint.priority = 0;
+            hint.twoPrefetchCase = plan.twoCase;
+            hints.push_back(hint);
+        }
+
+        icachePrefetchRrTid = (tid + 1) % numThreads;
+        if (hints.empty() || !cpu->fdipPrefetcher->submitFDIPBundle(hints)) {
+            return;
+        }
+
+        DPRINTF(FDIP,
+                "bundle tid=%d pf=%llu bpu=%llu targets=%u lines=%zu "
+                "case=%u gen=%llu\n",
+                tid, static_cast<unsigned long long>(first_id),
+                static_cast<unsigned long long>(bpu), plan.advance,
+                hints.size(), static_cast<unsigned>(plan.twoCase),
+                static_cast<unsigned long long>(cur_gen));
+        icachePrefetchPtr[tid] += plan.advance;
+        return;
+    }
 }
 
 bool
@@ -2901,6 +3034,10 @@ Fetch::handleDecodeSquash(ThreadID tid)
                              tid);
 
             return true;
+        } else {
+            // An older squash already owns Fetch's state machine, but Decode
+            // still mutated the BPU FTQ cutoff and requires a new generation.
+            squashIcachePrefetchHints(tid);
         }
     }
 

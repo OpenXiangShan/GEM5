@@ -1135,11 +1135,9 @@ def xiangshan_system_init(*, smt=False):
         help="Disable direction TAGE sources in kmhv3 and force MGSC standalone SC prediction",
     )
     parser.add_argument(
-        "--disable-bpu-profiler",
-        dest="enable_bpu_profiler",
-        action="store_false",
-        default=True,
-        help="Disable detailed BPU CSV profiles and phase histories",
+        "--enable-bpu-profiler",
+        action="store_true",
+        help="Collect detailed BPU CSV profiles and phase histories (off by default)",
     )
     parser.add_argument(
         "--enable-load-triple",
@@ -1147,13 +1145,10 @@ def xiangshan_system_init(*, smt=False):
         help="Collect repeated committed load PC/address/value triples",
     )
     parser.add_argument(
-        "--enable-dip", dest="enable_dip", action="store_true", default=None,
+        "--enable-dip",
+        action="store_true",
         help="Enable DIP dispatch per-instruction cycle stacks "
-             "(default for Classic without SMT)",
-    )
-    parser.add_argument(
-        "--disable-dip", dest="enable_dip", action="store_false", default=None,
-        help="Disable DIP dispatch per-instruction cycle stacks",
+             "(off by default, requires Classic without SMT)",
     )
     parser.add_argument(
         "--disable-profile-report", dest="profile_report",
@@ -1165,15 +1160,8 @@ def xiangshan_system_init(*, smt=False):
     parser.add_argument(
         "--enable-tea",
         action="store_true",
-        default=None,
-        help="Enable O3 Timing Event Attribution sampling (default for Classic)",
-    )
-    parser.add_argument(
-        "--disable-tea",
-        dest="enable_tea",
-        action="store_false",
-        default=None,
-        help="Disable O3 Timing Event Attribution sampling",
+        help="Enable O3 Timing Event Attribution sampling "
+             "(off by default, requires Classic)",
     )
     parser.add_argument(
         "--tea-sample-period",
@@ -1311,12 +1299,6 @@ def xiangshan_system_init(*, smt=False):
         Ruby.define_options(parser)
     args = parser.parse_args()
 
-    # Ruby does not supply the cache access depth used by either profiler.
-    if args.enable_tea is None:
-        args.enable_tea = not args.ruby
-    if args.enable_dip is None:
-        args.enable_dip = not args.ruby and not args.smt
-
     if args.enable_dip and args.smt:
         parser.error("--enable-dip is not supported with --smt; "
                      "DIP currently requires a single-thread dispatch window.")
@@ -1330,6 +1312,8 @@ def xiangshan_system_init(*, smt=False):
         parser.error("--enable-dip is not supported with --ruby. "
                      "Ruby memory system does not populate cacheAccessDepth "
                      "required for DIP cache event attribution.")
+
+    PrefetcherConfig.validate_fdip_options(args, error_fn=parser.error)
 
     # Validate MLP-aware policy combinations before CPU construction:
     # MlpAwarePolicy needs its predictor and a non-BaseLine fetch block

@@ -24,4 +24,24 @@ jobs:
     with:
       config_path: configs/example/kmhv3.py
       benchmark_type: "spec06-rva23-novec-gcc16-0.3c"
+      report_simulator_speed: ${{ github.event_name == 'push' && github.ref == 'refs/heads/xs-dev' }}
       pr_sha: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
+      pr_03c_summary: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'push' && github.ref == 'refs/heads/xs-dev') }}
+
+  report:
+    needs: perf_test
+    if: >-
+      !cancelled() && github.event_name == 'pull_request_target' &&
+      needs.perf_test.result != 'skipped'
+    uses: ./.github/workflows/gem5-pr-spec06-report.yml
+    with:
+      perf_result: ${{ needs.perf_test.result }}
+      baseline_workflow: gem5-align-btb-0.3c.yml
+      artifact_name: score-spec06-rva23-novec-gcc16-0.3c
+      report_title: SPEC06 GCC16 0.3c · Align (`kmhv3.py`)
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    secrets:
+      deepseek_api_key: ${{ secrets.DEEPSEEK_API_KEY }}

@@ -377,7 +377,7 @@ CDP::sendPFWithFilter(const PacketPtr &pkt, Addr addr, std::vector<AddrPriority>
     AddrPriority buffered_addr(addr, prio, pfSource, pfi.trigger_info);
     buffered_addr.depth = pf_depth;
     InsertPFRequestToBuffer(buffered_addr);
-    Addr filter_key = sharedFilterKey(pfi, addr);
+    Addr filter_key = sharedBlockFilterKey(pfi, addr);
     if (pfLRUFilter->contains(filter_key)) {
         return false;
     } else {
@@ -398,7 +398,7 @@ CDP::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriori
     AddrPriority buffered_addr(addr, prio, pfSource, pfi.trigger_info);
     buffered_addr.depth = pf_depth;
     InsertPFRequestToBuffer(buffered_addr);
-    Addr filter_key = sharedFilterKey(pfi, addr);
+    Addr filter_key = sharedBlockFilterKey(pfi, addr);
     if (pfLRUFilter->contains(filter_key)) {
         return false;
     } else {

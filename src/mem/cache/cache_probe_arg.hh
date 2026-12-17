@@ -75,6 +75,12 @@ struct CacheAccessor
     /** Determine if cache is coalescing writes */
     virtual bool coalesce() const = 0;
 
+    /**
+     * Determine whether a new hardware prefetch may allocate an MSHR.
+     * Non-classic cache accessors keep the permissive default.
+     */
+    virtual bool canPrefetch() const { return true; }
+
     virtual const uint8_t* findBlock(Addr addr, bool is_secure) const = 0;
 };
 

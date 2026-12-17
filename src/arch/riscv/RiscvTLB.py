@@ -33,6 +33,7 @@ from m5.proxy import *
 
 from m5.objects.BaseTLB import BaseTLB
 from m5.objects.ClockedObject import ClockedObject
+from m5.objects.TlbReplacementPolicies import TlbTreePLRURP
 
 class RiscvPagetableWalker(ClockedObject):
     type = 'RiscvPagetableWalker'
@@ -68,7 +69,6 @@ class RiscvTLB(BaseTLB):
 
     is_dtlb = Param.Bool(False, "the tlb is dtlb")
     is_L1tlb = Param.Bool(True,"the tlb is l1tlb")
-    #the tlb has private l2tlb
     is_stage2 = Param.Bool(False,"the tlb is private l2tlb")
     is_the_sharedL2 = Param.Bool(False,"the tlb is shared l2tlb")
     size = Param.Int(48, "TLB size")
@@ -77,6 +77,29 @@ class RiscvTLB(BaseTLB):
     l2tlb_l3_size = Param.Int(16, "l2TLB_l3 size")
     l2tlb_l0_size = Param.Int(256, "l2TLB_l0 size")
     l2tlb_sp_size = Param.Int(16, "l2TLB_sp size")
+
+    replacement_policy = Param.BaseReplacementPolicy(
+        TlbTreePLRURP(num_leaves=Parent.size),
+        "L1 TLB replacement policy")
+
+    _L2_L1_WAYS = 2
+    _L2_L0_WAYS = 4
+    l2_l3_replacement_policy = Param.BaseReplacementPolicy(
+        TlbTreePLRURP(num_leaves=Parent.l2tlb_l3_size),
+        "L2 TLB L3 replacement policy")
+    l2_l2_replacement_policy = Param.BaseReplacementPolicy(
+        TlbTreePLRURP(num_leaves=Parent.l2tlb_l2_size),
+        "L2 TLB L2 replacement policy")
+    l2_l1_replacement_policy = Param.BaseReplacementPolicy(
+        TlbTreePLRURP(num_leaves=_L2_L1_WAYS),
+        "L2 TLB L1 replacement policy")
+    l2_l0_replacement_policy = Param.BaseReplacementPolicy(
+        TlbTreePLRURP(num_leaves=_L2_L0_WAYS),
+        "L2 TLB L0 replacement policy")
+    l2_sp_replacement_policy = Param.BaseReplacementPolicy(
+        TlbTreePLRURP(num_leaves=Parent.l2tlb_sp_size),
+        "L2 TLB shared superpage replacement policy")
+
     enable_l1_direct_compression = Param.Bool(
         False, "enable L1 direct one-stage TLB compression")
     regulation_num = Param.Int(70000, "train nextline num")

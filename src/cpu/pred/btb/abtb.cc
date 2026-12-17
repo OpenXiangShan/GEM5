@@ -340,10 +340,9 @@ AheadBTB::putPCHistory(Addr startAddr,
     const ThreadID tid = predictorTid(stagePreds);
     auto &state = threadState(tid);
     state.meta = std::make_shared<BTBMeta>();
-    const uint8_t asidHash = stagePreds.empty() ? 0 : stagePreds.front().asidHash;
     const Addr indexPhrHash = foldAbtbPhrHash(history);
     // Lookup all matching entries in BTB
-    auto find_entries = lookup(startAddr, tid, asidHash, indexPhrHash);
+    auto find_entries = lookup(startAddr, tid, indexPhrHash);
 
     // Process BTB entries
     auto processed_entries = processEntries(find_entries, startAddr);
@@ -400,7 +399,7 @@ AheadBTB::refreshPredictionMeta(Addr startAddr,
     state.meta = std::make_shared<BTBMeta>();
     const Addr indexPhrHash = foldAbtbPhrHash(history);
     auto found_entries = lookupNoSideEffect(
-        startAddr, pred.tid, pred.asidHash, indexPhrHash);
+        startAddr, pred.tid, indexPhrHash);
     auto processed_entries = processEntriesNoSideEffect(found_entries, startAddr);
     for (const auto &entry : processed_entries) {
         state.meta->hit_entries.push_back(BTBEntry(entry));
@@ -413,7 +412,7 @@ AheadBTB::refreshPredictionMeta(Addr startAddr,
  * @return Vector of matching BTB entries
  */
 std::vector<AheadBTB::TickedBTBEntry>
-AheadBTB::lookupSingleBlock(Addr block_pc, ThreadID tid, uint8_t asidHash,
+AheadBTB::lookupSingleBlock(Addr block_pc, ThreadID tid,
                             Addr indexPhrHash)
 {
     std::vector<TickedBTBEntry> res;
@@ -422,7 +421,7 @@ AheadBTB::lookupSingleBlock(Addr block_pc, ThreadID tid, uint8_t asidHash,
     }
     auto &state = threadState(tid);
     state.currentLookupIndexValid = false;
-    Addr btb_idx = getIndex(block_pc, asidHash, tid, indexPhrHash);
+    Addr btb_idx = getIndex(block_pc, tid, indexPhrHash);
     auto btb_set = btb[btb_idx];
     assert(btb_idx < numSets);
     // AheadBTB always uses ahead-pipelined implementation:
@@ -432,7 +431,7 @@ AheadBTB::lookupSingleBlock(Addr block_pc, ThreadID tid, uint8_t asidHash,
             tid, btb_idx);
     state.aheadReadBtbEntries.push(std::make_tuple(block_pc, btb_idx, btb_set));
 
-    Addr tag_curStartpc = getTag(block_pc, asidHash);// abtb uses current FB pc to get tag
+    Addr tag_curStartpc = getTag(block_pc, tid);// abtb uses current FB pc to get tag
     Addr pc = 0;
     Addr idx_prvStartpc = 0;// abtb uses previous FB pc to get index
     BTBSet set;
@@ -485,7 +484,6 @@ AheadBTB::lookupSingleBlock(Addr block_pc, ThreadID tid, uint8_t asidHash,
 
 std::vector<AheadBTB::TickedBTBEntry>
 AheadBTB::lookupSingleBlockNoSideEffect(Addr block_pc, ThreadID tid,
-                                        uint8_t asidHash,
                                         Addr indexPhrHash) const
 {
     std::vector<TickedBTBEntry> res;
@@ -493,7 +491,7 @@ AheadBTB::lookupSingleBlockNoSideEffect(Addr block_pc, ThreadID tid,
         return res;
     }
 
-    Addr btb_idx = getIndex(block_pc, asidHash, tid, indexPhrHash);
+    Addr btb_idx = getIndex(block_pc, tid, indexPhrHash);
     auto btb_set = btb[btb_idx];
     assert(btb_idx < numSets);
 
@@ -501,7 +499,7 @@ AheadBTB::lookupSingleBlockNoSideEffect(Addr block_pc, ThreadID tid,
     auto queued_sets = state.aheadReadBtbEntries;
     queued_sets.push(std::make_tuple(block_pc, btb_idx, btb_set));
 
-    Addr tag_curStartpc = getTag(block_pc, asidHash);
+    Addr tag_curStartpc = getTag(block_pc, tid);
     BTBSet set;
     if (queued_sets.size() >= aheadPipelinedStages + 1) {
         assert(queued_sets.size() == aheadPipelinedStages + 1);
@@ -520,7 +518,7 @@ AheadBTB::lookupSingleBlockNoSideEffect(Addr block_pc, ThreadID tid,
 }
 
 std::vector<AheadBTB::TickedBTBEntry>
-AheadBTB::lookup(Addr block_pc, ThreadID tid, uint8_t asidHash,
+AheadBTB::lookup(Addr block_pc, ThreadID tid,
                  Addr indexPhrHash)
 {
     std::vector<TickedBTBEntry> res;
@@ -529,13 +527,12 @@ AheadBTB::lookup(Addr block_pc, ThreadID tid, uint8_t asidHash,
     }
 
     // AheadBTB always uses single block lookup
-    res = lookupSingleBlock(block_pc, tid, asidHash, indexPhrHash);
+    res = lookupSingleBlock(block_pc, tid, indexPhrHash);
     return res;
 }
 
 std::vector<AheadBTB::TickedBTBEntry>
 AheadBTB::lookupNoSideEffect(Addr block_pc, ThreadID tid,
-                             uint8_t asidHash,
                              Addr indexPhrHash) const
 {
     std::vector<TickedBTBEntry> res;
@@ -544,7 +541,7 @@ AheadBTB::lookupNoSideEffect(Addr block_pc, ThreadID tid,
     }
 
     return lookupSingleBlockNoSideEffect(
-        block_pc, tid, asidHash, indexPhrHash);
+        block_pc, tid, indexPhrHash);
 }
 
 
@@ -614,7 +611,7 @@ AheadBTB::updateBTBEntry(
     bool found = false;
     auto it = btb[btb_idx].begin();
     for (; it != btb[btb_idx].end(); it++) {
-        if (it->branch.pc == entry.branch.pc) {
+        if (it->valid && it->branch.pc == entry.branch.pc && it->tag == btb_tag) {
             found = true;
             break;
         }
@@ -713,7 +710,7 @@ AheadBTB::updateUsingS3Pred(FullBTBPrediction &s3Pred, const Addr previousPC)
 
     for (auto &entry : entries_to_update) {
         Addr startPC = s3Pred.bbStart;
-        Addr btb_tag = getTag(startPC, s3Pred.asidHash);
+        Addr btb_tag = getTag(startPC, s3Pred.tid);
         if (previousPC == 0) {
             DPRINTF(ABTB, "AheadBTB: no previous PC, skipping update\n");
             return;
@@ -785,10 +782,10 @@ AheadBTB::update(
         DPRINTF(ABTB, "AheadBTB: no previous PC, skipping update\n");
         return;
     }
-    const Addr btb_tag = getTag(stream.getRealStartPC(), stream.asidHash);
+    const Addr btb_tag = getTag(stream.getRealStartPC(), stream.tid);
     const Addr btb_idx = meta->lookupIndexValid
         ? meta->lookupIndex
-        : getIndex(previousPC, stream.asidHash, stream.tid);
+        : getIndex(previousPC, stream.tid);
 
     // Train from explicit branch outcomes. A resolve packet may contain only
     // part of the block, while a commit packet contains all committed branches.

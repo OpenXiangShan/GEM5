@@ -11,6 +11,7 @@
 #include "cpu/o3/trace/CBP2025TraceReader.hh"
 #include "cpu/o3/trace/ChampSimTraceReader.hh"
 #include "cpu/o3/trace/TraceMetaGuard.hh"
+#include "cpu/o3/trace/TraceRTLTraceReader.hh"
 #include "ext/iostream3/zfstream.h"
 #include "gtest/gtest.h"
 
@@ -186,6 +187,66 @@ class TraceFileGuard
 using gem5::o3::ChampSimTraceReader;
 using gem5::o3::CBP2025TraceReader;
 using gem5::o3::TraceInstruction;
+
+TEST(TraceRTLTraceReaderTest, ExceptionMarkerOnlyIssuesRecordedAccesses)
+{
+    struct Record
+    {
+        uint64_t pc, pcPa, memVa, memPa, target;
+        uint32_t bits;
+        uint8_t memTypeSize, branchType, taken, exception;
+    };
+    static_assert(sizeof(Record) == 48);
+    constexpr uint32_t ld = 0x0007b803; // sierra.a.1-5: ld a6, 0(a5)
+    constexpr uint32_t lw = 0x0003a583; // sierra.a.3-10: lw a1, 0(t2)
+    constexpr uint32_t sw = 0x00632023;
+    constexpr uint32_t amoadd = 0x006322af;
+    constexpr uint32_t nop = 0x00000013;
+    const Record records[] = {
+        {0x1000, 0, 0xabc, 0, 0x2000, ld, 0, 0, 0, 1},
+        {0x2000, 0, 0xabc, 0, 0x3000, lw, 0, 0, 0, 1},
+        {0x3000, 0, 0xabc, 0, 0x4000, sw, 0, 0, 0, 1},
+        {0x4000, 0, 0xabc, 0, 0x5000, amoadd, 0, 0, 0, 1},
+        {0x5000, 0, 0xabc, 0, 0x6000, lw, 0x21, 0, 0, 1},
+        {0x6000, 0, 0xabc, 0, 0, sw, 0x22, 0, 0, 0},
+    };
+    TraceFileGuard file("tracertl_memory_marker.bin");
+    std::ofstream out(file.path(), std::ios::binary);
+    out.write(reinterpret_cast<const char*>(records), sizeof(records));
+    out.close();
+    ASSERT_TRUE(out.good());
+
+    constexpr uint64_t base = 0x80000000;
+    gem5::o3::TraceRTLTraceReader reader(
+        file.path(), "rtl_memory_marker", "linear", base, 0x100000);
+    ASSERT_TRUE(reader.init());
+    for (const auto &record : records) {
+        const auto instr = reader.getNextInstruction();
+        ASSERT_TRUE(instr.isValid());
+        EXPECT_EQ(instr.getPC(), base + record.pc);
+        EXPECT_EQ(instr.isCtrlFlowChange(), bool(record.exception));
+        if (record.exception) {
+            EXPECT_EQ(instr.getCtrlFlowTarget(), base + record.target);
+        }
+        ASSERT_TRUE(instr.hasRawInstBits());
+        if (record.memTypeSize == 0) {
+            EXPECT_EQ(instr.getInstBits(), nop);
+            EXPECT_EQ(instr.getInstType(), TraceInstruction::InstType::ALU);
+            EXPECT_TRUE(instr.getLoadAddresses().empty());
+            EXPECT_TRUE(instr.getStoreAddresses().empty());
+        } else if (record.bits == lw) {
+            EXPECT_EQ(instr.getInstType(), TraceInstruction::InstType::LOAD);
+            EXPECT_EQ(instr.getInstBits(), record.bits);
+            ASSERT_EQ(instr.getLoadAddresses().size(), 1);
+            EXPECT_EQ(instr.getLoadAddresses()[0], base + record.memVa);
+        } else {
+            EXPECT_EQ(instr.getInstType(), TraceInstruction::InstType::STORE);
+            EXPECT_EQ(instr.getInstBits(), record.bits);
+            ASSERT_EQ(instr.getStoreAddresses().size(), 1);
+            EXPECT_EQ(instr.getStoreAddresses()[0], base + record.memVa);
+        }
+    }
+}
 
 TEST(ChampSimTraceReaderTest, ReadsTwoInstructionsAndSetsBranchTargetFromLookahead)
 {

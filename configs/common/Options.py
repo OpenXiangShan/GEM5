@@ -174,6 +174,15 @@ def addNoISAOptions(parser, configure_xiangshan=False):
                         action="store_true", help="L1 icache hardware prefetcher")
     parser.add_argument("--l1i-hwp-type", default=None,
                         choices=ObjectList.hwp_list.get_names(), help="L1 icache hardware prefetcher")
+    parser.add_argument("--enable-fdip", default=False,
+                        action="store_true",
+                        help="Enable RTL-aligned FDIP L1 icache prefetcher")
+    parser.add_argument("--fdip-lookahead-entries", type=int, default=32,
+                        help="Maximum FTQ entries FDIP may run ahead of demand fetch")
+    parser.add_argument("--disable-fdip-drop-stale-refill",
+                        dest="fdip_drop_stale_refill",
+                        action="store_false", default=True,
+                        help="Keep returned pure-FDIP fills from squashed generations")
     parser.add_argument("--l1d-hwp-type", default='XSCompositePrefetcher',
                         choices=ObjectList.hwp_list.get_names(), help="L1 dcache hardware prefetcher")
     parser.add_argument("--l2-hwp-type", default='PrefetcherForwarder',

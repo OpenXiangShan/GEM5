@@ -68,6 +68,7 @@ self-hosted runner，并没有分别验证 Ubuntu 20.04/22.04/24.04；README 中
 
 - `perf`: 触发 `idealkmhv3.py` + `spec06-rva23-novec-gcc16-0.3c`
 - `perf-align`: 触发 `kmhv3.py` + `spec06-rva23-novec-gcc16-0.3c`
+- `perf-smt`: 触发 `smt_idealkmhv3.py` + `gcc12-spec06-smt-0.3c`
 - `rvv`: 触发 `idealkmhv3.py` + `spec06int-rvv-0.8c`
 
 ### 权限控制
@@ -83,6 +84,20 @@ self-hosted runner，并没有分别验证 Ubuntu 20.04/22.04/24.04；README 中
 - 手动性能和 solver workflow 使用 GCC16 RVA23 no-vector 切片，不再暴露旧的 GCC15 SPEC06 选项
 - `idealkmhv3.py` 默认关闭动态预取；`smt_idealkmhv3.py` 保持当前默认行为
 - 需要手动切换动态预取时，请在 `manual-perf.yml` 的 `extra_args` 中直接写 `--enable-dynamic-pf=True|False`
+
+### 性能分析开关
+
+在 Actions → Manual Performance Test → Run workflow 中可独立勾选以下三项，默认均不勾选。
+
+| 复选框 | 传给 gem5 的参数 | 适用范围 |
+| --- | --- | --- |
+| Enable DIP dispatch profiling | `--enable-dip` | 单线程 Classic |
+| Enable TEA timing attribution | `--enable-tea` | Classic，支持 SMT |
+| Enable BPU profiler | `--enable-bpu-profiler` | 详细 BPU CSV 和阶段历史 |
+
+运行脚本会跳过当前配置不支持的勾选项，并在 Actions 日志中给出警告。
+`extra_args` 中直接填写的参数会保留，勾选同一项不会重复追加。可在结果目录的
+`metadata.txt` 中查看最终参数。测试旧分支时，未勾选项沿用该分支的默认值。
 
 ### Dynamic Prefetch Toggle
 
@@ -136,7 +151,17 @@ workflow 的并行 runner 传递。
 
 ### 性能结果
 
-由现有的性能评论机器人 (`actions_gem5.py`) 自动处理；label workflow 本身不再发送触发提示评论：
+给目标分支为 `xs-dev` 的同仓库 PR 添加 **`perf`**、**`perf-align`** 或 **`perf-smt`**，
+分别对比 Ideal、Align 或 SMT 配置的 PR head 与分叉点（打标签时 PR 和 `xs-dev` 的最近共同祖先）
+的 SPEC06 0.3c 分数。若分叉点没有成功的对应主线 CI，或结果中缺少 `metrics_summary.json`，
+则沿第一父提交向前最多查找 10 个提交。报告会标明回退所用的提交，仍找不到时提示基线缺失并跳过对比。
+提交更新后需重新加标签才能重跑。
+
+PR 评论和 Actions 摘要展示各项分数、变化最大的 6 个 benchmark 的加权分支 MPKI 和
+Topdown 指标，以及 DeepSeek 分析。缺少可比数据时跳过对比，AI 不可用时仍展示数值。
+
+原有评论机器人 `actions_gem5.py` 继续独立运行。
+
 - 📊 与主分支性能对比
 - 📊 与PR上一个commit对比
 - 📊 详细的性能指标表格
@@ -171,14 +196,22 @@ workflow 的并行 runner 传递。
 - ~~L2TLB checkpoint regression~~ → 长期未发现测试本体失败
 
 #### 2. `gem5-ideal-btb-perf.yml` - Ideal BTB 性能测试
-默认跑 `spec06-rva23-novec-gcc16-0.3c`，在 `xs-dev`、`*-perf` 分支和 PR `perf` 标签上自动触发
+默认跑 `spec06-rva23-novec-gcc16-0.3c`，在 `xs-dev`、`*-perf` 分支和 PR `perf` 标签上自动触发并比较结果
 
 #### 3. `gem5-align-btb-0.3c.yml` - Align 性能测试
-默认跑 `spec06-rva23-novec-gcc16-0.3c`，在 `xs-dev`、`*-align` 分支和 PR `perf-align` 标签上自动触发
+默认跑 `spec06-rva23-novec-gcc16-0.3c`，在 `xs-dev`、`*-align` 分支和 PR `perf-align` 标签上自动触发并比较结果
 
-#### 4. 其他测试
+#### 4. `gem5-smt-spec06-0.3c.yml` - SMT SPEC06 性能测试
+默认跑 `gcc12-spec06-smt-0.3c`，在 `xs-dev` 和 PR `perf-smt` 标签上自动触发并比较结果
+
+#### 5. `gem5-h-spec06-0.3c.yml` - H SPEC06 性能测试
+使用 `kmhv3.py` 跑 `spec06-gcc16-rv64gcb-h-0.3c` 并自动算分。`xs-dev` push、同仓库且目标为 `xs-dev` 的 PR 加 `h-pref-align` 标签，或手动触发。
+
+#### 6. 其他测试
 - `gem5-vector.yml` - RVV 扩展测试
 - `gem5-ideal-btb-perf-weekly.yml` - 定时任务（每周四），全部 13 个性能任务使用默认共享池，包括 GCC16/XSCC SPEC06、SPEC17 和 SPEC26 的 align 与 ideal 回归、SPEC06/SPEC17 SMT 回归、GCC12 动态预取回归，以及 Google/CBP trace 回归。每个任务沿用模板的每节点 32 个并发。
+
+Weekly 的单线程 SPEC 任务默认开启 DIP、TEA 和 BPU profiler，SMT SPEC 任务仅开启 TEA 和 BPU profiler。手动重跑 Weekly 时也使用这些设置。Trace 和 RVWMO 任务保持原配置。
 
 共享执行器每次向远端派发前要求 `MemAvailable > max(总内存 × 10%, 64 GiB)`。
 内存不足或探测失败时跳过该机，至少 60 秒后重试；任务保留在队列中，不因内存拒绝而回退本机。
@@ -271,6 +304,8 @@ python actions_gem5.py --token <github-token> --always-on
 - `.github/workflows/gem5.yml` - `xs-dev` 合入后或 `regression` 标签触发的完整功能回归
 - `.github/workflows/gem5-ideal-btb-perf.yml` - `xs-dev` / `*-perf` / `perf` 标签默认性能测试
 - `.github/workflows/gem5-align-btb-0.3c.yml` - `xs-dev` / `*-align` / `perf-align` 标签默认对齐性能测试
+- `.github/workflows/gem5-smt-spec06-0.3c.yml` - `xs-dev` / `perf-smt` 标签默认 SMT 性能测试
+- `.github/workflows/gem5-pr-spec06-report.yml` - SPEC06 性能 PR 分数和计数器对比
 - `.github/workflows/on-demand-spec-rvv.yml` - `rvv` 标签 RVV 性能测试
 - `env-scripts/github/actions_gem5.py` - 性能评论机器人
 
@@ -279,9 +314,11 @@ python actions_gem5.py --token <github-token> --always-on
 ## 💡 常见问题
 
 **Q: 哪些 PR 会自动收到 SPEC IPC 对比？**
-A: 同仓库、目标为 `xs-dev` 的 PR 改动模型源码、KMHv3 配置或相关 CI 路径时，Quick Check 会在 PR 中发布 SPEC06 IPC 评论。每次 push 到 `xs-dev`，CI 用仓库内的 `pr_slices.py` 读取共享盘上的权重和预计耗时，按 RTL 的常规选片规则，在预计耗时低于 30,000 秒的 GCC16 SPEC06 切片中为每个 benchmark 选权重最高的一片。CI 按主线提交 SHA 保存切片清单和结果。两边都用 `gem5.opt`，每片预热 100 万条、测量 400 万条，并发数取 runner 的 `xsgem5_para_jobs`，未设置时为 63。
+A: 目标为 `xs-dev` 的同仓库 PR 改动模型源码、KMHv3 配置或相关 CI 文件时，Quick Check 会在 PR 评论中报告 SPEC06 IPC。
 
-PR 每次只测本次测试合并提交，用它的第一个父提交（`HEAD^1`）查主线基线。缺少 SPEC 归档时，CI 可以沿主线回退，跨过连续标有 `[skip ci]` 的提交，并在评论里注明实际使用的基线。如果第一个未标记的提交也缺归档，PR 照常测量，评论给出本次 IPC 和基线缺失提示。基线就绪时，PR 沿用归档的切片清单，评论列出逐片 IPC、变化率和几何平均。SPEC 测量失败时，评论附上对应的 CI 日志入口。
+CI 将 PR 的测试合并提交与主线基线对比，展示几何平均 IPC 的变化和各子项的变化率柱状图（红色虚线标出 ±1%，明细默认折叠）。缺少基线时，可沿主线跳过连续的 `[skip ci]` 提交继续查找。仍找不到时，评论只报告本次 IPC，并注明缺少基线。
+
+选片、运行切片或生成报告失败时，`Quick Build & Unit Tests` 标红，评论附 Actions 日志链接。
 
 主线每次成功发布 SPEC 基线后，会按目录修改时间保留当前仓库最近的 200 份基线。其余 SHA 目录只有在超过 24 小时后才会被清理。
 

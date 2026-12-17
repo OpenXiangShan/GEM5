@@ -56,6 +56,7 @@ from common import (
     FileSystemConfig,
     MemConfig,
     ObjectList,
+    PrefetcherConfig,
 )
 from network import Network
 from topologies import *
@@ -230,6 +231,7 @@ def create_system(
     bootmem=None,
     cpus=None,
 ):
+    PrefetcherConfig.validate_fdip_options(options, is_ruby=True)
     system.ruby = RubySystem()
     ruby = system.ruby
 

@@ -16,6 +16,7 @@
 #include "base/stats/info.hh"
 #include "base/trace.hh"
 #include "base/types.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "cpu/func_unit.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/cpu.hh"
@@ -66,6 +67,9 @@
 
 #define RF_INTID 0
 #define RF_FPID 1
+#if GEM5_ENABLE_MATRIX
+#define RF_RMISCID 2
+#endif
 
 namespace gem5
 {
@@ -379,7 +383,13 @@ IssueQue::IssueQue(const IssueQueParams& params)
 
     intRdRfTPI.resize(outports);
     fpRdRfTPI.resize(outports);
+#if GEM5_ENABLE_MATRIX
+    rMiscRdRfTPI.resize(outports);
+#endif
     intWrRfTPI.resize(outports);
+#if GEM5_ENABLE_MATRIX
+    rMiscWrRfTPI.resize(outports);
+#endif
 
     readyQs.resize(outports, nullptr);
 
@@ -406,6 +416,10 @@ IssueQue::IssueQue(const IssueQueParams& params)
             if (is_wr) {
                 if (rf_type == RF_INTID) {
                     intWrRfTPI[i].push_back(rf_typeportid_pair);
+#if GEM5_ENABLE_MATRIX
+                } else if (rf_type == RF_RMISCID) {
+                    rMiscWrRfTPI[i].push_back(rf_typeportid_pair);
+#endif
                 } else {
                     panic("%s: Unknown write RF type %d\n", iqname, rf_type);
                 }
@@ -419,6 +433,10 @@ IssueQue::IssueQue(const IssueQueParams& params)
                     intRdRfTPI[i].push_back(rf_typeportid_pair);
                 } else if (rf_type == RF_FPID) {
                     fpRdRfTPI[i].push_back(rf_typeportid_pair);
+#if GEM5_ENABLE_MATRIX
+                } else if (rf_type == RF_RMISCID) {
+                    rMiscRdRfTPI[i].push_back(rf_typeportid_pair);
+#endif
                 } else {
                     panic("%s: Unknown RF type %d\n", iqname, rf_type);
                 }
@@ -902,8 +920,12 @@ IssueQue::issueToFu()
 
     bool incTagRefillBlockStats = false;
 
-    for (; !replayQ.empty() && replayed < outports; replayed++) {
+    while (!replayQ.empty() && replayed < outports) {
         auto& inst = replayQ.front();
+        if (inst->isSquashed()) {
+            replayQ.pop();
+            continue;
+        }
 
         // Do not let replay requests starve the older issuing requests
         if (issueHasOlderInsts(inst)) {
@@ -935,12 +957,13 @@ IssueQue::issueToFu()
         scheduler->addToFU(inst);
         DPRINTF(Schedule, "[sn:%llu] replayed to FU\n", inst->seqNum);
         replayQ.pop();
+        replayed++;
         issued++;
     }
 
     for (int i = 0; i < size; i++) {
         auto inst = toFu->pop();
-        if (!inst) {
+        if (!inst || inst->isSquashed()) {
             continue;
         }
         // Loads selected here enter loadpipe S0 next cycle, so block on
@@ -1030,7 +1053,7 @@ IssueQue::issueHasOlderInsts(const DynInstPtr& replay_inst) const
 
     for (int i = 0; i < toFu->size; ++i) {
         const auto &selected = toFu->insts[i];
-        if (selected &&
+        if (selected && !selected->isSquashed() &&
             selected->threadNumber == replay_inst->threadNumber &&
             selected->seqNum < replay_inst->seqNum) {
             return true;
@@ -1071,7 +1094,8 @@ IssueQue::markMemDepDone(const DynInstPtr& inst)
 }
 
 void
-IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative)
+IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative,
+                           bool update_reg_cache)
 {
     if (speculative && inst->canceled()) [[unlikely]] {
         return;
@@ -1081,7 +1105,9 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative)
         if (dst->isFixedMapping() || dst->getNumPinnedWritesToComplete() != 1) [[unlikely]] {
             continue;
         }
-        scheduler->insertRegCache(inst, dst);
+        if (update_reg_cache) {
+            scheduler->insertRegCache(inst, dst);
+        }
         DPRINTF(Schedule, "was %s woken by p%lu [sn:%llu]\n", speculative ? "spec" : "wb", dst->flatIndex(),
                 inst->seqNum);
         auto& depgraph = subDepGraph[dst->flatIndex()];
@@ -1247,6 +1273,9 @@ IssueQue::selectInst()
             if (!(portBusy[pi] & busy_bit)) {
                 DPRINTF(Schedule, "[sn %ld] was selected\n", inst->seqNum);
                 // get regfile write port
+#if GEM5_ENABLE_MATRIX
+                unsigned rMiscWrIdx = 0;
+#endif
                 for (int i = 0; i < inst->numDestRegs(); i++) {
                     auto pdst = inst->renamedDestIdx(i);
                     if (pdst->isFixedMapping()) [[unlikely]]
@@ -1256,11 +1285,21 @@ IssueQue::selectInst()
                     if (pdst->isIntReg() && intWrRfTPI[pi].size() > i) {
                         rfTypePortId = intWrRfTPI[pi][i];
                         scheduler->useRfWrPort(inst, pdst, rfTypePortId.first, rfTypePortId.second);
+#if GEM5_ENABLE_MATRIX
+                    } else if (pdst->is(RMiscRegClass) &&
+                               rMiscWrRfTPI[pi].size() > rMiscWrIdx) {
+                        rfTypePortId = rMiscWrRfTPI[pi][rMiscWrIdx++];
+                        scheduler->useRfWrPort(
+                            inst, pdst, rfTypePortId.first, rfTypePortId.second);
+#endif
                     }
                 }
 
 
                 // get regfile read port
+#if GEM5_ENABLE_MATRIX
+                unsigned rMiscRdIdx = 0;
+#endif
                 for (int i = 0; i < inst->numSrcRegs(); i++) {
                     PhysRegIdPtr psrc = inst->renamedSrcIdx(i);
                     if (psrc->isFixedMapping())
@@ -1280,6 +1319,13 @@ IssueQue::selectInst()
                     } else if (psrc->isFloatReg() && fpRdRfTPI[pi].size() > i) {
                         rfTypePortId = fpRdRfTPI[pi][i];
                         scheduler->useRfRdPort(inst, psrc, rfTypePortId.first, rfTypePortId.second);
+#if GEM5_ENABLE_MATRIX
+                    } else if (psrc->is(RMiscRegClass) &&
+                               rMiscRdRfTPI[pi].size() > rMiscRdIdx) {
+                        rfTypePortId = rMiscRdRfTPI[pi][rMiscRdIdx++];
+                        scheduler->useRfRdPort(
+                            inst, psrc, rfTypePortId.first, rfTypePortId.second);
+#endif
                     }
                 }
 
@@ -1327,8 +1373,8 @@ IssueQue::scheduleInst()
             inst->clearArbFailed();
             continue;
         }
-        if (inst->canceled()) {
-            DPRINTF(Schedule, "[sn:%llu] was canceled\n", inst->seqNum);
+        if (inst->canceled() || inst->isSquashed()) {
+            DPRINTF(Schedule, "[sn:%llu] was canceled or squashed\n", inst->seqNum);
         } else if (inst->arbFailed()) {
             DPRINTF(Schedule, "[sn:%llu] arbitration failed, retry\n", inst->seqNum);
             iqstats->arbFailed++;
@@ -1775,6 +1821,14 @@ Scheduler::Scheduler(const SchedulerParams& params)
                 rdRfportChecker[typePortId.first] += 1;
             }
         }
+#if GEM5_ENABLE_MATRIX
+        for (auto& rfTypePortId : issueQues[i]->rMiscRdRfTPI) {
+            for (auto& typePortId : rfTypePortId) {
+                maxRdTypePortId = std::max(maxRdTypePortId, typePortId.first);
+                rdRfportChecker[typePortId.first] += 1;
+            }
+        }
+#endif
 
         // write port check
         for (auto& rfTypePortId : issueQues[i]->intWrRfTPI) {
@@ -1783,6 +1837,14 @@ Scheduler::Scheduler(const SchedulerParams& params)
                 wrRfportChecker[typePortId.first] += 1;
             }
         }
+#if GEM5_ENABLE_MATRIX
+        for (auto& rfTypePortId : issueQues[i]->rMiscWrRfTPI) {
+            for (auto& typePortId : rfTypePortId) {
+                maxWrTypePortId = std::max(maxWrTypePortId, typePortId.first);
+                wrRfportChecker[typePortId.first] += 1;
+            }
+        }
+#endif
     }
 
     // check whether equality
@@ -1941,6 +2003,17 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
     this->iew = iew;
     const auto& cpuParams =
         dynamic_cast<const BaseO3CPUParams&>(cpu->params());
+#if GEM5_ENABLE_MATRIX
+    if (cpuParams.enableMatrixBackend) {
+        for (OpClass op : {MatrixIntOp, MatrixReleaseOp, MatrixCsrOp,
+                           MatrixMmaOp, MatrixArithOp, MatrixSyncOp,
+                           MatrixMemOp}) {
+            fatal_if(dispTable[0][op].empty(),
+                     "Matrix backend requires an issue queue for %s",
+                     enums::OpClassStrings[op]);
+        }
+    }
+#endif
     smtIQPolicy = cpuParams.smtIQPolicy;
     enableSpMT = cpuParams.enableSpMT;
     if (enableSpMT) {
@@ -2632,23 +2705,45 @@ Scheduler::writebackWakeup(const DynInstPtr& inst)
         }
         scoreboard[dst->flatIndex()] = true;
     }
-    for (auto it : issueQues) {
-        it->wakeUpDependents(inst, false);
+    // One destination cannot be evicted by a later destination in this
+    // broadcast. Preserve repeated insertion order for multi-dest producers.
+    const bool cache_once = inst->numDestRegs() == 1 && !issueQues.empty();
+    if (cache_once) {
+        auto dst = inst->renamedDestIdx(0);
+        if (!dst->isFixedMapping() && dst->getNumPinnedWritesToComplete() == 1) {
+            insertRegCache(inst, dst);
+        }
+    }
+    for (auto iq : issueQues) {
+        iq->wakeUpDependents(inst, false, !cache_once);
     }
 }
 
 /**
- * Release execution resources and mark bypass destinations ready.
- * For unsquashed eligible loads, report the actual value and verify any
- * speculative prediction, notifying IEW on a mismatch.
+ * Release the issue port and publish bypass readiness for live instructions.
+ * For eligible loads, verify any value prediction and report mismatches to IEW.
  */
 void
 Scheduler::bypassWriteback(const DynInstPtr& inst)
 {
-    if (!opPipelined[inst->opClass()] && inst->issueportid >= 0) {
+    if (inst->isScheduled() && inst->issueportid >= 0 &&
+        !opPipelined[inst->opClass()]) {
         inst->issueQue->portBusy[inst->issueportid] = 0;
+        inst->issueportid = -1;
     }
     cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtBypassVal);
+
+    if (inst->isSquashed()) {
+        // Rename may already have reassigned the destination registers.
+        if (inst->canLVP()) {
+            DPRINTF(EgDiff,
+                    "[EgDiff][value-skip-squashed] tid=%u seq=%llu "
+                    "pc=%#lx\n",
+                    inst->threadNumber, inst->seqNum, inst->pcState().instAddr());
+        }
+        return;
+    }
+
     DPRINTF(Schedule, "[sn:%llu] bypass write\n", inst->seqNum);
     for (int i = 0; i < inst->numDestRegs(); i++) {
         auto dst = inst->renamedDestIdx(i);
@@ -2658,7 +2753,7 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
         bypassScoreboard[dst->flatIndex()] = true;
         DPRINTF(Schedule, "p%lu in bypassNetwork ready\n", dst->flatIndex());
     }
-    if (inst->canLVP() && !inst->isSquashed()) {
+    if (inst->canLVP()) {
         RegVal actualValue = cpu->getReg(inst->extRenamedDestIdx(0));
         inst->actualValue = actualValue;
         iew->notifyValueAvailable(inst, actualValue);
@@ -2680,12 +2775,6 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
                 inst->vpApplied,
                 static_cast<unsigned long long>(inst->vpResult.value),
                 inst->vpMisprediction);
-    } else if (inst->canLVP()) {
-        DPRINTF(EgDiff,
-                "[EgDiff][value-skip-squashed] tid=%u seq=%llu "
-                "pc=%#lx\n",
-                inst->threadNumber, inst->seqNum,
-                inst->pcState().instAddr());
     }
 }
 

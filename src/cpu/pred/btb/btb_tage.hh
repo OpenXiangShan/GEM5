@@ -150,8 +150,7 @@ class BTBTAGE : public TimedBaseBTBPredictor
                       std::vector<FullBTBPrediction> &stagePreds) override;
     void lookupNoSideEffect(const Addr &startPC,
                             std::vector<BranchPrediction> &btbEntries,
-                            ThreadID tid = 0,
-                            uint8_t asidHash = 0) const;
+                            ThreadID tid = 0) const;
 
     std::shared_ptr<void> getPredictionMeta(ThreadID tid = 0) override;
     void refreshPredictionMeta(Addr startAddr,
@@ -199,24 +198,23 @@ class BTBTAGE : public TimedBaseBTBPredictor
 
     // Look up predictions in TAGE tables for a stream of instructions
     void lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEntries,
-                    std::unordered_map<Addr, TageInfoForMGSC> &tageInfoForMgscs, ThreadID tid, uint8_t asidHash);
+                    std::unordered_map<Addr, TageInfoForMGSC> &tageInfoForMgscs, ThreadID tid);
 
     // Calculate TAGE index for a given PC and table
-    Addr getTageIndex(Addr pc, int table, uint8_t asidHash = 0,
+    Addr getTageIndex(Addr pc, int table,
                       ThreadID tid = 0) const;
 
     // Calculate TAGE index with folded history (uint64_t version for performance)
-    Addr getTageIndex(Addr pc, int table, uint64_t foldedHist,
-                      uint8_t asidHash = 0, ThreadID tid = 0) const;
+    Addr getTageIndex(Addr pc, int table, uint64_t foldedHist, ThreadID tid) const;
 
     // Calculate TAGE tag for a given PC and table
     // position: branch position within the block (xored into tag like RTL)
-    Addr getTageTag(Addr pc, int table, Addr position = 0, uint8_t asidHash = 0) const;
+    Addr getTageTag(Addr pc, int table, Addr position = 0, ThreadID tid = 0) const;
 
     // Calculate TAGE tag with folded history (uint64_t version for performance)
     // position: branch position within the block (xored into tag like RTL)
     Addr getTageTag(Addr pc, int table, uint64_t foldedHist, uint64_t altFoldedHist,
-                    Addr position = 0, uint8_t asidHash = 0) const;
+                    Addr position = 0, ThreadID tid = 0) const;
 
     // Get offset within a block for a given PC
     Addr getOffset(Addr pc) const {
@@ -490,8 +488,7 @@ private:
                                            const Addr &startPC,
                                            bool baseTaken,
                                            const std::shared_ptr<TageMeta> predMeta = nullptr,
-                                           ThreadID tid = 0,
-                                           uint8_t asidHash = 0) const;
+                                           ThreadID tid = 0) const;
 
     // Helper method to update predictor state for a single entry
     bool updatePredictorStateAndCheckAllocation(const BranchInfo &entry,
@@ -505,7 +502,6 @@ private:
                                  bool actual_taken,
                                  unsigned main_table,
                                  std::shared_ptr<TageMeta> meta,
-                                 uint8_t asidHash,
                                  ThreadID tid,
                                  AllocationTraceInfo &allocInfo);
 

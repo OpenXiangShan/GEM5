@@ -68,6 +68,7 @@
 #include "debug/Drain.hh"
 #include "debug/Fetch.hh"
 #include "debug/Hint.hh"
+#include "debug/HWPrefetch.hh"
 #include "debug/HtmCpu.hh"
 #include "debug/LSQ.hh"
 #include "debug/PacketSender.hh"
@@ -90,10 +91,8 @@ LSQ::DcachePort::DcachePort(LSQ *_lsq, CPU *_cpu) :
     RequestPort(_cpu->name() + ".dcache_port"), lsq(_lsq), cpu(_cpu)
 {}
 
-std::list<LSQ::SingleDataRequest*> LSQ::SingleDataRequest::singleList;
-
 void
-LSQ::StoreBufferEntry::reset(ThreadID tid, InstSeqNum seq_num,
+LSQ::StoreBufferEntry::reset(ThreadID tid, InstSeqNum seq_num, Addr store_pc,
                              uint64_t block_vaddr, uint64_t block_paddr,
                              uint64_t offset, uint8_t *datas, uint64_t size,
                              const std::vector<bool> &mask)
@@ -111,6 +110,7 @@ LSQ::StoreBufferEntry::reset(ThreadID tid, InstSeqNum seq_num,
     this->seqNum = seq_num;
     this->blockVaddr = block_vaddr;
     this->blockPaddr = block_paddr;
+    this->storePC = store_pc;
     this->sending = false;
     this->inDcacheMainPipe = false;
     this->replayQueued = false;
@@ -645,6 +645,7 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       dcacheBankIndexBits(numBank ? floorLog2(numBank) : 0),
       dcacheSetBankBits(params.DcacheSetBits + dcacheBankIndexBits),
       _enableLdMissReplay(params.EnableLdMissReplay),
+      _enableLdHitUnderCacheBlock(params.EnableLdHitUnderCacheBlock),
       _enablePipeNukeCheck(params.EnablePipeNukeCheck),
       _enableReplayBasedMDP(params.EnableReplayBasedMDP),
       _storeWbStage(params.StoreWbStage),
@@ -907,7 +908,7 @@ LSQ::isDrained() const
         drained = false;
     }
 
-    return drained;
+    return drained && !hasDcachePrefetchInFlight();
 }
 
 void
@@ -1042,9 +1043,10 @@ LSQ::advanceDcacheMainPipe()
         next_s4_data_write = s4_data_write;
     }
 
+    // A prefetch hit completes in S3 and has no work in S4.
     if (s3_tag_write.valid && !s3_can_go) {
         next_s3_tag_write = s3_tag_write;
-    } else if (s3_tag_write.valid) {
+    } else if (s3_tag_write.valid && !s3_tag_write.req.isPrefetch()) {
         next_s4_data_write = s3_tag_write;
     }
 
@@ -1074,6 +1076,19 @@ LSQ::advanceDcacheMainPipe()
         } else {
             ++stats.dcacheMainPipeRefillBlocked;
             ++stats.dcacheMainPipeRefillBlockedByPipeResource;
+        }
+    } else {
+        auto &entry = dcachePrefetchEntry;
+        if (!entry.valid && readyDcachePrefetch()) {
+            // A pure prefetch looks up the tag without writing it or
+            // reading or writing the data array.
+            entry = {true, takeDcachePrefetch()};
+            entry.req.setKey = getDcacheSetKey(entry.req.addr);
+        }
+        if (entry.valid && canEnterDcacheMainPipe(entry.req, next_pipe)) {
+            DPRINTF(HWPrefetch, "MainPipe S0 accepted %#x\n", entry.req.addr);
+            next_s1_data_read = std::move(entry);
+            entry = {};
         }
     }
 
@@ -1278,7 +1293,10 @@ LSQ::isDcacheMainPipeSetBlocked(uint64_t set_key) const
          ++stage) {
         const auto &pipe_stage =
             dcacheMainPipeStage(static_cast<DcacheMainPipeStage>(stage));
-        if (pipe_stage.valid && pipe_stage.req.setKey == set_key) {
+        // A pure prefetch in S1-S3 does not block later same-set requests
+        // because it does not modify the cache line.
+        if (pipe_stage.valid && !pipe_stage.req.isPrefetch() &&
+            pipe_stage.req.setKey == set_key) {
             return true;
         }
     }
@@ -1338,6 +1356,8 @@ LSQ::canEnterStoreBufferDcacheMainPipe(const StoreBufferEntry &entry)
         ++stats.dcacheMainPipeStoreBlockedByRefill;
         return false;
     }
+    if (dcachePrefetchEntry.valid || readyDcachePrefetch())
+        return false;
 
     bool blocked = false;
     if (s1_backpressured) {
@@ -1466,6 +1486,32 @@ LSQ::notifyDcacheRefill(
             addr, need_data_read, std::move(on_complete)));
     cpu->wakeCPU();
     cpu->activityThisCycle();
+}
+
+bool
+LSQ::readyDcachePrefetch() const
+{
+    return dcachePrefetchReady && !cpu->switchedOut() &&
+        cpu->drainState() == DrainState::Running && dcachePrefetchReady();
+}
+
+bool
+LSQ::hasDcachePrefetchInFlight() const
+{
+    return dcachePrefetchEntry.valid ||
+        std::any_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
+                    [](const auto &slot) {
+                        return slot.valid && slot.req.isPrefetch();
+                    });
+}
+
+void
+LSQ::setDcachePrefetchSource(
+    std::function<bool()> ready, std::function<DcacheMainPipeRequest()> take)
+{
+    panic_if(dcachePrefetchReady, "LSQ already has an L1D prefetch source");
+    dcachePrefetchReady = std::move(ready);
+    takeDcachePrefetch = std::move(take);
 }
 
 unsigned
@@ -3262,7 +3308,8 @@ LSQ::numStoresToSbuffer(ThreadID tid)
 bool
 LSQ::willWB()
 {
-    if (!dcacheMainPipeRefillQ.empty()) {
+    if (dcachePrefetchEntry.valid || readyDcachePrefetch() ||
+        !dcacheMainPipeRefillQ.empty()) {
         return true;
     }
     for (const auto &stage : dcacheMainPipe) {
@@ -3511,14 +3558,12 @@ LSQ::SingleDataRequest::SingleDataRequest(
     LSQRequest(port, inst, isLoad, addr, size, flags_, data, res,
                 std::move(amo_op)) {
     port->numSingleRequest++;
-    singleList.push_back(this);
     assert(port->numSingleRequest <= 500);
 }
 
 LSQ::SingleDataRequest::~SingleDataRequest(){
     assert(_port.numSingleRequest > 0);
     _port.numSingleRequest--;
-    singleList.remove(this);
 }
 
 void
@@ -3765,10 +3810,12 @@ void
 LSQ::SbufferRequest::addReq(Addr blockVaddr, Addr blockPaddr, const std::vector<bool> byteEnable)
 {
     assert(sbuffer_entry);
+    // Keep the original store VA and PC for L2 prefetch training.
     auto req = std::make_shared<Request>(
-        blockPaddr, _port.cacheLineSize(), Request::Flags(),
-        cpu->dataRequestorId());
-    req->setContext(cpu->getContext(_port.lsqID)->contextId());
+        blockVaddr, _port.cacheLineSize(), Request::Flags(),
+        cpu->dataRequestorId(), sbuffer_entry->storePC,
+        cpu->getContext(_port.lsqID)->contextId());
+    req->setPaddr(blockPaddr);
     req->setReqInstSeqNum(sbuffer_entry->seqNum);
     req->setByteEnable(byteEnable);
 

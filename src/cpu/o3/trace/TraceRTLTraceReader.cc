@@ -218,19 +218,8 @@ TraceRTLTraceReader::convertInstruction(const TraceRTLInstr &rec,
     trace_instr.setInstSizeBytes(4);
     trace_instr.setValid(true);
 
-    const TraceInstruction::InstType type = determineInstType(rec);
-    trace_instr.setInstType(type);
-
-    // Real instruction encoding from the trace: authoritative unless this
-    // record is a suppression/sanitization case (RVC / forced-jump markers,
-    // see sanitizeEncoding).
-    {
-        bool publish = false;
-        const uint32_t bits = sanitizeEncoding(rec, publish);
-        if (publish) {
-            trace_instr.setInstBits(bits);
-        }
-    }
+    trace_instr.setInstType(determineInstType(rec));
+    setEncoding(rec, trace_instr);
 
     // Branch metadata (branch_type != 0): the target field is the only
     // reliable source of the destination because the tracer zeroes the
@@ -338,9 +327,8 @@ TraceRTLTraceReader::determineInstType(const TraceRTLInstr &rec)
         return TraceInstruction::InstType::STORE;
     }
 
-    // Faulting memory instructions can have memory_type == 0 because no
-    // access completed. Their real encoding still determines the static
-    // instruction type used by commit-side difftest.
+    // Fall back to the opcode when there is no memory metadata. setEncoding
+    // handles exception markers whose memory access never completed.
     const uint32_t opcode = rec.instr & 0x7F;
     if (opcode == OP_LOAD || opcode == OP_LOAD_FP) {
         return TraceInstruction::InstType::LOAD;
@@ -358,8 +346,9 @@ TraceRTLTraceReader::determineInstType(const TraceRTLInstr &rec)
     return TraceInstruction::InstType::ALU;
 }
 
-uint32_t
-TraceRTLTraceReader::sanitizeEncoding(const TraceRTLInstr &rec, bool &publish)
+void
+TraceRTLTraceReader::setEncoding(const TraceRTLInstr &rec,
+                                 TraceInstruction &instr)
 {
     // (a) RVC encodings: this format tiles the stream with fixed 4-byte
     // records, so a 16-bit encoding leaves undefined bytes in the
@@ -374,27 +363,24 @@ TraceRTLTraceReader::sanitizeEncoding(const TraceRTLInstr &rec, bool &publish)
                  rec.instr, (unsigned long long)rec.instr_pc_va);
             rvcWarned = true;
         }
-        publish = false;
-        return 0;
+        return;
     }
 
-    // (b) Forced-jump markers whose recorded encoding is a control-flow
-    // opcode while the metadata says non-branch: the commit-side
-    // classifier derives the type from the decoded static instruction (a
-    // branch) and would panic against the trace-side type (ALU). Publish
-    // a sanitized NOP encoding instead: the synthetic path is bypassed
-    // entirely (no dependence on instruction-size reconciliation), the
-    // decoded type stays ALU, and the PC redirect still rides the
-    // ctrl-flow-change fault channel.
+    // Commit applies the marker's recorded redirect. A branch encoding
+    // disagrees with the recorded non-branch type. A memory encoding with
+    // no recorded access would use an address from synthetic registers.
     if (rec.exception != 0 && rec.branch_type == BT_NONE) {
         const uint32_t opcode = rec.instr & 0x7F;
-        if (opcode == OP_BRANCH || opcode == OP_JALR || opcode == OP_JAL) {
-            publish = true;
-            return 0x00000013; // addi x0, x0, 0 (NOP)
+        const bool missing_access = (rec.mem_type_size & 0xF) == 0 &&
+            (instr.isMemoryOp() || opcode == OP_AMO);
+        if (missing_access || opcode == OP_BRANCH ||
+            opcode == OP_JALR || opcode == OP_JAL) {
+            instr.setInstType(TraceInstruction::InstType::ALU);
+            instr.setInstBits(0x00000013); // addi x0, x0, 0
+            return;
         }
     }
-    publish = true;
-    return rec.instr;
+    instr.setInstBits(rec.instr);
 }
 
 TraceReader::TraceStream::Mode

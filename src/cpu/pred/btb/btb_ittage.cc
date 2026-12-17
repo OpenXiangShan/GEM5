@@ -101,9 +101,8 @@ void
 BTBITTAGE::tick() {}
 
 void
-BTBITTAGE::lookupHelper(Addr startAddr, std::vector<BranchPrediction> &btbEntries, ThreadID tid, uint8_t asidHash)
+BTBITTAGE::lookupHelper(Addr startAddr, std::vector<BranchPrediction> &btbEntries, ThreadID tid)
 {
-    (void)asidHash;
     DPRINTF(ITTAGE, "lookupHelper startAddr: %#lx\n", startAddr);
     std::vector<TagePrediction> preds;
     for (auto &btb_entry : btbEntries) {
@@ -192,7 +191,6 @@ BTBITTAGE::dryRunCycle(Addr startPC) {
 void
 BTBITTAGE::putPCHistory(Addr stream_start, const bitset &history, std::vector<FullBTBPrediction> &stagePreds) {
     const ThreadID tid = predictorTid(stagePreds);
-    const uint8_t asidHash = stagePreds.empty() ? 0 : stagePreds.front().asidHash;
     const auto &state = historyState(tid);
     if (debugPC == stream_start) {
         debugFlag = true;
@@ -214,9 +212,9 @@ BTBITTAGE::putPCHistory(Addr stream_start, const bitset &history, std::vector<Fu
     // but each btb entry can use prediction from different tables
     for (int i = 0; i < numPredictors; ++i) {
         Addr index = getTageIndex(
-            stream_start, i, state.indexFoldedHist[i].get(), asidHash, tid);
+            stream_start, i, state.indexFoldedHist[i].get(), tid);
         Addr tag = getTageTag(stream_start, i, state.tagFoldedHist[i].get(),
-                              state.altTagFoldedHist[i].get(), asidHash);
+                              state.altTagFoldedHist[i].get(), tid);
         auto &entry = tageTable[i][index];
         lookupEntries.push_back(entry);
         lookupIndices.push_back(index);
@@ -230,7 +228,7 @@ BTBITTAGE::putPCHistory(Addr stream_start, const bitset &history, std::vector<Fu
     for (int s = getDelay(); s < stagePreds.size(); s++) {
         auto &stage_pred = stagePreds[s];
         lookupHelper(stream_start, stage_pred.btbEntries,
-                     tid, asidHash);
+                     tid);
     }
     DPRINTF(ITTAGE, "putPCHistory end\n");
     debugFlag = false;
@@ -264,10 +262,9 @@ BTBITTAGE::refreshPredictionMeta(Addr stream_start,
     bitset useful_mask(numPredictors, false);
     for (int i = 0; i < numPredictors; ++i) {
         Addr index = getTageIndex(
-            stream_start, i, state.indexFoldedHist[i].get(),
-            pred.asidHash, pred.tid);
+            stream_start, i, state.indexFoldedHist[i].get(), pred.tid);
         Addr tag = getTageTag(stream_start, i, state.tagFoldedHist[i].get(),
-                              state.altTagFoldedHist[i].get(), pred.asidHash);
+                              state.altTagFoldedHist[i].get(), pred.tid);
         auto &entry = tageTable[i][index];
         lookupEntries.push_back(entry);
         lookupIndices.push_back(index);
@@ -363,14 +360,15 @@ BTBITTAGE::update(
             DPRINTF(ITTAGE, "prediction provided by table %d, idx %d, updating corresponding entry\n",
                 main_info.table, main_info.index);
             auto &way = tageTable[main_info.table][main_info.index];
-            updateCounter(exe_target == main_target, 2, way.counter); // need modify
-            if (way.counter == 0) {
-                way.target = exe_target;
-            }
-            bool alt_taken = (alt_info.found && alt_info.taken()) || !pred.altInfo.found;
-            bool alt_diff = alt_taken != main_taken;
-            if (alt_diff) {
-                way.useful = exe_target == main_target;
+            if (way.valid && way.tag == main_info.tag && way.pc == btb_entry.branch.pc) {
+                updateCounter(exe_target == main_target, 2, way.counter);
+                if (way.counter == 0) {
+                    way.target = exe_target;
+                }
+                const bool alt_taken = !alt_info.found || alt_info.taken();
+                if (alt_taken != main_taken) {
+                    way.useful = exe_target == main_target;
+                }
             }
 
             // Update target hit statistics
@@ -379,11 +377,14 @@ BTBITTAGE::update(
             }
             ittageStats.updateTableHits.sample(main_info.table, 1);
 
-            if (used_alt && mispred) {
+            if (used_alt && alt_info.found && mispred) {
                 auto &alt_way = tageTable[pred.altInfo.table][pred.altInfo.index];
-                updateCounter(false, 2, alt_way.counter);
-                if (alt_way.counter == 0) {
-                    alt_way.target = exe_target;
+                if (alt_way.valid && alt_way.tag == alt_info.tag &&
+                    alt_way.pc == btb_entry.branch.pc) {
+                    updateCounter(false, 2, alt_way.counter);
+                    if (alt_way.counter == 0) {
+                        alt_way.target = exe_target;
+                    }
                 }
             } else if (used_alt && alt_info.found && alt_info.entry.target == exe_target) {
                 // Update alternative prediction correct statistics
@@ -463,10 +464,9 @@ BTBITTAGE::update(
 
                 for (int ti = startTable; ti < numPredictors; ti++) {
                     Addr newIndex = getTageIndex(
-                        startAddr, ti, updateIndexFoldedHist[ti].get(),
-                        stream.asidHash, stream.tid);
+                        startAddr, ti, updateIndexFoldedHist[ti].get(), stream.tid);
                     Addr newTag = getTageTag(startAddr, ti, updateTagFoldedHist[ti].get(),
-                                             updateAltTagFoldedHist[ti].get(), stream.asidHash);
+                                             updateAltTagFoldedHist[ti].get(), stream.tid);
                     assert(newIndex < tageTable[ti].size());
                     auto &newEntry = tageTable[ti][newIndex];
 
@@ -501,7 +501,7 @@ BTBITTAGE::updateCounter(bool taken, unsigned width, short &counter) {
 
 Addr
 BTBITTAGE::getTageTag(Addr pc, int t, uint64_t foldedHist, uint64_t altFoldedHist,
-                      uint8_t asidHash)
+                      ThreadID tid)
 {
     // Create mask for tableTagBits[t]
     uint64_t mask = ((1ULL << tableTagBits[t]) - 1);
@@ -513,37 +513,33 @@ BTBITTAGE::getTageTag(Addr pc, int t, uint64_t foldedHist, uint64_t altFoldedHis
     uint64_t altTagBits = (altFoldedHist << 1);
 
     // XOR all components
-    return injectAsidHashIntoTag((pcBits ^ foldedHist ^ altTagBits) & mask,
-                                 tableTagBits[t], asidHash);
+    return taggedKey(pcBits ^ foldedHist ^ altTagBits, tid) & mask;
 }
 
 Addr
-BTBITTAGE::getTageTag(Addr pc, int t, uint8_t asidHash)
+BTBITTAGE::getTageTag(Addr pc, int t, ThreadID tid)
 {
-    const auto &state = historyState(0);
+    const auto &state = historyState(tid);
     return getTageTag(pc, t, state.tagFoldedHist[t].get(),
-                      state.altTagFoldedHist[t].get(), asidHash);
+                      state.altTagFoldedHist[t].get(), tid);
 }
 
 Addr
-BTBITTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist,
-                        uint8_t asidHash, ThreadID tid)
+BTBITTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist, ThreadID tid)
 {
     const unsigned localIndexBits = partitionIndexBits(tableIndexBits[t]);
     uint64_t mask = ((1ULL << localIndexBits) - 1);
 
     // Extract lower bits of PC and XOR with folded history
     uint64_t pcBits = (pc >> floorLog2(blockSize));
-    Addr localIndex = xorAsidHashIntoIndex(
-        (pcBits ^ foldedHist) & mask, localIndexBits, asidHash);
+    Addr localIndex = (pcBits ^ foldedHist) & mask;
     return partitionIndex(localIndex, tableSizes[t], tid);
 }
 
 Addr
-BTBITTAGE::getTageIndex(Addr pc, int t, uint8_t asidHash, ThreadID tid)
+BTBITTAGE::getTageIndex(Addr pc, int t, ThreadID tid)
 {
-    return getTageIndex(pc, t, historyState(tid).indexFoldedHist[t].get(),
-                        asidHash, tid);
+    return getTageIndex(pc, t, historyState(tid).indexFoldedHist[t].get(), tid);
 }
 
 bool

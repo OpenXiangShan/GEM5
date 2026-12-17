@@ -449,6 +449,12 @@ class Fetch
     void doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqNum seqNum,
             ThreadID tid);
 
+    /** Submit RTL-aligned FTQ-driven I-cache prefetch bundles. */
+    void issueIcachePrefetchHints();
+
+    /** Advance FDIP generation and cancel queued wrong-path hints. */
+    void squashIcachePrefetchHints(ThreadID tid);
+
     /** Squashes a specific thread and resets the PC. Also tells the CPU to
      * remove any instructions between fetch and decode
      *  that should be sqaushed.
@@ -859,6 +865,14 @@ class Fetch
     bool fastFetchBlockValid[MaxThreads]{};
     bool fastFetchBlockStopped[MaxThreads]{};
     uint64_t fastFetchMaskBlockId[MaxThreads]{};
+
+    /** Shadow FTQ cursor and last-observed FDIP generation per thread. */
+    branch_prediction::btb_pred::FetchTargetId icachePrefetchPtr[MaxThreads]{};
+    uint64_t icachePrefetchLastGen[MaxThreads]{};
+    /** Round-robin thread cursor for single-bundle/cycle SMT S0 arbitration. */
+    ThreadID icachePrefetchRrTid = 0;
+    /** Re-sync shadow cursor from BPU FTQ head after a redirect or reset. */
+    bool icachePrefetchNeedsResync[MaxThreads]{};
 
     /** fetch stall reasons */
     std::array<std::vector<StallReason>, MaxThreads> stallReason;

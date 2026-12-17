@@ -387,8 +387,11 @@ class Packet : public Printable
 
         // L1-local write notification, delivered only to the owning CPU.
         LOCAL_WRITE_SNOOP = 0x00400000,
-        LOCAL_WRITE_SNOOP_SENT = 0x00800000
+        LOCAL_WRITE_SNOOP_SENT = 0x00800000,
 
+        // CleanEvict retiring a coherence holder after dropping a stale
+        // prefetch fill that was never installed into the cache.
+        PREFETCH_DISCARD_EVICT = 0x02000000
     };
 
     Flags flags;
@@ -823,6 +826,16 @@ class Packet : public Printable
     void setMshrArbFailed() { flags.set(MSHR_ARB_FAILED); }
     bool mshrArbFailed() const { return flags.isSet(MSHR_ARB_FAILED); }
     void clearMshrArbFailed() { flags.clear(MSHR_ARB_FAILED); }
+
+    void setPrefetchDiscardEvict()
+    {
+        assert(cmd == MemCmd::CleanEvict);
+        flags.set(PREFETCH_DISCARD_EVICT);
+    }
+    bool isPrefetchDiscardEvict() const
+    {
+        return flags.isSet(PREFETCH_DISCARD_EVICT);
+    }
 
     //MSHR alias failure flag handle
     void setMshrAliasFailed() { flags.set(MSHR_ALIAS_FAIL); }

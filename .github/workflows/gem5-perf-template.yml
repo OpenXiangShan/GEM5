@@ -7,6 +7,18 @@ on:
         required: true
         type: string
         description: "gem5 config file path (relative to repo root), e.g. configs/example/idealkmhv3.py"
+      enable_dip:
+        description: 'Enable DIP dispatch profiling (single-thread Classic only)'
+        type: boolean
+        default: false
+      enable_tea:
+        description: 'Enable TEA timing attribution (Classic only)'
+        type: boolean
+        default: false
+      enable_bpu_profiler:
+        description: 'Enable BPU profiler (detailed CSV profiles and phase histories)'
+        type: boolean
+        default: false
       extra_args:
         required: false
         type: string
@@ -16,6 +28,14 @@ on:
         required: true
         type: string
         description: "Benchmark type registered in util/xs_scripts/ci/benchmarks.py"
+      report_simulator_speed:
+        type: boolean
+        default: false
+        description: "Report host user-space instructions per simulated instruction across warmup and measurement."
+      pr_03c_summary:
+        type: boolean
+        default: false
+        description: "Save scores and weighted counters for SPEC06 0.3c PR comparisons on both PR and xs-dev runs."
       checkpoint_path:
         required: false
         type: string
@@ -107,7 +127,51 @@ jobs:
           PERF_INPUTS: ${{ toJSON(inputs) }}
         run: python3 -m util.xs_scripts.ci.run_perf_ci --repo "$GITHUB_WORKSPACE"
 
+      - name: Report host instructions per simulated instruction
+        if: inputs.report_simulator_speed
+        continue-on-error: true
+        working-directory: ${{ steps.perf.outputs.archive }}
+        env:
+          STATS_FILE: ${{ steps.perf.outputs.trace_format && 'stats.txt' || 'm5out/stats.txt' }}
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          import os
+          import re
+
+          slices = Path("passed.lst").read_text().splitlines()
+          insts = 0
+          host_insts = []
+          hosts = set()
+          for name in slices:
+              directory = Path("spec_all", name)
+              # Retries append a host line for each attempt.
+              log = (directory / "log.txt").read_bytes()
+              hosts.add(re.findall(rb"^host: (\S+)", log, re.M)[-1].decode())
+              path = directory / os.environ["STATS_FILE"]
+              _, warmup, measurement = path.read_bytes().split(b"Begin Simulation Statistics")
+              for phase in (warmup, measurement):
+                  insts += int(re.search(rb"^simInsts\s+(\d+)", phase, re.M)[1])
+              perf = directory / "perf.csv"
+              if perf.is_file():
+                  counts = re.findall(r"^([^;\n]+);;instructions:u;", perf.read_text(), re.M)
+                  if len(counts) >= 2 and all(n.isdecimal() and int(n) > 0 for n in counts):
+                      host_insts.append(sum(map(int, counts)))
+          location = f"on {hosts.pop()}" if len(hosts) == 1 else f"across {len(hosts)} nodes"
+          if insts > 0 and len(host_insts) == len(slices):
+              ratio = sum(host_insts) / insts
+              value = f"{ratio:.2f}"
+              print(f"Host user instructions per simulated instruction: {ratio:,.2f} {location} (warmup + measurement)")
+          else:
+              value = "unavailable"
+              print(f"Host instruction count unavailable {location} ({len(host_insts)}/{len(slices)} slices counted).")
+          with Path("metadata.txt").open("a") as metadata:
+              print(f"host_instructions_per_sim_inst: {value}", file=metadata)
+          PY
+
       - name: Score performance test
+        id: score
         working-directory: .perf-workflow
         shell: bash
         env:
@@ -115,11 +179,27 @@ jobs:
           BENCHMARK_TYPE: ${{ steps.perf.outputs.benchmark_type }}
           TRACE_FORMAT: ${{ steps.perf.outputs.trace_format }}
           SCORE_SCRIPT: ${{ steps.perf.outputs.score_script }}
+          PR_03C_SUMMARY: ${{ inputs.pr_03c_summary }}
           PARTIAL: ${{ steps.perf.outputs.partial }}
         run: |
           score="$ARCHIVE/score.txt"
+          # Both modes use metrics_summary.json, but with different schemas.
+          # Trace exports ROI metrics. PR_03C_SUMMARY exports SPEC06 0.3c scores and counters.
           if [[ -n "$TRACE_FORMAT" ]]; then
-            python3 -m util.xs_scripts.ci.trace_report "$BENCHMARK_TYPE" "$ARCHIVE" > "$score"
+            if ! python3 -m util.xs_scripts.ci.trace_report \
+              "$BENCHMARK_TYPE" "$ARCHIVE" \
+              --summary-json "$ARCHIVE/metrics_summary.json" > "$score"; then
+              cat "$score" >&2
+              exit 1
+            fi
+            val_args=(
+              --validate-summary "$ARCHIVE/metrics_summary.json"
+              --require-scorable
+            )
+            if [[ -z "$PARTIAL" ]]; then
+              val_args+=(--require-complete)
+            fi
+            python3 -m util.xs_scripts.ci.trace_metrics "${val_args[@]}"
           else
             tmp=$(mktemp -d)
             trap 'rm -rf -- "$tmp"' EXIT
@@ -133,7 +213,17 @@ jobs:
             export PYTHONPATH="$PWD:/nfs/home/yanyue/.local/lib/python3.12/site-packages:${PYTHONPATH:-}"
             {
               if [[ -n "$PARTIAL" ]]; then echo "$PARTIAL"; fi
-              bash -e "example-scripts/$SCORE_SCRIPT" "$tmp/spec_all" "$ARCHIVE/cluster.json"
+              if [[ "$PR_03C_SUMMARY" == true ]]; then
+                # Same SPEC06 scorer, with weighted output from the same pass.
+                ulimit -n 4096
+                mkdir -p results
+                python3 batch.py -s "$tmp/spec_all" -o results/points.csv
+                python3 simpoint_cpt/compute_weighted.py -r results/points.csv \
+                  -j "$ARCHIVE/cluster.json" --score results/score.csv -o results/weighted.csv
+                python3 "$GITHUB_WORKSPACE/.perf-workflow/util/xs_scripts/ci/pr_03spec_metrics.py" "$ARCHIVE"
+              else
+                bash -e "example-scripts/$SCORE_SCRIPT" "$tmp/spec_all" "$ARCHIVE/cluster.json"
+              fi
             } > "$score"
           fi
           {
@@ -144,11 +234,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload score artifact
-        if: ${{ always() && steps.perf.outputs.archive != '' }}
-        continue-on-error: true
+        if: ${{ always() && steps.perf.outputs.archive != '' && (steps.perf.outputs.trace_format == '' || steps.score.outcome == 'success') }}
+        continue-on-error: ${{ steps.perf.outputs.trace_format == '' }}
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.perf.outputs.artifact_name }}
-          path: ${{ steps.perf.outputs.archive }}/score.txt
+          path: |
+            ${{ steps.perf.outputs.archive }}/score.txt
+            ${{ steps.perf.outputs.archive }}/metrics_summary.json
           if-no-files-found: warn
           retention-days: 30
