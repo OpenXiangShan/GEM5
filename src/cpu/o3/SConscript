@@ -205,6 +205,8 @@ else:
           '../../sim/cur_tick.cc')
     GTest('fdip_two_prefetch.test', 'fdip_two_prefetch.test.cc',
           '../../sim/cur_tick.cc')
+    GTest('fetch_stall_reason.test', 'fetch_stall_reason.test.cc',
+          '../../sim/cur_tick.cc')
     # Under real ISAs, link against common trace infra and avoid duplicate
     # compilation of cur_tick and stats glue (already provided by libs).
     env.Append(LIBS=['z'])

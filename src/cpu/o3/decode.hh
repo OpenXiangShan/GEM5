@@ -204,6 +204,7 @@ class Decode
     void moveInstsToBuffer();
     /** Route a whole Fetch packet to the fast or normal arrival path. */
     void routeFetchPacket();
+    void updateFetchStallReasons();
 
     void checkSquash();
 
@@ -286,6 +287,8 @@ class Decode
 
     /** Queue of all instructions coming from fetch this cycle. */
     boost::circular_buffer<DynInstPtr> fixedbuffer[MaxThreads];
+    std::array<std::vector<StallReason>, MaxThreads> fixedFetchStalls;
+    unsigned fixedFetchConsumed[MaxThreads]{};
 
     /** Speculative branch history used by path-sensitive MDP lookup. */
     BranchHistory decodedBranchHistory[MaxThreads];
@@ -294,7 +297,12 @@ class Decode
      * Each thread has its own FIFO queue for backpressure isolation.
      */
     boost::circular_buffer<DynInstPtr> stallBuffer[MaxThreads];
-    boost::circular_buffer<int> eachstallSize[MaxThreads];
+    struct StallGroup
+    {
+        int size;
+        std::vector<StallReason> fetchStalls;
+    };
+    boost::circular_buffer<StallGroup> eachstallSize[MaxThreads];
 
     /** Variable that tracks if decode has written to the time buffer this
      * cycle. Used to tell CPU if there is activity this cycle.

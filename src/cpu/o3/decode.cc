@@ -49,6 +49,7 @@
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/dip.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/fetch_stall_reason.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/trace/TraceRecoveryRules.hh"
 #include "debug/Activity.hh"
@@ -147,7 +148,7 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
     for (int i=0; i<numThreads; i++) {
         stallBuffer[i] = boost::circular_buffer<DynInstPtr>(
         decodeWidth * stallGroupDepth);
-        eachstallSize[i] = boost::circular_buffer<int>(stallGroupDepth);
+        eachstallSize[i] = boost::circular_buffer<StallGroup>(stallGroupDepth);
     }
 
 
@@ -176,6 +177,8 @@ Decode::clearStates(ThreadID tid)
         fastFetchClosedEpoch[tid] = fetch_ptr->getFastFetchEpoch(tid);
         fastFetchNormalOnly[tid] = true;
         fixedbuffer[tid].clear();
+        fixedFetchStalls[tid].clear();
+        fixedFetchConsumed[tid] = 0;
         stallBuffer[tid].clear();
         eachstallSize[tid].clear();
     }
@@ -195,6 +198,8 @@ Decode::resetStage()
         fastFetchContinuing[tid] = false;
         if (packetRoutingEnabled) {
             fixedbuffer[tid].clear();
+            fixedFetchStalls[tid].clear();
+            fixedFetchConsumed[tid] = 0;
             stallBuffer[tid].clear();
             eachstallSize[tid].clear();
             fastFetchEpoch[tid] = 0;
@@ -512,12 +517,14 @@ Decode::selfSquash(const DynInstPtr &inst, ThreadID tid)
         compactionBuffer.clear();
     }
     fixedbuffer[tid].clear();
+    fixedFetchStalls[tid].clear();
+    fixedFetchConsumed[tid] = 0;
     squashBranchHistory(tid, squash_seq_num, false);
 
     // Clear per-thread stallBuffer for the squashed thread
     auto delIt = stallBuffer[tid].begin();
     for (auto it0 = eachstallSize[tid].begin(); it0 != eachstallSize[tid].end();) {
-        int size = *it0;
+        int size = it0->size;
         auto start_it = delIt;
         auto end_it = start_it + size;
         if ((*start_it)->threadNumber == tid) {
@@ -588,7 +595,7 @@ Decode::squash(ThreadID tid)
     // Clear per-thread stallBuffer for the squashed thread
     auto delIt = stallBuffer[tid].begin();
     for (auto it0 = eachstallSize[tid].begin(); it0 != eachstallSize[tid].end();) {
-        int size = *it0;
+        int size = it0->size;
         auto start_it = delIt;
         auto end_it = start_it + size;
         if ((*start_it)->threadNumber == tid) {
@@ -728,6 +735,8 @@ Decode::routeFetchPacket()
     }
     std::bitset<MaxWidth> fast_mask;
     if (count) {
+        fixedFetchStalls[tid] = packet.fetchStallReason[tid];
+        fixedFetchConsumed[tid] = 0;
         for (unsigned index = 0; index < count; ++index) {
             const auto block = packet.insts[index]->getFtqId();
             if (block != fastFetchBlockId[tid]) {
@@ -822,8 +831,11 @@ Decode::moveInstsToBuffer()
             return false;
         }
 
-        int insts_from_stall = eachstallSize[tid].front();
+        auto group = std::move(eachstallSize[tid].front());
         eachstallSize[tid].pop_front();
+        const int insts_from_stall = group.size;
+        fixedFetchStalls[tid] = std::move(group.fetchStalls);
+        fixedFetchConsumed[tid] = 0;
         for (int i = 0; i < insts_from_stall; ++i) {
             const DynInstPtr inst = stallBuffer[tid].front();
             assert(tid == inst->threadNumber);
@@ -883,7 +895,9 @@ Decode::moveInstsToBuffer()
                      "Decode stallbuffer[%d] lacks room for %u instructions\n",
                      tid, thread_sizes[tid]);
             assert(thread_sizes[tid] <= decodeWidth);
-            eachstallSize[tid].push_back(thread_sizes[tid]);
+            eachstallSize[tid].push_back({
+                static_cast<int>(thread_sizes[tid]),
+                fromFetch->fetchStallReason[tid]});
         }
         for (int i = 0; i < insts_from_fetch; ++i) {
             if (!normal_lane(i)) {
@@ -956,13 +970,38 @@ Decode::checkSquash()
 }
 
 void
+Decode::updateFetchStallReasons()
+{
+    // A bypassed packet reaches the normal wire one cycle later, but its
+    // attribution has already travelled with the early Decode input.
+    const bool normal_consumed = packetRoutingEnabled && fromFetch->size &&
+                                 fromFetch->normalFetchMask.none();
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        const bool buffered = !fixedbuffer[tid].empty();
+        auto &reasons = toRename->fetchStallReason[tid];
+        decodeFetchStallReasons(
+            reasons, fromFetch->fetchStallReason[tid], normal_consumed,
+            buffered ? &fixedFetchStalls[tid] : nullptr,
+            fixedFetchConsumed[tid], fixedbuffer[tid].size(), decodeWidth);
+        DPRINTF(FastFetch,
+                "stall-source tid=%u seq=%llu remaining=%u offset=%u "
+                "normal_consumed=%u first=%u tail=%u\n",
+                tid, buffered ? fixedbuffer[tid].front()->seqNum : 0,
+                static_cast<unsigned>(fixedbuffer[tid].size()),
+                fixedFetchConsumed[tid],
+                normal_consumed,
+                static_cast<unsigned>(reasons.front()),
+                static_cast<unsigned>(reasons.back()));
+    }
+}
+
+void
 Decode::tick()
 {
     if (compactionEnabled) {
         tickCompaction();
         return;
     }
-    toRename->fetchStallReason = fromFetch->fetchStallReason;
     wroteToTimeBuffer = false;
     toRenameIndex = 0;
     blockReason = StallReason::NoStall;
@@ -975,6 +1014,7 @@ Decode::tick()
     if (packetRoutingEnabled) {
         routeFetchPacket();
     }
+    updateFetchStallReasons();
 
     // check threads stall & status
     ThreadID blocked_tid = InvalidThreadID;
@@ -1037,9 +1077,22 @@ Decode::tick()
         if (active) {
             active_tids.push_back(i);
             active_arbiter.observe(i, smtBorrowPriority(fromIEW->iewInfo[i]));
-        } else if (block) {
-            setAllStalls(i, stallSig->decodeBlockReason[i]);
-            if (blocked_tid == InvalidThreadID) {
+        } else {
+            if (fromCommit->commitInfo[i].squash ||
+                fromCommit->commitInfo[i].robSquashing) {
+                setAllStalls(i, squashCauseToStallReason(
+                    fromCommit->commitInfo[i].squashCause));
+            } else if (block &&
+                       (!fixedbuffer[i].empty() || !stallBuffer[i].empty())) {
+                const auto reason = stallSig->decodeBlockReason[i];
+                setAllStalls(i, reason != StallReason::NoStall ?
+                                   reason : StallReason::OtherStall);
+            } else {
+                // Empty stages propagate upstream stalls instead of
+                // manufacturing a full vector of occupied lanes.
+                decodeStalls[i] = toRename->fetchStallReason[i];
+            }
+            if (block && blocked_tid == InvalidThreadID) {
                 blocked_tid = i;
             }
         }
@@ -1101,12 +1154,13 @@ Decode::tick()
         // undercounts fetch-bound stalls, even in single-thread runs.
         if (!decodeStalls[tid].empty() &&
             decodeStalls[tid][0] == StallReason::NoStall) {
-            const auto &fetch_stalls = fromFetch->fetchStallReason[tid];
+            const auto &fetch_stalls = toRename->fetchStallReason[tid];
             for (unsigned lane = 0; lane < decodeStalls[tid].size(); ++lane) {
                 decodeStalls[tid][lane] = lane < decoded ?
                     StallReason::NoStall :
-                    lane < fetch_stalls.size() ? fetch_stalls[lane] :
-                    StallReason::NoStall;
+                    lane < fetch_stalls.size() &&
+                            fetch_stalls[lane] != StallReason::NoStall ?
+                        fetch_stalls[lane] : StallReason::FetchFragStall;
             }
         }
 
@@ -1417,7 +1471,7 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
         ++stats.smtidleCycles[tid];
 
         StallReason stall = StallReason::NoStall;
-        for (auto iter : fromFetch->fetchStallReason[tid]) {
+        for (auto iter : toRename->fetchStallReason[tid]) {
             if (iter != StallReason::NoStall) {
                 stall = iter;
                 break;
@@ -1450,6 +1504,7 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
         DynInstPtr inst = std::move(insts_to_decode.front());
 
         insts_to_decode.pop_front();
+        ++fixedFetchConsumed[tid];
         ++processed_insts;
 
         DPRINTF(Decode, "[tid:%i] Processing instruction [sn:%lli] with "
