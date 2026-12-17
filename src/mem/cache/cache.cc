@@ -388,6 +388,9 @@ bool
 Cache::tryTimingResp(DeferredFill &deferred)
 {
     auto *mshr = deferred.mshr;
+    if (mshr->releaseBuffer) {
+        return false;
+    }
     PacketPtr pkt = mshr->refillBuffer.get();
     const bool fill = !mshr->isForward && !pkt->isError() &&
         (pkt->isRead() || pkt->cmd == MemCmd::UpgradeResp ||

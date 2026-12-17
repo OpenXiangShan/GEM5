@@ -741,6 +741,38 @@ BaseCache::probeRelease(const PacketPtr pkt) const
     return true;
 }
 
+MSHR *
+BaseCache::bufferWriteClean(PacketPtr pkt)
+{
+    if (!inclusiveVictimProbe || pkt->cmd != MemCmd::WriteClean) {
+        return nullptr;
+    }
+    auto *mshr = mshrQueue.findMatch(pkt->getBlockAddr(blkSize),
+                                     pkt->isSecure());
+    if (!mshr || !mshr->matchesWriteClean(pkt) || mshr->releaseBuffer) {
+        return nullptr;
+    }
+    mshr->releaseBuffer.reset(pkt);
+    return mshr;
+}
+
+bool
+BaseCache::canDrainWriteClean(const MSHR &mshr)
+{
+    PacketPtr pkt = mshr.releaseBuffer.get();
+    assert(pkt && mshr.matchesWriteClean(pkt));
+    const int slice = getSliceIdx(pkt->getAddr());
+    return mshr.inService && !writeBuffer.isFull() &&
+        (slice < 0 || !checkSLiceBusy(pkt, slice));
+}
+
+void
+BaseCache::drainWriteClean(MSHR &mshr)
+{
+    assert(canDrainWriteClean(mshr));
+    recvTimingReq(mshr.releaseBuffer.release());
+}
+
 bool
 BaseCache::probeHit(const PacketPtr pkt) const
 {

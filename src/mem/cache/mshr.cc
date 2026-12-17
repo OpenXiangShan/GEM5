@@ -398,7 +398,7 @@ MSHR::markInService(bool pending_modified_resp)
 void
 MSHR::deallocate()
 {
-    assert(!refillBuffer);
+    assert(!refillBuffer && !releaseBuffer);
     assert(targets.empty());
     targets.resetFlags();
     assert(deferredTargets.isReset());
@@ -947,7 +947,8 @@ MSHR::trySatisfyFunctional(PacketPtr pkt)
         pkt->trySatisfyFunctional(this, blkAddr, isSecure, blkSize, nullptr);
         return false;
     } else {
-        return (targets.trySatisfyFunctional(pkt) ||
+        return ((releaseBuffer && pkt->trySatisfyFunctional(releaseBuffer.get())) ||
+                targets.trySatisfyFunctional(pkt) ||
                 deferredTargets.trySatisfyFunctional(pkt));
     }
 }

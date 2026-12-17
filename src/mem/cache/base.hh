@@ -1780,6 +1780,9 @@ public:
      * the cache is blocked, without an MSHR or a new write buffer entry.
      */
     bool probeRelease(const PacketPtr pkt) const;
+    MSHR *bufferWriteClean(PacketPtr pkt);
+    bool canDrainWriteClean(const MSHR &mshr);
+    void drainWriteClean(MSHR &mshr);
     void incHitUnderBlockServed() { stats.hitUnderBlockServed++; }
 
     // CacheAccessor overrided function
