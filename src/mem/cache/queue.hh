@@ -134,11 +134,13 @@ class Queue : public Drainable, public Named
             const std::string &name) :
         Named(name),
         label(_label), numEntries(num_entries + reserve),
-        numReserve(reserve), entries(numEntries, name + ".entry"),
+        numReserve(reserve),
         _numInService(0), allocated(0)
     {
-        for (int i = 0; i < numEntries; ++i) {
-            freeList.push_back(&entries[i]);
+        entries.reserve(numEntries);
+        for (int index = 0; index < numEntries; ++index) {
+            entries.emplace_back(name + ".entry");
+            freeList.push_back(&entries.back());
         }
     }
 
