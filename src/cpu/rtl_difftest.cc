@@ -98,7 +98,7 @@ RtlDifftest::step(rtl_difftest_event event, const rtl_difftest_state &state)
              "RTL DiffTest step failed (status %d): %s\nchecked_commits=%lu",
              status, lastError(checker), commits);
     if (event.kind == RTL_DIFFTEST_COMMIT)
-        ++commits;
+        commits += 1 + event.n_fused;
     if (event.kind != RTL_DIFFTEST_COMMIT || bootStage == BootStage::Raw ||
         bootStage == BootStage::Guest)
         return;
@@ -127,9 +127,10 @@ RtlDifftest::finish()
     check(finishChecker(checker, &stats), "finish");
     finished = true;
     inform("RTL DiffTest: %lu commits, %lu exceptions, %lu interrupts, "
-           "%lu integer MMIO synchronizations, %lu counter synchronizations\n",
+           "%lu integer MMIO synchronizations, %lu counter synchronizations, "
+           "%lu events\n",
            stats.commits, stats.exceptions, stats.interrupts,
-           stats.mmio_skips, stats.counter_skips);
+           stats.mmio_skips, stats.counter_skips, sequence);
 }
 
 } // namespace gem5

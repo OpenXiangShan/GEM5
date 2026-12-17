@@ -484,8 +484,6 @@ def config_difftest(cpu_list, args, sys):
             fatal("RTL DiffTest requires an O3 CPU")
         cpu.enable_riscv_vector = False
         cpu.enable_riscv_h = False
-        cpu.enable_instruction_fusion = False
-        cpu.enable_loadFusion = False
         cpu.difftest_backend = "rtl"
         cpu.difftest_rtl_so = args.difftest_rtl_so
     if not args.enable_difftest:

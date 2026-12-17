@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define RTL_DIFFTEST_ABI_VERSION 1u
+#define RTL_DIFFTEST_ABI_VERSION 2u
 #define RTL_DIFFTEST_REF_PROFILE 0x52564743u
 
 #if defined(__GNUC__)
@@ -88,6 +88,10 @@ typedef struct
     uint32_t write_kind;
     uint32_t destination;
     uint64_t cause;
+    /* Additional instructions in this commit (0 or 1). PC and instruction
+     * describe the first member, write metadata describes the last. */
+    uint32_t n_fused;
+    uint32_t fused_instruction;
 } rtl_difftest_event;
 
 typedef struct

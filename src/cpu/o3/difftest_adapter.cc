@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "arch/riscv/insts/fusion.hh"
 #include "arch/riscv/insts/static_inst.hh"
 #include "arch/riscv/interrupts.hh"
 #include "arch/riscv/regs/misc.hh"
@@ -31,7 +32,8 @@ architecturalInst(const DynInst &inst)
 }
 
 // Validate the current scalar profile and flag reads of external counters.
-void checkScalarInstruction(rtl_difftest_event &event, uint64_t checked_commits);
+uint32_t scalarEncoding(const DynInst &inst, uint32_t &flags,
+                        uint64_t checked_commits);
 
 } // anonymous namespace
 
@@ -43,10 +45,9 @@ CPU::initRtlDifftest()
     fatal_if(!FullSystem || !sys.restore_from_gcpt ||
              !sys.gcpt_restorer_file.empty() || sys.enable_h_gcpt ||
              sys.enable_mem_dedup || cpu.enable_mem_dedup ||
-             cpu.enable_instruction_fusion || cpu.enable_loadFusion ||
              cpu.switched_out,
-             "RTL DiffTest requires raw or embedded scalar GCB full-system O3 boot "
-             "with instruction fusion disabled");
+             "RTL DiffTest requires raw or embedded scalar GCB full-system "
+             "O3 boot");
 
     const auto &stores = system->getPhysMem().getBackingStore();
     const memory::BackingStoreEntry *ram = nullptr;
@@ -124,24 +125,26 @@ CPU::observeRtlDifftestState(ThreadID tid, Addr next_pc)
 void
 CPU::rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst)
 {
-    const auto &architectural = architecturalInst(*inst);
-    const auto instruction = uint32_t(architectural.machInst);
-    const auto opcode = instruction & 0x7f;
-    fatal_if(architectural.isVector() || architectural.isHInst() ||
-             architectural.isFusion(),
-             "RTL DiffTest unsupported vector/H/fused instruction at %#lx",
-             inst->pcState().instAddr());
+    const auto *fusion = inst->isFusion() ?
+        static_cast<const RiscvISA::FusionInst *>(inst->staticInst.get()) :
+        nullptr;
+    const auto &first = fusion ? fusion->firstInst() : inst;
+    const auto &last = fusion ? fusion->secondInst() : inst;
 
     if (inst->isStoreConditional()) {
         pendingRtlDifftest.sc = true;
         pendingRtlDifftest.scSuccess = inst->lockedWriteSuccess();
     }
     if (inst->isMemRef() && !system->isMemAddr(inst->physEffAddr)) {
-        fatal_if(!inst->strictlyOrdered() ||
-                 (opcode != 0x03 && opcode != 0x23) || inst->effSize > 8,
+        // One device access cannot represent two separate MMIO reads.
+        fatal_if(fusion && first->isMemRef(),
+                 "RTL DiffTest unsupported fused MMIO loads at PC %#lx",
+                 inst->getPC());
+        const auto op = architecturalInst(*last).opClass();
+        fatal_if(!inst->strictlyOrdered() || inst->effSize > 8 ||
+                 (op != MemReadOp && op != MemWriteOp),
                  "RTL DiffTest unsupported non-integer/unknown device access "
-                 "at PC %#lx address %#lx", inst->pcState().instAddr(),
-                 inst->physEffAddr);
+                 "at PC %#lx address %#lx", last->getPC(), inst->physEffAddr);
         pendingRtlDifftest.mmio = true;
     }
 
@@ -150,12 +153,19 @@ CPU::rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst)
     if (inst->isMicroop() && !inst->isLastMicroop())
         return;
 
+    // One commit probe covers the whole pair. The native checker advances
+    // the reference for both instructions before comparing the final state.
     rtl_difftest_event event{};
     event.kind = RTL_DIFFTEST_COMMIT;
     event.cycle = curCycle();
-    event.pc = inst->pcState().instAddr();
-    event.instruction = instruction;
-    checkScalarInstruction(event, rtlCheckedCommits());
+    event.pc = first->getPC();
+    event.instruction =
+        scalarEncoding(*first, event.flags, rtlCheckedCommits());
+    if (fusion) {
+        event.n_fused = 1;
+        event.fused_instruction =
+            scalarEncoding(*last, event.flags, rtlCheckedCommits());
+    }
     if (pendingRtlDifftest.mmio)
         event.flags |= RTL_DIFFTEST_SKIP_MMIO;
     if (pendingRtlDifftest.sc) {
@@ -166,13 +176,13 @@ CPU::rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst)
 
     // Macro AMOs keep their destination on the middle micro-operation, so
     // obtain its architectural destination from the original encoding.
-    if (opcode == 0x2f && (instruction & 3) == 3) {
-        event.destination = (instruction >> 7) & 31;
+    if ((event.instruction & 0x7f) == 0x2f) {
+        event.destination = (event.instruction >> 7) & 31;
         event.write_kind = event.destination ? RTL_DIFFTEST_WRITE_INT :
                                              RTL_DIFFTEST_WRITE_NONE;
     } else {
-        for (int i = 0; i < inst->numDestRegs(); ++i) {
-            const auto &destination = inst->destRegIdx(i);
+        for (int i = 0; i < last->numDestRegs(); ++i) {
+            const auto &destination = last->destRegIdx(i);
             if (destination.isIntReg() && !destination.isZeroReg()) {
                 event.write_kind = RTL_DIFFTEST_WRITE_INT;
                 event.destination = destination.index();
@@ -210,10 +220,15 @@ CPU::rtlDifftestTrap(ThreadID tid, Addr pc, uint64_t cause,
 namespace
 {
 
-void
-checkScalarInstruction(rtl_difftest_event &event, uint64_t checked_commits)
+uint32_t
+scalarEncoding(const DynInst &inst, uint32_t &flags, uint64_t checked_commits)
 {
-    const auto instruction = event.instruction;
+    const auto &architectural = architecturalInst(inst);
+    const auto pc = inst.pcState().instAddr();
+    fatal_if(architectural.isVector() || architectural.isHInst() ||
+             architectural.isFusion(),
+             "RTL DiffTest unsupported vector/H/nested fusion at %#lx", pc);
+    const auto instruction = uint32_t(architectural.machInst);
     const auto opcode = instruction & 0x7f;
     if ((instruction & 3) != 3) {
         const auto quadrant = instruction & 3;
@@ -227,7 +242,7 @@ checkScalarInstruction(rtl_difftest_event &event, uint64_t checked_commits)
                                    ((instruction >> 2) & 7) > 5;
         fatal_if(reservedMemory || reservedUnary,
                  "RTL DiffTest unsupported compressed extension "
-                 "instruction %#x at PC %#lx", instruction & 0xffff, event.pc);
+                 "instruction %#x at PC %#lx", instruction & 0xffff, pc);
     }
     if ((instruction & 3) == 3) {
         bool supported = false;
@@ -390,16 +405,17 @@ checkScalarInstruction(rtl_difftest_event &event, uint64_t checked_commits)
                 fatal_if((funct3 != 2 && funct3 != 3 &&
                           funct3 != 6 && funct3 != 7) || source != 0,
                          "RTL DiffTest does not synchronize counter writes");
-                event.flags |= RTL_DIFFTEST_SKIP_COUNTER;
+                flags |= RTL_DIFFTEST_SKIP_COUNTER;
             }
             break;
           }
         }
         fatal_if(!supported,
                  "RTL DiffTest unsupported instruction %#x at PC %#lx "
-                 "checked_commits=%lu", instruction, event.pc,
+                 "checked_commits=%lu", instruction, pc,
                  checked_commits);
     }
+    return instruction;
 }
 
 } // anonymous namespace
