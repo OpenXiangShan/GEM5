@@ -2001,8 +2001,14 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
         // the difference being that instead of querying the block
         // state to determine if it is dirty and writable, we use the
         // command and fields of the writeback packet
-        bool respond = wb_pkt->cmd == MemCmd::WritebackDirty &&
-            pkt->needsResponse();
+        // A clean clears the L1D dirty bit before the inclusive L2 has
+        // received the line. Supply intervening reads from the queued
+        // data, keeping the WriteClean for the maintenance transaction.
+        const bool pending_clean = strictL1D && pkt->isRead() &&
+            wb_pkt->cmd == MemCmd::WriteClean &&
+            !(blk && blk->isSet(CacheBlk::DirtyBit));
+        const bool respond = pkt->needsResponse() &&
+            (wb_pkt->cmd == MemCmd::WritebackDirty || pending_clean);
         bool have_writable = !wb_pkt->hasSharers();
         bool invalidate = pkt->isInvalidate();
 
