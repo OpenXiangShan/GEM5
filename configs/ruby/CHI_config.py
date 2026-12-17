@@ -580,12 +580,32 @@ class CHI_RNF(CHI_Node):
                 start_index_bit=self._block_size_bits, is_icache=False
             )
 
+            if options.chi_l2_replacement == "xs-drrip":
+                slices = options.l2_slices
+                ways = int(l2_cache.assoc)
+                slice_bytes = (1 << self._block_size_bits) * ways * slices
+                if ways < 1 or slices < 1 or slices & (slices - 1) or int(l2_cache.size) % slice_bytes:
+                    m5.fatal("XS-DRRIP requires equal power-of-two interleaved slices")
+                sets = int(l2_cache.size) // slice_bytes
+                min_sets = 8 if slices > 1 else 4
+                if sets < min_sets or sets & (sets - 1):
+                    m5.fatal(f"XS-DRRIP requires a power of two and at least {min_sets} sets per slice")
+                l2_cache.replacement_policy = XSDRRIPRP(
+                    mode=2, num_sets=sets, num_ways=ways, num_slices=slices)
+
             l2_pf = NULL if options.no_pf else create_prefetcher(NULL, 'l2', options)
             if (options.l1_to_l2_pf_hint and l2_pf != NULL and
                     cpu.l1d.prefetcher != NULL):
                 cpu.l1d.prefetcher.add_pf_downstream(l2_pf)
 
             cpu.l2 = CHI_L2Controller(self._ruby_system, l2_cache, l2_pf)
+            if options.chi_l2_adapter != "off":
+                l2_cache.xs_adapter = XSMicroArchAdapter(
+                    slices=options.l2_slices,
+                    time_demand_issue=(options.chi_l2_adapter == "issue"))
+            if options.chi_l2_back_invalidate:
+                cpu.l2.dealloc_backinv_unique = True
+                cpu.l2.dealloc_backinv_shared = True
 
             self._cntrls.append(cpu.l2)
             self.connectController(cpu.l2)
