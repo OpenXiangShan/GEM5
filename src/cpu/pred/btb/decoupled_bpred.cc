@@ -386,7 +386,10 @@ DecoupledBPUWithBTB::requestNewPrediction(ThreadID tid)
 
     // Query each predictor component with current PC and history
     for (int i = 0; i < numComponents; i++) {
-        components[i]->putPCHistory(thread.s0PC, thread.s0History, predsOfEachStage);  //s0History not used
+        const auto &lookupHistory =
+            components[i] == abtb ? thread.s0PHistory : thread.s0History;
+        components[i]->putPCHistory(thread.s0PC, lookupHistory,
+                                    predsOfEachStage);
     }
 
     generateFinalPredAndCreateBubbles(tid);
@@ -653,7 +656,9 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
 
     // Every component records the meta the second block recovers from
     for (int i = 0; i < numComponents; ++i) {
-        components[i]->refreshPredictionMeta(thread.s0PC, thread.s0History,
+        const auto &lookupHistory =
+            components[i] == abtb ? thread.s0PHistory : thread.s0History;
+        components[i]->refreshPredictionMeta(thread.s0PC, lookupHistory,
                                              secondPred);
     }
 
