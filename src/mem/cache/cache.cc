@@ -1033,7 +1033,9 @@ Cache::createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
                         bool needsWritable,
                         bool is_whole_line_write) const
 {
-    is_whole_line_write &= doFastWriteline;
+    is_whole_line_write = (is_whole_line_write && doFastWriteline) ||
+        (!blk && cpu_pkt->isFromStrictL1D() &&
+         isWholeLineWriteAcquire(cpu_pkt));
 
     // should never see evictions here
     assert(!cpu_pkt->isEviction());

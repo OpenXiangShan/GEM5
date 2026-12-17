@@ -3228,6 +3228,9 @@ BaseCache::sendMSHRQueuePacket(MSHR* mshr)
         bool pending_modified_resp = !pkt->hasSharers() &&
             pkt->cacheResponding();
         markInService(mshr, pending_modified_resp);
+        if (!mshr->isForward && pkt->isWriteLineAcquire()) {
+            mshr->wasWholeLineWrite = true;
+        }
 
         if (pkt->isClean() && blk && blk->isSet(CacheBlk::DirtyBit)) {
             // A cache clean opearation is looking for a dirty
