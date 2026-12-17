@@ -670,7 +670,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     }
     bool isInstPrefetchPkt(const PacketPtr pkt) const
     {
-        return pkt && pkt->cmd == MemCmd::HardPFReq && pkt->req &&
+        return pkt && pkt->isHWPrefetchReq() && pkt->req &&
                pkt->req->isInstFetch();
     }
     bool canAllocateL1IMSHR(const PacketPtr pkt) const
@@ -1736,6 +1736,8 @@ public:
     bool inCache(Addr addr, bool is_secure) const override { return tags->findBlock(addr, is_secure); }
 
     unsigned level() const override { return cacheLevel; }
+
+    bool isReadOnlyCache() const override { return isReadOnly; }
 
     bool hasBeenPrefetched(Addr addr, bool is_secure) const override
     {
