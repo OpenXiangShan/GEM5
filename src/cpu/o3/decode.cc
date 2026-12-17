@@ -49,12 +49,14 @@
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/dip.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/fetch_stall_reason.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/trace/TraceRecoveryRules.hh"
 #include "debug/Activity.hh"
 #include "debug/Counters.hh"
 #include "debug/Decode.hh"
 #include "debug/DecoupleBP.hh"
+#include "debug/FastFetch.hh"
 #include "debug/O3PipeView.hh"
 #include "params/BaseO3CPU.hh"
 #include "sim/full_system.hh"
@@ -80,6 +82,11 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
       commitToDecodeDelay(params.commitToDecodeDelay),
       fetchToDecodeDelay(params.fetchToDecodeDelay),
       decodeToFetchDelay(params.decodeToFetchDelay),
+      enableFastFetch(params.enableFastFetch),
+      packetRoutingEnabled(params.enablePredecode && params.numThreads == 1 &&
+                           !params.enableTraceMode &&
+                           !params.enableDecodeFusionCompaction &&
+                           params.fetchToDecodeDelay >= Cycles(3)),
       decodeWidth(params.decodeWidth),
       numPreDispatchThreads(params.smtNumPreDispatchThreads),
       aggregateDecodeWidth(decodeWidth * numPreDispatchThreads),
@@ -141,7 +148,7 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
     for (int i=0; i<numThreads; i++) {
         stallBuffer[i] = boost::circular_buffer<DynInstPtr>(
         decodeWidth * stallGroupDepth);
-        eachstallSize[i] = boost::circular_buffer<int>(stallGroupDepth);
+        eachstallSize[i] = boost::circular_buffer<StallGroup>(stallGroupDepth);
     }
 
 
@@ -165,6 +172,16 @@ Decode::startupStage()
 void
 Decode::clearStates(ThreadID tid)
 {
+    fastFetchContinuing[tid] = false;
+    if (packetRoutingEnabled) {
+        fastFetchClosedEpoch[tid] = fetch_ptr->getFastFetchEpoch(tid);
+        fastFetchNormalOnly[tid] = true;
+        fixedbuffer[tid].clear();
+        fixedFetchStalls[tid].clear();
+        fixedFetchConsumed[tid] = 0;
+        stallBuffer[tid].clear();
+        eachstallSize[tid].clear();
+    }
     decodedBranchHistory[tid].clear();
     if (compactionEnabled) {
         assert(tid == 0);
@@ -177,6 +194,20 @@ void
 Decode::resetStage()
 {
     _status = Inactive;
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        fastFetchContinuing[tid] = false;
+        if (packetRoutingEnabled) {
+            fixedbuffer[tid].clear();
+            fixedFetchStalls[tid].clear();
+            fixedFetchConsumed[tid] = 0;
+            stallBuffer[tid].clear();
+            eachstallSize[tid].clear();
+            fastFetchEpoch[tid] = 0;
+            fastFetchClosedEpoch[tid] = 0;
+            fastFetchNormalOnly[tid] = false;
+            fastFetchBlockInsts[tid] = 0;
+        }
+    }
     if (compactionEnabled) {
         compactionBuffer.clear();
         nextCompactionBundle = 0;
@@ -195,13 +226,13 @@ Decode::DecodeStats::DecodeStats(CPU *cpu, const BaseO3CPUParams &params,
       ADD_STAT(idleCycles, statistics::units::Cycle::get(),
                "Number of cycles decode is idle"),
       ADD_STAT(smtidleCycles, statistics::units::Cycle::get(),
-             "Number of cycles fetch was idle per tid"),           
+             "Number of cycles fetch was idle per tid"),
       ADD_STAT(blockedCycles, statistics::units::Cycle::get(),
                "Number of cycles decode is blocked"),
       ADD_STAT(smtblockedCycles, statistics::units::Cycle::get(),
-             "Number of cycles fetch has spent blocked per tid"),  
+             "Number of cycles fetch has spent blocked per tid"),
       ADD_STAT(smtnotactiveCycles, statistics::units::Cycle::get(),
-             "Number of cycles fetch no active per tid"),                
+             "Number of cycles fetch no active per tid"),
       ADD_STAT(runCycles, statistics::units::Cycle::get(),
                "Number of cycles decode is running"),
       ADD_STAT(unblockCycles, statistics::units::Cycle::get(),
@@ -301,11 +332,11 @@ Decode::DecodeStats::DecodeStats(CPU *cpu, const BaseO3CPUParams &params,
             .flags(statistics::total);
     smtblockedCycles
             .init(4)
-            .flags(statistics::total);    
+            .flags(statistics::total);
     smtnotactiveCycles
             .init(4)
-            .flags(statistics::total);          
-    
+            .flags(statistics::total);
+
     // Initialize decode bubbles statistics
     decodeBubbles
             .prereq(decodeBubbles);
@@ -320,7 +351,7 @@ Decode::DecodeStats::DecodeStats(CPU *cpu, const BaseO3CPUParams &params,
     // decodedInstsDist
     //         .init(0, cpu->issueWidth, 1)  // min=0, max=decodeWidth, bucket=1
     //         .flags(statistics::nozero);
-    
+
     // Initialize decodeEfficiency formula
     // CPU::issueWidth is initialized after the pipeline stages.
     decodeEfficiency = decodedInsts / (cpu->baseStats.numCycles * decode_width);
@@ -356,6 +387,9 @@ Decode::setFetchQueue(TimeBuffer<FetchStruct> *fq_ptr)
 
     // Setup wire to read information from fetch queue.
     fromFetch = fetchQueue->getWire(-fetchToDecodeDelay);
+    if (packetRoutingEnabled) {
+        fromFastFetch = fetchQueue->getWire(-(fetchToDecodeDelay - Cycles(1)));
+    }
 }
 
 void
@@ -372,6 +406,10 @@ Decode::drainSanityCheck() const
     }
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         assert(fixedbuffer[tid].empty());
+        if (packetRoutingEnabled) {
+            assert(stallBuffer[tid].empty());
+            assert(eachstallSize[tid].empty());
+        }
     }
 }
 
@@ -383,6 +421,8 @@ Decode::isDrained() const
     }
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         if (!fixedbuffer[tid].empty())
+            return false;
+        if (packetRoutingEnabled && !stallBuffer[tid].empty())
             return false;
     }
     return true;
@@ -419,6 +459,12 @@ Decode::squashBranchHistory(ThreadID tid, InstSeqNum squash_seq_num,
 void
 Decode::selfSquash(const DynInstPtr &inst, ThreadID tid)
 {
+    fastFetchContinuing[tid] = false;
+    if (packetRoutingEnabled) {
+        fastFetchClosedEpoch[tid] = fetch_ptr->getFastFetchEpoch(tid);
+        fastFetchNormalOnly[tid] = true;
+        fetch_ptr->stopFastFetchEpoch(tid, fastFetchClosedEpoch[tid]);
+    }
     DPRINTF(Decode, "[tid:%i] [sn:%llu] Squashing due to incorrect branch "
             "prediction detected at decode.\n", tid, inst->seqNum);
 
@@ -471,12 +517,14 @@ Decode::selfSquash(const DynInstPtr &inst, ThreadID tid)
         compactionBuffer.clear();
     }
     fixedbuffer[tid].clear();
+    fixedFetchStalls[tid].clear();
+    fixedFetchConsumed[tid] = 0;
     squashBranchHistory(tid, squash_seq_num, false);
 
     // Clear per-thread stallBuffer for the squashed thread
     auto delIt = stallBuffer[tid].begin();
     for (auto it0 = eachstallSize[tid].begin(); it0 != eachstallSize[tid].end();) {
-        int size = *it0;
+        int size = it0->size;
         auto start_it = delIt;
         auto end_it = start_it + size;
         if ((*start_it)->threadNumber == tid) {
@@ -496,6 +544,7 @@ Decode::selfSquash(const DynInstPtr &inst, ThreadID tid)
 unsigned
 Decode::squash(ThreadID tid)
 {
+    fastFetchContinuing[tid] = false;
     DPRINTF(Decode, "[tid:%i] Squashing.\n",tid);
 
     if (compactionEnabled) {
@@ -517,6 +566,19 @@ Decode::squash(ThreadID tid)
         return 0;
     }
 
+    if (packetRoutingEnabled) {
+        fastFetchClosedEpoch[tid] = fetch_ptr->getFastFetchEpoch(tid);
+        fastFetchNormalOnly[tid] = true;
+        fetch_ptr->stopFastFetchEpoch(tid, fastFetchClosedEpoch[tid]);
+        for (auto &instruction : fixedbuffer[tid]) {
+            if (instruction->seqNum <= fromCommit->commitInfo[tid].doneSeqNum &&
+                !instruction->isSquashed() &&
+                instruction->isFastFetchAccepted()) {
+                instruction->setVersion(fromCommit->commitInfo[tid].squashVersion);
+            }
+        }
+    }
+
     // Selectively remove only instructions younger than squash boundary
     {
         InstSeqNum squash_seq = fromCommit->commitInfo[tid].doneSeqNum;
@@ -533,7 +595,7 @@ Decode::squash(ThreadID tid)
     // Clear per-thread stallBuffer for the squashed thread
     auto delIt = stallBuffer[tid].begin();
     for (auto it0 = eachstallSize[tid].begin(); it0 != eachstallSize[tid].end();) {
-        int size = *it0;
+        int size = it0->size;
         auto start_it = delIt;
         auto end_it = start_it + size;
         if ((*start_it)->threadNumber == tid) {
@@ -557,11 +619,11 @@ Decode::measureDecodeBubbles(unsigned insts_decoded, ThreadID tid)
     // For N-wide decode, if decode supplies 0 instructions:
     // - decodeBubbles += N (count total empty slots)
     // - decodeBubbles_max += 1 (count occurrence of all slots being empty)
-    
+
     // Check if backend (rename/issue) is not stalled for this thread
-    bool backend_not_stalled = !stallSig->blockDecode[tid] && 
+    bool backend_not_stalled = !stallSig->blockDecode[tid] &&
                                !fromCommit->commitInfo[tid].robSquashing;
-    
+
     if (backend_not_stalled) {
         // Backend not stalled, count bubbles
         int unused_slots = decodeWidth - insts_decoded;
@@ -569,7 +631,7 @@ Decode::measureDecodeBubbles(unsigned insts_decoded, ThreadID tid)
             // Has empty slots
             stats.decodeBubbles += unused_slots;
             stats.smtDecodeBubbles[tid] += unused_slots;
-            
+
             if (unused_slots == decodeWidth) {
                 // All slots empty, insts_decoded == 0
                 stats.decodeBubbles_max++;
@@ -594,7 +656,8 @@ Decode::updateActivate()
     while (threads != end) {
         ThreadID tid = *threads++;
 
-        if (!stallSig->blockDecode[tid]) {
+        if (!stallSig->blockDecode[tid] ||
+            (packetRoutingEnabled && !stallBuffer[tid].empty())) {
             any_unblocking = true;
             break;
         }
@@ -622,8 +685,141 @@ Decode::updateActivate()
 }
 
 void
+Decode::routeFetchPacket()
+{
+    auto &packet = *fromFastFetch;
+    if (!packet.size) {
+        return;
+    }
+    const ThreadID tid = packet.insts[0]->threadNumber;
+    panic_if(tid >= numThreads || packet.size > decodeWidth,
+             "Invalid mask-routing packet: tid=%u size=%u", tid, packet.size);
+    panic_if(packet.fastFetchRouted, "Fetch packet routed twice");
+    packet.fastFetchRouted = true;
+    const uint64_t epoch = packet.fastFetchEpoch;
+    if (epoch > fastFetchEpoch[tid]) {
+        fastFetchEpoch[tid] = epoch;
+        fastFetchNormalOnly[tid] = epoch <= fastFetchClosedEpoch[tid];
+        fastFetchContinuing[tid] = false;
+        fastFetchBlockInsts[tid] = 0;
+    }
+    const bool current_epoch = epoch && epoch == fastFetchEpoch[tid] &&
+                               epoch > fastFetchClosedEpoch[tid];
+    std::bitset<MaxWidth> valid_mask;
+    for (int index = 0; index < packet.size; ++index) {
+        const auto &instruction = packet.insts[index];
+        if (!instruction->isSquashed() &&
+            !localSquashVer[tid].largerThan(instruction->getVersion()) &&
+            (!fromCommit->commitInfo[tid].squash ||
+             instruction->seqNum <= fromCommit->commitInfo[tid].doneSeqNum)) {
+            valid_mask.set(index);
+        }
+    }
+
+    // Routing is atomic at the original Fetch packet boundary. A rejected
+    // lane keeps the whole packet on the normal path, including invalid slots.
+    unsigned count = packet.fastFetchMask.count() == packet.size &&
+                     valid_mask.count() == packet.size ? packet.size : 0;
+    auto reason = packet.fastFetchStopReason;
+    const bool continuation = fastFetchContinuing[tid];
+    if (!enableFastFetch || !current_epoch || fastFetchNormalOnly[tid] ||
+        (packet.fastFetchMask & ~valid_mask).any()) {
+        count = 0;
+        reason = FastFetchStopReason::Stale;
+    } else if (!fastFetchBufferEmpty(tid)) {
+        count = 0;
+        reason = FastFetchStopReason::OlderNormal;
+    } else if (stallSig->blockDecode[tid] && continuation) {
+        count = 0;
+        reason = FastFetchStopReason::Blocked;
+    }
+    std::bitset<MaxWidth> fast_mask;
+    if (count) {
+        fixedFetchStalls[tid] = packet.fetchStallReason[tid];
+        fixedFetchConsumed[tid] = 0;
+        for (unsigned index = 0; index < count; ++index) {
+            const auto block = packet.insts[index]->getFtqId();
+            if (block != fastFetchBlockId[tid]) {
+                fastFetchBlockInsts[tid] = 0;
+                fastFetchBlockId[tid] = block;
+            }
+            ++fastFetchBlockInsts[tid];
+            panic_if(fastFetchBlockInsts[tid] > decodeWidth,
+                     "Fast fetch exceeded its per-block instruction budget");
+            fast_mask.set(index);
+            packet.insts[index]->setFastFetchAccepted();
+            fixedbuffer[tid].push_back(packet.insts[index]);
+            fetch_ptr->recordFastFetchAccepted(packet.insts[index]);
+        }
+        fastFetchContinuing[tid] = true;
+    }
+
+    packet.normalFetchMask &= ~fast_mask;
+    const auto normal_mask = packet.normalFetchMask;
+    const unsigned normal = normal_mask.count();
+    FastFetchStopReason stop_reason = FastFetchStopReason::None;
+    if (current_epoch && !fastFetchNormalOnly[tid] &&
+        (normal || valid_mask.count() != static_cast<unsigned>(packet.size) ||
+         (count && stallSig->blockDecode[tid]))) {
+        fastFetchNormalOnly[tid] = true;
+        fastFetchContinuing[tid] = false;
+        stop_reason = reason != FastFetchStopReason::None ? reason :
+            (stallSig->blockDecode[tid] ? FastFetchStopReason::Blocked :
+             FastFetchStopReason::Safety);
+        fetch_ptr->stopFastFetchEpoch(tid, epoch);
+    }
+    DPRINTF(FastFetch,
+            "route tid=%u epoch=%llu size=%u offered=%#llx valid=%#llx "
+            "fast=%#llx normal=%#llx ready=%llu cycle=%llu "
+            "normal_only=%u reason=%u\n",
+            tid, epoch, packet.size, packet.fastFetchMask.to_ullong(),
+            valid_mask.to_ullong(), fast_mask.to_ullong(),
+            normal_mask.to_ullong(),
+            static_cast<uint64_t>(packet.normalReadyCycle),
+            static_cast<uint64_t>(cpu->curCycle()), fastFetchNormalOnly[tid],
+            static_cast<unsigned>(stop_reason));
+    for (int index = 0; index < packet.size; ++index) {
+        DPRINTF(FastFetch,
+                "routed tid=%u epoch=%llu seq=%llu ftq=%llu fast=%u "
+                "normal=%u valid=%u ready=%llu pc=%#lx end=%#lx "
+                "block_start=%#lx block_end=%#lx\n",
+                tid, epoch, packet.insts[index]->seqNum,
+                packet.insts[index]->getFtqId(), fast_mask.test(index),
+                normal_mask.test(index), valid_mask.test(index),
+                static_cast<uint64_t>(packet.normalReadyCycle),
+                packet.insts[index]->pcState().instAddr(),
+                packet.insts[index]->pcState().getFallThruPC(),
+                packet.insts[index]->getFetchBlockStartPC(),
+                packet.insts[index]->getFetchBlockEndPC());
+    }
+}
+
+bool
+Decode::canStartEmptyFastFetch(ThreadID tid) const
+{
+    if (!fastFetchBufferEmpty(tid) || stallSig->blockDecode[tid] ||
+        fromCommit->commitInfo[tid].squash ||
+        fromCommit->commitInfo[tid].robSquashing) {
+        return false;
+    }
+    for (int offset = 1; offset < static_cast<int>(fetchToDecodeDelay); ++offset) {
+        const auto &packet = *fetchQueue->getWire(-offset);
+        if (packet.size && packet.normalFetchMask.any()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void
 Decode::moveInstsToBuffer()
 {
+    auto normal_lane = [this](int index) {
+        return !packetRoutingEnabled || fromFetch->normalFetchMask.test(index);
+    };
+    panic_if(packetRoutingEnabled && fromFetch->size &&
+             !fromFetch->fastFetchRouted,
+             "Normal packet arrived before its routing decision");
     // Helper lambda: try to move head group from a specific thread's stallBuffer
     auto tryMoveHeadGroupFromThread = [&](ThreadID tid) -> bool {
         if (stallBuffer[tid].empty()) {
@@ -635,10 +831,13 @@ Decode::moveInstsToBuffer()
             return false;
         }
 
-        int insts_from_stall = eachstallSize[tid].front();
+        auto group = std::move(eachstallSize[tid].front());
         eachstallSize[tid].pop_front();
+        const int insts_from_stall = group.size;
+        fixedFetchStalls[tid] = std::move(group.fetchStalls);
+        fixedFetchConsumed[tid] = 0;
         for (int i = 0; i < insts_from_stall; ++i) {
-            const DynInstPtr &inst = stallBuffer[tid].front();
+            const DynInstPtr inst = stallBuffer[tid].front();
             assert(tid == inst->threadNumber);
             if (localSquashVer[tid].largerThan(inst->getVersion())) {
                 inst->setSquashed();
@@ -646,6 +845,12 @@ Decode::moveInstsToBuffer()
             assert(!fixedbuffer[inst->threadNumber].full());
             fixedbuffer[inst->threadNumber].push_back(inst);
             stallBuffer[tid].pop_front();
+            if (packetRoutingEnabled) {
+                DPRINTF(FastFetch,
+                        "normal-ready tid=%u seq=%llu cycle=%llu\n",
+                        tid, inst->seqNum,
+                        static_cast<uint64_t>(cpu->curCycle()));
+            }
         }
 
         return true;
@@ -662,9 +867,18 @@ Decode::moveInstsToBuffer()
     }
 
     int insts_from_fetch = fromFetch->size;
-    if (insts_from_fetch != 0) {
+    unsigned normal_insts_from_fetch = 0;
+    for (int i = 0; i < insts_from_fetch; ++i) {
+        if (normal_lane(i)) {
+            ++normal_insts_from_fetch;
+        }
+    }
+    if (normal_insts_from_fetch != 0) {
         std::array<unsigned, MaxThreads> thread_sizes{};
         for (int i = 0; i < insts_from_fetch; i++) {
+            if (!normal_lane(i)) {
+                continue;
+            }
             const ThreadID tid = fromFetch->insts[i]->threadNumber;
             assert(tid < numThreads);
             ++thread_sizes[tid];
@@ -681,18 +895,32 @@ Decode::moveInstsToBuffer()
                      "Decode stallbuffer[%d] lacks room for %u instructions\n",
                      tid, thread_sizes[tid]);
             assert(thread_sizes[tid] <= decodeWidth);
-            eachstallSize[tid].push_back(thread_sizes[tid]);
+            eachstallSize[tid].push_back({
+                static_cast<int>(thread_sizes[tid]),
+                fromFetch->fetchStallReason[tid]});
         }
         for (int i = 0; i < insts_from_fetch; ++i) {
+            if (!normal_lane(i)) {
+                continue;
+            }
             const ThreadID tid = fromFetch->insts[i]->threadNumber;
             stallBuffer[tid].push_back(fromFetch->insts[i]);
+            if (packetRoutingEnabled) {
+                panic_if(fromFetch->normalReadyCycle > cpu->curCycle(),
+                         "Normal packet enqueued before its original stage");
+                DPRINTF(FastFetch,
+                        "normal-enqueue tid=%u seq=%llu ready=%llu cycle=%llu\n",
+                        tid, fromFetch->insts[i]->seqNum,
+                        static_cast<uint64_t>(fromFetch->normalReadyCycle),
+                        static_cast<uint64_t>(cpu->curCycle()));
+            }
         }
     }
 
     // Debug output - show per-thread stall buffer status
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         DPRINTF(Decode, "[tid:%d] stallBuffer=%zu elems, eachstallSize=%zu groups, fixedbuffer=%zu elems, moved=%d\n",
-                tid, stallBuffer[tid].size(), eachstallSize[tid].size(), 
+                tid, stallBuffer[tid].size(), eachstallSize[tid].size(),
                 fixedbuffer[tid].size(), thread_moved[tid]);
     }
 
@@ -704,7 +932,7 @@ Decode::moveInstsToBuffer()
             break;
         }
     }
-    
+
     if (all_empty) {
         return;
     }
@@ -742,13 +970,38 @@ Decode::checkSquash()
 }
 
 void
+Decode::updateFetchStallReasons()
+{
+    // A bypassed packet reaches the normal wire one cycle later, but its
+    // attribution has already travelled with the early Decode input.
+    const bool normal_consumed = packetRoutingEnabled && fromFetch->size &&
+                                 fromFetch->normalFetchMask.none();
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        const bool buffered = !fixedbuffer[tid].empty();
+        auto &reasons = toRename->fetchStallReason[tid];
+        decodeFetchStallReasons(
+            reasons, fromFetch->fetchStallReason[tid], normal_consumed,
+            buffered ? &fixedFetchStalls[tid] : nullptr,
+            fixedFetchConsumed[tid], fixedbuffer[tid].size(), decodeWidth);
+        DPRINTF(FastFetch,
+                "stall-source tid=%u seq=%llu remaining=%u offset=%u "
+                "normal_consumed=%u first=%u tail=%u\n",
+                tid, buffered ? fixedbuffer[tid].front()->seqNum : 0,
+                static_cast<unsigned>(fixedbuffer[tid].size()),
+                fixedFetchConsumed[tid],
+                normal_consumed,
+                static_cast<unsigned>(reasons.front()),
+                static_cast<unsigned>(reasons.back()));
+    }
+}
+
+void
 Decode::tick()
 {
     if (compactionEnabled) {
         tickCompaction();
         return;
     }
-    toRename->fetchStallReason = fromFetch->fetchStallReason;
     wroteToTimeBuffer = false;
     toRenameIndex = 0;
     blockReason = StallReason::NoStall;
@@ -757,8 +1010,11 @@ Decode::tick()
     }
 
     moveInstsToBuffer();
-
     checkSquash();
+    if (packetRoutingEnabled) {
+        routeFetchPacket();
+    }
+    updateFetchStallReasons();
 
     // check threads stall & status
     ThreadID blocked_tid = InvalidThreadID;
@@ -771,20 +1027,20 @@ Decode::tick()
         toFetch->decodeInfo[tid].blockReason =
             stallSig->fetchBlockReason[tid];
     };
-    const auto fetchFeedbackReserve =
-        numThreads > 1 ? decodeToFetchDelay + 1 : decodeToFetchDelay + 1;
-    
+
+    const auto fetchFeedbackReserve = decodeToFetchDelay + Cycles(1);
+
     // Per-thread FIFO backpressure judgment
     // Each thread's stallBuffer is independent, so we check per-thread
     std::vector<bool> thread_fifo_bp(numThreads, false);
     std::vector<StallReason> thread_fifo_block_reason(numThreads, StallReason::NoStall);
-    
+
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         if (!stallBuffer[tid].empty()) {
-            thread_fifo_bp[tid] = 
+            thread_fifo_bp[tid] =
                 eachstallSize[tid].size() + fetchFeedbackReserve >=
                 eachstallSize[tid].capacity();
-            
+
             if (thread_fifo_bp[tid] && stallSig->blockDecode[tid]) {
                 thread_fifo_block_reason[tid] = stallSig->decodeBlockReason[tid];
             } else if (thread_fifo_bp[tid]) {
@@ -792,7 +1048,7 @@ Decode::tick()
             }
         }
     }
-    
+
     // Per-thread backpressure application
     for (int i = 0; i < numThreads; i++) {
         bool block = stallSig->blockDecode[i];
@@ -809,21 +1065,34 @@ Decode::tick()
 
         // Apply per-thread FIFO backpressure
         bool this_thread_fifo_bp = thread_fifo_bp[i];
-        
+
         //stallSig->blockFetch[i] = block || this_thread_fifo_bp;
         stallSig->blockFetch[i] = this_thread_fifo_bp;
         stallSig->fetchBlockReason[i] =
             stallSig->blockFetch[i] ?
-                (block ? stallSig->decodeBlockReason[i] : 
+                (block ? stallSig->decodeBlockReason[i] :
                  thread_fifo_block_reason[i]) :
                 StallReason::NoStall;
         toFetch->decodeInfo[i].blockReason = stallSig->fetchBlockReason[i];
         if (active) {
             active_tids.push_back(i);
             active_arbiter.observe(i, smtBorrowPriority(fromIEW->iewInfo[i]));
-        } else if (block) {
-            setAllStalls(i, stallSig->decodeBlockReason[i]);
-            if (blocked_tid == InvalidThreadID) {
+        } else {
+            if (fromCommit->commitInfo[i].squash ||
+                fromCommit->commitInfo[i].robSquashing) {
+                setAllStalls(i, squashCauseToStallReason(
+                    fromCommit->commitInfo[i].squashCause));
+            } else if (block &&
+                       (!fixedbuffer[i].empty() || !stallBuffer[i].empty())) {
+                const auto reason = stallSig->decodeBlockReason[i];
+                setAllStalls(i, reason != StallReason::NoStall ?
+                                   reason : StallReason::OtherStall);
+            } else {
+                // Empty stages propagate upstream stalls instead of
+                // manufacturing a full vector of occupied lanes.
+                decodeStalls[i] = toRename->fetchStallReason[i];
+            }
+            if (block && blocked_tid == InvalidThreadID) {
                 blocked_tid = i;
             }
         }
@@ -835,7 +1104,7 @@ Decode::tick()
         for (int i = 0; i < numThreads; i++) {
             measureDecodeBubbles(0, i);
         }
-        
+
         if (blocked_tid != InvalidThreadID) {
             blockReason = stallSig->fetchBlockReason[blocked_tid];
         }
@@ -885,12 +1154,13 @@ Decode::tick()
         // undercounts fetch-bound stalls, even in single-thread runs.
         if (!decodeStalls[tid].empty() &&
             decodeStalls[tid][0] == StallReason::NoStall) {
-            const auto &fetch_stalls = fromFetch->fetchStallReason[tid];
+            const auto &fetch_stalls = toRename->fetchStallReason[tid];
             for (unsigned lane = 0; lane < decodeStalls[tid].size(); ++lane) {
                 decodeStalls[tid][lane] = lane < decoded ?
                     StallReason::NoStall :
-                    lane < fetch_stalls.size() ? fetch_stalls[lane] :
-                    StallReason::NoStall;
+                    lane < fetch_stalls.size() &&
+                            fetch_stalls[lane] != StallReason::NoStall ?
+                        fetch_stalls[lane] : StallReason::FetchFragStall;
             }
         }
 
@@ -1201,7 +1471,7 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
         ++stats.smtidleCycles[tid];
 
         StallReason stall = StallReason::NoStall;
-        for (auto iter : fromFetch->fetchStallReason[tid]) {
+        for (auto iter : toRename->fetchStallReason[tid]) {
             if (iter != StallReason::NoStall) {
                 stall = iter;
                 break;
@@ -1234,6 +1504,7 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
         DynInstPtr inst = std::move(insts_to_decode.front());
 
         insts_to_decode.pop_front();
+        ++fixedFetchConsumed[tid];
         ++processed_insts;
 
         DPRINTF(Decode, "[tid:%i] Processing instruction [sn:%lli] with "
@@ -1264,6 +1535,10 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
         // This current instruction is valid, so add it into the decode
         // queue.  The next instruction may not be valid, so check to
         // see if branches were predicted correctly.
+        DPRINTF(FastFetch,
+                "decode tid=%u seq=%llu pc=%#lx ftq=%llu fast=%u checked=%u\n",
+                tid, inst->seqNum, inst->pcState().instAddr(), inst->getFtqId(),
+                inst->isFastFetchAccepted(), inst->isPredecodeChecked());
         checkAndFuseInsts(fusionInst, inst);
         fusionInst.push_back(inst);
 
@@ -1315,6 +1590,16 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
 StallReason
 Decode::processInstControl(const DynInstPtr &inst, ThreadID tid)
 {
+    // Fast acceptance alone does not assign a checker: false-hit recovery
+    // deliberately skips Fetch predecode and must retain Decode's checks.
+    const bool deferFrontendCheck = inst->isFastFetchAccepted() &&
+                                    inst->isPredecodePending();
+    DPRINTF(FastFetch,
+            "control-check tid=%u seq=%llu pc=%#lx fast=%u pending=%u "
+            "checked=%u deferred=%u\n", tid, inst->seqNum, inst->getPC(),
+            inst->isFastFetchAccepted(), inst->isPredecodePending(),
+            inst->isPredecodeChecked(), deferFrontendCheck);
+
     if (inst->staticInst->isVectorConfig()) {
         inst->setSerializeBefore();
         inst->setSerializeAfter();
@@ -1327,7 +1612,7 @@ Decode::processInstControl(const DynInstPtr &inst, ThreadID tid)
 
     // Ensure that if it was predicted as a branch, it really is a
     // branch.
-    if (inst->readPredTaken() && !inst->isControl() &&
+    if (!deferFrontendCheck && inst->readPredTaken() && !inst->isControl() &&
         !inst->isPredecodeChecked()) {
         // panic("Instruction predicted as a branch!");
 
@@ -1348,7 +1633,7 @@ Decode::processInstControl(const DynInstPtr &inst, ThreadID tid)
     //（hasTraceCtrlFlowChange），则交由 trap/wrong-path 逻辑处理，不在 decode
     // 再做一次基于静态分支目标的校验，避免把 cond->trap 误统计为普通分支
     // mispredict，或在这里产生“错误”的 redirect。
-    if (!inst->isPredecodeChecked() &&
+    if (!deferFrontendCheck && !inst->isPredecodeChecked() &&
         !(cpu->isTraceMode() && inst->hasTraceCtrlFlowChange()) &&
         inst->isDirectCtrl() &&
         (inst->isUncondCtrl() || inst->readPredTaken()))
@@ -1408,7 +1693,7 @@ Decode::processInstControl(const DynInstPtr &inst, ThreadID tid)
         }
     }
     // unpredicted return can make use of ras results to get earlier resteer
-    if (!inst->isPredecodeChecked() &&
+    if (!deferFrontendCheck && !inst->isPredecodeChecked() &&
         inst->isReturn() && !inst->isNonSpeculative() &&
         !inst->readPredTaken()) {
         std::unique_ptr<PCStateBase> target;
@@ -1609,6 +1894,15 @@ Decode::applyFusion(const DynInstPtr &first_inst,
     instruction->setTid(inst_pair[1]->threadNumber);
     instruction->thread = inst_pair[1]->thread;
     instruction->setFtqId(inst_pair[1]->ftqId);
+    if (inst_pair[0]->isFastFetchAccepted() &&
+        inst_pair[1]->isFastFetchAccepted()) {
+        instruction->setFastFetchAccepted();
+    }
+    DPRINTF(FastFetch,
+            "fusion tid=%u first=%llu second=%llu pc=%#lx next_pc=%#lx fast=%u\n",
+            instruction->threadNumber, inst_pair[0]->seqNum, inst_pair[1]->seqNum,
+            inst_pair[0]->getPC(), inst_pair[1]->getPC(),
+            instruction->isFastFetchAccepted());
     if (inst_pair[0]->hasTraceMetadata()) {
         instruction->copyTraceMetadataCacheFrom(*inst_pair[0]);
     }

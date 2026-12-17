@@ -114,6 +114,13 @@ class Decode
     /** Sets pointer to time buffer coming from fetch. */
     void setFetchQueue(TimeBuffer<FetchStruct> *fq_ptr);
 
+    bool fastFetchBufferEmpty(ThreadID tid) const
+    {
+        return fixedbuffer[tid].empty() && stallBuffer[tid].empty();
+    }
+
+    bool canStartEmptyFastFetch(ThreadID tid) const;
+
     /** Sets pointer to list of active threads. */
     void setActiveThreads(std::list<ThreadID> *at_ptr);
 
@@ -195,6 +202,9 @@ class Decode
      * sorted by thread.
      */
     void moveInstsToBuffer();
+    /** Route a whole Fetch packet to the fast or normal arrival path. */
+    void routeFetchPacket();
+    void updateFetchStallReasons();
 
     void checkSquash();
 
@@ -266,8 +276,19 @@ class Decode
     /** Wire to get fetch's output from fetch queue. */
     TimeBuffer<FetchStruct>::wire fromFetch;
 
+    /** One-cycle-earlier fast-fetch view of the fetch time buffer. */
+    TimeBuffer<FetchStruct>::wire fromFastFetch;
+    bool fastFetchContinuing[MaxThreads]{};
+    uint64_t fastFetchEpoch[MaxThreads]{};
+    uint64_t fastFetchClosedEpoch[MaxThreads]{};
+    bool fastFetchNormalOnly[MaxThreads]{};
+    uint64_t fastFetchBlockId[MaxThreads]{};
+    unsigned fastFetchBlockInsts[MaxThreads]{};
+
     /** Queue of all instructions coming from fetch this cycle. */
     boost::circular_buffer<DynInstPtr> fixedbuffer[MaxThreads];
+    std::array<std::vector<StallReason>, MaxThreads> fixedFetchStalls;
+    unsigned fixedFetchConsumed[MaxThreads]{};
 
     /** Speculative branch history used by path-sensitive MDP lookup. */
     BranchHistory decodedBranchHistory[MaxThreads];
@@ -276,7 +297,12 @@ class Decode
      * Each thread has its own FIFO queue for backpressure isolation.
      */
     boost::circular_buffer<DynInstPtr> stallBuffer[MaxThreads];
-    boost::circular_buffer<int> eachstallSize[MaxThreads];
+    struct StallGroup
+    {
+        int size;
+        std::vector<StallReason> fetchStalls;
+    };
+    boost::circular_buffer<StallGroup> eachstallSize[MaxThreads];
 
     /** Variable that tracks if decode has written to the time buffer this
      * cycle. Used to tell CPU if there is activity this cycle.
@@ -297,6 +323,14 @@ class Decode
 
     /** Decode to fetch feedback delay for stage backpressure. */
     Cycles decodeToFetchDelay;
+
+    /** Whether packet routing may accept a whole packet early. */
+    const bool enableFastFetch;
+    /**
+     * Use the packet-routing path even with enableFastFetch=false, retaining
+     * normal packet timing and buffering.
+     */
+    const bool packetRoutingEnabled;
 
     /** The width of decode, in instructions. */
     unsigned decodeWidth;
@@ -358,7 +392,7 @@ class Decode
         statistics::Scalar mispredictedByPC;
         /** stat for total number of instructions that mispredicted due to npc. */
         statistics::Scalar mispredictedByNPC;
-        
+
         // Decode bubbles statistics (analogous to fetchBubbles)
         /** Unutilized decode pipeline slots while there is no backend-stall */
         statistics::Scalar decodeBubbles;

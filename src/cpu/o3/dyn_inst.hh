@@ -474,6 +474,15 @@ class DynInst : public ExecContext, public RefCounted
     // Fetch-side RISC-V predecode has checked this instruction. Decode must
     // not re-run its frontend redirect checks for it.
     bool predecodeChecked = false;
+    /** A live Fetch predecode entry owns the outstanding control check. */
+    bool predecodePending = false;
+
+    /** This instruction was accepted by the post-recovery fast path. */
+    bool fastFetchAccepted = false;
+
+    /** Prediction block metadata retained for frontend fast-path modeling. */
+    Addr fetchBlockStartPC = 0;
+    Addr fetchBlockEndPC = 0;
 
     /** ftqId is used for squashing and committing */
     /** The fetch stream queue ID of the instruction. */
@@ -790,11 +799,29 @@ class DynInst : public ExecContext, public RefCounted
     /** Returns whether the instruction was predicted taken or not. */
     bool readPredTaken() { return instFlags[PredTaken]; }
 
-    void setPredecodeChecked() { predecodeChecked = true; }
+    void setPredecodeChecked()
+    {
+        predecodeChecked = true;
+        predecodePending = false;
+    }
+    void setPredecodePending(bool pending = true) { predecodePending = pending; }
+    bool isPredecodePending() const { return predecodePending; }
     bool isPredecodeChecked() const
     {
         return predecodeChecked;
     }
+
+    void setFastFetchAccepted() { fastFetchAccepted = true; }
+    bool isFastFetchAccepted() const { return fastFetchAccepted; }
+
+    void setFetchBlockRange(Addr start, Addr end)
+    {
+        fetchBlockStartPC = start;
+        fetchBlockEndPC = end;
+    }
+
+    Addr getFetchBlockStartPC() const { return fetchBlockStartPC; }
+    Addr getFetchBlockEndPC() const { return fetchBlockEndPC; }
 
     void
     setPredTaken(bool predicted_taken)
