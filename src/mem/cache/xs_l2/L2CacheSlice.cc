@@ -202,6 +202,7 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
         if (inner_cache_blocked || !requestBuffer.empty()) {
             DPRINTF(L2CacheSlice, "Inner cache busy, rejecting WQ request from CPU side\n");
             pending_l1_retry = true;
+            retry_write_clean = pkt->cmd == MemCmd::WriteClean;
             return false;
         }
         // directly send to inner cache
@@ -283,6 +284,7 @@ L2CacheSlice::trySendFromBuffer()
     if (requestBuffer.empty() && !inner_cache_blocked && pending_l1_retry) {
         DPRINTF(L2CacheSlice, "No pending request in buffer, send retry to L1\n");
         pending_l1_retry = false;
+        retry_write_clean = false;
         cpu_side_port.sendRetryReq();
         return;
     }
@@ -296,6 +298,7 @@ L2CacheSlice::trySendFromBuffer()
             requestBuffer.size());
 
     const RequestBuffer::Entry entry = requestBuffer.front();
+    const bool retry_companion = retry_write_clean && entry.pkt->isClean();
 
     if (!innerCpuPortSendTimingReq(entry.pkt, entry.source)) {
         DPRINTF(L2CacheSlice, "Send delayed request failed, blocking again\n");
@@ -309,9 +312,11 @@ L2CacheSlice::trySendFromBuffer()
         }
     }
 
-    if (requestBuffer.empty() && !inner_cache_blocked && pending_l1_retry) {
-        DPRINTF(L2CacheSlice, "Buffer empty, sending retry to L1\n");
+    if ((requestBuffer.empty() || retry_companion) && !inner_cache_blocked &&
+        pending_l1_retry) {
+        DPRINTF(L2CacheSlice, "Sending retry to L1\n");
         pending_l1_retry = false;
+        retry_write_clean = false;
         cpu_side_port.sendRetryReq();
     }
 }

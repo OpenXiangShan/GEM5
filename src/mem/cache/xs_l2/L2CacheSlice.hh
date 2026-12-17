@@ -68,6 +68,7 @@ class L2CacheSlice : public CacheWrapper
     bool inner_cache_blocked = false;
     // should we send retry to L1?
     bool pending_l1_retry = false;
+    bool retry_write_clean = false;
     EventFunctionWrapper trySendEvent;
 
     // For response pipeline logic
