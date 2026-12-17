@@ -828,7 +828,7 @@ Fetch::resetStage()
     // Setup PC and nextPC with initial state.
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         clearResolveQueue(tid);
-        setThreadStatus(tid, Running);
+        setThreadStatus(tid, cpu->isWaitingForInterrupt(tid) ? Idle : Running);
         set(threads[tid].fetchpc, cpu->pcState(tid));
         macroop[tid] = NULL;
 
@@ -1070,6 +1070,9 @@ Fetch::switchToInactive()
 void
 Fetch::deactivateThread(ThreadID tid)
 {
+    if (cpu->isWaitingForInterrupt(tid))
+        setThreadStatus(tid, Idle);
+
     // Update priority list
     auto thread_it = std::find(priorityList.begin(), priorityList.end(), tid);
     if (thread_it != priorityList.end()) {
@@ -1839,7 +1842,9 @@ Fetch::isThrottlePolicyActive()
     int blocked_count = 0;
     int unblocked_count = 0;
 
-    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+    for (ThreadID tid : *activeThreads) {
+        if (cpu->isWfiPending(tid))
+            continue;
         bool thread_fetch_throttled = mlpAwareMode[tid] ?
             mlpThreadFetchThrottled[tid] : threadFetchThrottled[tid];
         if (thread_fetch_throttled)

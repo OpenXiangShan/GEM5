@@ -698,11 +698,8 @@ CPU::tick()
         if (!pendingWfi[tid] || !commit.readyToWait(tid))
             continue;
         if (!hasInFlightInsts(tid)) {
-            // SquashAfter has discarded younger work and all stages have
-            // consumed the retirement/squash messages before deactivation.
             pendingWfi[tid] = false;
-            if (!isDraining())
-                waitForInterrupt(tid);
+            waitForInterrupt(tid);
         }
     }
 
@@ -1048,6 +1045,8 @@ void
 CPU::processInterrupts(const Fault &interrupt, ThreadID tid)
 {
     assert(interrupt != NoFault);
+    // The source may deassert before the trap redirect reaches Fetch.
+    pendingWfi[tid] = false;
     interrupts[tid]->updateIntrInfo();
     DPRINTF(O3CPU, "[tid:%i] Interrupt %s being handled\n", tid, interrupt->name());
     trap(interrupt, tid, nullptr);
@@ -1101,9 +1100,10 @@ CPU::drain()
     // Wake the CPU and record activity so everything can drain out if
     // the CPU was not able to immediately drain.
     if (!isCpuDrained())  {
-        // If a thread is suspended, wake it up so it can be drained
+        // WFI threads have already drained and must stay asleep.
         for (auto t : threadContexts) {
-            if (t->status() == gem5::ThreadContext::Suspended){
+            if (t->status() == gem5::ThreadContext::Suspended &&
+                !waitingForInterrupt[t->threadId()]) {
                 DPRINTF(Drain, "Currently suspended so activate %i \n",
                         t->threadId());
                 t->activate();

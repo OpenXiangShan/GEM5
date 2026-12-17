@@ -699,8 +699,11 @@ Commit::takeOverFrom()
 bool
 Commit::readyToWait(ThreadID tid) const
 {
+    // With no younger instructions, the ROB can empty before Fetch
+    // receives the WFI redirect. Only active threads consume squashes.
     return commitStatus[tid] == Running && rob->isEmpty(tid) &&
-           !trapSquash[tid] && !tcSquash[tid];
+           !trapSquash[tid] && !tcSquash[tid] &&
+           cpu->getFetch()->hasProcessedSquash(tid, localSquashVer[tid]);
 }
 
 void

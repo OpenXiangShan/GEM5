@@ -329,6 +329,12 @@ class Fetch
      */
     void drainStall(ThreadID tid);
 
+    bool
+    hasProcessedSquash(ThreadID tid, const SquashVersion &version) const
+    {
+        return localSquashVer[tid].getVersion() == version.getVersion();
+    }
+
     /** Tells fetch to wake up from a quiesce instruction. */
     void wakeFromQuiesce(ThreadID tid);
 

@@ -299,6 +299,10 @@ class CPU : public BaseCPU
     /** Apply retired WFI waits after all stages finish iterating activeThreads. */
     bool isWfiPending(ThreadID tid) const { return pendingWfi[tid]; }
     void waitAfterCommit(ThreadID tid) { pendingWfi[tid] = true; }
+    bool isWaitingForInterrupt(ThreadID tid) const
+    {
+        return waitingForInterrupt[tid];
+    }
 
     /** Remove Thread from Active Threads List &&
      *  Remove Thread Context from CPU.

@@ -92,7 +92,7 @@ ThreadContext::suspend()
     if (thread->status() == gem5::ThreadContext::Suspended)
         return;
 
-    if (cpu->isDraining()) {
+    if (cpu->isDraining() && !cpu->isWaitingForInterrupt(threadId())) {
         DPRINTF(O3CPU, "Ignoring suspend on TC due to pending drain\n");
         return;
     }
