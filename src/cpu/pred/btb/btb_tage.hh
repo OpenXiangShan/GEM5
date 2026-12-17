@@ -145,6 +145,18 @@ class BTBTAGE : public TimedBaseBTBPredictor
     void tick() override;
     void dryRunCycle(Addr startAddr) override;
     // Make predictions for a stream of instructions and record in stage preds
+    void predictShadow(Addr pc, const boost::dynamic_bitset<> &history,
+                       FullBTBPrediction &pred)
+    {
+        refreshPredictionMeta(pc, history, pred);
+        for (auto &entry : pred.btbEntries) {
+            if (entry.valid && entry.branch.isCond)
+                entry.taken = threadMeta[pred.tid]->preds.at(entry.branch.pc).taken;
+        }
+    }
+
+    SpeculativeCheckpoint saveSpeculativeState(ThreadID tid);
+
     void putPCHistory(Addr startAddr,
                       const boost::dynamic_bitset<> &history,
                       std::vector<FullBTBPrediction> &stagePreds) override;
@@ -480,6 +492,8 @@ public:
     };
 
 private:
+
+    void recoverFoldedHist(ThreadID tid, const TageMeta &meta);
 
     // Helper method to generate prediction for a single BTB entry
     // If predMeta is provided, use snapshot folded history for index/tag calculation (update path)
