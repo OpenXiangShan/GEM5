@@ -299,9 +299,7 @@ Cache::recvTimingResp(PacketPtr pkt)
     DeferredFill fill{std::unique_ptr<Packet>(pkt)};
     if (!tryTimingResp(fill)) {
         deferredFills.push_back(std::move(fill));
-        if (!victimProbeEvent.scheduled()) {
-            schedule(victimProbeEvent, clockEdge(Cycles(1)));
-        }
+        scheduleVictimEvent(clockEdge(Cycles(1)));
     }
 }
 
@@ -316,8 +314,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
          mshr->wasWholeLineWrite);
     const bool allocate = fill && shouldAllocateFill(*mshr);
 
-    if (victimReservation.active() &&
-        isReservedVictimLine(pkt->getAddr(), pkt->isSecure())) {
+    if (isReservedVictimLine(pkt->getAddr(), pkt->isSecure())) {
         // The target line is being replaced; wait for the eviction so
         // the reserved way's data stays consistent.
         ++stats.victimProbeDeferred;
@@ -339,8 +336,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
         }
     }
 
-    if (victim && victimReservation.active() &&
-        victim == victimReservation.blk) {
+    if (victim && isReservedVictimWay(victim)) {
         // Another fill owns this way until its probe completes. Drop the
         // cached selection and retry once the way is released.
         ++stats.victimProbeReservedConflicts;
@@ -365,12 +361,6 @@ Cache::tryTimingResp(DeferredFill &deferred)
         if ((victim_mshr && !can_receive_clean) ||
             writeBuffer.findMatch(addr, secure)) {
             return handleBusyVictim(deferred, *mshr);
-        }
-
-        if (victimReservation.active()) {
-            // Only one inclusive victim probe can be in flight.
-            ++stats.victimProbeDeferred;
-            return false;
         }
 
         auto req = std::make_shared<Request>(
@@ -412,18 +402,22 @@ Cache::tryTimingResp(DeferredFill &deferred)
             DPRINTF(CacheRepl, "Victim probe ack for %#lx (dirty %d), "
                     "replacement with %#lx at tick %llu\n", addr,
                     probe.hasData(), pkt->getAddr(), done);
-            assert(!victimReservation.active());
             assert(victim->isValid());
             assert(addr == regenerateBlkAddr(victim));
-            victimReservation.fill = std::move(deferred.pkt);
-            victimReservation.blk = victim;
-            victimReservation.addr = addr;
-            victimReservation.secure = secure;
-            victimReservation.readyTick = done;
+            if (!victimReservations.empty()) {
+                ++stats.victimProbeOverlaps;
+            }
+            auto pos = std::upper_bound(victimReservations.begin(),
+                victimReservations.end(), done,
+                [](Tick tick, const VictimReservation &reservation) {
+                    return tick < reservation.readyTick;
+                });
+            victimReservations.insert(pos, VictimReservation{
+                std::move(deferred.pkt), victim, addr, secure, done});
             ++stats.victimProbeReservations;
             DPRINTF(CacheRepl, "Reserved victim %s until tick %llu\n",
                     victim->print(), done);
-            reschedule(victimProbeEvent, done, true);
+            scheduleVictimEvent(done);
             return true;
         }
     }
@@ -445,23 +439,49 @@ Cache::handleBusyVictim(DeferredFill &fill, const MSHR &mshr)
     return true;
 }
 
+bool
+Cache::isReservedVictimWay(const CacheBlk *blk) const
+{
+    return std::any_of(victimReservations.begin(), victimReservations.end(),
+        [blk](const VictimReservation &r) { return r.blk == blk; });
+}
+
+bool
+Cache::isReservedVictimLine(Addr addr, bool secure) const
+{
+    const Addr line = addr & ~(Addr(blkSize - 1));
+    return std::any_of(victimReservations.begin(), victimReservations.end(),
+        [line, secure](const VictimReservation &r) {
+            return r.addr == line && r.secure == secure;
+        });
+}
+
+void
+Cache::scheduleVictimEvent(Tick when)
+{
+    if (!victimProbeEvent.scheduled() || when < victimProbeEvent.when()) {
+        reschedule(victimProbeEvent, when, true);
+    }
+}
+
 void
 Cache::retryDeferredFills()
 {
-    if (victimReservation.active()) {
-        // The modeled probe delay has elapsed. Release the reserved way
-        // and complete the fill that was waiting on it.
-        assert(victimReservation.fill);
-        PacketPtr pkt = victimReservation.fill.release();
-        CacheBlk *blk = victimReservation.blk;
-        DPRINTF(CacheRepl, "Releasing reserved victim %s\n", blk->print());
-        victimReservation.clear();
-        completeTimingResp(pkt, blk);
+    while (!victimReservations.empty() &&
+           victimReservations.front().readyTick <= curTick()) {
+        auto reservation = std::move(victimReservations.front());
+        victimReservations.pop_front();
+        DPRINTF(CacheRepl, "Releasing reserved victim %s\n",
+                reservation.blk->print());
+        completeTimingResp(reservation.fill.release(), reservation.blk);
+    }
+    if (!victimReservations.empty()) {
+        scheduleVictimEvent(victimReservations.front().readyTick);
     }
 
     // A busy victim can depend on another response in this queue.
     const size_t count = deferredFills.size();
-    for (size_t i = 0; i < count && !victimReservation.active(); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         auto fill = std::move(deferredFills.front());
         deferredFills.pop_front();
         if (!tryTimingResp(fill)) {
@@ -469,8 +489,8 @@ Cache::retryDeferredFills()
         }
     }
 
-    if (!deferredFills.empty() && !victimProbeEvent.scheduled()) {
-        schedule(victimProbeEvent, clockEdge(Cycles(1)));
+    if (!deferredFills.empty()) {
+        scheduleVictimEvent(clockEdge(Cycles(1)));
     }
 }
 
@@ -599,8 +619,10 @@ Cache::trySatisfyFunctionalFill(PacketPtr pkt)
         return pkt->trySatisfyFunctional(fill);
     };
 
-    if (victimReservation.fill && satisfy(victimReservation.fill.get())) {
-        return true;
+    for (const auto &reservation : victimReservations) {
+        if (satisfy(reservation.fill.get())) {
+            return true;
+        }
     }
     for (const auto &fill : deferredFills) {
         if (satisfy(fill.pkt.get())) {

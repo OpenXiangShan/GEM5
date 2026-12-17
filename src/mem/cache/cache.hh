@@ -46,6 +46,7 @@
 #ifndef __MEM_CACHE_CACHE_HH__
 #define __MEM_CACHE_CACHE_HH__
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -129,47 +130,24 @@ class Cache : public BaseCache
     void recvVictimWriteClean(PacketPtr pkt);
     bool trySatisfyFunctionalFill(PacketPtr pkt) override;
 
-    /**
-     * The single way reserved by an in-flight replacement. The model
-     * answers the probe in place, so the reservation starts when the
-     * ack is processed and ends when the fill installs its line.
-     * Until then no other fill may select this way.
-     */
+    // Each accepted probe keeps its original MSHR and victim way until
+    // the modeled response arrives. Dirty and clean replies can reorder.
     struct VictimReservation
     {
         std::unique_ptr<Packet> fill;
-        CacheBlk *blk = nullptr;
-        Addr addr = 0;
-        bool secure = false;
-        Tick readyTick = 0;
-
-        bool active() const { return blk != nullptr; }
-
-        void clear()
-        {
-            fill.reset();
-            blk = nullptr;
-            addr = 0;
-            secure = false;
-            readyTick = 0;
-        }
+        CacheBlk *blk;
+        Addr addr;
+        bool secure;
+        Tick readyTick;
     };
 
     std::deque<DeferredFill> deferredFills;
-    VictimReservation victimReservation;
+    std::deque<VictimReservation> victimReservations;
     EventFunctionWrapper victimProbeEvent;
 
-    CacheBlk *victimProbeReservedBlk() const override
-    {
-        return victimReservation.active() ? victimReservation.blk : nullptr;
-    }
-
-    bool isReservedVictimLine(Addr addr, bool secure) const override
-    {
-        return victimReservation.active() &&
-            victimReservation.secure == secure &&
-            (addr & ~(Addr(blkSize - 1))) == victimReservation.addr;
-    }
+    void scheduleVictimEvent(Tick when);
+    bool isReservedVictimWay(const CacheBlk *blk) const override;
+    bool isReservedVictimLine(Addr addr, bool secure) const override;
 
     Cycles handleAtomicReqMiss(PacketPtr pkt, CacheBlk *&blk,
                                PacketList &writebacks) override;

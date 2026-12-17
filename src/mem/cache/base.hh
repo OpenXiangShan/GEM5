@@ -718,11 +718,10 @@ class BaseCache : public ClockedObject, public CacheAccessor
     void completeTimingResp(PacketPtr pkt, CacheBlk *victim,
                             bool can_allocate = true);
 
-    /**
-     * Return the way reserved by an in-flight inclusive victim probe,
-     * or nullptr when no way is reserved.
-     */
-    virtual CacheBlk *victimProbeReservedBlk() const { return nullptr; }
+    virtual bool isReservedVictimWay(const CacheBlk *blk) const
+    {
+        return false;
+    }
 
     /**
      * Return true if the line is reserved by an in-flight inclusive
@@ -1366,6 +1365,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
         statistics::Scalar victimProbeReservations;
         statistics::Scalar victimProbeReservedConflicts;
         statistics::Scalar victimProbeDeferred;
+        statistics::Scalar victimProbeOverlaps;
 
         /** Number of bytes received */
         statistics::Scalar bytesRecv;

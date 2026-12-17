@@ -2804,7 +2804,7 @@ BaseCache::allocateBlock(
     // A way reserved by an in-flight inclusive replacement must not be
     // allocated by another fill. The owner clears the reservation before
     // completing its own fill, so any match here is a conflict.
-    if (inclusiveVictimProbe && victim == victimProbeReservedBlk()) {
+    if (inclusiveVictimProbe && isReservedVictimWay(victim)) {
         ++stats.victimProbeReservedConflicts;
         DPRINTF(CacheRepl, "Victim %s is reserved by a pending probe\n",
                 victim->print());
@@ -3553,6 +3553,8 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "victim selections that hit a reserved way"),
     ADD_STAT(victimProbeDeferred, statistics::units::Count::get(),
              "fills deferred by an in-flight victim probe"),
+    ADD_STAT(victimProbeOverlaps, statistics::units::Count::get(),
+             "probes accepted while another victim ack is pending"),
     ADD_STAT(bytesRecv, statistics::units::Count::get(),
              "number of bytes received from lower cache."),
     ADD_STAT(multimshr, statistics::units::Count::get(),
