@@ -582,7 +582,8 @@ class CHI_RNF(CHI_Node):
                 start_index_bit=self._block_size_bits, is_icache=False
             )
 
-            if options.chi_l2_replacement == "xs-drrip":
+            if (options.chi_l2_replacement == "xs-drrip" or
+                    (options.chi_l2_replacement is None and options.chi_kmhv3_timing)):
                 slices = options.l2_slices
                 ways = int(l2_cache.assoc)
                 slice_bytes = (1 << self._block_size_bits) * ways * slices
