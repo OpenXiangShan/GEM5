@@ -1532,7 +1532,7 @@ DecoupledBPUWithBTB::checkpointAlternateState()
 {
     // Shadow queries consume histories, not the main prediction pipeline.
     auto &thread = threads[0];
-    const std::vector<TimedBaseBTBPredictor::SpeculativeCheckpoint> states{
+    const std::array<TimedBaseBTBPredictor::SpeculativeCheckpoint, 3> states{
         TimedBaseBTBPredictor::checkpointState(thread.s0History,
             thread.s0PHistory),
         mbtb->saveSpeculativeState(0),

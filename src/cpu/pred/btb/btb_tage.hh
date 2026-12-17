@@ -155,10 +155,7 @@ class BTBTAGE : public TimedBaseBTBPredictor
         }
     }
 
-    SpeculativeCheckpoint saveSpeculativeState(ThreadID tid)
-    {
-        return checkpointState(threadHistory[tid], threadMeta[tid]);
-    }
+    SpeculativeCheckpoint saveSpeculativeState(ThreadID tid);
 
     void putPCHistory(Addr startAddr,
                       const boost::dynamic_bitset<> &history,
@@ -495,6 +492,8 @@ public:
     };
 
 private:
+
+    void recoverFoldedHist(ThreadID tid, const TageMeta &meta);
 
     // Helper method to generate prediction for a single BTB entry
     // If predMeta is provided, use snapshot folded history for index/tag calculation (update path)
