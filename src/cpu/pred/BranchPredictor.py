@@ -1224,6 +1224,8 @@ class DecoupledBPUWithBTB(BranchPredictor):
     fsq_size = Param.Unsigned(64, "Fetch stream queue size")
     maxHistLen = Param.Unsigned(970, "The length of history")
     enable_h2p_table = Param.Bool(True, "Enable hard-to-predict branch classification")
+    restartOnControlRedirect = Param.Bool(
+        False, "Allow a new prediction on the control recovery cycle")
     enable_h2p_weak_confidence = Param.Bool(
         False, "Filter PC-H2P candidates by unsaturated TAGE main-provider confidence"
     )

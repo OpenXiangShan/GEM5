@@ -140,7 +140,7 @@ class DecoupledBPUWithBTB : public BPredUnit
         FullBTBPrediction finalPred;      ///< Final prediction
         unsigned numOverrideBubbles{0};
         bool validprediction{false};
-        bool squashing{false};
+        SquashType pendingSquash{SQUASH_NONE};
         bool nextPredictionAfterSquash{false};
         bool blockPredictionPending{false};
         bool redirectPending{false};
@@ -149,6 +149,7 @@ class DecoupledBPUWithBTB : public BPredUnit
     std::vector<HistoryManager> historyManagers;
     std::vector<unsigned> resolveDequeueFailCounters;
     const unsigned resolveBlockThreshold;
+    const bool restartOnControlRedirect;
     const bool enableH2PTable;
     const bool enableH2PWeakConfidence;
     const bool enableH2PProviderFilter;

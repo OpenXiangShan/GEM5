@@ -71,6 +71,7 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
       smtFTQThreshold(p.smtFTQThreshold),
       ftq(p.numThreads, p.ftq_size),
       resolveBlockThreshold(p.resolveBlockThreshold),
+      restartOnControlRedirect(p.restartOnControlRedirect),
       enableH2PTable(p.enable_h2p_table),
       enableH2PWeakConfidence(p.enable_h2p_weak_confidence),
       enableH2PProviderFilter(p.enable_h2p_provider_filter),
@@ -169,7 +170,7 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
             thread.s0LHistory[i].resize(historyBits, 0);
         }
         thread.commitHistory.resize(historyBits, 0);
-        thread.squashing = true;
+        thread.pendingSquash = SQUASH_OTHER;
     }
 
     registerExitCallback([this]() {
@@ -271,10 +272,11 @@ bool
 DecoupledBPUWithBTB::canStartPrediction(ThreadID tid) const
 {
     const auto &thread = threads[tid];
-    return isThreadActive(tid) &&
-           !thread.squashing &&
-           !thread.redirectPending &&
-           !thread.validprediction &&
+    // tick() discards the old prediction before issuing the scheduled request.
+    const bool ready = thread.pendingSquash == SQUASH_NONE
+        ? !thread.validprediction
+        : restartOnControlRedirect && thread.pendingSquash == SQUASH_CTRL;
+    return isThreadActive(tid) && ready && !thread.redirectPending &&
            !ftqFull(tid);
 }
 
@@ -334,13 +336,13 @@ DecoupledBPUWithBTB::tick()
 
     // On squash, reset state if there was a valid prediction.
     for (int tid = 0; tid < numThreads; tid++) {
-        if (threads[tid].squashing) {
+        if (threads[tid].pendingSquash != SQUASH_NONE) {
             threads[tid].validprediction = false;
             threads[tid].numOverrideBubbles = 0;
             threads[tid].nextPredictionAfterSquash = true;
             tage->dryRunCycle(threads[tid].s0PC);
             DPRINTF(Override, "Squashing, BPU state updated.\n");
-            threads[tid].squashing = false;
+            threads[tid].pendingSquash = SQUASH_NONE;
         }
     }
 
@@ -720,7 +722,7 @@ DecoupledBPUWithBTB::handleSquash(ThreadID tid, unsigned target_id,
                                  const BranchInfo *control_branch)
 {
     // Set squashing state
-    threads[tid].squashing = true;
+    threads[tid].pendingSquash = squash_type;
     threads[tid].redirectPending = false;
 
     // Find the target being squashed
@@ -730,6 +732,7 @@ DecoupledBPUWithBTB::handleSquash(ThreadID tid, unsigned target_id,
                 "recovering predictor state from redirect PC %#lx\n",
                 tid, target_id, redirect_pc);
         traceFetchBlocks(tid, ftq.frontId(tid), ftq.backId(tid), true);
+        threads[tid].pendingSquash = SQUASH_OTHER;
         ftq.clear(tid);
         clearPreds(tid);
         threads[tid].validprediction = false;
