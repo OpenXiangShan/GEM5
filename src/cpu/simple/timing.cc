@@ -42,7 +42,6 @@
 #include "cpu/simple/timing.hh"
 
 #include "arch/generic/decoder.hh"
-#include "arch/riscv/faults.hh"
 #include "base/compiler.hh"
 #include "config/the_isa.hh"
 #include "cpu/exetrace.hh"
@@ -654,13 +653,26 @@ TimingSimpleCPU::finishTranslation(WholeTranslationState *state)
 {
     _status = BaseSimpleCPU::Running;
 
-    if (state->getFault() != NoFault) {
+    Fault fault = state->getFault();
+    const auto &req = state->mainReq;
+    if (fault == NoFault && req->getSize() > 1 &&
+        req->getVaddr() % req->getSize() != 0) {
+        auto check = [&](const RequestPtr &fragment) {
+            return threadInfo[curThread]->thread->getIsaPtr()->checkMemoryAlignment(
+                fragment, req->getVaddr(), req->getSize(),
+                state->mode == BaseMMU::Read);
+        };
+        fault = check(state->isSplit ? state->sreqLow : req);
+        if (fault == NoFault && state->isSplit)
+            fault = check(state->sreqHigh);
+    }
+    if (fault != NoFault) {
         if (state->isPrefetch()) {
-            state->setNoFault();
+            fault = NoFault;
         }
         delete [] state->data;
         state->deleteReqs();
-        translationFault(state->getFault());
+        translationFault(fault);
     } else {
         if (!state->isSplit) {
             sendData(state->mainReq, state->data, state->res,
@@ -1060,15 +1072,6 @@ TimingSimpleCPU::completeDataAccess(PacketPtr pkt)
         } else {
             panic("HTM - unhandled rc %s", htmFailureToStr(htm_rc));
         }
-    } else if (pkt->req->getSize() > 1 && pkt->req->getVaddr() % pkt->req->getSize() != 0) {
-        warn("Unaligned access@PC: %#lx, VA: %#lx PA: %#lx",
-             t_info->thread->pcState().instAddr(), pkt->req->getVaddr(),
-             pkt->req->getPaddr());
-        fault = std::make_shared<RiscvISA::AddressFault>(
-            pkt->req->getVaddr(),
-            0
-            ,
-            RiscvISA::ExceptionCode::LOAD_ADDR_MISALIGNED);
     } else {
         fault = curStaticInst->completeAcc(pkt, t_info,
                                      traceData);

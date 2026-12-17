@@ -1170,6 +1170,21 @@ ISA::handleLockedWrite(const RequestPtr &req, Addr cacheBlockMask)
     return true;
 }
 
+Fault
+ISA::checkMemoryAlignment(const RequestPtr &req, Addr addr,
+                          unsigned size, bool is_load) const
+{
+    if (size > 1 && size <= 8 && addr % size != 0 &&
+        (req->isUncacheable() || req->isStrictlyOrdered() ||
+         req->isLocalAccess())) {
+        const auto code = is_load ? LOAD_ADDR_MISALIGNED : STORE_ADDR_MISALIGNED;
+        // Report the first unsupported translated fragment, as for other
+        // split-access faults. The whole access determines misalignment.
+        return std::make_shared<AddressFault>(req->getVaddr(), 0, code);
+    }
+    return NoFault;
+}
+
 void
 ISA::globalClearExclusive()
 {

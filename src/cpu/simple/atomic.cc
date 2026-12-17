@@ -394,6 +394,10 @@ AtomicSimpleCPU::readMem(Addr addr, uint8_t *data, unsigned size,
                                                  BaseMMU::Read);
         }
 
+        if (predicate && fault == NoFault && size > 1 && addr % size != 0) {
+            fault = thread->getIsaPtr()->checkMemoryAlignment(req, addr, size, true);
+        }
+
         // Now do the access.
         if (predicate && fault == NoFault &&
             !req->getFlags().isSet(Request::NO_ACCESS)) {
@@ -479,6 +483,10 @@ AtomicSimpleCPU::writeMem(uint8_t *data, unsigned size, Addr addr,
         if (predicate)
             fault = thread->mmu->translateAtomic(req, thread->getTC(),
                                                  BaseMMU::Write);
+
+        if (predicate && fault == NoFault && size > 1 && addr % size != 0) {
+            fault = thread->getIsaPtr()->checkMemoryAlignment(req, addr, size, false);
+        }
 
         // Now do the access.
         if (predicate && fault == NoFault) {

@@ -3429,6 +3429,10 @@ LSQ::isMisaligned(const DynInstPtr& inst, Addr vaddr, int size)
             if (fusedInst->correctMisalign(vaddr)) {
                 return false;
             }
+        } else if (size <= 8 && !inst->isAtomic() &&
+                   !inst->isLoadReserved() && !inst->isStoreConditional()) {
+            // Translation supplies the memory attributes needed to reject MMIO.
+            return false;
         }
         DPRINTF(LSQUnit, "[sn:%lld] misaligned: size: %u, Addr: %#lx, code: %d\n",
                 inst->seqNum, size, vaddr, code);
@@ -3566,10 +3570,23 @@ LSQ::SingleDataRequest::~SingleDataRequest(){
     _port.numSingleRequest--;
 }
 
-void
-LSQ::SingleDataRequest::finish(const Fault &fault, const RequestPtr &request,
-        gem5::ThreadContext* tc, BaseMMU::Mode mode)
+Fault
+LSQ::LSQRequest::checkMisalignedDeviceAccess(const RequestPtr &req) const
 {
+    if (_inst->isVector() || _size <= 1 || _addr % _size == 0)
+        return NoFault;
+
+    return _inst->tcBase()->getIsaPtr()->checkMemoryAlignment(
+        req, _addr, _size, isLoad());
+}
+
+void
+LSQ::SingleDataRequest::finish(const Fault &translation_fault,
+                               const RequestPtr &request,
+                               gem5::ThreadContext* tc, BaseMMU::Mode mode)
+{
+    const Fault fault = translation_fault != NoFault ?
+        translation_fault : checkMisalignedDeviceAccess(request);
     _fault.push_back(fault);
     numInTranslationFragments = 0;
     numTranslatedFragments = 1;
@@ -3635,7 +3652,7 @@ LSQ::SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
     int i;
     for (i = 0; i < _reqs.size() && _reqs[i] != req; i++);
     assert(i < _reqs.size());
-    _fault[i] = fault;
+    _fault[i] = fault != NoFault ? fault : checkMisalignedDeviceAccess(req);
 
     numInTranslationFragments--;
     numTranslatedFragments++;
@@ -3653,7 +3670,8 @@ LSQ::SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
             _inst->translationCompleted(true);
 
             for (i = 0; i < _fault.size() && _fault[i] == NoFault; i++);
-            if (i > 0) {
+            // Only vectors can access the prefix before a faulting fragment.
+            if (i == _fault.size() || (i > 0 && _inst->isVector())) {
                 _inst->physEffAddr = LSQRequest::req()->getPaddr();
                 _inst->memReqFlags = _mainReq->getFlags();
                 if (_mainReq->isCondSwap()) {
@@ -3669,7 +3687,7 @@ LSQ::SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
                   setState(State::PartialFault);
                 }
             } else {
-                _inst->fault = _fault[0];
+                _inst->fault = _fault[i];
                 setState(State::Fault);
             }
         }

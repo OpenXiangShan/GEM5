@@ -641,6 +641,7 @@ class LSQ
         }
 
         void sendFragmentToTranslation(int i);
+        Fault checkMisalignedDeviceAccess(const RequestPtr &req) const;
         bool
         isComplete()
         {
