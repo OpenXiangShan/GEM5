@@ -49,6 +49,9 @@ namespace replacement_policy
 class LRU : public Base
 {
   protected:
+    /** Cache-only option; reuse the block's coherence dirty bit. */
+    const bool cleanFirst;
+
     /** LRU-specific implementation of replacement data. */
     struct LRUReplData : ReplacementData
     {
