@@ -98,6 +98,9 @@ class L2CacheSlice : public CacheWrapper
         statistics::Scalar l1ReqPipeSetConflict;
         statistics::Scalar l1ReqPipeMCP2Stall;
         statistics::Scalar l1ReqPipeDirSramStall;
+        statistics::Scalar writeCleanAccepted;
+        statistics::Scalar writeCleanRetries;
+        statistics::Scalar writeCleanDrained;
     };
     L2CacheSliceStats stats;
 

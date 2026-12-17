@@ -37,7 +37,13 @@ L2CacheSlice::L2CacheSliceStats::L2CacheSliceStats(statistics::Group *parent)
       ADD_STAT(l1ReqPipeMCP2Stall, statistics::units::Count::get(),
                "Number of MCP2 stalls in L2MainPipe for L1 MSHR requests"),
       ADD_STAT(l1ReqPipeDirSramStall, statistics::units::Count::get(),
-               "Number of DirSram stalls in L2MainPipe for L1 MSHR requests")
+               "Number of DirSram stalls in L2MainPipe for L1 MSHR requests"),
+      ADD_STAT(writeCleanAccepted, statistics::units::Count::get(),
+               "Companion WriteCleans accepted into MSHR release slots"),
+      ADD_STAT(writeCleanRetries, statistics::units::Count::get(),
+               "Unsuccessful attempts to drain MSHR release slots"),
+      ADD_STAT(writeCleanDrained, statistics::units::Count::get(),
+               "Companion WriteCleans issued from MSHR release slots")
 {
 }
 
@@ -136,8 +142,10 @@ L2CacheSlice::processResponses()
             mainPipe.buildTask(release, TaskSource::L1WQ);
             scheduleTickMainPipe();
             cache_accessor->drainWriteClean(*mshr);
+            ++stats.writeCleanDrained;
         } else {
             pendingReleases.push_back(mshr);
+            ++stats.writeCleanRetries;
         }
     }
 
@@ -194,6 +202,7 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
             DPRINTF(L2CacheSlice, "Accepted companion %s blocked=%d buffered=%d\n",
                     pkt->print(), inner_cache_blocked, requestBuffer.size());
             pendingReleases.push_back(mshr);
+            ++stats.writeCleanAccepted;
             if (!processResponsesEvent.scheduled()) {
                 schedule(processResponsesEvent, nextCycle());
             }
