@@ -199,7 +199,6 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             prefetcher = cpu.dcache.prefetcher
             if isinstance(prefetcher, XSCompositePrefetcher):
                 stream = prefetcher.xsstream
-                stream.allow_cross_region = False
                 if args.l3cache:
                     stream.enable_l3_stream_pre = True
                     stream.xs_stream_l3_depth = 960

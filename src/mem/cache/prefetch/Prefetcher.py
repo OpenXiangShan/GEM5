@@ -370,7 +370,7 @@ class XsStreamPrefetcher(QueuedPrefetcher):
     enable_auto_depth = Param.Bool(False, "enable autp depth.")
     enable_l3_stream_pre = Param.Bool(False, "enable l3 stream pre.")
     allow_cross_region = Param.Bool(
-        True, "Allow a stream prefetch to span multiple target regions per level"
+        False, "Allow a stream prefetch to span multiple target regions per level"
     )
     strict_active = Param.Bool(
         True,
