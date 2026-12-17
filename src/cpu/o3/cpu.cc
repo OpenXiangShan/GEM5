@@ -694,6 +694,8 @@ CPU::tick()
         dip->tick();
     }
 
+    updateWfi();
+
     if (!tickEvent.scheduled()) {
         if (_status == SwitchedOut) {
             DPRINTF(O3CPU, "Switched out!\n");
@@ -764,6 +766,11 @@ CPU::startup()
     iew.startupStage();
     rename.startupStage();
     commit.startupStage();
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        if (isWfiWaiting(tid)) {
+            fetch.beginWfi(tid);
+        }
+    }
     freeList.resetEntries();
 }
 
@@ -861,7 +868,9 @@ CPU::activateContext(ThreadID tid)
         // Be sure to signal that there's some activity so the CPU doesn't
         // deschedule itself.
         activityRec.activity();
-        fetch.wakeFromQuiesce();
+        if (!isWfiBlocked(tid)) {
+            fetch.wakeFromQuiesce();
+        }
 
         Cycles cycles(curCycle() - lastRunningCycle);
         // @todo: This is an oddity that is only here to match the stats
@@ -883,6 +892,12 @@ CPU::suspendContext(ThreadID tid)
     DPRINTF(O3CPU,"[tid:%i] Suspending Thread Context.\n", tid);
     assert(!switchedOut());
 
+    // Keep the thread in the pipeline until Fetch consumes the WFI squash.
+    // updateWfi() completes the suspension if it is still requested then.
+    if (isWfiCleaning(tid)) {
+        return;
+    }
+
     deactivateThread(tid);
 
     // If this was the last thread then unschedule the tick event.
@@ -895,6 +910,93 @@ CPU::suspendContext(ThreadID tid)
     DPRINTF(Quiesce, "Suspending Context\n");
 
     BaseCPU::suspendContext(tid);
+}
+
+bool
+CPU::wfiInterruptPending(ThreadID tid)
+{
+    using namespace RiscvISA;
+    // WFI wake eligibility is independent of the global mstatus.MIE bit.
+    return (isa[tid]->readMiscReg(MISCREG_IP) &
+            isa[tid]->readMiscReg(MISCREG_IE)) != 0 ||
+        (readMiscRegNoEffect(MISCREG_NMIP, tid) &&
+         readMiscRegNoEffect(MISCREG_NMIE, tid));
+}
+
+void
+CPU::beginWfi(ThreadID tid, Addr pc)
+{
+    assert(tid < numThreads && !isWfiBlocked(tid));
+    wfiState[tid] = WfiState::Cleaning;
+    wfiQuietCycles[tid] = 0;
+    wfiWakePending[tid] = wfiInterruptPending(tid);
+    fetch.beginWfi(tid);
+    DPRINTF(Quiesce, "WFI retired: tid=%u PC=%#x\n", tid, pc);
+    activityThisCycle();
+}
+
+void
+CPU::resumeWfi(ThreadID tid)
+{
+    assert(isWfiWaiting(tid));
+    // Keep the wake latched until Fetch has seen the trap redirect and
+    // drain has released the pipeline.
+    if (thread[tid]->status() != gem5::ThreadContext::Active ||
+        isDraining() || commit.hasPendingTrap(tid)) {
+        return;
+    }
+    wfiState[tid] = WfiState::Running;
+    wfiWakePending[tid] = false;
+    // Keep the architectural PC advanced past WFI. Interrupt delivery uses
+    // the existing trap path; wake eligibility ignores the global MIE bit.
+    fetch.resumeWfi(tid, pcState(tid));
+    commit.resumeWfi(tid);
+    DPRINTF(Quiesce, "WFI wake: tid=%u PC=%#x\n", tid, pcState(tid).instAddr());
+    activityThisCycle();
+}
+
+void
+CPU::updateWfi()
+{
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        if (!isWfiBlocked(tid)) {
+            continue;
+        }
+        wfiWakePending[tid] = wfiWakePending[tid] ||
+            wfiInterruptPending(tid);
+        if (isWfiWaiting(tid)) {
+            if (wfiWakePending[tid]) {
+                resumeWfi(tid);
+            }
+            continue;
+        }
+        activityThisCycle();
+        const bool stores_done = iew.flushStores(tid);
+        const bool insts_left = std::any_of(
+            instList.begin(), instList.end(), [tid](const DynInstPtr &inst) {
+                return inst->threadNumber == tid;
+            });
+        if (insts_left || !rob.isEmpty(tid) ||
+            iew.ldstQueue.getCount(tid) != 0 || !stores_done ||
+            !fetch.isWfiReady(tid)) {
+            wfiQuietCycles[tid] = 0;
+            continue;
+        }
+        if (++wfiQuietCycles[tid] <=
+            static_cast<unsigned>(timeBuffer.getSize())) {
+            continue;
+        }
+        fetch.finishWfi(tid);
+        wfiState[tid] = WfiState::Waiting;
+        if (thread[tid]->status() == gem5::ThreadContext::Suspended) {
+            suspendContext(tid);
+        }
+        if (wfiWakePending[tid]) {
+            resumeWfi(tid);
+            continue;
+        }
+        DPRINTF(Quiesce, "WFI waiting: tid=%u\n", tid);
+    }
 }
 
 void
@@ -962,6 +1064,10 @@ void
 CPU::removeThread(ThreadID tid)
 {
     DPRINTF(O3CPU,"[tid:%i] Removing thread context from CPU.\n", tid);
+
+    // A replacement context must not inherit the previous hart's WFI.
+    wfiState[tid] = WfiState::Running;
+    wfiWakePending[tid] = false;
 
     // Copy Thread Data From RegFile
     // If thread is suspended, it might be re-allocated
@@ -1054,12 +1160,18 @@ CPU::serializeThread(CheckpointOut &cp, ThreadID tid) const
     checkMatrixCheckpoint(tid);
 #endif
     thread[tid]->serialize(cp);
+    paramOut(cp, "wfi_waiting", isWfiWaiting(tid));
+    paramOut(cp, "wfi_wake_pending", wfiWakePending[tid]);
 }
 
 void
 CPU::unserializeThread(CheckpointIn &cp, ThreadID tid)
 {
     thread[tid]->unserialize(cp);
+    bool waiting = false;
+    optParamIn(cp, "wfi_waiting", waiting, false);
+    optParamIn(cp, "wfi_wake_pending", wfiWakePending[tid], false);
+    wfiState[tid] = waiting ? WfiState::Waiting : WfiState::Running;
 }
 
 DrainState
@@ -1273,9 +1385,21 @@ CPU::takeOverFrom(BaseCPU *oldCPU)
 
     assert(!tickEvent.scheduled());
 
-    auto *oldO3CPU = dynamic_cast<CPU *>(oldCPU);
-    if (oldO3CPU)
+    if (auto *oldO3CPU = dynamic_cast<CPU *>(oldCPU)) {
         globalSeqNum = oldO3CPU->globalSeqNum;
+        // Drain completes WFI cleanup, so only Running or Waiting can transfer.
+        wfiState = oldO3CPU->wfiState;
+        wfiWakePending = oldO3CPU->wfiWakePending;
+        for (ThreadID tid = 0; tid < numThreads; ++tid) {
+            if (isWfiWaiting(tid)) {
+                fetch.beginWfi(tid);
+            }
+        }
+    } else {
+        // A non-O3 source has no WFI state to transfer.
+        wfiState.fill(WfiState::Running);
+        wfiWakePending.fill(false);
+    }
 
     lastRunningCycle = curCycle();
     _status = Idle;
@@ -1771,6 +1895,26 @@ CPU::wakeCPU()
 void
 CPU::wakeup(ThreadID tid)
 {
+    if (isWfiBlocked(tid)) {
+        // Latch a valid wake even if the device deasserts it during cleanup.
+        wfiWakePending[tid] = wfiWakePending[tid] ||
+            wfiInterruptPending(tid);
+        if (!wfiWakePending[tid] || switchedOut()) {
+            return;
+        }
+
+        // Mark the context active even while drained. activateContext()
+        // leaves tick scheduling to drainResume() in that case.
+        if (thread[tid]->status() == gem5::ThreadContext::Suspended) {
+            threadContexts[tid]->activate();
+        } else if (drainState() != DrainState::Drained) {
+            // Schedule the tick before recording activity. wakeCPU() treats
+            // an active recorder as evidence that a tick is already running.
+            wakeCPU();
+            activityThisCycle();
+        }
+        return;
+    }
     if (thread[tid]->status() != gem5::ThreadContext::Suspended)
         return;
 

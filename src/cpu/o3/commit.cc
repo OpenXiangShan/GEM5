@@ -111,6 +111,10 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
         static std::vector<DynInstPtr> debug_insts;
 
         for (ThreadID tid = 0; tid < numThreads; tid++) {
+            // Keep checking threads that are running or cleaning up.
+            if (cpu->isWfiWaiting(tid)) {
+                continue;
+            }
             if (cpu->curCycle() - this->lastCommitCycle[tid] > 40000) {
                 if (traceMaybeExitOnPipelineDrainFromStuckCheck()) {
                     return;
@@ -651,6 +655,25 @@ Commit::drainSanityCheck() const
 }
 
 bool
+Commit::hasPendingTrap(ThreadID tid) const
+{
+    if (trapInFlight[tid] || trapSquash[tid] ||
+        (tid == 0 && interrupt != NoFault)) {
+        return true;
+    }
+
+    // Commit clears trapInFlight before Fetch consumes the redirect.
+    // After advance(), slots -delay through -1 are still in transit.
+    for (int delay = fetchToCommitDelay; delay > 0; --delay) {
+        const auto &info = (*timeBuffer)[-delay].commitInfo[tid];
+        if (info.isTrapSquash || info.interruptPending || info.clearInterrupt) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
 Commit::isDrained() const
 {
     /* Make sure no one is executing microcode. There are two reasons
@@ -663,7 +686,7 @@ Commit::isDrained() const
      *   address mappings. This can happen on for example x86.
      */
     for (ThreadID tid = 0; tid < numThreads; tid++) {
-        if (pc[tid]->microPC() != 0)
+        if (pc[tid]->microPC() != 0 || hasPendingTrap(tid))
             return false;
     }
 
@@ -673,8 +696,7 @@ Commit::isDrained() const
      * makes debugging easier since CPU handover and restoring from a
      * checkpoint with a different CPU should have the same timing.
      */
-    return rob->isEmpty() &&
-        interrupt == NoFault;
+    return rob->isEmpty();
 }
 
 void
@@ -950,6 +972,13 @@ Commit::squashFromSquashAfter(ThreadID tid)
 
     curSquashCause[tid] = SquashCause::SquashAfter;
     squashAll(tid);
+    if (cpu->isWfiCleaning(tid) && committedFetchBlockValid[tid]) {
+        // WFI ends this block. Send it with the squash so Fetch can recover
+        // history from its FTQ entry before retiring the entry.
+        toIEW->commitInfo[tid].committedFetchBlocks.push_back(
+            std::move(committedFetchBlocks[tid]));
+        clearCommittedFetchBlock(tid);
+    }
     // Make sure to inform the fetch stage of which instruction caused
     // the squash. It'll try to re-fetch an instruction executing in
     // microcode unless this is set.
@@ -985,6 +1014,14 @@ Commit::hasExecutedYoungerInst(ThreadID tid, InstSeqNum seq_num) const
         }
     }
     return false;
+}
+
+void
+Commit::resumeWfi(ThreadID tid)
+{
+    // Waiting is excluded from the progress watchdog; start a fresh interval
+    // on wake rather than immediately blaming the intentional sleep time.
+    lastCommitCycle[tid] = cpu->curCycle();
 }
 
 void
@@ -2029,6 +2066,13 @@ Commit::commitInsts()
                         }
                             traceOnMacroCommit(tid);
                         }
+
+                    if (head_inst->isQuiesce() && head_inst->isSquashAfter() &&
+                        head_inst->staticInst->getName() == "wfi") {
+                        // Privilege checks, architectural retirement and
+                        // difftest have completed before entering this state.
+                        cpu->beginWfi(tid, head_inst->pcState().instAddr());
+                    }
 
                     // Check if an instruction just enabled interrupts and we've
                     // previously had an interrupt pending that was not handled

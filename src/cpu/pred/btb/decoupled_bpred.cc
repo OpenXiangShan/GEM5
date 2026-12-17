@@ -264,7 +264,16 @@ DecoupledBPUWithBTB::isThreadActive(ThreadID tid) const
     }
 
     auto *tc = cpu->getContext(tid);
-    return tc && tc->status() == gem5::ThreadContext::Active;
+    return tc && tc->status() == gem5::ThreadContext::Active &&
+        !cpu->isWfiBlocked(tid);
+}
+
+void
+DecoupledBPUWithBTB::finishWfi(ThreadID tid)
+{
+    ftq.clear(tid);
+    threads[tid].validprediction = false;
+    threads[tid].redirectPending = false;
 }
 
 bool
@@ -323,17 +332,10 @@ DecoupledBPUWithBTB::tick()
     const auto scheduledTids = scheduleThreads();
     bool anyActiveThread = false;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        if (isThreadActive(tid)) {
-            anyActiveThread = true;
-            break;
-        }
-    }
-    if (!anyActiveThread) {
-        return;
-    }
+        anyActiveThread = anyActiveThread || isThreadActive(tid);
 
-    // On squash, reset state if there was a valid prediction.
-    for (int tid = 0; tid < numThreads; tid++) {
+        // Finish the squash even when the last active thread enters WFI,
+        // so the first cycle after wake is available for prediction.
         if (threads[tid].squashing) {
             threads[tid].validprediction = false;
             threads[tid].numOverrideBubbles = 0;
@@ -342,6 +344,9 @@ DecoupledBPUWithBTB::tick()
             DPRINTF(Override, "Squashing, BPU state updated.\n");
             threads[tid].squashing = false;
         }
+    }
+    if (!anyActiveThread) {
+        return;
     }
 
     unsigned predictionsStarted = 0;
@@ -359,6 +364,10 @@ DecoupledBPUWithBTB::tick()
     dbpBtbStats.predictionsStartedPerCycle.sample(predictionsStarted);
 
     for (int tid = 0; tid < numThreads; tid++) {
+        if (cpu && cpu->isWfiBlocked(tid)) {
+            threads[tid].validprediction = false;
+            continue;
+        }
         processNewPrediction(tid);
 
         // Decrement override bubbles counter

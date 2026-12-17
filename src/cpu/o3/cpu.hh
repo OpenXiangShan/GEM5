@@ -43,6 +43,7 @@
 #ifndef __CPU_O3_CPU_HH__
 #define __CPU_O3_CPU_HH__
 
+#include <array>
 #include <iostream>
 #include <list>
 #include <memory>
@@ -172,6 +173,15 @@ class CPU : public BaseCPU
 
     bool dump_done = false;
     bool warmup_done = false;
+
+    // WFI blocks execution without changing hardware resource ownership.
+    enum class WfiState { Running, Cleaning, Waiting };
+    std::array<WfiState, MaxThreads> wfiState{};
+    std::array<unsigned, MaxThreads> wfiQuietCycles{};
+    std::array<bool, MaxThreads> wfiWakePending{};
+    void updateWfi();
+    void resumeWfi(ThreadID tid);
+    bool wfiInterruptPending(ThreadID tid);
 
 
     /** The tick event used for scheduling CPU ticks. */
@@ -303,6 +313,21 @@ class CPU : public BaseCPU
 
     /** Update The Order In Which We Process Threads. */
     void updateThreadPriority();
+
+    /** WFI run eligibility is independent of allocation identity. */
+    bool isWfiBlocked(ThreadID tid) const
+    {
+        return wfiState[tid] != WfiState::Running;
+    }
+    bool isWfiWaiting(ThreadID tid) const
+    {
+        return wfiState[tid] == WfiState::Waiting;
+    }
+    bool isWfiCleaning(ThreadID tid) const
+    {
+        return wfiState[tid] == WfiState::Cleaning;
+    }
+    void beginWfi(ThreadID tid, Addr pc);
 
     /** Is the CPU draining? */
     bool isDraining() const { return drainState() == DrainState::Draining; }

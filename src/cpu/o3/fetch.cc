@@ -778,6 +778,7 @@ void
 Fetch::clearStates(ThreadID tid)
 {
     clearResolveQueue(tid);
+    wfiSquashSeen[tid] = false;
     setThreadStatus(tid, Running);
     set(threads[tid].fetchpc, cpu->pcState(tid));
     macroop[tid] = NULL;
@@ -977,6 +978,40 @@ Fetch::clearCacheRequest(ThreadID tid)
 }
 
 void
+Fetch::beginWfi(ThreadID tid)
+{
+    wfiSquashSeen[tid] = false;
+    setThreadStatus(tid, Idle);
+}
+
+void
+Fetch::resumeWfi(ThreadID tid, const PCStateBase &pc)
+{
+    wfiSquashSeen[tid] = false;
+    set(threads[tid].fetchpc, pc);
+    dbpbtb->resetPC(tid, pc.instAddr());
+    setThreadStatus(tid, Running);
+    switchToActive();
+}
+
+bool
+Fetch::isWfiReady(ThreadID tid) const
+{
+    return wfiSquashSeen[tid] && fetchQueue[tid].empty() &&
+        predecodeStage0[tid].size == 0 && predecodeStage1[tid].size == 0 &&
+        threads[tid].cacheReq.lines.empty();
+}
+
+void
+Fetch::finishWfi(ThreadID tid)
+{
+    assert(isWfiReady(tid));
+    clearResolveQueue(tid);
+    dbpbtb->finishWfi(tid);
+    setThreadStatus(tid, Idle);
+}
+
+void
 Fetch::drainResume()
 {
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
@@ -1009,6 +1044,11 @@ Fetch::isDrained() const
      * drain other components).
      */
     for (ThreadID i = 0; i < numThreads; ++i) {
+        // WFI cleanup must finish before drain can flush the time buffers.
+        if (cpu->isWfiCleaning(i)) {
+            return false;
+        }
+
         // Verify fetch queues are drained
         if (!fetchQueue[i].empty())
             return false;
@@ -1019,7 +1059,7 @@ Fetch::isDrained() const
         }
     }
 
-    return !cacheBlocked;
+    return !cacheBlocked && !interruptPending;
 }
 
 void
@@ -1335,10 +1375,10 @@ Fetch::doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqN
                 tid, squashInst->pcState(), squashInst->seqNum);
     }
 
-    // restore vtype
+    // The instruction list is shared, but each decoder has its own VTYPE.
     uint8_t restored_vtype = cpu->readMiscReg(RiscvISA::MISCREG_VTYPE, tid);
     for (auto& it : cpu->instList) {
-        if (!it->isSquashed() &&
+        if (it->threadNumber == tid && !it->isSquashed() &&
             it->seqNum <= seqNum &&
             it->staticInst->isVectorConfig()) {
             auto vset = static_cast<RiscvISA::VConfOp*>(it->staticInst.get());
@@ -1651,6 +1691,9 @@ Fetch::initializeTickState()
         // for each thread.
         bool updated_status = checkSignalsAndUpdate(tid);
         status_change =  status_change || updated_status;
+        if (cpu->isWfiBlocked(tid) && fetchStatus[tid] != Idle) {
+            setThreadStatus(tid, Idle);
+        }
         if (fromCommit->commitInfo[tid].emptyROB) {
             waitForVsetvl[tid] = false;
         }
@@ -1770,7 +1813,8 @@ Fetch::selectUnstalledThread()
         }
 
         // thread can not candidate has lowest priv, should not be chosen
-        if (stallSig->blockFetch[tid] || fetchQueue[tid].empty()) {
+        if (cpu->isWfiBlocked(tid) ||
+            stallSig->blockFetch[tid] || fetchQueue[tid].empty()) {
             smtBorrowThrottleCycles[tid] = 0;
             lsqCounter->setCounter(tid, UINT64_MAX);
             iqCounter->setCounter(tid, UINT64_MAX);
@@ -1844,6 +1888,10 @@ Fetch::isThrottlePolicyActive()
     int unblocked_count = 0;
 
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        // A sleeping sibling cannot use the bandwidth freed by throttling.
+        if (cpu->isWfiBlocked(tid)) {
+            continue;
+        }
         bool thread_fetch_throttled = mlpAwareMode[tid] ?
             mlpThreadFetchThrottled[tid] : threadFetchThrottled[tid];
         if (thread_fetch_throttled)
@@ -1964,7 +2012,8 @@ Fetch::sendInstructionsToDecode()
          tid < numThreads && selected_tids.size() < numPreDispatchThreads;
          ++tid) {
         bool block_policy_active = isThrottlePolicyActive();
-        if (tid != primary_tid && !stallSig->blockFetch[tid] &&
+        if (tid != primary_tid && !cpu->isWfiBlocked(tid) &&
+            !stallSig->blockFetch[tid] &&
             !fetchQueue[tid].empty() &&
             !(block_policy_active && (mlpAwareMode[tid] ?
                 mlpThreadFetchThrottled[tid] : threadFetchThrottled[tid]))) {
@@ -2843,6 +2892,9 @@ Fetch::handleCommitSignals(ThreadID tid)
     squash(*fromCommit->commitInfo[tid].pc, squash_seq,
            squash_inst, tid);
 
+    if (cpu->isWfiBlocked(tid)) {
+        wfiSquashSeen[tid] = true;
+    }
     localSquashVer[tid].update(
         fromCommit->commitInfo[tid].squashVersion.getVersion());
     DPRINTF(Fetch, "Updating squash version to %u\n",
@@ -2859,8 +2911,13 @@ Fetch::handleCommitSignals(ThreadID tid)
                               corr_pc, mispred_inst, mispred_inst->staticInst,
                               mispred_inst->getInstBytes(), fromCommit->commitInfo[tid].branchTaken,
                               mispred_inst->seqNum, tid, mispred_inst->getLoopIteration(), true);
-    } else if (fromCommit->commitInfo[tid].isTrapSquash) {
-        DPRINTF(Fetch, "Treating as trap squash\n", tid);
+    } else if (commit_info.isTrapSquash) {
+        DPRINTF(Fetch, "[tid:%i] Treating as trap squash\n", tid);
+        // WFI already recovered and retired the last FTQ entry. No new
+        // predictions can start until resumeWfi() sets the redirect PC.
+        if (cpu->isWfiBlocked(tid)) {
+            return true;
+        }
         const auto trap_pc = fromCommit->commitInfo[tid].pc->as<RiscvISA::PCState>();
         assert(dbpbtb);
         dbpbtb->trapSquash(fromCommit->commitInfo[tid].squashedTargetId, fromCommit->commitInfo[tid].committedPC,
@@ -2874,6 +2931,11 @@ Fetch::handleCommitSignals(ThreadID tid)
                 fromCommit->commitInfo[tid].squashedTargetId, nc_pc,
                 nc_pc.instAddr(), 0, tid,
                 fromCommit->commitInfo[tid].squashedLoopIter);
+            if (cpu->isWfiCleaning(tid) &&
+                !commit_info.committedFetchBlocks.empty()) {
+                dbpbtb->commit(commit_info.squashedTargetId, tid,
+                               commit_info.committedFetchBlocks);
+            }
         } else {
             DPRINTF(Fetch, "Dont squash dbq because no meaningful stream\n");
         }
@@ -3187,7 +3249,8 @@ Fetch::getEligibleFetchTargetTid(
     std::array<bool, MaxThreads> eligible;
     eligible.fill(true);
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        eligible[tid] = !redirectPending[tid] && !excluded[tid];
+        eligible[tid] = !cpu->isWfiBlocked(tid) &&
+            !redirectPending[tid] && !excluded[tid];
         if (fetchStatus[tid] == Idle || fetchStatus[tid] == Blocked ||
             fetchStatus[tid] == TrapPending ||
             fetchStatus[tid] == WaitingCache) {
