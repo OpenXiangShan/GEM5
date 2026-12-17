@@ -1689,7 +1689,7 @@ Fetch::initializeTickState()
         // for each thread.
         bool updated_status = checkSignalsAndUpdate(tid);
         status_change =  status_change || updated_status;
-        if (cpu->isWfiBlocked(tid)) {
+        if (cpu->isWfiBlocked(tid) && fetchStatus[tid] != Idle) {
             setThreadStatus(tid, Idle);
         }
         if (fromCommit->commitInfo[tid].emptyROB) {
@@ -2929,7 +2929,8 @@ Fetch::handleCommitSignals(ThreadID tid)
                 fromCommit->commitInfo[tid].squashedTargetId, nc_pc,
                 nc_pc.instAddr(), 0, tid,
                 fromCommit->commitInfo[tid].squashedLoopIter);
-            if (cpu->isWfiCleaning(tid) && !commit_info.committedFetchBlocks.empty()) {
+            if (cpu->isWfiCleaning(tid) &&
+                !commit_info.committedFetchBlocks.empty()) {
                 dbpbtb->commit(commit_info.squashedTargetId, tid,
                                commit_info.committedFetchBlocks);
             }

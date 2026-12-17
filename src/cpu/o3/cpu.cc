@@ -1067,7 +1067,6 @@ CPU::removeThread(ThreadID tid)
 
     // A replacement context must not inherit the previous hart's WFI.
     wfiState[tid] = WfiState::Running;
-    wfiQuietCycles[tid] = 0;
     wfiWakePending[tid] = false;
 
     // Copy Thread Data From RegFile
@@ -1386,22 +1385,20 @@ CPU::takeOverFrom(BaseCPU *oldCPU)
 
     assert(!tickEvent.scheduled());
 
-    auto *oldO3CPU = dynamic_cast<CPU *>(oldCPU);
-    // A non-O3 source has no WFI state to transfer.
-    wfiState.fill(WfiState::Running);
-    wfiQuietCycles.fill(0);
-    wfiWakePending.fill(false);
-    if (oldO3CPU) {
+    if (auto *oldO3CPU = dynamic_cast<CPU *>(oldCPU)) {
         globalSeqNum = oldO3CPU->globalSeqNum;
+        // Drain completes WFI cleanup, so only Running or Waiting can transfer.
+        wfiState = oldO3CPU->wfiState;
         wfiWakePending = oldO3CPU->wfiWakePending;
         for (ThreadID tid = 0; tid < numThreads; ++tid) {
-            // CPU switching requires a drained source pipeline.
-            wfiState[tid] = oldO3CPU->isWfiBlocked(tid) ?
-                WfiState::Waiting : WfiState::Running;
             if (isWfiWaiting(tid)) {
                 fetch.beginWfi(tid);
             }
         }
+    } else {
+        // A non-O3 source has no WFI state to transfer.
+        wfiState.fill(WfiState::Running);
+        wfiWakePending.fill(false);
     }
 
     lastRunningCycle = curCycle();
