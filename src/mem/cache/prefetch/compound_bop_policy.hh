@@ -140,6 +140,35 @@ filterCredit(bool primary, bool trial, bool extra, bool miss, bool retained)
     return {!primary && trial && (miss || retained), !primary && extra};
 }
 
+// Keeping Extra costs no coverage. In additive mode only the samples
+// covered by both offsets cancel trial credit.
+inline unsigned
+trialCost(FilterCredit credit, bool marginal)
+{
+    return credit.extra && (!marginal || credit.trial);
+}
+
+inline bool
+keepExtra(unsigned unique, unsigned window, int min_pct)
+{
+    return min_pct <= 0 ||
+        uint64_t(unique) * 100 >= uint64_t(window) * min_pct;
+}
+
+enum class ThirdGrant { Idle, Alone, Wait, Parallel };
+
+inline ThirdGrant
+grantThird(bool ready, bool fixed, bool parallel, bool spare)
+{
+    if (!ready) {
+        return ThirdGrant::Idle;
+    }
+    if (!fixed) {
+        return ThirdGrant::Alone;
+    }
+    return parallel && spare ? ThirdGrant::Parallel : ThirdGrant::Wait;
+}
+
 // Both the verification and issue windows can straddle a Student update.
 // A change on the final sample applies to the issue starting on that sample,
 // but the next trial starts after it and still has a full window.

@@ -920,6 +920,19 @@ class CompoundBOPPrefetcher(QueuedPrefetcher):
         False, "Model delivery Compound BOP ports, queues and phase fences")
     delivery_borrow_port = Param.Bool(
         False, "Let Global use the free physical input after logical gating")
+    delivery_third_entries = Param.Unsigned(
+        0, "Low-priority FIFO for a third offset alongside the main pair, "
+        "zero keeps the two-offset replacement policy")
+    delivery_global_marginal = Param.Bool(
+        False, "Score Global only on credit not shared with the Extra mirror")
+    delivery_third_parallel = Param.Bool(
+        False, "Allow a second L2 prefetch queue input for the third FIFO")
+    delivery_third_bypass_pct = Param.Unsigned(
+        0, "Use the fixed Extra port instead of the third FIFO when Global "
+        "wins by this percentage of the trial window, zero disables bypass")
+    delivery_third_keep_extra_pct = Param.Int(
+        -1, "Keep Global on the second lane and send Extra on the third if "
+        "its unique credit reaches this percentage, -1 keeps Extra second")
     delivery_global_feedback = Param.Unsigned(
         0, "Global voting targets: 0 miss, 1 also BOP hits, 2 all trained hits")
     delivery_hold_pct = Param.Unsigned(

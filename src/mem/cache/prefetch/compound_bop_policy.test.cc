@@ -8,6 +8,51 @@ namespace gem5::prefetch::compound_bop
 namespace
 {
 
+TEST(Delivery, ThirdOffsetCreditsOnlyAdditionalCoverage)
+{
+    // Events: both, Extra only, Global only, neither.
+    const std::array<FilterCredit, 4> samples = {{
+        {true, true}, {false, true}, {true, false}, {false, false}}};
+    int replacement = 0;
+    int additive = 0;
+    for (const auto &c : samples) {
+        replacement += int(c.trial) - int(trialCost(c, false));
+        additive += int(c.trial) - int(trialCost(c, true));
+    }
+    EXPECT_EQ(replacement, 0);
+    EXPECT_EQ(additive, 1);
+    EXPECT_EQ(trialCost(filterCredit(true, true, true, true, false), true), 0);
+    EXPECT_EQ(trialCost(filterCredit(false, true, true, false, false), true), 0);
+    EXPECT_EQ(trialCost(filterCredit(false, true, true, false, true), true), 1);
+}
+
+TEST(Delivery, PreserveTheWinningLaneAndCheckExtraOnly)
+{
+    EXPECT_TRUE(keepExtra(0, 512, -1));
+    EXPECT_TRUE(keepExtra(0, 512, 0));
+    EXPECT_FALSE(keepExtra(10, 512, 2));
+    EXPECT_TRUE(keepExtra(11, 512, 2));
+    EXPECT_FALSE(keepExtra(20, 512, 4));
+    EXPECT_TRUE(keepExtra(21, 512, 4));
+}
+
+TEST(Delivery, ThirdGrantRequiresOutputCapacity)
+{
+    for (bool spare : {false, true}) {
+        for (bool parallel : {false, true}) {
+            EXPECT_EQ(grantThird(false, true, parallel, spare),
+                      ThirdGrant::Idle);
+            EXPECT_EQ(grantThird(false, false, parallel, spare),
+                      ThirdGrant::Idle);
+            EXPECT_EQ(grantThird(true, false, parallel, spare),
+                      ThirdGrant::Alone);
+            EXPECT_EQ(grantThird(true, true, parallel, spare),
+                      parallel && spare ? ThirdGrant::Parallel :
+                                          ThirdGrant::Wait);
+        }
+    }
+}
+
 TEST(Delivery, SecondChanceUsesTheTotalWinnerAndReverseMarginal)
 {
     EXPECT_TRUE(flipPrimary(45, 33, 31, 100, 33, 3));

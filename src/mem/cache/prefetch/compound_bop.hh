@@ -37,6 +37,7 @@ class CompoundBOP : public Queued
     bool hasPFRequestsInBuffer() override;
     bool GetPFRequestsFromBuffer(
         std::vector<AddrPriority> &addresses) override;
+    bool drainRequests(std::vector<AddrPriority> &addresses, bool spare);
 
     uint64_t getRRInsertCount() const { return rrInsertCount; }
     void recordUseful(Addr addr);
@@ -136,6 +137,16 @@ class CompoundBOP : public Queued
         statistics::Scalar deliveryBlocked;
         statistics::Scalar deliveryHitVotes;
         statistics::Scalar deliveryFallback;
+        statistics::Scalar thirdGenerated;
+        statistics::Scalar thirdEnqueued;
+        statistics::Scalar thirdFull;
+        statistics::Scalar thirdDequeued;
+        statistics::Scalar thirdQueueDelayCycles;
+        statistics::Scalar thirdLocalLate;
+        statistics::Scalar thirdWait;
+        statistics::Scalar thirdParallel;
+        statistics::Scalar thirdBypass;
+        statistics::Scalar thirdRescued;
         statistics::Scalar teacherPhaseCount;
         statistics::Scalar teacherTestCount;
         statistics::Scalar teacherRoundCount;
@@ -223,6 +234,11 @@ class CompoundBOP : public Queued
 
     const bool delivery;
     const bool borrowPort;
+    const unsigned thirdEntries;
+    const bool globalMarginal;
+    const bool thirdParallel;
+    const unsigned thirdBypassPct;
+    const int keepExtraPct;
     const unsigned globalFeedback;
     const unsigned holdPct;
     const bool globalFallback;
@@ -343,6 +359,7 @@ class CompoundBOP : public Queued
     unsigned routeSamples = 0;
     unsigned verifyMatches = 0;
     unsigned verifyCost = 0;
+    unsigned verifyExtraOnly = 0;
     uint64_t primaryMask = 0;
     uint64_t extraMask = 0;
     size_t skipTrialSources = 0;
@@ -351,6 +368,7 @@ class CompoundBOP : public Queued
     bool verifyFixed = false;
     bool retesting = false;
     bool mayReplace = false;
+    bool bypassThird = false;
     compound_bop::ExtraContinuity extraContinuity;
     compound_bop::ExtraChoice extraChoice;
     compound_bop::TrainingTags trainingTags;
@@ -377,6 +395,7 @@ class CompoundBOP : public Queued
 
     compound_bop::OverwriteFifo<PendingRequest> primaryFifo;
     compound_bop::OverwriteFifo<PendingRequest> extraFifo;
+    compound_bop::OverwriteFifo<PendingRequest> thirdFifo;
     compound_bop::WeightedArbiter outputArbiter;
     std::deque<RecentKey> recentFilterOrder;
     std::unordered_set<RecentKey, RecentKeyHash> recentFilterSet;
@@ -438,8 +457,10 @@ class CompoundBOP : public Queued
     RecentKey recentKey(const PrefetchInfo &pfi, Addr addr) const;
     bool recentFilterAccept(const RecentKey &key);
     void enqueueCandidate(const PrefetchInfo &pfi, int64_t offset,
-        Role role, bool global, Family port);
+        Role role, bool global, Family port, bool third);
     void observeLocalFifoLate(const PrefetchInfo &pfi);
+    void forwardRequest(std::vector<AddrPriority> &addresses,
+                        std::optional<Role> role);
     void recordDownstreamLate(Addr addr);
     void recordRoleEvent(Addr addr, statistics::Scalar &primary_stat,
         statistics::Scalar &extra_stat, bool erase);

@@ -355,7 +355,9 @@ L2CompositeWithWorkerPrefetcher::GetPFRequestsFromBuffer(std::vector<AddrPriorit
     L2PFsent = ticksToCycles(latestTransferTick) == ticksToCycles(curTick());
     if (!L2PFsent && useCompoundBOP &&
             compoundBOP->hasPFRequestsInBuffer()) {
-        L2PFsent = compoundBOP->GetPFRequestsFromBuffer(addresses);
+        const bool spare = pfq.size() + 1 < queueSize &&
+            getMaxPermittedPrefetches(2) == 2;
+        L2PFsent = compoundBOP->drainRequests(addresses, spare);
     }
     if (!L2PFsent && !useCompoundBOP &&
             largeBOP->hasPFRequestsInBuffer()){

@@ -84,6 +84,11 @@ CompoundBOP::CompoundBOP(const CompoundBOPPrefetcherParams &p)
     : Queued(p),
       delivery(p.delivery_model),
       borrowPort(p.delivery_borrow_port),
+      thirdEntries(p.delivery_third_entries),
+      globalMarginal(p.delivery_global_marginal),
+      thirdParallel(p.delivery_third_parallel),
+      thirdBypassPct(p.delivery_third_bypass_pct),
+      keepExtraPct(p.delivery_third_keep_extra_pct),
       globalFeedback(p.delivery_global_feedback),
       holdPct(p.delivery_hold_pct),
       globalFallback(p.delivery_global_fallback),
@@ -164,6 +169,7 @@ CompoundBOP::CompoundBOP(const CompoundBOPPrefetcherParams &p)
       choiceInterval(p.student_global_choice_skip, p.student_global_choice_span),
       primaryFifo(p.primary_fifo_entries),
       extraFifo(p.extra_fifo_entries),
+      thirdFifo(thirdEntries ? thirdEntries : 1),
       outputArbiter(p.primary_arbiter_slots, p.extra_arbiter_slots),
       stats(this, p.teacher_round_max,
           firstGlobal + (globalMode == GlobalMode::Off ? 0 : GlobalSlots),
@@ -178,6 +184,20 @@ CompoundBOP::CompoundBOP(const CompoundBOPPrefetcherParams &p)
               globalPrimaryPolicy == PrimaryPolicy::Mirror))),
         "%s: delivery requires two lanes, four RR banks, shared V broadcast, "
         "marginal selection, at most eight planes and buffer-only dedup", name());
+    fatal_if(thirdEntries && (!delivery || !borrowPort ||
+            globalVerify != Verification::FilterFromRR ||
+            globalPairReset != PairReset::CurrentExtra || thirdEntries > 16),
+        "%s: third input requires delivery, borrowing, current Extra "
+        "verification and a FIFO of at most 16 entries", name());
+    fatal_if((globalMarginal || thirdParallel) && !thirdEntries,
+        "%s: additive scoring or a parallel output needs a third input", name());
+    fatal_if(thirdBypassPct && (!thirdEntries || thirdBypassPct > 100 ||
+            keepExtraPct >= 0),
+        "%s: bypass requires a Global third lane and at most 100%%", name());
+    fatal_if(keepExtraPct < -1 || keepExtraPct > 100 ||
+            (keepExtraPct >= 0 && (!thirdEntries || globalMarginal)),
+        "%s: keeping Extra third requires a third input, net scoring and "
+        "a percentage in [0,100]", name());
     fatal_if(holdPct && (!delivery || !globalRetest || holdPct > 100),
         "%s: hold requires delivery retesting and at most 100%%", name());
     fatal_if(!delivery && (borrowPort || globalFeedback || globalFallback ||
@@ -1120,7 +1140,11 @@ CompoundBOP::scoreGlobalTrial(Addr line, const PrefetchInfo &pfi,
         const auto credit = compound_bop::filterCredit(
             primary, matched, extra, miss, retained);
         verifyMatches += credit.trial;
-        verifyCost += credit.extra;
+        verifyCost += compound_bop::trialCost(credit, globalMarginal);
+        if (((globalMarginal && thirdBypassPct) || keepExtraPct > 0) &&
+                credit.extra && !credit.trial) {
+            ++verifyExtraOnly;
+        }
         if (extraChoice.tracksCredits()) {
             const int64_t offset = studentSelectedOffsets.size() == 2 ?
                 studentSelectedOffsets[1].offset : 0;
@@ -1185,6 +1209,14 @@ CompoundBOP::finishGlobalTrial()
     mayReplace = pass && (!globalReplacePct ||
         compound_bop::verifyExtra(verifyMatches, verifyCost, globalWindow,
                                   globalReplacePct, false));
+    // In net mode the cost already includes all Extra-only observations.
+    // In additive mode restore them for the two-lane replacement decision.
+    const unsigned net_cost = verifyCost + (globalMarginal ? verifyExtraOnly : 0);
+    bypassThird = mayReplace && (
+        !compound_bop::keepExtra(verifyExtraOnly, globalWindow, keepExtraPct) ||
+        (thirdBypassPct && compound_bop::verifyExtra(
+            verifyMatches, net_cost, globalWindow,
+            thirdBypassPct, false)));
     routeWinners[0] = pass ? routeWinners[1] : BopDiscovery::Vote{};
     if (pass) {
         stats.globalOpportunities++;
@@ -1211,7 +1243,7 @@ CompoundBOP::finishGlobalTrial()
     if (hold) {
         stats.deliveryHeld++;
     }
-    verifyMatches = verifyCost = 0;
+    verifyMatches = verifyCost = verifyExtraOnly = 0;
     // A strong fresh winner may defer one challenger. Retesting always
     // starts from zero and never extends a failed candidate's lifetime.
     retesting = hold || compound_bop::retestWinner(globalRetest, pass, valid);
@@ -1386,7 +1418,11 @@ CompoundBOP::routeExtra(const PrefetchInfo &pfi, uint8_t source,
                 entry.offset);
             return;
         }
-        if (delivery && same_domain) {
+        const bool third = thirdEntries && live && !bypassThird;
+        if (live && bypassThird) {
+            stats.thirdBypass++;
+        }
+        if (delivery && same_domain && (!third || keepExtraPct >= 0)) {
             stats.deliveryBorrowed++;
         }
         if (delivery && studentSelectedValid && !studentSelectedEnable) {
@@ -1409,7 +1445,7 @@ CompoundBOP::routeExtra(const PrefetchInfo &pfi, uint8_t source,
         if (!studentSelectedValid) {
             stats.globalCold++;
         }
-        if (selected.size() == 2) {
+        if (selected.size() == 2 && !third) {
             selected.pop_back();
             stats.globalReplaced++;
         }
@@ -1419,6 +1455,12 @@ CompoundBOP::routeExtra(const PrefetchInfo &pfi, uint8_t source,
             stats.globalExtra++;
         }
         selected.push_back({entry.offset, entry.family, true});
+        if (third && keepExtraPct >= 0) {
+            // The winner takes exactly the lane it won in the two-way
+            // design. Only the old Extra competes for idle output cycles.
+            std::swap(selected[1], selected[2]);
+            stats.thirdRescued++;
+        }
     }
 }
 
@@ -1748,10 +1790,11 @@ CompoundBOP::clearStudentPhase(bool extra_changed)
     const auto clear = compound_bop::pairClear(globalPairReset, extra_changed);
     if (clear.scores) {
         // Only evidence against this rival counts at the next vote.
-        verifyMatches = verifyCost = 0;
+        verifyMatches = verifyCost = verifyExtraOnly = 0;
         if (globalPairReset == PairReset::CurrentExtra) {
             // The incumbent can still fill holes until the next vote.
             mayReplace = false;
+            bypassThird = false;
         }
     }
     if ((broadcastVBOP && !delivery) || timedPBOPOverlap ||
@@ -1811,7 +1854,7 @@ CompoundBOP::recentFilterAccept(const RecentKey &key)
 
 void
 CompoundBOP::enqueueCandidate(const PrefetchInfo &pfi, int64_t offset,
-        Role role, bool global, Family port)
+        Role role, bool global, Family port, bool third)
 {
     const Addr train_addr = blockAddress(pfi.getAddr());
     const Addr prefetch_addr = train_addr + static_cast<Addr>(
@@ -1820,6 +1863,9 @@ CompoundBOP::enqueueCandidate(const PrefetchInfo &pfi, int64_t offset,
     prefetchStats.pfGenerated++;
     if (global) {
         stats.globalGenerated++;
+    }
+    if (third) {
+        stats.thirdGenerated++;
     }
     stats.issuedOffsetDist.sample(offset);
     if (role == Role::Primary) {
@@ -1848,12 +1894,16 @@ CompoundBOP::enqueueCandidate(const PrefetchInfo &pfi, int64_t offset,
         return;
     }
 
+    auto &fifo = third ? thirdFifo :
+        (port == Family::VBOP ? primaryFifo : extraFifo);
     if (delivery) {
         // The delivery buffers only deduplicate live requests, across
-        // both queues. A full queue drops the newcomer.
-        auto &fifo = port == Family::VBOP ? primaryFifo : extraFifo;
+        // all queues. A full queue drops the newcomer.
         if (fifo.full()) {
             stats.deliveryFull++;
+            if (third) {
+                stats.thirdFull++;
+            }
             return;
         }
         recentFilterSet.insert(key);
@@ -1866,8 +1916,10 @@ CompoundBOP::enqueueCandidate(const PrefetchInfo &pfi, int64_t offset,
         curTick(),
         false, global};
     if (delivery) {
-        auto &fifo = port == Family::VBOP ? primaryFifo : extraFifo;
         fifo.push(std::move(pending));
+        if (third) {
+            stats.thirdEnqueued++;
+        }
         if (role == Role::Primary) {
             stats.primaryEnqueuedCount++;
         } else {
@@ -1892,10 +1944,13 @@ void
 CompoundBOP::observeLocalFifoLate(const PrefetchInfo &pfi)
 {
     const RecentKey demand = recentKey(pfi, pfi.getAddr());
-    for (auto *fifo : {&primaryFifo, &extraFifo}) {
+    for (auto *fifo : {&primaryFifo, &extraFifo, &thirdFifo}) {
         for (auto &entry : fifo->entries()) {
             if (!entry.lateObserved && entry.key == demand) {
                 entry.lateObserved = true;
+                if (fifo == &thirdFifo) {
+                    stats.thirdLocalLate++;
+                }
                 if (entry.role == Role::Primary) {
                     stats.primaryLocalLateCount++;
                 } else {
@@ -2238,24 +2293,26 @@ CompoundBOP::issueOffsets(const PrefetchInfo &pfi, std::optional<uint8_t> source
     }
     trainingTags.insert(addr >> lBlkSize);
     choiceInterval.advance();
-    assert(gated.size() <= 2);
+    assert(gated.size() <= 2 || (thirdEntries && gated.size() == 3 &&
+        gated[1].global != gated[2].global));
     for (size_t rank = 0; rank < gated.size(); ++rank) {
         Family port = gated[rank].family;
-        if (delivery && rank && gated[rank].global) {
+        if (delivery && rank == 1 && gated[rank].global) {
             const auto physical = compound_bop::globalPort(
                 port, gated.front().family, borrowPort);
             assert(physical);
             port = *physical;
         }
         enqueueCandidate(pfi, gated[rank].offset,
-            rank == 0 ? Role::Primary : Role::Extra, gated[rank].global, port);
+            rank == 0 ? Role::Primary : Role::Extra, gated[rank].global,
+            port, rank == 2);
     }
 }
 
 bool
 CompoundBOP::hasPFRequestsInBuffer()
 {
-    return !primaryFifo.empty() || !extraFifo.empty() ||
+    return !primaryFifo.empty() || !extraFifo.empty() || !thirdFifo.empty() ||
         !trainBuffer.empty() || bool(tail);
 }
 
@@ -2263,20 +2320,50 @@ bool
 CompoundBOP::GetPFRequestsFromBuffer(
         std::vector<AddrPriority> &addresses)
 {
+    return drainRequests(addresses, false);
+}
+
+bool
+CompoundBOP::drainRequests(
+        std::vector<AddrPriority> &addresses, bool spare)
+{
     const auto ready = [this](const auto &fifo) {
         return !fifo.empty() && (!delivery ||
             fifo.entries().front().enqueueTick < curTick());
     };
     const auto role = outputArbiter.choose(ready(primaryFifo), ready(extraFifo));
-    if (!role) {
+    using compound_bop::ThirdGrant;
+    const auto grant = compound_bop::grantThird(
+        ready(thirdFifo), role.has_value(), thirdParallel, spare);
+    if (!role && grant == ThirdGrant::Idle) {
         return false;
     }
+    forwardRequest(addresses, role);
+    // The optional second output never advances the fixed arbiter.
+    if (grant == ThirdGrant::Parallel) {
+        forwardRequest(addresses, std::nullopt);
+        stats.thirdParallel++;
+    } else if (grant == ThirdGrant::Wait) {
+        stats.thirdWait++;
+    }
+    return true;
+}
 
-    auto pending = *role == Role::Primary ?
-        primaryFifo.pop() : extraFifo.pop();
+void
+CompoundBOP::forwardRequest(std::vector<AddrPriority> &addresses,
+                            std::optional<Role> role)
+{
+    // A missing fixed-lane grant denotes the separate third FIFO. The
+    // request still carries its logical role and its Global provenance.
+    auto pending = !role ? thirdFifo.pop() :
+        (*role == Role::Primary ? primaryFifo.pop() : extraFifo.pop());
     assert(pending);
     const uint64_t delay = static_cast<uint64_t>(
         ticksToCycles(curTick() - pending->enqueueTick));
+    if (!role) {
+        stats.thirdDequeued++;
+        stats.thirdQueueDelayCycles += delay;
+    }
     if (delivery) {
         recentFilterSet.erase(pending->key);
     }
@@ -2299,7 +2386,6 @@ CompoundBOP::GetPFRequestsFromBuffer(
     dequeuedRoleByAddress[addr] = pending->role;
     downstreamLateRecorded.erase(addr);
     addresses.push_back(std::move(pending->request));
-    return true;
 }
 
 CompoundBOP::CompoundBOPStats::CompoundBOPStats(
@@ -2336,6 +2422,26 @@ CompoundBOP::CompoundBOPStats::CompoundBOPStats(
           "Prefetch hits enabled as global discovery targets"),
       ADD_STAT(deliveryFallback, statistics::units::Count::get(),
           "Verified Global offers during Teacher fallback"),
+      ADD_STAT(thirdGenerated, statistics::units::Count::get(),
+          "Third offers when a verified Global competes with a live Extra"),
+      ADD_STAT(thirdEnqueued, statistics::units::Count::get(),
+          "Accepted third candidates"),
+      ADD_STAT(thirdFull, statistics::units::Count::get(),
+          "Third candidates dropped at a full buffer"),
+      ADD_STAT(thirdDequeued, statistics::units::Count::get(),
+          "Third candidates forwarded to the shared L2 prefetcher"),
+      ADD_STAT(thirdQueueDelayCycles, statistics::units::Cycle::get(),
+          "Total local wait of forwarded third candidates in cycles"),
+      ADD_STAT(thirdLocalLate, statistics::units::Count::get(),
+          "Third requests reached by demand before leaving the FIFO"),
+      ADD_STAT(thirdWait, statistics::units::Count::get(),
+          "Output opportunities lost by the third FIFO to a fixed lane"),
+      ADD_STAT(thirdParallel, statistics::units::Count::get(),
+          "Third requests forwarded in parallel with a fixed lane"),
+      ADD_STAT(thirdBypass, statistics::units::Count::get(),
+          "Winning trials that suppressed the optional third offer"),
+      ADD_STAT(thirdRescued, statistics::units::Count::get(),
+          "Incumbent Extra offers placed third behind a winning Global"),
       ADD_STAT(teacherPhaseCount, statistics::units::Count::get(),
           "Number of shared Teacher phases"),
       ADD_STAT(teacherTestCount, statistics::units::Count::get(),
@@ -2427,7 +2533,7 @@ CompoundBOP::CompoundBOPStats::CompoundBOPStats(
       ADD_STAT(globalCold, statistics::units::Count::get(),
           "Routed predictions before the first fixed Student selection"),
       ADD_STAT(globalReplaced, statistics::units::Count::get(),
-          "Routed predictions replacing a gated fixed Extra"),
+          "Second-slot replacements, including already queued Extra targets"),
       ADD_STAT(globalDequeued, statistics::units::Count::get(),
           "Global requests leaving the local FIFOs"),
       ADD_STAT(globalDelayDrops, statistics::units::Count::get(),
