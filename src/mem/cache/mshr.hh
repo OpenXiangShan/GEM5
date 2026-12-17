@@ -50,6 +50,7 @@
 #include <cassert>
 #include <iosfwd>
 #include <list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -83,6 +84,8 @@ class MSHR : public QueueEntry, public Printable
     friend class MSHRQueue;
 
   public:
+    std::unique_ptr<Packet> refillBuffer;
+
     enum class AllocationOwner
     {
         Unallocated,

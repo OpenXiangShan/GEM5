@@ -398,6 +398,7 @@ MSHR::markInService(bool pending_modified_resp)
 void
 MSHR::deallocate()
 {
+    assert(!refillBuffer);
     assert(targets.empty());
     targets.resetFlags();
     assert(deferredTargets.isReset());

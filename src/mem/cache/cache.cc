@@ -370,11 +370,14 @@ Cache::prepareTimingAccess(PacketPtr pkt)
 void
 Cache::recvTimingResp(PacketPtr pkt)
 {
-    if (!inclusiveVictimProbe) {
+    if (!inclusiveVictimProbe || pkt->req->isUncacheable()) {
         BaseCache::recvTimingResp(pkt);
         return;
     }
-    DeferredFill fill{std::unique_ptr<Packet>(pkt)};
+    auto *mshr = dynamic_cast<MSHR *>(pkt->senderState);
+    assert(mshr && !mshr->refillBuffer);
+    mshr->refillBuffer.reset(pkt);
+    DeferredFill fill{mshr};
     if (!tryTimingResp(fill)) {
         deferredFills.push_back(std::move(fill));
         scheduleVictimEvent(clockEdge(Cycles(1)));
@@ -384,10 +387,9 @@ Cache::recvTimingResp(PacketPtr pkt)
 bool
 Cache::tryTimingResp(DeferredFill &deferred)
 {
-    PacketPtr pkt = deferred.pkt.get();
-    auto *mshr = dynamic_cast<MSHR *>(pkt->senderState);
-    const bool fill = mshr && !mshr->isForward && !pkt->isError() &&
-        !pkt->req->isUncacheable() &&
+    auto *mshr = deferred.mshr;
+    PacketPtr pkt = mshr->refillBuffer.get();
+    const bool fill = !mshr->isForward && !pkt->isError() &&
         (pkt->isRead() || pkt->cmd == MemCmd::UpgradeResp ||
          mshr->wasWholeLineWrite);
     const bool allocate = fill && shouldAllocateFill(*mshr);
@@ -449,7 +451,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
             !victim_mshr;
         if ((victim_mshr && !can_receive_clean) ||
             writeBuffer.findMatch(addr, secure)) {
-            return handleBusyVictim(deferred, *mshr);
+            return handleBusyVictim(*mshr);
         }
 
         auto req = std::make_shared<Request>(
@@ -480,7 +482,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
             return false;
         }
         if (probe.needsVictimProbeRetry()) {
-            const bool completed = handleBusyVictim(deferred, *mshr);
+            const bool completed = handleBusyVictim(*mshr);
             if (!completed && was_queued) {
                 // A grant conflict prevents issue, retaining the SourceB slot.
                 ++queued;
@@ -515,7 +517,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
                     return tick < reservation.readyTick;
                 });
             victimReservations.insert(pos, VictimReservation{
-                std::move(deferred.pkt), victim, addr, secure, done});
+                mshr, victim, addr, secure, done});
             ++stats.victimProbeReservations;
             DPRINTF(CacheRepl, "Reserved victim %s until tick %llu\n",
                     victim->print(), done);
@@ -524,12 +526,12 @@ Cache::tryTimingResp(DeferredFill &deferred)
         }
     }
 
-    completeTimingResp(deferred.pkt.release(), victim);
+    completeTimingResp(mshr->refillBuffer.release(), victim);
     return true;
 }
 
 bool
-Cache::handleBusyVictim(DeferredFill &fill, const MSHR &mshr)
+Cache::handleBusyVictim(MSHR &mshr)
 {
     if (!isBlocked() || mshr.hasStrictL1DTarget()) {
         ++stats.victimProbeRetries;
@@ -537,7 +539,7 @@ Cache::handleBusyVictim(DeferredFill &fill, const MSHR &mshr)
     }
 
     ++stats.victimProbeTempFills;
-    completeTimingResp(fill.pkt.release(), nullptr, false);
+    completeTimingResp(mshr.refillBuffer.release(), nullptr, false);
     return true;
 }
 
@@ -575,7 +577,8 @@ Cache::retryDeferredFills()
         victimReservations.pop_front();
         DPRINTF(CacheRepl, "Releasing reserved victim %s\n",
                 reservation.blk->print());
-        completeTimingResp(reservation.fill.release(), reservation.blk);
+        completeTimingResp(reservation.mshr->refillBuffer.release(),
+                           reservation.blk);
     }
     if (!victimReservations.empty()) {
         scheduleVictimEvent(victimReservations.front().readyTick);
@@ -748,12 +751,12 @@ Cache::trySatisfyFunctionalFill(PacketPtr pkt)
     };
 
     for (const auto &reservation : victimReservations) {
-        if (satisfy(reservation.fill.get())) {
+        if (satisfy(reservation.mshr->refillBuffer.get())) {
             return true;
         }
     }
     for (const auto &fill : deferredFills) {
-        if (satisfy(fill.pkt.get())) {
+        if (satisfy(fill.mshr->refillBuffer.get())) {
             return true;
         }
     }

@@ -118,7 +118,7 @@ class Cache : public BaseCache
 
     struct DeferredFill
     {
-        std::unique_ptr<Packet> pkt;
+        MSHR *mshr;
         CacheBlk *victim = nullptr;
         Tick victimInserted = 0;
         bool queued = false;
@@ -126,7 +126,7 @@ class Cache : public BaseCache
 
     /** Try to finish a response or start the probe needed for its fill. */
     bool tryTimingResp(DeferredFill &fill);
-    bool handleBusyVictim(DeferredFill &fill, const MSHR &mshr);
+    bool handleBusyVictim(MSHR &mshr);
     void retryDeferredFills();
     void recvVictimProbe(PacketPtr pkt);
     bool prepareTimingAccess(PacketPtr pkt) override;
@@ -139,7 +139,7 @@ class Cache : public BaseCache
     // the modeled response arrives. Dirty and clean replies can reorder.
     struct VictimReservation
     {
-        std::unique_ptr<Packet> fill;
+        MSHR *mshr;
         CacheBlk *blk;
         Addr addr;
         bool secure;
