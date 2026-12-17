@@ -93,7 +93,7 @@ on:
         type: number
         default: 32
       branch:
-        description: 'Branch, tag or SHA to test (leave empty for current branch)'
+        description: 'Performance branch, tag or SHA (optional). Fairness always tests the ref selected in Run workflow.'
         required: false
         type: string
 
@@ -127,14 +127,20 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       GEM5_HOME: ${{ github.workspace }}
     steps:
-      - name: Check dispatch settings
-        if: >-
-          (inputs.branch && inputs.branch != github.ref_name && inputs.branch != github.sha)
-          || inputs.extra_args || inputs.gcbv_ref_so || inputs.distributed_servers
-          || inputs.checkpoint_path || inputs.json_path
+      - name: Report SMT fairness settings
+        env:
+          IGNORED: >-
+            ${{ inputs.branch && inputs.branch != github.ref_name && inputs.branch != github.sha && 'branch' || '' }}
+            ${{ inputs.extra_args && 'extra_args' || '' }}
+            ${{ inputs.gcbv_ref_so && 'gcbv_ref_so' || '' }}
+            ${{ inputs.distributed_servers && 'distributed_servers' || '' }}
+            ${{ inputs.checkpoint_path && 'checkpoint_path' || '' }}
+            ${{ inputs.json_path && 'json_path' || '' }}
         run: |
-          echo "::error::Select the tested ref in Run workflow. Fairness uses the packaged A+B inputs and a single runner. Leave performance overrides empty."
-          exit 1
+          echo "SMT fairness uses $GITHUB_SHA, the packaged A+B inputs and one runner."
+          if [[ -n "${IGNORED//[[:space:]]/}" ]]; then
+            echo "::warning::SMT fairness ignores performance inputs $IGNORED"
+          fi
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}

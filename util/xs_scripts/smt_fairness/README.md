@@ -42,7 +42,9 @@ python3 -u -m util.xs_scripts.smt_fairness.run_ab \
 
 The same experiment is available in `manual-perf.yml`. Select a workflow
 ref that contains the changes and set `evaluation_mode` to `smt-fairness`.
-Leave the performance overrides and `branch` empty. The fairness job checks
+Only `specific_benchmarks` controls point selection. The fairness job ignores
+performance overrides and the separate `branch` field, reports their names
+when they conflict with the fixed experiment settings, and checks
 out the dispatch SHA, builds once on one self-hosted node, runs the
 baselines, runs the pairs, and publishes the analysis in the job summary
 and artifact. The default `performance` job is independent of this experiment.
