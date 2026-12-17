@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from util.xs_scripts.smt_fairness import run_ab as ab
+from util.xs_scripts.smt_fairness import build_ab_restorer, run_ab as ab
 
 
 class TestAB(unittest.TestCase):
@@ -50,6 +50,39 @@ class TestAB(unittest.TestCase):
                     log.replace("id set to 1", "id set to 0"), log.split("Exiting")[0]):
             with self.assertRaises(ValueError):
                 ab.verify_restore(bad, self.point, "full1", 1)
+
+    def test_restore_saved_csr_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            header, asm = root / "include/csr.h", root / "src/restore.S"
+            header.write_text("f(mstatus , 0x300) f(satp , 0x180)\n"
+                              "f(henvcfg , 0x60A) f(hgatp , 0x680)\n")
+            asm.write_text("  CSRS(CSRS_RESTORE)\n")
+            build_ab_restorer.restore_guest_csrs(root)
+            data = header.read_text()
+            self.assertIn("f(menvcfg, 0x30a)", data)
+            self.assertIn("f(senvcfg, 0x10a)", data)
+            self.assertEqual(data.count("f(henvcfg"), 1)
+            for level, base in (("m", 0x30C), ("s", 0x10C), ("h", 0x60C)):
+                for i in range(4):
+                    self.assertIn(f"f({level}stateen{i}, {base + i:#x})", data)
+            code = asm.read_text()
+            for csr in ("CSR_FCSR", "CSR_FRM"):
+                self.assertLess(code.index(csr), code.index("CSRS(CSRS_RESTORE)"))
+            with self.assertRaises(ValueError):
+                build_ab_restorer.restore_guest_csrs(root)
+
+    def test_difftest_error_reports_both_pcs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            diff = "Diff at PC, NEMU: 0xffffffff8059ebac, GEM5: 0x80100508"
+            (root / "log.txt").write_text(f"{diff}\ncpu/base.cc:2068: panic: Difftest failed!\n")
+            with self.assertRaises(ValueError) as error:
+                ab.verify_run(root, self.plan, self.point, "solo_b", 1)
+            self.assertIn("panic: Difftest failed!", str(error.exception))
+            self.assertIn(diff, str(error.exception))
 
     def test_gate_before_pairs(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -21,7 +21,7 @@ from . import analyze, progress
 
 ROOT = Path(__file__).resolve().parents[3]
 DATA = Path("/nfs/home/duxingyu/smt-A-pluse-B-checkpoints/A+B-130-1217")
-SINGLE = DATA.parent / "fairness-runtime-1217/gcpt-single.bin"
+SINGLE = DATA.parent / "fairness-runtime-1217/gcpt-single-csr.bin"
 DRAM = ROOT / "ext/dramsim3/xiangshan_configs/xiangshan_DDR4_8Gb_x8_3200_8ch.ini"
 GEM5 = ROOT / "build/RISCV/gem5.opt"
 PERIOD = 10000
@@ -32,7 +32,7 @@ INPUTS = {
     "inputs/riscv64-nemu-interpreter-so": "15fa43a0513966fe72eef128065a8d13d824040901e07d16deada93f037134e3",
     "manifest.tsv": "e5f0b5ef9cda4b768c5928d2d81ef6675cd1568f811cce9ef1ae3f8c906250e5",
 }
-SINGLE_SHA = "321c1e2639329b3a2cb7a78dcb8bc579eaa215e28150574d6877992097f7ee86"
+SINGLE_SHA = "6ba175d97234136d63f87bb11802c5692124d0da3d3dfcc6ff919b2638461dce"
 
 
 def sha256(path):
@@ -185,9 +185,17 @@ def verify_restore(log, point, mode, hart):
 
 
 def verify_run(directory, plan, point, mode, hart):
+    log_path = directory / "log.txt"
     if not (directory / "completed").is_file():
+        if log_path.is_file():
+            log = log_path.read_text(errors="replace")
+            panic = re.search(r"\b(?:panic|fatal): [^\r\n]{1,200}", log)
+            diff = re.search(r"Diff at PC, NEMU: 0x[\da-fA-F]+, GEM5: 0x[\da-fA-F]+", log)
+            details = [match.group() for match in (panic, diff) if match]
+            if details:
+                raise ValueError(" | ".join(details))
         raise ValueError("Simulation failed or incomplete")
-    verify_restore((directory / "log.txt").read_text(errors="replace"), point, mode, hart)
+    verify_restore(log_path.read_text(errors="replace"), point, mode, hart)
     out = directory / "m5out"
     system = json.loads((out / "config.json").read_text())["system"]
     cpu, = system["cpu"]

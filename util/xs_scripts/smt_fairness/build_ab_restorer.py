@@ -8,6 +8,36 @@ import subprocess
 import tempfile
 
 
+def restore_guest_csrs(root):
+    # Match the CSR list of the packaged A+B dual-hart restorer. In particular,
+    # Linux uses cbo.zero in S-mode and needs the saved menvcfg.CBZE bit.
+    header = root / "include/csr.h"
+    data = header.read_text()
+    for level, base, before in (
+            ("m", 0x300, "mstatus"), ("s", 0x100, "satp"), ("h", 0x600, "hgatp")):
+        anchor = f"f({before} "
+        if (data.count(anchor) != 1 or f"f({level}stateen0" in data
+                or data.count(f"f({level}envcfg") != int(level == "h")):
+            raise ValueError(f"Unrecognized LibCheckpoint CSR list near {before}")
+        # HCSRS already includes henvcfg.
+        entries = [] if level == "h" else [f"f({level}envcfg, {base + 0xA:#x})"]
+        entries.extend(f"f({level}stateen{i}, {base + 0xC + i:#x})" for i in range(4))
+        data = data.replace(anchor, " ".join(entries) + " " + anchor)
+    header.write_text(data)
+
+    # Enable FP access temporarily. CSRS restores the saved mstatus afterward.
+    restore = root / "src/restore.S"
+    data = restore.read_text()
+    anchor = "  CSRS(CSRS_RESTORE)"
+    if data.count(anchor) != 1:
+        raise ValueError("Unrecognized LibCheckpoint CSR restore routine")
+    restore.write_text(data.replace(anchor, """  li t1, MSTATUS_FS_DIRTY
+  csrs CSR_MSTATUS, t1
+  CSRS_RESTORE(fcsr, CSR_FCSR)
+  CSRS_RESTORE(frm, CSR_FRM)
+""" + anchor))
+
+
 def build(source, output, prefix):
     source = source.resolve()
     if output.resolve().is_relative_to(source):
@@ -16,6 +46,7 @@ def build(source, output, prefix):
         root = Path(tmp) / "LibCheckpoint"
         shutil.copytree(source, root, ignore=shutil.ignore_patterns(
             ".git", "build", "CONFIG.mk", "export_include", "*.pb.[ch]"))
+        restore_guest_csrs(root)
         # The selected guest keeps its mhartid, stack, state slot and mtimecmp.
         # Hart 1 must be able to initialize BSS without waiting for hart 0.
         boot = root / "src/gcpt.c"

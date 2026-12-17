@@ -95,7 +95,7 @@ describes only the selected overlap points.
 ### Rebuilding the single-participant restorer
 
 The shared runtime is a separate one-MiB overlay in
-`/nfs/home/duxingyu/smt-A-pluse-B-checkpoints/fairness-runtime-1217/gcpt-single.bin`.
+`/nfs/home/duxingyu/smt-A-pluse-B-checkpoints/fairness-runtime-1217/gcpt-single-csr.bin`.
 To reproduce it in a new file use LibCheckpoint
 `2115c400af664ba06c57114db39a777ee7e5f1d0` with its nanopb submodule,
 protoc and riscv64-linux-gnu GCC 13.
@@ -107,9 +107,20 @@ python3 -B -m unittest discover -s util/xs_scripts/smt_fairness
 ```
 
 The builder patches a temporary copy to initialize BSS on the selected
-guest and release the restore barrier with one participant. It leaves
-the original dual-hart slots, payload, QEMU and upstream sources intact.
+guest and release the restore barrier with one participant. It restores
+the saved environment configuration, state enable and floating-point CSRs
+in the same order as the A+B Pair restorer. The guest kernel needs
+`menvcfg.CBZE` for `cbo.zero`. Omitting it causes an illegal instruction
+and a difftest PC mismatch on the three hart 1 workloads below.
+The original dual-hart slots, payload, QEMU and upstream sources stay intact.
 Compare the printed hash to `SINGLE_SHA` in `run_ab.py` before deployment.
+
+Run the regression with difftest enabled using a fresh output directory.
+
+```bash
+python3 -Bu -m util.xs_scripts.smt_fairness.run_ab --output work/ab-csr-regression \
+    --points spec06_bzip2_chicken__gcc_g23_5631,spec06_bzip2_chicken__gcc_s04_1536,spec06_bzip2_chicken__gcc_s04_6356
+```
 
 ## Manifest
 
