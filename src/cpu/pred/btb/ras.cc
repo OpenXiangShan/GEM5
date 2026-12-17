@@ -41,6 +41,7 @@ namespace btb_pred {
           ctrWidth(p.ctrWidth),
           numInflightEntries(p.numInflightEntries),
           maxCtr((1 << ctrWidth) - 1),
+          saveParentCount(p.saveParentCount),
           numThreads(p.numThreads),
           threadStates(numThreads),
           rasStats(this)
@@ -314,6 +315,7 @@ BTBRAS::push(ThreadID tid, Addr retAddr)
     DPRINTF(RAS, "doing push ");
     // update ssp and sctr first
     // meta has recorded their old value
+    const auto parentCount = state.sctr;
     auto topAddr = getTop(tid);
     if (retAddr == topAddr.retAddr && state.sctr < maxCtr) {
         state.sctr++;
@@ -326,7 +328,8 @@ BTBRAS::push(ThreadID tid, Addr retAddr)
     // push will always enter inflight queue
     RASInflightEntry t;
     t.data.retAddr = retAddr;
-    t.data.ctr = state.sctr;
+    // A younger call may hide an older, still speculative recursive pop.
+    t.data.ctr = saveParentCount ? parentCount : state.sctr;
     t.nos = state.TOSR;
     state.inflightStack[inflightIndex(state.TOSW)] = t;
     state.TOSR = state.TOSW;
@@ -368,8 +371,8 @@ BTBRAS::pop(ThreadID tid)
             state.sctr--;
         } else {
             ptrDec(state.ssp);
-            auto newTop = getTop(tid);
-            state.sctr = newTop.ctr;
+            state.sctr = saveParentCount ? state.inflightStack[top_idx].data.ctr
+                                         : getTop(tid).ctr;
         }
     } else /*if (ndepth)*/ {
         // TOSR not valid, operate on committed stack

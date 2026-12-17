@@ -1033,6 +1033,8 @@ class BTBRAS(TimedBaseBTBPredictor):
     numThreads = Param.Unsigned(Parent.numThreads, "Number of threads")
     numEntries = Param.Unsigned(16, "Number of entries in the RAS")
     ctrWidth = Param.Unsigned(3, "Width of the counter")
+    saveParentCount = Param.Bool(
+        False, "Restore the parent's repetition count from the pushed entry")
     numInflightEntries = Param.Unsigned(32, "Number of inflight entries")
     numDelay = 2
 

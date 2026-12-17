@@ -213,6 +213,7 @@ namespace btb_pred {
         unsigned numInflightEntries;
 
         int maxCtr;
+        const bool saveParentCount = false;
 
         unsigned numThreads;
 
