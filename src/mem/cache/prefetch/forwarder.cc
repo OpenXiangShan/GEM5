@@ -136,6 +136,11 @@ PrefetcherForwarder::recvPrefetchFromCache(const PacketPtr &pkt)
         delete pkt;
         return;
     }
+    constexpr unsigned capacity = 32;
+    if (prefetch_queue.size() >= capacity) {
+        delete prefetch_queue.front();
+        prefetch_queue.pop();
+    }
     prefetch_queue.push(pkt);
 }
 
