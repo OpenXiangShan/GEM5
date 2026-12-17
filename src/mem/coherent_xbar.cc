@@ -626,14 +626,19 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
         snoopTraffic += pkt_size;
     }
 
-    // we should only see express snoops from caches
-    assert(pkt->isExpressSnoop());
+    const bool nested = !pkt->isExpressSnoop();
+    const auto incoming_header = pkt->headerDelay;
+    const auto sibling_delay = pkt->snoopDelay;
+    if (nested) {
+        pkt->snoopDelay = 0;
+    }
 
     // set the packet header and payload delay, for now use forward latency
     // @todo Assess the choice of latency further
     calcPacketTiming(pkt, forwardLatency * clockPeriod());
 
     if (pkt->isVictimProbe()) {
+        assert(!nested);
         panic_if(!victimProbePort, "%s: no L2 victim probe port", name());
         auto &port = *victimProbePort;
         auto *state = pkt->findNextSenderState<Cache::VictimProbeState>();
@@ -709,9 +714,15 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
         forwardTiming(pkt, InvalidPortID);
     }
 
-    // add the snoop delay to our header delay, and then reset it
-    pkt->headerDelay += pkt->snoopDelay;
-    pkt->snoopDelay = 0;
+    if (nested) {
+        const auto branch_delay = pkt->headerDelay - incoming_header +
+                                  pkt->snoopDelay;
+        pkt->snoopDelay = std::max(sibling_delay, branch_delay);
+        pkt->headerDelay = incoming_header;
+    } else {
+        pkt->headerDelay += pkt->snoopDelay;
+        pkt->snoopDelay = 0;
+    }
 
     // if we can expect a response, remember how to route it
     if (!cache_responding && pkt->cacheResponding()) {
