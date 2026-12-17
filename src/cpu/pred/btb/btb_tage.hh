@@ -268,9 +268,6 @@ class BTBTAGE : public TimedBaseBTBPredictor
 
     std::vector<ThreadHistoryState> threadHistory;
 
-    // Linear feedback shift register for allocation
-    LFSR64 allocLFSR;
-
     // Maximum history length, not used
     unsigned maxHistLen;
 
@@ -287,6 +284,17 @@ class BTBTAGE : public TimedBaseBTBPredictor
     const unsigned useAltOnNaSize;
     const unsigned useAltOnNaWidth;
     std::vector<short> useAlt;
+
+    // Adaptive allocation tracks pressure and correction sampling
+    // independently across physically partitioned SMT tables and shares them
+    // for shared storage.
+    struct AllocationState
+    {
+        int pressure = 0;
+        LFSR64 sampleLfsr{};
+        bool sampleCorrection() { return (sampleLfsr.get() & 31) == 0; }
+    };
+    std::array<AllocationState, MaxThreads> allocation{};
 
     // useful bit reset counter, when cnt >= 256, reset useful bit of all entries
     int usefulResetCnt{0};
@@ -375,6 +383,9 @@ class BTBTAGE : public TimedBaseBTBPredictor
         Scalar updateAllocFailure;
         Scalar updateAllocFailureNoValidTable;
         Scalar updateAllocSuccess;
+        Scalar allocMultiple;
+        Scalar allocCorrected;
+        Scalar allocSampled;
         Scalar updateMispred;
         Scalar updateResetU;
         Scalar resolveBranchHasProvider;
