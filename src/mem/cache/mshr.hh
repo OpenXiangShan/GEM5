@@ -479,6 +479,8 @@ class MSHR : public QueueEntry, public Printable
      */
     Iterator allocIter;
 
+    bool serviceFirstTargetOnly(PacketPtr pkt) const;
+
     /** List of all requests that match the address */
     TargetList targets;
 

@@ -708,6 +708,14 @@ MSHR::deferLoadsBehindSbufferStores()
     deferredTargets.populateFlags();
 }
 
+bool
+MSHR::serviceFirstTargetOnly(PacketPtr pkt) const
+{
+    return pkt->cmd == MemCmd::ReadRespWithInvalidate ||
+        (isForward && pkt->cmd == MemCmd::InvalidateResp &&
+         !targets.empty() && targets.front().pkt->isWriteLineAcquire());
+}
+
 MSHR::TargetList
 MSHR::extractServiceableTargets(PacketPtr pkt)
 {
@@ -719,12 +727,9 @@ MSHR::extractServiceableTargets(PacketPtr pkt)
         return ready_targets;
     }
 
-    // If the downstream MSHR got an invalidation request then we only
-    // service the first of the FromCPU targets and any other
-    // non-FromCPU target. This way the remaining FromCPU targets
-    // issue a new request and get a fresh copy of the block and we
-    // avoid memory consistency violations.
-    if (pkt->cmd == MemCmd::ReadRespWithInvalidate) {
+    // Reissue later CPU targets if this response invalidates the line or
+    // forwards a permission grant without any data for merged reads.
+    if (serviceFirstTargetOnly(pkt)) {
         auto it = targets.begin();
         bool serviced_cpu = false;
         while (it != targets.end()) {
@@ -775,12 +780,9 @@ MSHR::copyServiceableTargets(PacketPtr pkt)
 {
     TargetList ready_targets;
     ready_targets.init(blkAddr, blkSize);
-    // If the downstream MSHR got an invalidation request then we only
-    // service the first of the FromCPU targets and any other
-    // non-FromCPU target. This way the remaining FromCPU targets
-    // issue a new request and get a fresh copy of the block and we
-    // avoid memory consistency violations.
-    if (pkt->cmd == MemCmd::ReadRespWithInvalidate) {
+    // Reissue later CPU targets if this response invalidates the line or
+    // forwards a permission grant without any data for merged reads.
+    if (serviceFirstTargetOnly(pkt)) {
         auto it = targets.begin();
         assert((it->source == Target::FromCPU) ||
                (it->source == Target::FromPrefetcher));
