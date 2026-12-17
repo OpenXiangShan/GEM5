@@ -211,6 +211,7 @@ CoherentXBar::startup()
     fatal_if(port == snoopPorts.end(), "%s: %s is not wired to this crossbar",
              name(), victimProbeDcache->name());
     victimProbePort = *port;
+    victimProbeDcache->strictL1D = true;
 }
 
 bool

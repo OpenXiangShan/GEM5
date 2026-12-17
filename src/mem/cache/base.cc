@@ -761,7 +761,8 @@ BaseCache::probeHit(const PacketPtr pkt) const
     if (pkt->isEviction())
         return false;          // writeback/clean-evict path, not a read hit
     CacheBlk *blk = tags->findBlock(pkt->getAddr(), pkt->isSecure());
-    return blk && blk->isSet(CacheBlk::ReadableBit);
+    return blk && blk->isSet(CacheBlk::ReadableBit) &&
+        !isL1DAlias(pkt, blk);
 }
 
 void
@@ -2059,6 +2060,18 @@ BaseCache::updateCompressionData(CacheBlk *&blk, const uint64_t* data,
 }
 
 bool
+BaseCache::isL1DAlias(const PacketPtr pkt, const CacheBlk *blk) const
+{
+    if (!strictL1D || !blk || !pkt->req->hasVaddr() ||
+        pkt->req->isCacheMaintenance() || !system->isTimingMode()) {
+        return false;
+    }
+    const auto *index = tags->getIndexingPolicy();
+    return index->getAliasBits() &&
+        index->extractSet(pkt->req->getVaddr()) != blk->getSet();
+}
+
+bool
 BaseCache::isWholeLineWriteAcquire(const PacketPtr pkt) const
 {
     return inclusiveVictimProbe && pkt->cmd == MemCmd::InvalidateReq &&
@@ -2313,6 +2326,13 @@ BaseCache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
     // Access block in the tags
     Cycles tag_latency(0);
     blk = tags->accessBlock(pkt, tag_latency);
+    // Physical snoops still find the old VIPT way. A demand access must
+    // acquire the line at the requested index before it can use the data.
+    if (isL1DAlias(pkt, blk)) {
+        DPRINTF(Cache, "VIPT alias miss for %s in set %u\n",
+                pkt->print(), blk->getSet());
+        blk = nullptr;
+    }
 
     DPRINTF(Cache, "%s for %s %s, block access lat %lu\n", __func__, pkt->print(),
             blk ? "hit " + blk->print() : "miss", tag_latency);
@@ -3136,6 +3156,11 @@ BaseCache::sendMSHRQueuePacket(MSHR* mshr)
     }
 
     CacheBlk *blk = tags->findBlock(mshr->blkAddr, mshr->isSecure);
+
+    mshr->aliasMiss = isL1DAlias(tgt_pkt, blk);
+    if (mshr->aliasMiss) {
+        blk = nullptr;
+    }
 
     // either a prefetch that is not present upstream, or a normal
     // MSHR request, proceed to get the packet to send downstream
@@ -4011,6 +4036,10 @@ BaseCache::CpuSidePort::recvTimingReq(PacketPtr pkt)
         assert(success);
         return true;
     } else if (tryTiming(pkt)) {
+        if (cache.inclusiveVictimProbe && !cache.prepareTimingAccess(pkt)) {
+            scheduleRetryNextCycle();
+            return false;
+        }
         pkt->clearMshrArbFailed();
         pkt->clearMshrAliasFailed();
         pkt->clearHitInWriteBuffer();

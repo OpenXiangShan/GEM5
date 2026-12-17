@@ -496,6 +496,9 @@ class MSHR : public QueueEntry, public Printable
         return targets.isWholeLineWrite();
     }
 
+    /** The outgoing request must invalidate an old VIPT alias. */
+    bool aliasMiss = false;
+
     /**
      * Allocate a miss to this MSHR.
      * @param blk_addr The address of the block.

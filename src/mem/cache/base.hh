@@ -534,6 +534,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
     }
 
     bool isWholeLineWriteAcquire(const PacketPtr pkt) const;
+    bool isL1DAlias(const PacketPtr pkt, const CacheBlk *blk) const;
+    virtual bool prepareTimingAccess(PacketPtr pkt) { return true; }
 
     /**
      * Regenerate block address using tags.
@@ -1126,6 +1128,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
     bool forwardSnoops;
 
     const bool inclusiveVictimProbe;
+    // Set by the L1-to-L2 crossbar after validating its bound data cache.
+    bool strictL1D = false;
 
     /**
      * Clusivity with respect to the upstream cache, determining if we

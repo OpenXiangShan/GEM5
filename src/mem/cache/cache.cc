@@ -306,6 +306,57 @@ Cache::acceptProbeData(CacheBlk *blk, PacketPtr probe)
     }
 }
 
+bool
+Cache::prepareTimingAccess(PacketPtr pkt)
+{
+    // Releases carry the data themselves. Maintenance requests coordinate
+    // their companion WriteClean through the normal coherence path.
+    if (pkt->isEviction() || pkt->cmd == MemCmd::WriteClean ||
+        pkt->req->isCacheMaintenance() || pkt->isExpressSnoop() ||
+        pkt->isStorePFTrain() || pkt->cmd == MemCmd::HardPFReq) {
+        return true;
+    }
+
+    const Addr addr = pkt->getBlockAddr(blkSize);
+    const bool secure = pkt->isSecure();
+    MSHR *pending = mshrQueue.findMatch(addr, secure);
+    auto *owner = pkt->isFromStrictL1D() ? pkt->findNextSenderState<MSHR>()
+                                        : nullptr;
+    const bool alias = owner && owner->aliasMiss;
+    CacheBlk *blk = tags->findBlock(addr, secure);
+    if (!blk || !alias) {
+        return true;
+    }
+
+    // Only commit an in-place snoop once the port has admitted this
+    // request. A busy SourceB or L1D leaves the request at its sender.
+    if (pending || sourceOccupancy[(addr / blkSize) %
+                                   sourceOccupancy.size()] >= sourceEntries) {
+        return false;
+    }
+    auto req = std::make_shared<Request>(
+        addr, blkSize, secure ? Request::SECURE : Request::Flags{},
+        Request::wbRequestorId);
+    Packet probe(req, MemCmd::ReadExReq, blkSize);
+    VictimProbeState state;
+    state.queued = true;
+    state.bufferedRequest = owner ? pkt : nullptr;
+    probe.pushSenderState(&state);
+    probe.allocate();
+    probe.setExpressSnoop();
+    probe.setVictimProbe();
+    cpuSidePort.sendTimingSnoopReq(&probe);
+    if (state.waitForIssue || probe.needsVictimProbeRetry()) {
+        return false;
+    }
+    acceptProbeData(blk, &probe);
+    pkt->headerDelay += probe.headerDelay + probe.payloadDelay;
+    DPRINTF(Cache, "L2 owner probe for %s alias %d dirty %d delay %u\n",
+            pkt->print(), alias, probe.isResponse() && probe.hasData(),
+            pkt->headerDelay);
+    return true;
+}
+
 void
 Cache::recvTimingResp(PacketPtr pkt)
 {

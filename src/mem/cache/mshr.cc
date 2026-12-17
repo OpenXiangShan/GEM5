@@ -339,6 +339,7 @@ MSHR::allocate(Addr blk_addr, unsigned blk_size, PacketPtr target,
     assert(target);
     isForward = false;
     wasWholeLineWrite = false;
+    aliasMiss = false;
     sbufferStoreOrigin = target->isDcacheMainPipeSbufferReq();
     _isUncacheable = target->req->isUncacheable();
     inService = false;
