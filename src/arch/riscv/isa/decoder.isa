@@ -222,21 +222,27 @@ decode QUADRANT {
                     }
                     sp_sd = sp_sd + imm;
                 }}, int64_t, IsAddImm);
-                default: c_lui({{
-                    imm = CIMM5 << 12;
-                    if (CIMM1 > 0)
-                        imm |= ~((uint64_t)0x1FFFF);
-                }}, {{
-                    if (RC1 == 0 || RC1 == 2) {
-                        return std::make_shared<IllegalInstFault>(
-                                "source reg x0", machInst);
-                    }
-                    if (imm == 0) {
-                        return std::make_shared<IllegalInstFault>(
-                                "immediate = 0", machInst);
-                    }
-                    Rc1_sd = imm;
-                }});
+                // Zcmop uses zero-immediate C.LUI with odd rd from x1 to x15.
+                default: decode CINST16 {
+                    0x6081, 0x6181, 0x6281, 0x6381,
+                    0x6481, 0x6581, 0x6681, 0x6781:
+                        SystemOp::c_mop({{ }}, No_OpClass);
+                    default: c_lui({{
+                        imm = CIMM5 << 12;
+                        if (CIMM1 > 0)
+                            imm |= ~((uint64_t)0x1FFFF);
+                    }}, {{
+                        if (RC1 == 0 || RC1 == 2) {
+                            return std::make_shared<IllegalInstFault>(
+                                    "source reg x0", machInst);
+                        }
+                        if (imm == 0) {
+                            return std::make_shared<IllegalInstFault>(
+                                    "immediate = 0", machInst);
+                        }
+                        Rc1_sd = imm;
+                    }});
+                }
             }
         }
         0x4: decode CFUNCT2HIGH {
