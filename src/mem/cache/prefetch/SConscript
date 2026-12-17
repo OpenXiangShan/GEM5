@@ -64,6 +64,8 @@ DebugFlag('CMCPrefetcher')
 DebugFlag('DespacitoStreamPrefetcher')
 DebugFlag('LLDPrefetcher')
 
+GTest('bop_discovery.test', 'bop_discovery.test.cc')
+GTest('compound_bop_policy.test', 'compound_bop_policy.test.cc')
 GTest('context_key.test', 'context_key.test.cc')
 GTest('lldp_logic.test', 'lldp_logic.test.cc')
 

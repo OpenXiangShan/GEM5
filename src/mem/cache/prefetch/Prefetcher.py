@@ -935,6 +935,109 @@ class CompoundBOPPrefetcher(QueuedPrefetcher):
 
     student_vbop_slots = Param.Unsigned(4, "VBOP Student partition entries")
     student_pbop_slots = Param.Unsigned(4, "PBOP Student partition entries")
+    student_timed_pbop_overlap = Param.Bool(
+        False, "Count only delayed PBOP marks against a VBOP runner-up")
+    student_broadcast_vbop = Param.Bool(
+        False, "Feed VBOP from the RR source FIFO instead of queuing targets")
+    student_marginal_extra = Param.Bool(
+        False, "Choose the opposite-family runner-up by incremental coverage")
+    student_global_mode = Param.Unsigned(
+        0, "Two dedicated out-of-list slots: 0 off, 1 shadow, 2 extra, 3 both")
+    student_global_route = Param.Unsigned(
+        0, "Fast Extra: 0 off, 1 source PC, 2 PC spare only, 3 unrestricted, "
+           "4 global spare only")
+    student_global_verify = Param.Unsigned(
+        0, "Validate a global Extra for one window: 0 off, 1 misses, "
+           "2 alternate with the fixed Extra on misses and first BOP hits, "
+           "3 strict RR, 4 delayed filter vs native Extra outside Primary, "
+           "5 delay both sides outside Primary, 6 filter with strict RR sampling, "
+           "7 write both filter columns from the existing RR delay output")
+    student_global_residual_vote = Param.Bool(
+        False, "Skip misses marked by the current Student Primary when voting")
+    student_global_confirm_primary = Param.Bool(
+        False, "Confirm Primary miss marks in the delayed 16-line source FIFO")
+    student_global_primary_policy = Param.Unsigned(
+        0, "RR-fed verification overlap: 0 native, 1 delayed Primary mirror, "
+           "2 ignore Primary on misses, 3 ignore on all samples, "
+           "4 reuse delayed fixed PBOP columns")
+    student_global_retest = Param.Bool(
+        False, "Recheck a verified winner if discovery has no next candidate")
+    student_global_renew_pct = Param.Unsigned(
+        0, "Additional minimum gain percent for a rechecked winner only")
+    student_global_replace_pct = Param.Unsigned(
+        0, "Extra gain threshold to displace a non-duplicate fixed runner-up")
+    student_global_guard_extra = Param.Bool(
+        False, "Displace only an Extra present throughout the winning trial")
+    student_global_pair_reset = Param.Unsigned(
+        0, "On Student phase end reset 0 only the Extra mirror, 1 both "
+           "verification columns, 2 both only if the selected Extra changes, "
+           "3 also restart scores and revoke replacement on an Extra change, "
+           "4 reset Extra every phase and trial only on an Extra change, "
+           "5 restart both columns and scores on change but keep issuing")
+    student_global_choice = Param.Unsigned(
+        0, "Choose between verified Global and a live Extra: 0 global, "
+           "1 protect Extra by PC, 2 by source region, 3 on misses, "
+           "4 require positive PC evidence, 5 prefer the target absent from RR")
+    student_global_recent_entries = Param.Unsigned(
+        0, "Recent training-line tags to avoid revisiting a Global target "
+           "(0 disables, power of two from 32 to 256)")
+    student_global_choice_skip = Param.Unsigned(
+        0, "Diagnostic only: train but suppress live Extra vetoes during "
+           "the first N training events for matched warmup")
+    student_global_choice_span = Param.Unsigned(
+        0, "Diagnostic only: apply vetoes for N training events after skip "
+           "(zero leaves the end unbounded)")
+    student_global_majority_min = Param.Unsigned(
+        0, "Minimum uncancelled PC count for a spare trial (0 disables)")
+    student_global_window = Param.Unsigned(
+        512, "Training accesses per fast Extra election")
+    student_global_source_depth = Param.Unsigned(
+        1, "Delayed source rank, 0 uses the previous training access")
+    student_global_region_bits = Param.Unsigned(
+        0, "Select a delayed source by line region (6..10 low bits, 0 off). "
+           "For verified depth > 1 use the region only for near deltas")
+    student_global_early = Param.Bool(
+        False, "Allow a routed candidate while the fixed Student is cold")
+    student_global_cold_only = Param.Bool(
+        False, "Stop routing once the fixed Student has a valid selection")
+    student_global_wait_teacher = Param.Bool(
+        False, "Protect the first complete Teacher phase from early issue")
+    student_global_credit = Param.Unsigned(
+        0, "Routed predictions per vote per window (0 unlimited, 8-bit budget)")
+    student_global_source_min = Param.Unsigned(
+        0, "Minimum triggering PC support in the last window (0 off, 1..255)")
+    student_global_drop_limit = Param.Unsigned(
+        0, "Suppress next window at this many RR queue drops (0 off, 1..255)")
+    student_global_dense_votes = Param.Unsigned(
+        0, "Allow a less frequent source at 1 vote per 8 accesses "
+           "and at least this many votes (0 off)")
+    student_global_weak_guard = Param.Unsigned(
+        0, "Minimum-vote guard: 0 off, 1 require magnitude under 64 lines, "
+           "2 also require a saturated source count")
+    student_global_control_offsets = VectorParam.Int(
+        [], "Experimental control: pin near/far deltas after routed admission")
+    student_global_residual_tap = Param.Unsigned(
+        0, "Delayed RR insertion rank for residual Extra scoring (0 off, 1..128)")
+    student_global_tap_only = Param.Bool(
+        False, "Confirm against four fixed 16-bit history taps without RR reads")
+    student_global_protect_pct = Param.Unsigned(
+        100, "Keep a fixed Extra above this marginal coverage in residual mode")
+    student_global_near_hold = Param.Unsigned(
+        1, "Sampled training accesses per near anchor (1..31 lines)")
+    student_global_far_hold = Param.Unsigned(
+        1, "Sampled training accesses per far anchor (32..1024 lines)")
+    student_global_min_votes = Param.Unsigned(
+        8, "Minimum peak votes to enter the next Student phase")
+    student_global_miss_only = Param.Bool(
+        False, "Only training misses may vote, all samples advance anchors")
+    student_global_rr_anchor = Param.Bool(
+        False, "Vote against the last actual delayed RR insertion")
+    student_global_min_confirm = Param.Unsigned(
+        0, "Minimum miss matches to the latest delayed RR line during scoring")
+    student_global_min_gain_pct = Param.Unsigned(
+        0, "Minimum union coverage gain in percentage points over the old pair")
+    student_global_delay_entries = Param.Unsigned(
+        16, "Independent delayed global predictions, 0 shares the VBOP queue")
     student_conf_alpha = Param.Float(
         0.0, "Student entry confidence smoothing factor")
     student_filter_entries = Param.Unsigned(

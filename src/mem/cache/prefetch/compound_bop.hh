@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/statistics.hh"
+#include "mem/cache/prefetch/bop_discovery.hh"
 #include "mem/cache/prefetch/compound_bop_policy.hh"
 #include "mem/cache/prefetch/queued.hh"
 #include "params/CompoundBOPPrefetcher.hh"
@@ -45,8 +46,14 @@ class CompoundBOP : public Queued
     using Role = compound_bop::Role;
     using StudentEntry = compound_bop::StudentEntry;
     using SelectedOffset = compound_bop::SelectedOffset;
+    using Verification = compound_bop::Verification;
+    using PrimaryPolicy = compound_bop::PrimaryPolicy;
+    using GlobalChoice = compound_bop::GlobalChoice;
+    using PairReset = compound_bop::PairReset;
 
     static constexpr size_t FamilyCount = 2;
+    static constexpr size_t GlobalSlots = 2;
+    enum class GlobalMode { Off, Shadow, Extra, Both };
 
     struct TeacherOffsetEntry
     {
@@ -64,6 +71,7 @@ class CompoundBOP : public Queued
     struct DelayQueueEntry
     {
         RREntry rrEntry;
+        std::optional<uint8_t> source;
         Tick readyTick;
     };
 
@@ -99,6 +107,7 @@ class CompoundBOP : public Queued
         RecentKey key;
         Tick enqueueTick;
         bool lateObserved = false;
+        bool global = false;
     };
 
     struct CompoundBOPStats : public statistics::Group
@@ -140,8 +149,32 @@ class CompoundBOP : public Queued
         statistics::Scalar studentDelayQueueInsertCount;
         statistics::Scalar studentDelayQueueDrainCount;
         statistics::Scalar studentDelayQueueFullDropCount;
+        statistics::Scalar studentTimedOverlapRemoved;
+        statistics::Scalar studentTimedExtraAdmitted;
+        statistics::Scalar studentBroadcastWrites;
+        statistics::Scalar studentMarginalChanges;
         statistics::Distribution studentDelayQueueOccupancyDist;
         statistics::Scalar teacherFallbackIssueCount;
+        statistics::Scalar globalProposed;
+        statistics::Scalar globalOpportunities;
+        statistics::Scalar globalTrainCount;
+        statistics::Scalar globalCoverageGain;
+        statistics::Scalar globalPrimary;
+        statistics::Scalar globalExtra;
+        statistics::Scalar globalGenerated;
+        statistics::Scalar globalCold;
+        statistics::Scalar globalReplaced;
+        statistics::Scalar globalDequeued;
+        statistics::Scalar globalDelayDrops;
+        statistics::Scalar globalDelayInserts;
+        statistics::Scalar globalPrimaryMissMatches;
+        statistics::Scalar globalPrimaryChecks;
+        statistics::Scalar globalPrimaryConfirmed;
+        statistics::Scalar globalPrimaryTrialOverlap;
+        statistics::Scalar globalPrimaryExtraOverlap;
+        statistics::Scalar globalRetested;
+        statistics::Scalar globalRetestWins;
+        statistics::Scalar globalExtraProtected;
 
         statistics::Distribution issuedOffsetDist;
         statistics::Scalar primaryGeneratedCount;
@@ -182,6 +215,43 @@ class CompoundBOP : public Queued
 
     const unsigned studentVBOPSlots;
     const unsigned studentPBOPSlots;
+    const unsigned firstGlobal;
+    const bool timedPBOPOverlap;
+    const bool broadcastVBOP;
+    const bool marginalExtra;
+    const GlobalMode globalMode;
+    const unsigned globalRoute;
+    const unsigned globalVerify;
+    const bool globalResidualVote;
+    const bool globalConfirmPrimary;
+    const PrimaryPolicy globalPrimaryPolicy;
+    const bool globalRetest;
+    const unsigned globalRenewPct;
+    const unsigned globalReplacePct;
+    const bool globalGuardExtra;
+    const PairReset globalPairReset;
+    const GlobalChoice globalChoice;
+    const unsigned globalMajorityMin;
+    const unsigned globalWindow;
+    const unsigned globalSourceDepth;
+    const bool globalEarly;
+    const bool globalColdOnly;
+    const bool globalWaitTeacher;
+    const unsigned globalCredit;
+    const unsigned globalSourceMin;
+    const unsigned globalDropLimit;
+    const unsigned globalDenseVotes;
+    const unsigned globalWeakGuard;
+    const std::vector<int> globalControlOffsets;
+    const unsigned globalResidualTap;
+    const bool globalTapOnly;
+    const unsigned globalProtectPct;
+    const unsigned globalMinVotes;
+    const bool globalMissOnly;
+    const bool globalRRAnchor;
+    const unsigned globalMinConfirm;
+    const unsigned globalMinGainPct;
+    const unsigned globalDelayEntries;
     const double studentConfAlpha;
     const unsigned studentFilterEntries;
     const unsigned studentHashAddrBits;
@@ -215,7 +285,45 @@ class CompoundBOP : public Queued
     std::vector<StudentEntry> studentEntries;
     std::vector<uint64_t> studentFilter;
     std::vector<uint32_t> crossFamilyOverlap;
+    std::vector<uint64_t> timedPBOPFilter;
+    std::vector<uint32_t> timedCrossOverlap;
     std::deque<StudentDelayQueueEntry> studentDelayQueue;
+    std::vector<BopDiscovery> discovery;
+    std::optional<Addr> globalReadyLine;
+    std::optional<BopRegionHistory> regionHistory;
+    std::deque<BopRegionHistory::Source> routeHistory;
+    BopMajority majority;
+    std::optional<uint8_t> trialSource;
+    unsigned routeSamples = 0;
+    unsigned verifyMatches = 0;
+    unsigned verifyCost = 0;
+    uint64_t primaryMask = 0;
+    uint64_t extraMask = 0;
+    size_t skipTrialSources = 0;
+    size_t skipExtraSources = 0;
+    uint64_t timedHits = 0;
+    bool verifyFixed = false;
+    bool retesting = false;
+    bool mayReplace = false;
+    compound_bop::ExtraContinuity extraContinuity;
+    compound_bop::ExtraChoice extraChoice;
+    compound_bop::TrainingTags trainingTags;
+    compound_bop::ChoiceInterval choiceInterval;
+    Cycles lastVerifyCycle = Cycles(-1);
+    Cycles lastPrimaryCheck = Cycles(-1);
+    uint8_t routeDrops = 0;
+    bool firstTeacherDone = false;
+    std::array<std::optional<uint8_t>, GlobalSlots> routeBudget{};
+    BopSourceCounts routeCounts;
+    std::array<BopDiscovery::Vote, GlobalSlots> routeWinners{};
+    std::deque<Addr> residualHistory;
+    std::array<uint32_t, GlobalSlots> residualHits{};
+    uint32_t residualExtraHits = 0;
+    int64_t residualFixedExtra = 0;
+    std::array<uint8_t, GlobalSlots> globalConfirm{};
+    Cycles lastConfirmCycle = Cycles(-1);
+    std::vector<uint32_t> globalOverlap;
+    std::deque<StudentDelayQueueEntry> globalDelayQueue;
     uint32_t studentPhaseTrainCount = 0;
     std::vector<SelectedOffset> studentSelectedOffsets;
     bool studentSelectedValid = false;
@@ -241,7 +349,16 @@ class CompoundBOP : public Queued
     unsigned rrIndex(Addr addr) const;
     bool testRR(Addr addr) const;
     void insertIntoRR(const RREntry &entry);
-    void enqueueRR(Addr addr);
+    void enqueueRR(Addr addr, std::optional<uint8_t> source);
+    void observeRoute(Addr line, std::optional<uint8_t> source, bool miss);
+    void scoreGlobalTrial(Addr line, const PrefetchInfo &pfi, uint64_t hits);
+    void enqueueFilterTrial(Addr addr);
+    void writeDelayedSource(Addr addr);
+    void clearFilterBits(uint64_t mask);
+    void updateFilterRoles();
+    void finishGlobalTrial();
+    void routeExtra(const PrefetchInfo &pfi, uint8_t source,
+                    std::vector<SelectedOffset> &selected);
     void rrDelayQueueEventWrapper();
     bool runTeacherTest(Addr addr, const PrefetchInfo &pfi,
         std::vector<int64_t> &qualified_winners);
@@ -252,19 +369,24 @@ class CompoundBOP : public Queued
 
     unsigned studentHashIndex(Addr line_addr) const;
     void studentDrainDelayQueue();
+    void writeDelayedFixed(Addr addr);
     void studentInsertFilterMask(unsigned index, uint64_t mask);
     void studentEnqueuePrediction(Addr train_addr, size_t slot);
-    void studentObserve(Addr addr);
+    std::optional<unsigned> predictionIndex(Addr addr, int64_t offset) const;
+    uint64_t studentObserve(Addr addr);
+    size_t globalOverlapIndex(size_t lhs, size_t rhs) const;
+    void observeGlobal(Addr line, bool miss);
+    void nominateGlobalOffsets();
     uint32_t overlapFor(size_t lhs, size_t rhs) const;
     void updateStudentEntryConfidence();
     void insertTeacherWinner(int64_t offset);
     void finishStudentPhase(const std::vector<int64_t> &teacher_winners);
-    void clearStudentPhase();
+    void clearStudentPhase(bool extra_changed);
 
     RecentKey recentKey(const PrefetchInfo &pfi, Addr addr) const;
     bool recentFilterAccept(const RecentKey &key);
     void enqueueCandidate(const PrefetchInfo &pfi, int64_t offset,
-        Role role);
+        Role role, bool global);
     void observeLocalFifoLate(const PrefetchInfo &pfi);
     void recordDownstreamLate(Addr addr);
     void recordRoleEvent(Addr addr, statistics::Scalar &primary_stat,
