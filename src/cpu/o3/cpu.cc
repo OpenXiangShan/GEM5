@@ -1900,15 +1900,17 @@ CPU::wakeup(ThreadID tid)
 {
     if (isWfiBlocked(tid)) {
         // Latch a valid wake even if the device deasserts it during cleanup.
-        // A drained or switched-out CPU must leave tick scheduling to resume.
         wfiWakePending[tid] = wfiWakePending[tid] ||
             wfiInterruptPending(tid);
-        if (wfiWakePending[tid] && drainState() != DrainState::Drained &&
-            !switchedOut()) {
-            if (thread[tid]->status() == gem5::ThreadContext::Suspended) {
-                threadContexts[tid]->activate();
-                return;
-            }
+        if (!wfiWakePending[tid] || switchedOut()) {
+            return;
+        }
+
+        // Mark the context active even while drained. activateContext()
+        // leaves tick scheduling to drainResume() in that case.
+        if (thread[tid]->status() == gem5::ThreadContext::Suspended) {
+            threadContexts[tid]->activate();
+        } else if (drainState() != DrainState::Drained) {
             // Schedule the tick before recording activity. wakeCPU() treats
             // an active recorder as evidence that a tick is already running.
             wakeCPU();
