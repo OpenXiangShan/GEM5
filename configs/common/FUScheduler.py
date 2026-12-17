@@ -184,7 +184,9 @@ class KunminghuScheduler(Scheduler):
             for port in iq.oports:
                 port.rp.clear()
 
-class KMHV3Scheduler(Scheduler):
+
+def _kmhv3_scheduler_layout(*, extra_int=(), extra_load=(), extra_fp=()):
+    """Build fresh queues and their wakeup channels for each scheduler."""
     # Increase IQ capacities to match the RTL.
     __intIQs = [
         IssueQue(name='intIQ0', inports=2, size=18, oports=[
@@ -217,6 +219,7 @@ class KMHV3Scheduler(Scheduler):
             IssuePort(fu=[IntALU(), IntDiv(), IntMisc()],
                       rp=[IntRD(10, 0), IntRD(11, 1)])
         ]),
+        *extra_int,
     ]
     __memIQs = [
         IssueQue(name='ld0', inports=2, size=20, oports=[
@@ -228,6 +231,7 @@ class KMHV3Scheduler(Scheduler):
         IssueQue(name='ld2', inports=2, size=20, oports=[
             IssuePort(fu=[ReadPort()],
                       rp=[IntRD(11, 0)])]),
+        *extra_load,
         IssueQue(name='sta0', inports=2, size=16, oports=[
             IssuePort(fu=[WritePort()],
                       rp=[IntRD(6, 1)])]),
@@ -258,6 +262,7 @@ class KMHV3Scheduler(Scheduler):
             IssuePort(fu=[FP_ALU(), FP_MAC()],
                       rp=[FpRD(9,0), FpRD(10,0), FpRD(11,0)])
         ]),
+        *extra_fp,
     ]
     __vecIQs = [
         IssueQue(name='vecIQ0', inports=2, size=16, oports=[
@@ -274,8 +279,6 @@ class KMHV3Scheduler(Scheduler):
         ], scheduleToExecDelay=3),
     ]
 
-    intRegfileBanks = 2
-
     IQs = __intIQs + __memIQs + __fpIQs + __vecIQs
     __int_bank = [i.name for i in __intIQs]
     __mem_bank = [i.name for i in __memIQs]
@@ -287,7 +290,12 @@ class KMHV3Scheduler(Scheduler):
         SpecWakeupChannel(srcs=__fp_bank + __vec_bank,
                           dsts=__fp_bank + __vec_bank + ['std0', 'std1'])
     ]
+    return IQs, specWakeupNetwork
 
+
+class KMHV3Scheduler(Scheduler):
+    intRegfileBanks = 2
+    IQs, specWakeupNetwork = _kmhv3_scheduler_layout()
     enableMainRdpOpt = True  # TX dynamic read port optimization
 
     def __init__(self, *args, **kwargs):
@@ -299,6 +307,26 @@ class KMHV3Scheduler(Scheduler):
         for iq in self.IQs:
             for port in iq.oports:
                 port.rp.clear()
+
+
+class KMHV5ForwardScheduler(KMHV3Scheduler):
+    IQs, specWakeupNetwork = _kmhv3_scheduler_layout(
+        extra_int=[
+            IssueQue(name=f'intIQ{i}', inports=2, size=20,
+                     oports=[IssuePort(fu=[IntALU()])])
+            for i in (6, 7)
+        ],
+        extra_load=[
+            IssueQue(name='ld3', inports=2, size=20,
+                     oports=[IssuePort(fu=[ReadPort()])]),
+        ],
+        extra_fp=[
+            IssueQue(name=f'fpIQ{i}', inports=2, size=20,
+                     oports=[IssuePort(fu=[FP_ALU(), FP_MAC()])])
+            for i in (4, 5)
+        ],
+    )
+
 
 class KMHV3SpMTScheduler(Scheduler):
     __intIQs = [
