@@ -2356,8 +2356,8 @@ BaseCache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
         // An owner can write back before a sharer evicts its clean copy.
         // The resident dirty line already owns the data. Consume the
         // redundant writeback without changing its bytes or permissions.
-        if (pkt->cmd == MemCmd::WritebackClean && pkt->isBlockCached() &&
-            blk && blk->isSet(CacheBlk::DirtyBit)) {
+        if (pkt->cmd == MemCmd::WritebackClean && blk &&
+            blk->isSet(CacheBlk::DirtyBit)) {
             return true;
         }
 
