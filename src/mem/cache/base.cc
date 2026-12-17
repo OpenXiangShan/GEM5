@@ -309,6 +309,14 @@ BaseCache::CacheResponsePort::clearBlocked()
 }
 
 void
+BaseCache::CacheResponsePort::retryWriteClean()
+{
+    if (waitingForWriteBuffer) {
+        scheduleRetryNextCycle();
+    }
+}
+
+void
 BaseCache::CacheResponsePort::scheduleRetryNextCycle()
 {
     if (!sendRetryEvent.scheduled()) {
@@ -323,6 +331,7 @@ BaseCache::CacheResponsePort::processSendRetry()
 
     // reset the flag and call retry
     mustSendRetry = false;
+    waitingForWriteBuffer = false;
     sendRetryReq();
 }
 
@@ -4022,11 +4031,13 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
                 pkt->getBlockAddr(cache.blkSize), pkt->isSecure());
             const bool companion = mshr && mshr->inService &&
                 mshr->matchesWriteClean(pkt);
-            // A resident release needs neither an MSHR nor a new write
-            // buffer entry; let it update the line while the cache is
-            // blocked by another cause.
-            if ((!mshr || companion) && cache.tryAccessTag(pkt)) {
-                return tryAccessSlice(pkt);
+            if (!mshr || companion) {
+                if (pkt->cmd == MemCmd::WriteClean && pkt->writeThrough() &&
+                    cache.writeBuffer.isFull()) {
+                    waitingForWriteBuffer = true;
+                } else if (cache.tryAccessTag(pkt)) {
+                    return tryAccessSlice(pkt);
+                }
             }
         }
         mustSendRetry = true;

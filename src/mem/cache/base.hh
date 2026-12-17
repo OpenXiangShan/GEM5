@@ -314,6 +314,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
         /** Return to normal operation and accept new requests. */
         void clearBlocked();
 
+        void retryWriteClean();
+
         bool isBlocked() const { return blocked; }
 
       protected:
@@ -329,6 +331,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
         bool blocked;
 
         bool mustSendRetry;
+        bool waitingForWriteBuffer = false;
 
         void processSendRetry();
         void scheduleRetryNextCycle();
@@ -1591,6 +1594,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
         if (blocked == 0) {
             stats.blockedCycles[cause] += curCycle() - blockedCycle;
             cpuSidePort.clearBlocked();
+        } else if (cause == Blocked_NoWBBuffers) {
+            cpuSidePort.retryWriteClean();
         }
     }
 
