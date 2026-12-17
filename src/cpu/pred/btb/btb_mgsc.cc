@@ -414,15 +414,14 @@ BTBMGSC::generateSinglePrediction(const BranchPrediction &btb_entry, const Addr 
                                   state.indexBwFoldedHist[i].get(), tid);
     }
 
-    const Addr localHistoryIndex =
-        getPcIndex(startPC, log2(numEntriesFirstLocalHistories));
-    for (unsigned int i = 0; i < lTableNum; ++i) {
-        lIndex[i] = getHistIndex(startPC, lTableIdxWidth - numCtrsPerLineBits,
-                                 state.indexLFoldedHist[localHistoryIndex][i].get(), tid);
+    if (needsLocalHistory()) {
+        const Addr slot =
+            getPcIndex(startPC, log2(numEntriesFirstLocalHistories));
+        for (unsigned i = 0; i < lTableNum; ++i) {
+            lIndex[i] = getHistIndex(startPC, lTableIdxWidth - numCtrsPerLineBits,
+                                     state.indexLFoldedHist[slot][i].get(), tid);
+        }
     }
-    // std::string buf;
-    // boost::to_string(indexLFoldedHist[getPcIndex(startPC, log2(numEntriesFirstLocalHistories))][0].getAsBitset(), buf);
-    // DPRINTF(MGSC, "startPC: %#lx, local index: %d, local_folded_hist: %s\n", startPC, lIndex[0], buf.c_str());
 
     for (unsigned int i = 0; i < iTableNum; ++i) {
         iIndex[i] = getHistIndex(startPC, iTableIdxWidth - numCtrsPerLineBits,
@@ -589,7 +588,10 @@ BTBMGSC::putPCHistory(Addr stream_start, const boost::dynamic_bitset<> &history,
     // Clear old prediction metadata and save current history state
     threadMeta[tid] = std::make_shared<MgscMeta>();
     threadMeta[tid]->indexBwFoldedHist = snapshotFoldedHist(state.indexBwFoldedHist);
-    threadMeta[tid]->indexLFoldedHist = snapshotFoldedHist(state.indexLFoldedHist);
+    if (needsLocalHistory()) {
+        threadMeta[tid]->indexLFoldedHist =
+            snapshotFoldedHist(state.indexLFoldedHist);
+    }
     threadMeta[tid]->indexIFoldedHist = snapshotFoldedHist(state.indexIFoldedHist);
     threadMeta[tid]->indexGFoldedHist = snapshotFoldedHist(state.indexGFoldedHist);
     threadMeta[tid]->indexPFoldedHist = snapshotFoldedHist(state.indexPFoldedHist);
@@ -626,7 +628,10 @@ BTBMGSC::refreshPredictionMeta(Addr startAddr,
     threadMeta[pred.tid] = std::make_shared<MgscMeta>();
     auto &meta = threadMeta[pred.tid];
     meta->indexBwFoldedHist = snapshotFoldedHist(state.indexBwFoldedHist);
-    meta->indexLFoldedHist = snapshotFoldedHist(state.indexLFoldedHist);
+    if (needsLocalHistory()) {
+        meta->indexLFoldedHist =
+            snapshotFoldedHist(state.indexLFoldedHist);
+    }
     meta->indexIFoldedHist = snapshotFoldedHist(state.indexIFoldedHist);
     meta->indexGFoldedHist = snapshotFoldedHist(state.indexGFoldedHist);
     meta->indexPFoldedHist = snapshotFoldedHist(state.indexPFoldedHist);
@@ -906,9 +911,11 @@ BTBMGSC::updateSinglePredictor(
                           (pred.bw_percsum >= 0) == actual_taken);
 
         // Update L tables
-        updatePredTable(lTable, pred.lIndex, lTableNum, pc, actual_taken);
-        updateWeightTable(lWeightTable, startPC, pred.l_weight_scale_diff,
-                          (pred.l_percsum >= 0) == actual_taken);
+        if (needsLocalHistory()) {
+            updatePredTable(lTable, pred.lIndex, lTableNum, pc, actual_taken);
+            updateWeightTable(lWeightTable, startPC, pred.l_weight_scale_diff,
+                              (pred.l_percsum >= 0) == actual_taken);
+        }
 
         // Update I tables
         updatePredTable(iTable, pred.iIndex, iTableNum, pc, actual_taken);
@@ -1212,6 +1219,8 @@ BTBMGSC::specUpdateLHist(const std::vector<boost::dynamic_bitset<>> &history,
                          FullBTBPrediction &pred,
                          const DirectionHistoryUpdate &update)
 {
+    if (!needsLocalHistory())
+        return;
     auto &state = historyState(pred.tid);
     const Addr localHistoryIndex =
         getPcIndex(pred.bbStart, log2(numEntriesFirstLocalHistories));
@@ -1371,7 +1380,7 @@ BTBMGSC::recoverLHist(
     const HistoryRecoveryContext &context,
     const DirectionHistoryUpdate &update)
 {
-    if (!isEnabled()) {
+    if (!isEnabled() || !needsLocalHistory()) {
         return;  // No recover when disabled
     }
     auto &state = historyState(context.tid);
@@ -1534,6 +1543,8 @@ BTBMGSC::checkFoldedHist(const boost::dynamic_bitset<> &Ghistory, const boost::d
         auto &foldedHist = state.indexPFoldedHist[t];
         foldedHist.check(PHistory);
     }
+    if (!needsLocalHistory())
+        return;
     for (int t = 0; t < lTableNum; t++) {
         assert(LHistory.size() == state.indexLFoldedHist.size());
         for (int i = 0; i < LHistory.size(); i++) {
