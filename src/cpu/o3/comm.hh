@@ -112,6 +112,19 @@ enum StallReason {
     RegFull,  // B
     OtherStall,  // B
     RABFull,  // B
+    BTBMissBubble,  // BS, RTL BadSpec.BpuMissBubble
+    TAGEMissBubble,  // BS, RTL BadSpec.BpuMissBubble
+    SCMissBubble,  // BS, RTL BadSpec.BpuMissBubble
+    ITTAGEMissBubble,  // BS, RTL BadSpec.BpuMissBubble
+    RASMissBubble,  // BS, RTL BadSpec.BpuMissBubble
+    OverrideBubble,  // BS, RTL BadSpec.OverrideBubble
+    FtqUpdateBubble,  // F, RTL Frontend.FetchLatency
+    FtqFullStall,  // F, RTL Frontend.SpecialStall
+    ICacheStructualConflict,  // F, RTL Frontend.FetchLatency
+    MemVioRedirectBubble,  // F, RTL Frontend.OtherRedirect
+    OtherRedirectBubble,  // F, RTL Frontend.OtherRedirect
+    VTypeResumeStall,  // F, RTL Frontend.SpecialStall
+    FusionBubble,  // B/Core, RTL Core.Fusion
     NumStallReasons
 };
 

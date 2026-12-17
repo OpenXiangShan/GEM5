@@ -168,6 +168,16 @@ class BTBMGSC : public TimedBaseBTBPredictor
                       std::vector<FullBTBPrediction> &stagePreds) override;
 
     std::shared_ptr<void> getPredictionMeta(ThreadID tid = 0) override;
+    bool metaUsedSc(const std::shared_ptr<void> &raw_meta,
+                    Addr branch_pc) const
+    {
+        if (!raw_meta || !isEnabled()) {
+            return false;
+        }
+        const auto *meta = static_cast<const MgscMeta *>(raw_meta.get());
+        const auto it = meta->preds.find(branch_pc);
+        return it != meta->preds.end() && it->second.use_mgsc;
+    }
     void refreshPredictionMeta(Addr startAddr,
                                const boost::dynamic_bitset<> &history,
                                FullBTBPrediction &pred) override;

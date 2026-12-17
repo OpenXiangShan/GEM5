@@ -60,6 +60,7 @@
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/frontend_topdown.hh"
 #include "cpu/o3/fu_pool.hh"
 #include "cpu/o3/issue_queue.hh"
 #include "cpu/o3/limits.hh"
@@ -424,14 +425,30 @@ IEW::IEWStats::IEWStats(CPU *cpu)
         {StallReason::MemCommitRateLimit, "MemCommitRateLimit"},
         {StallReason::OtherMemStall, "OtherMemStall"},
         {StallReason::VectorReadyButNotIssued, "VectorReadyButNotIssued"},
-        {StallReason::ScalarReadyButNotIssued, "ScalarReadyButNotIssued"}
+        {StallReason::ScalarReadyButNotIssued, "ScalarReadyButNotIssued"},
+        {StallReason::BTBMissBubble, "BTBMissBubble"},
+        {StallReason::TAGEMissBubble, "TAGEMissBubble"},
+        {StallReason::SCMissBubble, "SCMissBubble"},
+        {StallReason::ITTAGEMissBubble, "ITTAGEMissBubble"},
+        {StallReason::RASMissBubble, "RASMissBubble"},
+        {StallReason::OverrideBubble, "OverrideBubble"},
+        {StallReason::FtqUpdateBubble, "FtqUpdateBubble"},
+        {StallReason::FtqFullStall, "FtqFullStall"},
+        {StallReason::ICacheStructualConflict, "ICacheStructualConflict"},
+        {StallReason::MemVioRedirectBubble, "MemVioRedirectBubble"},
+        {StallReason::OtherRedirectBubble, "OtherRedirectBubble"},
+        {StallReason::VTypeResumeStall, "VTypeResumeStall"},
+        {StallReason::FusionBubble, "FusionBubble"}
     };
 
-    for (int i = 0;i < NumStallReasons;i++) {
-        fetchStallReason.subname(i, stallReasonStr[static_cast<StallReason>(i)]);
-        decodeStallReason.subname(i, stallReasonStr[static_cast<StallReason>(i)]);
-        renameStallReason.subname(i, stallReasonStr[static_cast<StallReason>(i)]);
-        dispatchStallReason.subname(i, stallReasonStr[static_cast<StallReason>(i)]);
+    assert(stallReasonStr.size() == NumStallReasons);
+    for (int i = 0; i < NumStallReasons; i++) {
+        auto it = stallReasonStr.find(static_cast<StallReason>(i));
+        assert(it != stallReasonStr.end());
+        fetchStallReason.subname(i, it->second);
+        decodeStallReason.subname(i, it->second);
+        renameStallReason.subname(i, it->second);
+        dispatchStallReason.subname(i, it->second);
     }
 
     cacheAccessDepthDist
@@ -1767,6 +1784,35 @@ IEW::dispatchInsts()
         }
         iewStats.dispatchThreadsPerCycle.sample(threads_dispatched);
     } else {
+        bool recovery_stall = false;
+        ThreadID blocked_nonempty_tid = InvalidThreadID;
+        for (ThreadID i = 0; i < numThreads; ++i) {
+            if (fromCommit->commitInfo[i].squash ||
+                fromCommit->commitInfo[i].robSquashing) {
+                recovery_stall = true;
+                break;
+            }
+            if (!fixedbuffer[i].empty() && stallSig->blockIEW[i] &&
+                blocked_nonempty_tid == InvalidThreadID) {
+                blocked_nonempty_tid = i;
+            }
+        }
+        if (!recovery_stall) {
+            if (blocked_nonempty_tid != InvalidThreadID) {
+                const StallReason r =
+                    stallSig->iewBlockReason[blocked_nonempty_tid];
+                setAllStalls(r != StallReason::NoStall ?
+                                 r :
+                                 StallReason::ROBFull);
+            } else {
+                const ThreadID upstream_tid =
+                    !activeThreads->empty() ? activeThreads->front() : 0;
+                propagateEmptyStageLanes(
+                    dispatchStalls, dispatchStalls.size(),
+                    fromRename->renameStallReason[upstream_tid],
+                    StallReason::OtherFetchStall);
+            }
+        }
         if (!enableDispatchStage) {
             iewStats.dispDist.sample(0);
         }
@@ -1994,27 +2040,28 @@ IEW::dispatchInstFromRename(ThreadID tid, unsigned max_insts,
         dispatched++;
     }
 
+    StallReason local_stall = StallReason::NoStall;
     if (!dispatch_stalls.empty()) {
-        setAllStalls(dispatch_stalls.front());
+        local_stall = dispatch_stalls.front();
         dispatch_stalls.pop();
     } else if (breakDispatch != StallReason::NoStall) {
-        setAllStalls(breakDispatch);
-    } else {
-        // no totally stall, pass rename stall
-        // assert(dispatched != 0);
-        for (int i = 0; i < dispatchStalls.size(); i++) {
-            if (i < dispatched) {   // dispatch success, no stall
-                dispatchStalls.at(i) = StallReason::NoStall;
-            } else {    // dispatch no insts, pass rename stall
-                const auto &rename_stalls =
-                    fromRename->renameStallReason[tid];
-                if (rename_stalls.empty()) {    // initialize, no stall
-                    dispatchStalls.at(i) = StallReason::NoStall;
-                } else {    // not dispatch initialize, pass rename stall
-                    dispatchStalls.at(i) = i < rename_stalls.size() ?
-                        rename_stalls[i] : StallReason::NoStall;
-                }
-            }
+        local_stall = breakDispatch;
+    }
+
+    const unsigned total_dispatched =
+        std::min<unsigned>(dispatchStalls.size(), dispatch_offset + dispatched);
+    const auto &rename_stalls = fromRename->renameStallReason[tid];
+    for (unsigned i = 0; i < dispatchStalls.size(); ++i) {
+        if (i < total_dispatched) {
+            dispatchStalls.at(i) = StallReason::NoStall;
+        } else if (local_stall != StallReason::NoStall) {
+            dispatchStalls.at(i) = local_stall;
+        } else {
+            const StallReason rr =
+                i < rename_stalls.size() ? rename_stalls[i] :
+                                           StallReason::OtherFragStall;
+            dispatchStalls.at(i) =
+                (rr == StallReason::NoStall) ? StallReason::OtherFragStall : rr;
         }
     }
     return dispatched;
@@ -2144,27 +2191,30 @@ IEW::classifyInstToDispQue(ThreadID tid, unsigned max_insts,
         }
     }
 
+    StallReason local_stall = StallReason::NoStall;
     if (!dispatch_stalls.empty()) {
-        setAllStalls(dispatch_stalls.front());
+        local_stall = dispatch_stalls.front();
         dispatch_stalls.pop();
     } else if (breakDispatch != StallReason::NoStall) {
-        setAllStalls(breakDispatch);
-    } else {
-        // no totally stall, pass rename stall
-        // assert(dispatched != 0);
-        for (int i = 0; i < dispatchStalls.size(); i++) {
-            if (i < dispatched) {   // dispatch success, no stall
-                dispatchStalls.at(i) = StallReason::NoStall;
-            } else {    // dispatch no insts, pass rename stall
-                const auto &rename_stalls =
-                    fromRename->renameStallReason[tid];
-                if (rename_stalls.empty()) {    // initialize, no stall
-                    dispatchStalls.at(i) = StallReason::NoStall;
-                } else {    // not dispatch initialize, pass rename stall
-                    dispatchStalls.at(i) = i < rename_stalls.size() ?
-                        rename_stalls[i] : StallReason::NoStall;
-                }
-            }
+        local_stall = breakDispatch;
+    } else if (!insts_to_dispatch.empty() && dispatched < max_insts) {
+        local_stall = StallReason::SerializeStall;
+    }
+
+    const unsigned total_dispatched =
+        std::min<unsigned>(dispatchStalls.size(), dispatch_offset + dispatched);
+    const auto &rename_stalls = fromRename->renameStallReason[tid];
+    for (unsigned i = 0; i < dispatchStalls.size(); ++i) {
+        if (i < total_dispatched) {
+            dispatchStalls.at(i) = StallReason::NoStall;
+        } else if (local_stall != StallReason::NoStall) {
+            dispatchStalls.at(i) = local_stall;
+        } else {
+            const StallReason rr =
+                i < rename_stalls.size() ? rename_stalls[i] :
+                                           StallReason::OtherFragStall;
+            dispatchStalls.at(i) =
+                (rr == StallReason::NoStall) ? StallReason::OtherFragStall : rr;
         }
     }
     return dispatched;

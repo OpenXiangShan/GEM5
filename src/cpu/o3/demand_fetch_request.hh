@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "arch/riscv/page_size.hh"
+#include "base/types.hh"
 #include "mem/request.hh"
 #include "sim/faults.hh"
 
@@ -111,6 +112,7 @@ struct DemandFetchRequest
         CacheRequestStatus status = TlbWait;
         Fault fault = NoFault;
         uint16_t teaPsv = 0;
+        Tick sentTick = MaxTick;
 
         void fail(const Fault &failure)
         {
@@ -150,6 +152,28 @@ struct DemandFetchRequest
                 return line.status;
         }
         return lines.empty() ? CacheIdle : AccessComplete;
+    }
+
+    bool hasPendingStatus(CacheRequestStatus target) const
+    {
+        for (const auto &line : lines) {
+            if (line.status == AccessFailed)
+                break;
+            if (line.status == target)
+                return true;
+        }
+        return false;
+    }
+
+    bool hasElapsedCacheMiss(Tick now) const
+    {
+        for (const auto &line : lines) {
+            if (line.status == AccessFailed)
+                break;
+            if (line.status == CacheWaitResponse && line.sentTick < now)
+                return true;
+        }
+        return false;
     }
 
     unsigned completedBytes() const

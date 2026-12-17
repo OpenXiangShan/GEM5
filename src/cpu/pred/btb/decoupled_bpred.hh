@@ -11,6 +11,7 @@
 
 #include "arch/generic/pcstate.hh"
 #include "base/types.hh"
+#include "cpu/o3/comm.hh"
 #include "cpu/o3/cpu_def.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/pred/bpred_unit.hh"
@@ -144,6 +145,8 @@ class DecoupledBPUWithBTB : public BPredUnit
         bool nextPredictionAfterSquash{false};
         bool blockPredictionPending{false};
         bool redirectPending{false};
+        bool consumedOverrideBubbleThisTick{false};
+        bool blockedForUpdateThisTick{false};
     } threads[MaxThreads];
 
     std::vector<HistoryManager> historyManagers;
@@ -493,6 +496,32 @@ class DecoupledBPUWithBTB : public BPredUnit
     // Not a control. But target is actually disturbed
     void trapSquash(unsigned fsq_id, Addr last_committed_pc,
                     const PCStateBase &inst_pc, ThreadID tid, const unsigned &currentLoopIter);
+
+    bool consumedOverrideBubble(ThreadID tid) const
+    {
+        return threads[tid].consumedOverrideBubbleThisTick;
+    }
+
+    bool blockedForUpdate(ThreadID tid) const
+    {
+        return threads[tid].blockedForUpdateThisTick;
+    }
+
+    bool isFtqFull(ThreadID tid) const
+    {
+        return ftqFull(tid);
+    }
+
+    o3::StallReason classifyControlRedirectBlame(
+        FetchTargetId target_id,
+        const PCStateBase &control_pc,
+        const PCStateBase &corr_target,
+        const DynInstPtr &inst,
+        const StaticInstPtr &static_inst,
+        unsigned control_inst_size,
+        bool actually_taken,
+        ThreadID tid,
+        bool fromPredecode) const;
 
     void commit(
         FetchTargetId fsqID, ThreadID tid,

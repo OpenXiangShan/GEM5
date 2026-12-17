@@ -49,6 +49,7 @@
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/dip.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/frontend_topdown.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/trace/TraceRecoveryRules.hh"
 #include "debug/Activity.hh"
@@ -821,9 +822,27 @@ Decode::tick()
         if (active) {
             active_tids.push_back(i);
             active_arbiter.observe(i, smtBorrowPriority(fromIEW->iewInfo[i]));
-        } else if (block) {
-            setAllStalls(i, stallSig->decodeBlockReason[i]);
+        } else if (fromCommit->commitInfo[i].squash ||
+                   fromCommit->commitInfo[i].robSquashing) {
+            setAllStalls(
+                i, squashCauseToStallReason(fromCommit->commitInfo[i].squashCause));
+            if (block && blocked_tid == InvalidThreadID) {
+                blocked_tid = i;
+            }
+        } else if (block &&
+                   (!fixedbuffer[i].empty() || !stallBuffer[i].empty())) {
+            setAllStalls(i, stallSig->decodeBlockReason[i] !=
+                                    StallReason::NoStall ?
+                                stallSig->decodeBlockReason[i] :
+                                StallReason::OtherStall);
             if (blocked_tid == InvalidThreadID) {
+                blocked_tid = i;
+            }
+        } else {
+            propagateEmptyStageLanes(decodeStalls[i], decodeWidth,
+                                     fromFetch->fetchStallReason[i],
+                                     StallReason::OtherFetchStall);
+            if (block && blocked_tid == InvalidThreadID) {
                 blocked_tid = i;
             }
         }
@@ -866,8 +885,12 @@ Decode::tick()
         DPRINTF(Decode, "Processing [tid:%i]\n", tid);
         setAllStalls(tid, StallReason::NoStall);
         const unsigned before = toRenameIndex;
+        const unsigned emitted_before = static_cast<unsigned>(toRename->size);
         decodeInsts(tid, decodeWidth);
         const unsigned decoded = toRenameIndex - before;
+        const unsigned emitted =
+            static_cast<unsigned>(toRename->size) - emitted_before;
+        const unsigned fused = (decoded >= emitted) ? (decoded - emitted) : 0;
         decoded_this_cycle += decoded;
         decoded_threads_this_cycle += decoded != 0;
         measureDecodeBubbles(decoded, tid);
@@ -876,23 +899,24 @@ Decode::tick()
                 decodeWidth - decoded, stallBuffer[tid].size()));
         }
 
-        // Populate unused decode lanes with the per-lane fetch stall
-        // reasons so frontend/fragment stalls propagate to rename and
-        // IEW.  Per-thread port of the lane-fill logic dropped by the
-        // strict SpMT refactor; without it, partially-decoded threads
-        // (1..decodeWidth-1 insts, no decode-level stall) leave the tail
-        // lanes as NoStall and downstream Topdown attribution
-        // undercounts fetch-bound stalls, even in single-thread runs.
-        if (!decodeStalls[tid].empty() &&
-            decodeStalls[tid][0] == StallReason::NoStall) {
-            const auto &fetch_stalls = fromFetch->fetchStallReason[tid];
-            for (unsigned lane = 0; lane < decodeStalls[tid].size(); ++lane) {
-                decodeStalls[tid][lane] = lane < decoded ?
-                    StallReason::NoStall :
-                    lane < fetch_stalls.size() ? fetch_stalls[lane] :
-                    StallReason::NoStall;
-            }
-        }
+        // Populate unused decode lanes with FusionBubble for macro-op fusion
+        // slots and per-lane fetch/local stall reasons for remaining empty
+        // lanes so frontend/fragment stalls propagate cleanly to Rename/IEW.
+        const StallReason local_stall =
+            decodeStalls[tid].empty() ? StallReason::NoStall :
+                                        decodeStalls[tid][0];
+        const bool input_drained =
+            fixedbuffer[tid].empty() && local_stall == StallReason::NoStall;
+        const StallReason tail_reason =
+            (local_stall != StallReason::NoStall) ?
+                local_stall :
+            (!fixedbuffer[tid].empty()) ?
+                StallReason::OtherFragStall :
+                (emitted == 0 ? StallReason::OtherFetchStall :
+                                StallReason::FetchFragStall);
+        fillDecodeCompactionLanes(
+            decodeStalls[tid], decodeWidth, emitted, fused, tail_reason,
+            fromFetch->fetchStallReason[tid], input_drained);
 
         if (!fixedbuffer[tid].empty()) {
             stallSig->blockFetch[tid] = true;
@@ -1115,14 +1139,29 @@ Decode::tickCompaction()
     CompactionStop stop = CompactionStop::InputEmpty;
     const bool active = std::find(activeThreads->begin(), activeThreads->end(),
                                   ThreadID(0)) != activeThreads->end();
+    bool ran_compaction = false;
     if (fromCommit->commitInfo[0].squash) {
         stop = CompactionStop::Squash;
-        blockReason = StallReason::CommitSquash;
+        blockReason =
+            squashCauseToStallReason(fromCommit->commitInfo[0].squashCause);
+        setAllStalls(0, blockReason);
         ++stats.squashCycles;
     } else if (stallSig->blockDecode[0] || !active) {
         stop = CompactionStop::BackendBlocked;
         blockReason = stallSig->decodeBlockReason[0];
         ++stats.smtblockedCycles[0];
+        if (fromCommit->commitInfo[0].robSquashing) {
+            setAllStalls(
+                0, squashCauseToStallReason(fromCommit->commitInfo[0].squashCause));
+        } else if (!compactionBuffer.empty()) {
+            setAllStalls(0, blockReason != StallReason::NoStall ?
+                                blockReason :
+                                StallReason::OtherStall);
+        } else {
+            propagateEmptyStageLanes(decodeStalls[0], decodeWidth,
+                                     fromFetch->fetchStallReason[0],
+                                     StallReason::OtherFetchStall);
+        }
     } else if (compactionBuffer.empty()) {
         ++stats.idleCycles;
         ++stats.smtidleCycles[0];
@@ -1134,7 +1173,16 @@ Decode::tickCompaction()
                 break;
             }
         }
+        if (fromCommit->commitInfo[0].robSquashing) {
+            setAllStalls(
+                0, squashCauseToStallReason(fromCommit->commitInfo[0].squashCause));
+        } else {
+            propagateEmptyStageLanes(decodeStalls[0], decodeWidth,
+                                     fromFetch->fetchStallReason[0],
+                                     StallReason::OtherFetchStall);
+        }
     } else {
+        ran_compaction = true;
         decodeCompactedInsts(raw, discarded, fused, stop);
         ++stats.runCycles;
     }
@@ -1154,8 +1202,11 @@ Decode::tickCompaction()
     stats.instsDecodedPerCycle.sample(raw);
     measureDecodeBubbles(toRenameIndex, 0);
 
-    for (unsigned lane = toRenameIndex; lane < decodeWidth; ++lane) {
-        decodeStalls[0][lane] = blockReason;
+    if (ran_compaction) {
+        fillDecodeCompactionLanes(
+            decodeStalls[0], decodeWidth, toRenameIndex, fused, blockReason,
+            fromFetch->fetchStallReason[0],
+            stop == CompactionStop::InputEmpty);
     }
     toRename->decodeStallReason = decodeStalls;
 
