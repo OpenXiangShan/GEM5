@@ -86,6 +86,9 @@ namespace btb_pred {
             // RASInflightEntry inflight; // inflight top of stack
         }RASMeta;
 
+        bool canRecoverState(const RASMeta *meta, ThreadID tid) const;
+        Addr peekTarget(ThreadID tid) const;
+
         void putPCHistory(Addr startAddr, const boost::dynamic_bitset<> &history,
                           std::vector<FullBTBPrediction> &stagePreds) override;
         
