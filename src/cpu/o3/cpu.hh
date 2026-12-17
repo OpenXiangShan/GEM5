@@ -85,6 +85,7 @@
 #include "cpu/o3/scoreboard.hh"
 #include "cpu/o3/tea.hh"
 #include "cpu/o3/thread_state.hh"
+#include "cpu/rtl_difftest_abi.h"
 #include "cpu/simple_thread.hh"
 #include "cpu/timebuf.hh"
 #include "cpu/valuepred/valuepred_unit.hh"
@@ -846,10 +847,28 @@ class CPU : public BaseCPU
     void htmSendAbortSignal(ThreadID tid, uint64_t htm_uid,
                             HtmFailureFaultCause cause) override;
 
-    //difftest virtual function
+    // Legacy DiffTest register snapshot.
     void readGem5Regs(ThreadID tid) override;
 
+    // RTL DiffTest hooks for commit and fetch.
+    void rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst);
+    // Only interrupts omit inst. Fetch faults supply a placeholder DynInst.
+    void rtlDifftestTrap(ThreadID tid, Addr pc, uint64_t cause,
+                         const DynInstPtr &inst = nullptr);
+    uint64_t rtlCheckedCommits() const;
+
   private:
+    void initRtlDifftest();
+    rtl_difftest_state observeRtlDifftestState(ThreadID tid, Addr next_pc);
+
+    // Preserve memory results across micro-ops until commit or a trap.
+    struct
+    {
+        bool sc = false;
+        bool scSuccess = false;
+        bool mmio = false;
+    } pendingRtlDifftest;
+
     /** Value predictor */
     valuepred::VPUnit *valuePred;
 

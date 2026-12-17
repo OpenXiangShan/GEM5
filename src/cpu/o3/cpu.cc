@@ -178,6 +178,9 @@ CPU::CPU(const BaseO3CPUParams &params)
     }
 
 #if GEM5_ENABLE_MATRIX
+    fatal_if(rtlDifftestEnabled() &&
+             (params.enableMatrixBackend || params.enableMatrixMemPort),
+             "RTL DiffTest does not support the matrix backend");
     initMatrix(params);
 
 #endif
@@ -765,6 +768,9 @@ CPU::startup()
     rename.startupStage();
     commit.startupStage();
     freeList.resetEntries();
+
+    if (rtlDifftestEnabled())
+        initRtlDifftest();
 }
 
 void

@@ -50,6 +50,7 @@
 #include "arch/generic/tlb.hh"
 #include "arch/riscv/decoder.hh"
 #include "arch/riscv/faults.hh"
+#include "arch/riscv/insts/unknown.hh"
 #include "arch/riscv/pcstate.hh"
 #include "base/debug_helper.hh"
 #include "base/random.hh"
@@ -85,6 +86,30 @@ namespace gem5
 
 namespace o3
 {
+
+namespace
+{
+// Like a fetch fault, an out-of-profile instruction only stops the simulator
+// when its dynamic instruction reaches the head of the ROB.
+class UnsupportedRtlInstruction : public FaultBase
+{
+  public:
+    UnsupportedRtlInstruction(uint32_t encoding, Addr pc)
+        : encoding(encoding), pc(pc) {}
+    FaultName name() const override { return "RTL DiffTest unsupported instruction"; }
+    bool isFromISA() const override { return false; }
+    void invoke(gem5::ThreadContext *tc, const StaticInstPtr &) override
+    {
+        auto *cpu = static_cast<CPU *>(tc->getCpuPtr());
+        fatal("RTL DiffTest unsupported vector/H instruction %#x at PC %#lx "
+              "checked_commits=%lu", encoding, pc, cpu->rtlCheckedCommits());
+    }
+
+  private:
+    const uint32_t encoding;
+    const Addr pc;
+};
+}
 
 Fetch::IcachePort::IcachePort(Fetch *_fetch, CPU *_cpu) :
         RequestPort(_cpu->name() + ".icache_port"), fetch(_fetch)
@@ -3472,6 +3497,7 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
 
     // Decode the instruction, handling macro-op transitions.
     StaticInstPtr staticInst = nullptr;
+    Fault scopeFault = NoFault;
     if (!curMacroop) {
         // Decode a new instruction if not currently in a macro-op.
         if (isTraceMode() && traceFetch->hasPendingTraceStaticInst()) {
@@ -3481,6 +3507,18 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
         }
         ++fetchStats.insts;
 
+        if (cpu->rtlDifftestEnabled()) {
+            const auto bits = static_cast<const RiscvISA::RiscvStaticInst *>(
+                staticInst.get())->machInst.instBits;
+            if (staticInst->isVector() || staticInst->isHInst() ||
+                (bits & 0x7f) == 0x57) {
+                scopeFault = std::make_shared<UnsupportedRtlInstruction>(
+                    bits, pc.instAddr());
+                // Carry the fault through the scalar pipeline without
+                // expanding vector micro-ops or waiting for vsetvl.
+                staticInst = new RiscvISA::Unknown(bits);
+            }
+        }
         if (staticInst->isMacroop()) {
             curMacroop = staticInst;
             DPRINTF(Fetch, "[tid:%i] Macroop instruction decoded\n", tid);
@@ -3497,6 +3535,9 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
     // Build the dynamic instruction and add it to the fetch queue
     DynInstPtr instruction =
         buildInst(tid, staticInst, curMacroop, pc, *next_pc, true);
+    if (scopeFault != NoFault) {
+        instruction->fault = scopeFault;
+    }
 
     const o3::TraceInstruction *traceForThisInst = nullptr;
     if (isTraceMode()) {

@@ -42,6 +42,7 @@ if env['CONF']['TARGET_ISA'] != 'null':
     Source('commit.cc')
     Source('cpu.cc')
     Source('decode.cc')
+    Source('difftest_adapter.cc')
     Source('dyn_inst.cc')
     Source('fetch.cc')
     Source('free_list.cc')

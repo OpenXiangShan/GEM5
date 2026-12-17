@@ -44,6 +44,7 @@
 
 #include <bitset>
 #include <deque>
+#include <memory>
 #include <queue>
 #include <vector>
 
@@ -80,6 +81,7 @@ namespace gem5
 class BaseCPU;
 struct BaseCPUParams;
 class CheckerCPU;
+class RtlDifftest;
 class ThreadContext;
 
 enum CsrRegIndex
@@ -730,6 +732,7 @@ class BaseCPU : public ClockedObject
     // difftest
   protected:
     bool enableDifftest;
+    std::unique_ptr<RtlDifftest> rtlDifftest;
     bool dumpCommitFlag;
     int dumpStartNum;
     bool enableRVV{false};
@@ -824,6 +827,7 @@ class BaseCPU : public ClockedObject
     void difftestStep(ThreadID tid, InstSeqNum seq);
 
     inline bool difftestEnabled() const { return enableDifftest; }
+    bool rtlDifftestEnabled() const { return bool(rtlDifftest); }
 
     void displayGem5Regs(ThreadID tid);
 

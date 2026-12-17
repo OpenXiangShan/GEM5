@@ -1116,12 +1116,17 @@ Commit::handleInterrupt()
         // interrupt. This is because the local copy may no longer be the
         // interrupt that the interrupt controller thinks is being handled.
         const Fault pending_interrupt = cpu->getInterrupts();
-        if (cpu->difftestEnabled()) {
+        if (cpu->difftestEnabled() && !cpu->rtlDifftestEnabled()) {
             cpu->difftestRaiseIntr(pending_interrupt);
         }
         traceLogHandleInterrupt(pending_interrupt);
         cpu->mmu->setOldPriv(cpu->getContext(0));
+        const Addr interrupt_pc = cpu->pcState(0).instAddr();
         cpu->processInterrupts(pending_interrupt);
+        if (cpu->rtlDifftestEnabled()) {
+            cpu->rtlDifftestTrap(0, interrupt_pc,
+                                 pending_interrupt->exception());
+        }
 
         thread[0]->noSquashFromTC = false;
 
@@ -2092,6 +2097,10 @@ Commit::commitInsts()
 
 void
 Commit::diffInst(ThreadID tid, const DynInstPtr &inst) {
+    if (cpu->rtlDifftestEnabled()) {
+        cpu->rtlDifftestCommit(tid, inst);
+        return;
+    }
     cpu->diffInfo.lastCommittedMsg.push(inst);
     if (cpu->diffInfo.lastCommittedMsg.size() > 20) {
         cpu->diffInfo.lastCommittedMsg.pop();
@@ -2311,7 +2320,10 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
             head_inst->traceData = NULL;
         }
 
-        if (cpu->difftestEnabled() && inst_fault->isFromISA()) {
+        if (cpu->rtlDifftestEnabled() && inst_fault->isFromISA()) {
+            cpu->rtlDifftestTrap(tid, head_inst->pcState().instAddr(),
+                                 inst_fault->exception(), head_inst);
+        } else if (cpu->difftestEnabled() && inst_fault->isFromISA()) {
             auto priv = cpu->readMiscRegNoEffect(
                 RiscvISA::MiscRegIndex::MISCREG_PRV, tid);
             RegVal cause = 0;

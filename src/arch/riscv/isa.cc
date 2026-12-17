@@ -370,6 +370,27 @@ ISA::copyRegsFrom(ThreadContext *src)
     tc->pcState(src->pcState());
 }
 
+void
+ISA::setThreadContext(ThreadContext *context)
+{
+    BaseISA::setThreadContext(context);
+    const auto &system = context->getSystemPtr()->params();
+    scalarGcb = context->getCpuPtr()->rtlDifftestEnabled() &&
+                system.restore_from_gcpt && !system.map_to_raw_cpt;
+    if (scalarGcb)
+        resetIsaAndDelegation();
+}
+
+void
+ISA::resetIsaAndDelegation()
+{
+    constexpr RegVal fullMisa = 0x80000000003411af;
+    constexpr RegVal hypervisorAndVector = (1ULL << ('H' - 'A')) |
+                                           (1ULL << ('V' - 'A'));
+    miscRegFile[MISCREG_ISA] = scalarGcb ? fullMisa & ~hypervisorAndVector : fullMisa;
+    miscRegFile[MISCREG_MIDELEG] = scalarGcb ? 0 : NEMU_MIDELEG_FORCED_MASK;
+}
+
 void ISA::clear()
 {
     std::fill(miscRegFile.begin(), miscRegFile.end(), 0);
@@ -378,9 +399,8 @@ void ISA::clear()
 #endif
 
     miscRegFile[MISCREG_PRV] = PRV_M;
-    miscRegFile[MISCREG_ISA] = 0x80000000003411af;
+    resetIsaAndDelegation();
     miscRegFile[MISCREG_IMPID] = 0;
-    miscRegFile[MISCREG_MIDELEG] = ((1 << 12) | (1 << 10) | (1 << 6) | (1 << 2));
     if (FullSystem) {
         // Xiangshan assume machine boots with FS off
         miscRegFile[MISCREG_STATUS] = (2ULL << UXL_OFFSET) | (2ULL << SXL_OFFSET);
@@ -986,9 +1006,16 @@ ISA::setMiscReg(int misc_reg, RegVal val)
 #endif
           case MISCREG_MIDELEG:
             {
-               RegVal writeVal = val|((1 << 12) | (1 << 10) | (1 << 6) | (1 << 2));
-               setMiscRegNoEffect(misc_reg, writeVal);
+                // The scalar profile delegates SSIP, STIP and SEIP.
+                const RegVal mask = (1ULL << 1) | (1ULL << 5) | (1ULL << 9);
+                setMiscRegNoEffect(misc_reg, scalarGcb ? val & mask :
+                                                   val | NEMU_MIDELEG_FORCED_MASK);
             }
+            break;
+          case MISCREG_MEDELEG:
+            // Scalar synchronous exceptions 0..9, page faults 12/13/15,
+            // software check (18) and hardware error (19).
+            setMiscRegNoEffect(misc_reg, scalarGcb ? val & 0xcb3ff : val);
             break;
           case MISCREG_HIDELEG:
             {
