@@ -213,6 +213,7 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
         htmStarts[tid] = 0;
         htmStops[tid] = 0;
         traceCommitIndex[tid] = 0;
+        committedPC[tid] = 0;
         committedTargetId[tid] = 1;
         committedLoopIter[tid] = 0;
         traceLastHeartbeatIndex[tid] = 0;
@@ -621,6 +622,7 @@ Commit::clearStates(ThreadID tid)
     curSquashCause[tid] = SquashCause::None;
     pc[tid].reset(cpu->tcBase(tid)->getIsaPtr()->newPCState());
     lastCommitedSeqNum[tid] = 0;
+    committedPC[tid] = 0;
     squashAfterInst[tid] = NULL;
     clearCommittedFetchBlock(tid);
     committedBranchHistory[tid].clear();
@@ -689,6 +691,7 @@ Commit::takeOverFrom()
         trapSquash[tid] = false;
         tcSquash[tid] = false;
         curSquashCause[tid] = SquashCause::None;
+        committedPC[tid] = 0;
         squashAfterInst[tid] = NULL;
         clearCommittedFetchBlock(tid);
         committedBranchHistory[tid].clear();
@@ -893,6 +896,11 @@ Commit::squashFromTrap(ThreadID tid)
 
     toIEW->commitInfo[tid].isTrapSquash = true;
     toIEW->commitInfo[tid].committedPC = committedPC[tid];
+    if (committedFetchBlockValid[tid] &&
+        committedFetchBlocks[tid].ftqId == committedTargetId[tid]) {
+        toIEW->commitInfo[tid].trapCommittedBranches =
+            committedFetchBlocks[tid].branches;
+    }
 
     DPRINTF(Commit, "Squashing from trap, restarting at PC %s\n", *pc[tid]);
 
