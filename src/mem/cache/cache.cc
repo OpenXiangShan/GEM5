@@ -295,6 +295,18 @@ Cache::doWritebacksAtomic(PacketList& writebacks)
 
 
 void
+Cache::acceptProbeData(CacheBlk *blk, PacketPtr probe)
+{
+    if (probe->isResponse() && probe->hasData()) {
+        updateBlockData(blk, probe, true);
+        blk->setCoherenceBits(CacheBlk::DirtyBit);
+        if (probe->responderHadWritable()) {
+            blk->setCoherenceBits(CacheBlk::WritableBit);
+        }
+    }
+}
+
+void
 Cache::recvTimingResp(PacketPtr pkt)
 {
     if (!inclusiveVictimProbe) {
@@ -416,15 +428,11 @@ Cache::tryTimingResp(DeferredFill &deferred)
             return completed;
         }
 
+        acceptProbeData(victim, &probe);
         if (probe.isResponse()) {
             ++stats.victimProbeAcks;
             if (probe.hasData()) {
                 ++stats.victimProbeDirtyAcks;
-                updateBlockData(victim, &probe, true);
-                victim->setCoherenceBits(CacheBlk::DirtyBit);
-                if (probe.responderHadWritable()) {
-                    victim->setCoherenceBits(CacheBlk::WritableBit);
-                }
             }
 
             // Keep the reclaimed data snoop-visible in the old way until

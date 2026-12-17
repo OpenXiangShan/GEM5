@@ -129,6 +129,7 @@ class Cache : public BaseCache
     bool handleBusyVictim(DeferredFill &fill, const MSHR &mshr);
     void retryDeferredFills();
     void recvVictimProbe(PacketPtr pkt);
+    void acceptProbeData(CacheBlk *blk, PacketPtr probe);
     PacketPtr takeVictimWriteClean(const PacketPtr probe);
     void recvVictimWriteClean(PacketPtr pkt);
     bool trySatisfyFunctionalFill(PacketPtr pkt) override;
