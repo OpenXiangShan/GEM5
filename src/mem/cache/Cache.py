@@ -208,6 +208,10 @@ class Cache(BaseCache):
     cxx_header = 'mem/cache/cache.hh'
     cxx_class = 'gem5::Cache'
 
+    victim_source_entries = Param.Unsigned(4, "Queued SourceB probes per L2 bank")
+    victim_probe_entries = Param.Unsigned(8, "Shared L1D probe queue entries")
+    victim_ack_entries = Param.Unsigned(18, "Shared L1D victim response slots")
+
 class NoncoherentCache(BaseCache):
     type = 'NoncoherentCache'
     cxx_header = 'mem/cache/noncoherent_cache.hh'

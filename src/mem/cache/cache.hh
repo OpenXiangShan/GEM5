@@ -50,7 +50,9 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <set>
 #include <unordered_set>
+#include <vector>
 
 #include "base/compiler.hh"
 #include "base/types.hh"
@@ -119,6 +121,7 @@ class Cache : public BaseCache
         std::unique_ptr<Packet> pkt;
         CacheBlk *victim = nullptr;
         Tick victimInserted = 0;
+        bool queued = false;
     };
 
     /** Try to finish a response or start the probe needed for its fill. */
@@ -144,6 +147,15 @@ class Cache : public BaseCache
     std::deque<DeferredFill> deferredFills;
     std::deque<VictimReservation> victimReservations;
     EventFunctionWrapper victimProbeEvent;
+    const unsigned sourceEntries;
+    std::vector<unsigned> sourceOccupancy;
+
+    // Shared across all L2 banks that probe this L1D.
+    const unsigned probeEntries;
+    const unsigned ackEntries;
+    std::deque<Tick> probeDepartures;
+    std::multiset<Tick> ackDepartures;
+    Tick nextProbeIssue = 0;
 
     void scheduleVictimEvent(Tick when);
     bool isReservedVictimWay(const CacheBlk *blk) const override;
@@ -205,6 +217,8 @@ class Cache : public BaseCache
     {
         PacketPtr bufferedRequest = nullptr;
         Cache *cleanReceiver = nullptr;
+        bool queued = false;
+        bool waitForIssue = false;
     };
 
     /** Instantiates a basic cache object. */

@@ -1365,6 +1365,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
         statistics::Scalar victimProbeReservations;
         statistics::Scalar victimProbeReservedConflicts;
         statistics::Scalar victimProbeDeferred;
+        statistics::Scalar victimSourceFull;
+        statistics::Scalar victimQueueFull;
+        statistics::Scalar victimAckFull;
         statistics::Scalar victimProbeOverlaps;
 
         /** Number of bytes received */

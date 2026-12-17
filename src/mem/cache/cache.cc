@@ -74,8 +74,13 @@ namespace gem5
 
 Cache::Cache(const CacheParams &p)
     : BaseCache(p, p.system->cacheLineSize()),
-      victimProbeEvent([this] { retryDeferredFills(); }, name())
+      victimProbeEvent([this] { retryDeferredFills(); }, name()),
+      sourceEntries(p.victim_source_entries),
+      sourceOccupancy(getActualSliceNum(), 0),
+      probeEntries(p.victim_probe_entries), ackEntries(p.victim_ack_entries)
 {
+    fatal_if(!sourceEntries || !probeEntries || !ackEntries,
+             "%s: victim queue capacities must be positive", name());
     assert(p.tags);
     assert(p.replacement_policy);
     fatal_if(inclusiveVictimProbe &&
@@ -314,6 +319,16 @@ Cache::tryTimingResp(DeferredFill &deferred)
          mshr->wasWholeLineWrite);
     const bool allocate = fill && shouldAllocateFill(*mshr);
 
+    auto &queued = sourceOccupancy[(pkt->getAddr() / blkSize) %
+                                   sourceOccupancy.size()];
+    // Revalidate a queued victim on every attempt. If it changed or its
+    // holder disappeared, no SourceB credit may survive the retry.
+    bool was_queued = deferred.queued;
+    if (was_queued) {
+        assert(queued);
+        --queued;
+        deferred.queued = false;
+    }
     if (isReservedVictimLine(pkt->getAddr(), pkt->isSecure())) {
         // The target line is being replaced; wait for the eviction so
         // the reserved way's data stays consistent.
@@ -326,6 +341,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
         victim = deferred.victim;
         if (!victim || (victim->isValid() &&
                 curTick() - victim->getAge() != deferred.victimInserted)) {
+            was_queued = false;
             std::vector<CacheBlk *> evictions;
             victim = tags->findVictim(pkt, pkt->isSecure(), blkSize * 8,
                                       evictions);
@@ -370,6 +386,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
         }
         Packet probe(req, MemCmd::ReadExReq, blkSize);
         VictimProbeState state;
+        state.queued = was_queued;
         if (can_receive_clean) {
             state.cleanReceiver = this;
         }
@@ -379,8 +396,24 @@ Cache::tryTimingResp(DeferredFill &deferred)
         probe.setVictimProbe();
         cpuSidePort.sendTimingSnoopReq(&probe);
 
+        if (state.waitForIssue) {
+            if (queued < sourceEntries) {
+                ++queued;
+                deferred.queued = true;
+            } else {
+                ++stats.victimSourceFull;
+            }
+            ++stats.victimProbeDeferred;
+            return false;
+        }
         if (probe.needsVictimProbeRetry()) {
-            return handleBusyVictim(deferred, *mshr);
+            const bool completed = handleBusyVictim(deferred, *mshr);
+            if (!completed && was_queued) {
+                // A grant conflict prevents issue, retaining the SourceB slot.
+                ++queued;
+                deferred.queued = true;
+            }
+            return completed;
         }
 
         if (probe.isResponse()) {
@@ -548,7 +581,28 @@ Cache::recvVictimProbe(PacketPtr pkt)
     WriteQueueEntry *wb_entry = writeBuffer.findMatch(addr, secure);
     PacketPtr wb = wb_entry ? wb_entry->getTarget()->pkt : nullptr;
     auto *probe_state = pkt->findNextSenderState<VictimProbeState>();
-    PacketPtr buffered = probe_state ? probe_state->bufferedRequest : nullptr;
+    assert(probe_state);
+    while (!probeDepartures.empty() && probeDepartures.front() <= curTick()) {
+        probeDepartures.pop_front();
+    }
+    while (!ackDepartures.empty() && *ackDepartures.begin() <= curTick()) {
+        ackDepartures.erase(ackDepartures.begin());
+    }
+    if (probeDepartures.size() >= probeEntries) {
+        ++stats.victimQueueFull;
+        probe_state->waitForIssue = true;
+        return;
+    }
+    if (ackDepartures.size() >= ackEntries) {
+        ++stats.victimAckFull;
+        probe_state->waitForIssue = true;
+        return;
+    }
+    if (curTick() < nextProbeIssue) {
+        probe_state->waitForIssue = true;
+        return;
+    }
+    PacketPtr buffered = probe_state->bufferedRequest;
     const bool buffered_downstream = mshr && buffered &&
         buffered->findNextSenderState<MSHR>() == mshr;
     if ((mshr && mshr->inService && !buffered_downstream) ||
@@ -597,6 +651,11 @@ Cache::recvVictimProbe(PacketPtr pkt)
         // An absent line also acknowledges a probe selected by the filter.
         pkt->cmd = MemCmd::InvalidateResp;
     }
+    // Approximate MainPipe admission at the end of the L1D lookup.
+    // Reserve response capacity up front for this synchronous snoop.
+    nextProbeIssue = clockEdge(Cycles(1));
+    probeDepartures.push_back(curTick() + pkt->headerDelay +
+                              lookupLatency * clockPeriod());
     pkt->snoopDelay = (lookupLatency + forwardLatency) * clockPeriod();
     if (blk) {
         invalidateBlock(blk);

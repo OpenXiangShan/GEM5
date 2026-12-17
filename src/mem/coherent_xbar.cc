@@ -654,9 +654,15 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
             return;
         }
 
+        // SourceB holds a task until the shared L1D accepts channel B.
+        // A filter miss consumes neither a queue slot nor a bandwidth slot.
+        if (!state->queued) {
+            state->waitForIssue = true;
+            return;
+        }
         const auto request_cmd = pkt->cmdToIndex();
         port.sendTimingSnoopReq(pkt);
-        if (pkt->needsVictimProbeRetry()) {
+        if (state->waitForIssue || pkt->needsVictimProbeRetry()) {
             return;
         }
         assert(pkt->isResponse());
@@ -670,6 +676,8 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
         pkt->headerDelay += pkt->snoopDelay;
         pkt->snoopDelay = 0;
         calcPacketTiming(pkt, snoopResponseLatency * clockPeriod());
+        victimProbeDcache->ackDepartures.insert(
+            curTick() + pkt->headerDelay + pkt->payloadDelay);
         ++snoops;
         transDist[pkt->cmdToIndex()]++;
         if (pkt->hasData()) {
