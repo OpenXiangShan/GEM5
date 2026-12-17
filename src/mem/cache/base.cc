@@ -304,7 +304,7 @@ BaseCache::CacheResponsePort::clearBlocked()
     blocked = false;
     if (mustSendRetry) {
         // @TODO: need to find a better time (next cycle?)
-        cache.schedule(sendRetryEvent, curTick() + 1);
+        cache.reschedule(sendRetryEvent, curTick() + 1, true);
     }
 }
 
@@ -3951,6 +3951,18 @@ BaseCache::CpuSidePort::recvTimingSnoopResp(PacketPtr pkt)
 
 
 bool
+BaseCache::CpuSidePort::tryAccessSlice(PacketPtr pkt)
+{
+    const int slice = cache.getSliceIdx(pkt->getAddr());
+    if (slice >= 0 && cache.cacheLevel != 1 &&
+        cache.checkSLiceBusy(pkt, slice)) {
+        cache.reschedule(sendRetryEvent, cache.nextCycle(), true);
+        return false;
+    }
+    return true;
+}
+
+bool
 BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
 {
     if (cache.system->bypassCaches() || pkt->isExpressSnoop()
@@ -3967,6 +3979,9 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
         // when the cache unblocks.
         if (cache.hitUnderBlock && cache.probeHit(pkt) &&
             cache.tryAccessTag(pkt)) {
+            if (!tryAccessSlice(pkt)) {
+                return false;
+            }
             cache.incHitUnderBlockServed();
             return true;
         }
@@ -3980,7 +3995,7 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
             // buffer entry; let it update the line while the cache is
             // blocked by another cause.
             if ((!mshr || companion) && cache.tryAccessTag(pkt)) {
-                return true;
+                return tryAccessSlice(pkt);
             }
         }
         mustSendRetry = true;
@@ -4027,17 +4042,8 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
         DPRINTF(TagReadFail, "tryAccessTag fails addr: %lx\n", pkt->getAddr());
         return false;
     }
-    int sliceidx = cache.getSliceIdx(pkt->getAddr());
-    if (sliceidx >= 0 && cache.cacheLevel != 1) {
-        if (cache.checkSLiceBusy(pkt, sliceidx)) {
-            //no more buffer
-            if (sendRetryEvent.scheduled()) {
-                cache.reschedule(sendRetryEvent, cache.nextCycle());
-            } else {
-                cache.schedule(sendRetryEvent, cache.nextCycle());
-            }
-            return false;
-        }
+    if (!tryAccessSlice(pkt)) {
+        return false;
     }
     mustSendRetry = false;
     return true;

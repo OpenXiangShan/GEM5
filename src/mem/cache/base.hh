@@ -346,6 +346,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
       protected:
         virtual bool recvTimingSnoopResp(PacketPtr pkt) override;
 
+        bool tryAccessSlice(PacketPtr pkt);
+
         virtual bool tryTiming(PacketPtr pkt) override;
 
         virtual bool recvTimingReq(PacketPtr pkt) override;
