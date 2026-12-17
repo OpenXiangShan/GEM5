@@ -1,9 +1,17 @@
 name: Manual Performance Test
-run-name: ${{ format('{0} - {1} - {2}{3} - {4} - {5} [{6}]', inputs.note || 'Manual Performance Test', inputs.configuration, startsWith(inputs.benchmark_type, 'custom') && inputs.checkpoint_path && format('{0} [{1}]', inputs.benchmark_type, inputs.checkpoint_path) || inputs.benchmark_type, inputs.specific_benchmarks && format(' ({0})', inputs.specific_benchmarks) || '', inputs.branch || github.ref_name, inputs.extra_args || 'no-extra-args', inputs.distributed_servers && 'distributed' || 'local') }}
+run-name: ${{ inputs.evaluation_mode == 'smt-fairness' && format('SMT fairness - A+B {0} - {1}', inputs.specific_benchmarks || 'smoke', github.ref_name) || format('{0} - {1} - {2}{3} - {4} - {5} [{6}]', inputs.note || 'Manual Performance Test', inputs.configuration, startsWith(inputs.benchmark_type, 'custom') && inputs.checkpoint_path && format('{0} [{1}]', inputs.benchmark_type, inputs.checkpoint_path) || inputs.benchmark_type, inputs.specific_benchmarks && format(' ({0})', inputs.specific_benchmarks) || '', inputs.branch || github.ref_name, inputs.extra_args || 'no-extra-args', inputs.distributed_servers && 'distributed' || 'local') }}
 
 on:
   workflow_dispatch:
     inputs:
+      evaluation_mode:
+        description: 'SMT fairness uses both ideal configs and fixed A+B inputs. Choose points with specific_benchmarks.'
+        type: choice
+        required: true
+        default: performance
+        options:
+          - performance
+          - smt-fairness
       note:
         description: 'Title prefix for this manual perf run'
         required: false
@@ -60,7 +68,7 @@ on:
         type: string
         default: ''
       specific_benchmarks:
-        description: 'Specific benchmarks to run (comma-separated, eg. "mcf,gcc"), leave empty to run all'
+        description: 'Performance filters, e.g. mcf,gcc (empty runs all). Fairness accepts exact comma-separated overlap names, smoke (default 3) or overlap (71).'
         required: false
         type: string
         default: ''
@@ -91,6 +99,7 @@ on:
 
 jobs:
   perf_test:
+    if: inputs.evaluation_mode != 'smt-fairness'
     uses: ./.github/workflows/gem5-perf-template.yml
     with:
       config_path: ${{ contains(inputs.benchmark_type, '-smt-') && 'configs/example/smt_idealkmhv3.py' || format('configs/example/{0}', inputs.configuration) }}
@@ -105,3 +114,61 @@ jobs:
       pr_sha: ${{ inputs.branch || github.sha }}
       check_result: true
       timeout_minutes: 720
+
+  smt_fairness:
+    if: inputs.evaluation_mode == 'smt-fairness'
+    name: SMT fairness (A+B overlap)
+    runs-on: [self-hosted, node]
+    permissions:
+      contents: read
+    timeout-minutes: 720
+    env:
+      OUT: ${{ github.workspace }}/ab-fairness
+      PYTHONDONTWRITEBYTECODE: '1'
+      GEM5_HOME: ${{ github.workspace }}
+    steps:
+      - name: Check dispatch settings
+        if: >-
+          (inputs.branch && inputs.branch != github.ref_name && inputs.branch != github.sha)
+          || inputs.extra_args || inputs.gcbv_ref_so || inputs.distributed_servers
+          || inputs.checkpoint_path || inputs.json_path
+        run: |
+          echo "::error::Select the tested ref in Run workflow. Fairness uses the packaged A+B inputs and a single runner. Leave performance overrides empty."
+          exit 1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify A+B inputs and freeze the selected points
+        id: prepare
+        env:
+          POINTS: ${{ inputs.specific_benchmarks || 'smoke' }}
+        run: |
+          python3 -u -m util.xs_scripts.smt_fairness.run_ab --output "$OUT" \
+            --stage prepare --points="$POINTS" --warmup 100000 --maxinsts 500000
+      - uses: ./.github/actions/build-dramsim
+      - name: Build GEM5 once
+        run: scons build/RISCV/gem5.opt --gold-linker -j48
+      - name: Run and validate Full1, SoloA and SoloB for each hart
+        run: python3 -u -m util.xs_scripts.smt_fairness.run_ab --output "$OUT" --stage baselines --jobs 6
+      - name: Run and validate PairA and PairB
+        run: python3 -u -m util.xs_scripts.smt_fairness.run_ab --output "$OUT" --stage pairs --jobs 6
+      - name: Analyze fairness and progress
+        run: |
+          python3 -u -m util.xs_scripts.smt_fairness.run_ab --output "$OUT" --stage analyze
+          cat "$OUT/results/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive reports and diagnostic inputs
+        if: always() && steps.prepare.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: smt-fairness-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            ab-fairness/*.json
+            ab-fairness/results/
+            ab-fairness/runs/**/log.txt
+            ab-fairness/runs/**/m5out/config.ini
+            ab-fairness/runs/**/m5out/config.json
+            ab-fairness/runs/**/m5out/stats.txt
+            ab-fairness/runs/**/m5out/system.cpu.smt_progress.csv

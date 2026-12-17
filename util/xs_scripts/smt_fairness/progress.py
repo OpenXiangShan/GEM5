@@ -67,7 +67,7 @@ def _last_epoch(path: Path) -> list[dict[str, int]]:
     return rows
 
 
-def _merge_windows(
+def merge_windows(
     path: Path, period: int, interval: int, cycles: float, counts: list[float]
 ) -> list[dict[str, int]]:
     """Validate the final epoch and add raw counters before computing ratios."""
@@ -136,7 +136,7 @@ def evaluate_progress(
     if not all(math.isfinite(ipc) and ipc > 0 for ipc in solo):
         raise FairnessError(f"Pair{mode}: progress requires positive Solo IPC")
     interval = settings["interval_cycles"]
-    windows = _merge_windows(stats.with_name(SAMPLE_FILE), period, interval, cycles, counts)
+    windows = merge_windows(stats.with_name(SAMPLE_FILE), period, interval, cycles, counts)
     labels = dict(pair=pair, mode=mode, baseline=f"Solo{mode}",
                   workload0=by_tid[0]["workload"], workload1=by_tid[1]["workload"])
     rows = []

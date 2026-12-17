@@ -328,9 +328,9 @@ def _manifest_from_payload(
         if not isinstance(measurement, dict):
             raise FairnessError(f"{label}.measurement must be an object")
         mode = measurement.get("mode")
-        if mode not in (None, "fixed_work", "fixed_cycle"):
+        if mode not in (None, "fixed_work", "fixed_cycle", "first_thread_limit"):
             raise FairnessError(
-                f"{label}.measurement.mode must be fixed_work or fixed_cycle"
+                f"{label}.measurement.mode must be fixed_work, fixed_cycle or first_thread_limit"
             )
         target_insts = measurement.get("target_insts")
         if target_insts is not None and (

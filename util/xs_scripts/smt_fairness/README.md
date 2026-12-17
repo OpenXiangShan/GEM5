@@ -30,6 +30,85 @@ statistics. It also consumes the CPU's per-thread no-progress counters and
 available ROB/LSQ, stall, borrow/donor, and queue-pressure statistics for
 causal attribution.
 
+## Running A+B overlap checkpoints
+
+From the repository root with a current RISCV build and the shared NFS mount,
+use a fresh output directory for each run.
+
+```bash
+python3 -u -m util.xs_scripts.smt_fairness.run_ab \
+    --points smoke --jobs 6 --output work/ab-smoke
+```
+
+The same experiment is available in `manual-perf.yml`. Select a workflow
+ref that contains the changes and set `evaluation_mode` to `smt-fairness`.
+Leave the performance overrides and `branch` empty. The fairness job checks
+out the dispatch SHA, builds once on one self-hosted node, runs the
+baselines, runs the pairs, and publishes the analysis in the job summary
+and artifact. The default `performance` job is independent of this experiment.
+
+```bash
+gh workflow run manual-perf.yml --repo OpenXiangShan/GEM5 \
+    --ref feat/smt-fairness-stats -f evaluation_mode=smt-fairness \
+    -f specific_benchmarks=smoke
+```
+
+Both `--points` and `specific_benchmarks` accept the following selections.
+
+| Selection | Points |
+| --- | --- |
+| `smoke` or omitted | Highest weight in each combination, points 282, 1968 and 638 |
+| `overlap` | All 71 overlap points, 426 baselines followed by 142 paired runs |
+| Comma-separated names | Exact unique names from column one of `overlap.lst`, e.g. `spec06_bzip2_chicken__gcc_g23_282` |
+
+The runner checks the pinned A+B-130-1217 manifest, selected checkpoint
+hashes, dual-hart state slots, restorers and 8 GiB multi-context NEMU REF.
+Each run uses the same checkpoint, one CPU, 8 GiB and the 8-channel DDR4
+configuration. Full1 uses `idealkmhv3.py` with one hardware thread and its
+default compressed ROB. Solo and Pair use `smt_idealkmhv3.py` with 352 ROB
+entries. A uses dynamic sharing and B enables SpMT.
+
+Each guest gets separate Full1, SoloA and SoloB runs. Full1 maps the
+selected guest to TID 0 and preserves its mhartid and CLINT slot. Solo
+leaves the guest in its original SMT slot. The sibling stays inactive
+from reset. Each first commit outside the first MiB must match the PC in
+the corresponding checkpoint slot. A wrong PC, active Solo sibling, early
+exit or incomplete stats block fails the stage. Pair runs start only after
+all selected baselines pass. Use `--stage prepare`, `baselines`, `pairs`
+and `analyze` in order to run individual stages with the same output path.
+Specify points and limits only in the prepare step.
+
+The short validation window uses `--warmup 100000 --maxinsts 500000`.
+The first thread reaching warmup resets the counters and the first reaching
+the total limit ends simulation. With `first_thread_limit`, 400000 is the
+nominal target. Check `pairs.json` for actual ROI counts and
+`results/pair_metrics.csv` for per-thread completion ratios. Use longer
+validated windows for performance studies. The progress period is 10000
+cycles and the example slowdown limit is 1.5. The short run only tests
+the pipeline. The existing analyzer produces per-point summaries and
+progress windows. `results/weighted.csv` normalizes selected weights
+within each combination, then averages the combinations equally. It
+describes only the selected overlap points.
+
+### Rebuilding the single-participant restorer
+
+The shared runtime is a separate one-MiB overlay in
+`/nfs/home/duxingyu/smt-A-pluse-B-checkpoints/fairness-runtime-1217/gcpt-single.bin`.
+To reproduce it in a new file use LibCheckpoint
+`2115c400af664ba06c57114db39a777ee7e5f1d0` with its nanopb submodule,
+protoc and riscv64-linux-gnu GCC 13.
+
+```bash
+python3 util/xs_scripts/smt_fairness/build_ab_restorer.py \
+    ~/NEMU/resource/LibCheckpoint work/gcpt-single-check.bin
+python3 -B -m unittest discover -s util/xs_scripts/smt_fairness
+```
+
+The builder patches a temporary copy to initialize BSS on the selected
+guest and release the restore barrier with one participant. It leaves
+the original dual-hart slots, payload, QEMU and upstream sources intact.
+Compare the printed hash to `SINGLE_SHA` in `run_ab.py` before deployment.
+
 ## Manifest
 
 Paths may be absolute or relative to the manifest file.
