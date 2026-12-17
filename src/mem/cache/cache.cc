@@ -1611,9 +1611,21 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
     if (tgt_pkt->cmd == MemCmd::HardPFReq && forwardSnoops) {
         DPRINTF(Cache, "%s: MSHR %s\n", __func__, tgt_pkt->print());
 
-        // we should never have hardware prefetches to allocated
-        // blocks
-        assert(!tags->findBlock(mshr->blkAddr, mshr->isSecure));
+        // Only remove the prefetch target. A demand may have merged while
+        // the MSHR was waiting for the downstream port.
+        auto squashPrefetch = [this, mshr, tgt_pkt] {
+            if (mshrQueue.forceDeallocateTarget(mshr) &&
+                !hasPartitionedL1IMSHRs()) {
+                clearBlocked(Blocked_NoMSHRs);
+            }
+            delete tgt_pkt;
+        };
+
+        // A dirty writeback can install the line after the S3 lookup.
+        if (tags->findBlock(mshr->blkAddr, mshr->isSecure)) {
+            squashPrefetch();
+            return false;
+        }
 
         // We need to check the caches above us to verify that
         // they don't have a copy of this block in the dirty state
@@ -1628,12 +1640,6 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
         // state
         snoop_pkt.senderState = mshr;
         cpuSidePort.sendTimingSnoopReq(&snoop_pkt);
-
-        // Check to see if the prefetch was squashed by an upper cache (to
-        // prevent us from grabbing the line) or if a Check to see if a
-        // writeback arrived between the time the prefetch was placed in
-        // the MSHRs and when it was selected to be sent or if the
-        // prefetch was squashed by an upper cache.
 
         // It is important to check cacheResponding before
         // prefetchSquashed. If another cache has committed to
@@ -1661,17 +1667,7 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
                     "Deallocating mshr target %#x.\n",
                     mshr->blkAddr);
 
-            // Deallocate the mshr target
-            if (mshrQueue.forceDeallocateTarget(mshr) &&
-                !hasPartitionedL1IMSHRs()) {
-                // Clear block if this deallocation resulted freed an
-                // mshr when all had previously been utilized
-                clearBlocked(Blocked_NoMSHRs);
-            }
-
-            // given that no response is expected, delete Request and Packet
-            delete tgt_pkt;
-
+            squashPrefetch();
             return false;
         }
     }

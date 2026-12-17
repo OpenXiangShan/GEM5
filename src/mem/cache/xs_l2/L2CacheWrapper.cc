@@ -162,7 +162,13 @@ L2CacheWrapper::processSendPrefetchEvent()
     auto slice_id = getSliceId(pkt->getAddr());
 
     if (upper_req_blocked) {
-        DPRINTF(L2CacheWrapper, "Upper req is blocked, dropping prefetch for addr %#x\n", pkt->getAddr());
+        DPRINTF(L2CacheWrapper, "Upper req is blocked, holding prefetch %#x\n",
+                pkt->getAddr());
+        return;
+    }
+
+    if (!slice_accessors[slice_id]->canAcceptPrefetch(pkt)) {
+        scheduleSendPrefetch();
         return;
     }
 
@@ -282,7 +288,8 @@ L2CacheWrapper::sendSlicePrefetch(PortID id, PacketPtr incoming)
     auto &slice = slicePrefetchStates[id];
     const bool slotWasOccupied = slice.pending != nullptr;
     slice.fillSendSlot(incoming);
-    if (slice.canSend(curCycle())) {
+    if (slice.canSend(curCycle()) &&
+        slice_accessors[id]->canAcceptPrefetch(slice.pending)) {
         const Addr addr = slice.pending->getAddr();
         if (slice_cpuside_ports[id].sendTimingReq(slice.pending)) {
             slice.pending = nullptr;
@@ -496,6 +503,7 @@ L2CacheWrapper::SliceCPUSidePort::recvReqRetry()
         if (owner.upper_req_blocked) {
             owner.upper_req_blocked = false;
             owner.cpu_side_port.sendRetryReq();
+            owner.scheduleSendPrefetch();
         }
     }
 }

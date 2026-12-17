@@ -1,8 +1,6 @@
 #ifndef __MEM_CACHE_PREFETCH_FORWARDER_HH__
 #define __MEM_CACHE_PREFETCH_FORWARDER_HH__
 
-#include <queue>
-
 #include "base/types.hh"
 #include "mem/cache/prefetch/base.hh"
 #include "params/PrefetcherForwarder.hh"
@@ -14,17 +12,11 @@ namespace gem5
 namespace prefetch
 {
 
-/**
- * @brief Forwarder for prefetcher
- *
- * This class is used to forward the prefetch requests to the real prefetcher.
- * It is used to implement the prefetcher for the L2 cache.
- */
+/** Forward slice training, admission and feedback to the L2 prefetcher. */
 class PrefetcherForwarder : public Base
 {
   private:
     Base *real_pf;
-    std::queue<PacketPtr> prefetch_queue;
 
   public:
     PrefetcherForwarder(const PrefetcherForwarderParams &p);
@@ -43,9 +35,10 @@ class PrefetcherForwarder : public Base
     void notify(const PacketPtr &pkt, const PrefetchInfo &pfi) override;
     void probeNotify(const PacketPtr &pkt, bool miss) override;
 
-    PacketPtr getPacket() override;
-    bool hasPendingPacket() override;
-    Tick nextPrefetchReadyTime() const override;
+    // The slice MainPipe owns prefetch packets. Proxy policy and feedback.
+    PacketPtr getPacket() override { return nullptr; }
+    bool hasPendingPacket() override { return false; }
+    Tick nextPrefetchReadyTime() const override { return MaxTick; }
 
     lldp::Hint loadTrain(const PacketPtr &pkt, bool miss) override
     { return real_pf ? real_pf->loadTrain(pkt, miss) : lldp::Hint(); }
@@ -85,7 +78,9 @@ class PrefetcherForwarder : public Base
     void pfHitInCache(PrefetchSourceType pf_type) override;
     void pfHitInWB(PrefetchSourceType pf_type) override;
 
-    void recvPrefetchFromCache(const PacketPtr &pkt) override;
+    bool admitIncomingPrefetchPacket(const PacketPtr &pkt) override;
+    using Base::recordIssuedPrefetchStats;
+    void recordIssuedPrefetchStats(const PacketPtr &pkt) override;
     bool shouldDropStaleFill(const PacketPtr &pkt) const override;
     void notifyStaleFillDropped() override;
     void notifyStaleMshrCanceled() override;

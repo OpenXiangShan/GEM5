@@ -45,6 +45,7 @@
 #ifndef __MEM_CACHE_MSHR_QUEUE_HH__
 #define __MEM_CACHE_MSHR_QUEUE_HH__
 
+#include <algorithm>
 #include <string>
 
 #include "base/types.hh"
@@ -177,6 +178,15 @@ class MSHRQueue : public Queue<MSHR>
         // keep regressions unchanged
         return allocated + extra < numEntries -
             (numReserve + 1 + demandReserve);
+    }
+
+    bool canPrefetchL2(int in_flight) const
+    {
+        // The L2 request buffer leaves three MSHRs for demand traffic.
+        // Count prefetches still waiting for their directory lookup.
+        const int capacity = numEntries - numReserve;
+        const int limit = capacity - std::max(3, 1 + demandReserve);
+        return allocated + in_flight < std::max(1, limit);
     }
 
     /**

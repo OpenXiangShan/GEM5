@@ -1,5 +1,7 @@
 #include "mem/cache/xs_l2/RequestBuffer.hh"
 
+#include <algorithm>
+
 #include "base/trace.hh"
 
 namespace gem5
@@ -9,6 +11,13 @@ RequestBuffer::RequestBuffer(unsigned size)
 {
 }
 
+RequestBuffer::~RequestBuffer()
+{
+    for (const auto &entry : buffer) {
+        if (entry.source == TaskSource::L2PF)
+            delete entry.pkt;
+    }
+}
 
 bool
 RequestBuffer::isFull() const
@@ -28,6 +37,32 @@ RequestBuffer::size() const
     return buffer.size();
 }
 
+bool
+RequestBuffer::canAcceptPrefetch() const
+{
+    // Only throttle intake. Buffered prefetches must still be able to issue.
+    return !isFull() && size() < 2;
+}
+
+bool
+RequestBuffer::hasMatch(PacketPtr pkt, unsigned block_size) const
+{
+    return std::any_of(buffer.begin(), buffer.end(), [=](const Entry &entry) {
+        return entry.pkt->matchBlockAddr(pkt, block_size);
+    });
+}
+
+unsigned
+RequestBuffer::nextReady(bool allow_prefetch) const
+{
+    unsigned index = 0;
+    while (!allow_prefetch && index < size() &&
+           buffer[index].source == TaskSource::L2PF) {
+        ++index;
+    }
+    return index;
+}
+
 void
 RequestBuffer::push(PacketPtr pkt, TaskSource source)
 {
@@ -36,17 +71,10 @@ RequestBuffer::push(PacketPtr pkt, TaskSource source)
 }
 
 void
-RequestBuffer::pop()
+RequestBuffer::pop(unsigned index)
 {
-    fatal_if(empty(), "RequestBuffer is empty");
-    buffer.pop_front();
-}
-
-RequestBuffer::Entry
-RequestBuffer::front() const
-{
-    fatal_if(empty(), "RequestBuffer is empty");
-    return buffer.front();
+    assert(index < size());
+    buffer.erase(buffer.begin() + index);
 }
 
 } // namespace gem5

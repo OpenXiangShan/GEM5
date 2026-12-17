@@ -776,17 +776,6 @@ BaseCache::recvTimingReq(PacketPtr pkt)
         return;
     }
 
-    if (pkt->cmd == MemCmd::HardPFReq) {
-        if (prefetcher) {
-            prefetcher->recvPrefetchFromCache(pkt);
-            const Tick ready = std::max(prefetcher->nextPrefetchReadyTime(),
-                curTick() + cyclesToTicks(Cycles(lookupLatency)));
-            if (ready != MaxTick)
-                schedMemSideSendEvent(ready);
-        }
-        return;
-    }
-
     // anything that is merely forwarded pays for the forward latency and
     // the delay provided by the crossbar
     Tick forward_time = clockEdge(forwardLatency) + pkt->headerDelay;
@@ -1044,24 +1033,58 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
                 auto packet = std::make_shared<std::unique_ptr<Packet>>(pkt);
                 req.onS2Issue = [this, packet](Tick) {
                     using Result = o3::LSQ::DcacheMainPipeS2Result;
-                    bool hit = false;
-                    handlePrefetch(packet->release(), hit);
-                    return hit ? Result::GoToS3 : Result::ExitPipe;
+                    auto result = handlePrefetch(
+                        std::move(*packet), PrefetchIssuePath::L1DMainPipe);
+                    return result.status == PrefetchOutcome::CacheHit ?
+                        Result::GoToS3 : Result::ExitPipe;
                 };
                 return req;
             });
     }
 }
 
-MSHR *
-BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
+bool
+BaseCache::canAcceptL2Prefetch(int pending) const
 {
-    std::unique_ptr<Packet> packet(pkt);
-    const bool main_pipe = usesDcachePrefetchMainPipe();
+    return !isPrefetchIssueBlocked() && mshrQueue.canPrefetchL2(pending);
+}
+
+bool
+BaseCache::hasMatchingL2Miss(PacketPtr pkt) const
+{
+    auto *mshr = mshrQueue.findMatch(pkt->getBlockAddr(blkSize),
+                                     pkt->isSecure());
+    if (!mshr || !mshr->hasTargets())
+        return false;
+
+    const auto *target = mshr->getTarget()->pkt;
+    return target->isRead() || target->isUpgrade();
+}
+
+bool
+BaseCache::admitL2Prefetch(PacketPtr pkt)
+{
+    calReqInterval(pkt);
+    return prefetcher && prefetcher->admitIncomingPrefetchPacket(pkt);
+}
+
+BaseCache::PrefetchOutcome
+BaseCache::issueL2Prefetch(std::unique_ptr<Packet> pkt)
+{
+    prefetcher->recordIssuedPrefetchStats(pkt.get());
+    return handlePrefetch(std::move(pkt), PrefetchIssuePath::L2MainPipe).status;
+}
+
+BaseCache::PrefetchResult
+BaseCache::handlePrefetch(std::unique_ptr<Packet> packet, PrefetchIssuePath path)
+{
+    PacketPtr pkt = packet.get();
+    const bool main_pipe = path != PrefetchIssuePath::MemSide;
     const Addr addr = pkt->getBlockAddr(blkSize);
     const auto source = pkt->req->getXsMetadata().prefetchSource;
     const CacheBlk *blk = tags->findBlock(addr, pkt->isSecure());
-    hit = blk && (!main_pipe || blk->isSet(CacheBlk::ReadableBit));
+    const bool hit = blk && (path != PrefetchIssuePath::L1DMainPipe ||
+                             blk->isSet(CacheBlk::ReadableBit));
     const char *late = nullptr;
     if (hit) {
         prefetcher->pfHitInCache(source);
@@ -1078,24 +1101,24 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
             prefetcher->streamPflate();
         DPRINTF(HWPrefetch, "%s prefetch %#x hit in %s\n",
                 main_pipe ? "MainPipe" : "Classic", addr, late);
-        return nullptr;
+        return {hit ? PrefetchOutcome::CacheHit : PrefetchOutcome::Redundant};
     }
 
     // A failed store upgrade may leave a valid tag without read permission.
     // The prefetch sender requires the block to be absent on allocation.
     if (blk || !canAllocateL1IMSHR(pkt))
-        return nullptr;
+        return {PrefetchOutcome::Redundant};
 
     if (main_pipe) {
         if (!canPrefetch()) {
             DPRINTF(HWPrefetch,
                     "MainPipe prefetch %#x rejected: MSHR capacity\n", addr);
-            return nullptr;
+            return {PrefetchOutcome::NoMSHR};
         }
         if (!tryAcquireMSHRCycle()) {
             DPRINTF(HWPrefetch,
                     "MainPipe prefetch %#x rejected: MSHR bandwidth\n", addr);
-            return nullptr;
+            return {PrefetchOutcome::NoMSHR};
         }
     }
 
@@ -1103,9 +1126,13 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
             main_pipe ? "MainPipe" : "Classic", addr);
     assert(pkt->req->requestorId() < system->maxRequestors());
     stats.cmdStats(pkt).mshrMisses[pkt->req->requestorId()]++;
-    // S2 is outside the send arbiter, so schedule the outbound request.
-    return allocateMissBuffer(packet.release(),
-                              main_pipe ? clockEdge() : curTick(), main_pipe);
+    // A pipeline miss enters the ready list independently of port retries.
+    const Tick ready = main_pipe ? clockEdge() : curTick();
+    auto *mshr = allocateMissBuffer(packet.release(), ready,
+                                    path == PrefetchIssuePath::L1DMainPipe);
+    if (path == PrefetchIssuePath::L2MainPipe)
+        schedMemSideSendEvent(ready);
+    return {PrefetchOutcome::Allocated, mshr};
 }
 
 void
@@ -1828,9 +1855,10 @@ BaseCache::getNextQueueEntry()
                 ++stats.prefetchTagReadFails;
         }
         if (pkt) {
-            bool hit = false;
-            if (auto *mshr = handlePrefetch(pkt, hit))
-                return mshr;
+            auto result = handlePrefetch(std::unique_ptr<Packet>(pkt),
+                                         PrefetchIssuePath::MemSide);
+            if (result.mshr)
+                return result.mshr;
         } else {
             DPRINTF(HWPrefetch, "No prefetch packet obtained\n");
         }
