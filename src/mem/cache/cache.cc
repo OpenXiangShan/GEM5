@@ -297,6 +297,9 @@ Cache::doWritebacksAtomic(PacketList& writebacks)
 void
 Cache::acceptProbeData(CacheBlk *blk, PacketPtr probe)
 {
+    panic_if(blk->isSet(CacheBlk::DataAbsentBit) &&
+             (!probe->isResponse() || !probe->hasData()),
+             "%s: missing dirty owner for %#lx", name(), probe->getAddr());
     if (probe->isResponse() && probe->hasData()) {
         updateBlockData(blk, probe, true);
         blk->setCoherenceBits(CacheBlk::DirtyBit);
@@ -320,11 +323,18 @@ Cache::prepareTimingAccess(PacketPtr pkt)
     const Addr addr = pkt->getBlockAddr(blkSize);
     const bool secure = pkt->isSecure();
     MSHR *pending = mshrQueue.findMatch(addr, secure);
+    // A permission grant cannot supply another target. Retry after the
+    // owner has been established, including on a resident upgrade.
+    if (pending && (isWholeLineWriteAcquire(pkt) ||
+                    isWholeLineWriteAcquire(pending->getTarget()->pkt))) {
+        return false;
+    }
+
     auto *owner = pkt->isFromStrictL1D() ? pkt->findNextSenderState<MSHR>()
                                         : nullptr;
     const bool alias = owner && owner->aliasMiss;
     CacheBlk *blk = tags->findBlock(addr, secure);
-    if (!blk || !alias) {
+    if (!blk || (!alias && !blk->isSet(CacheBlk::DataAbsentBit))) {
         return true;
     }
 
@@ -1274,7 +1284,9 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
             if (prefetcher && target.lldpHint.valid && !is_error) {
                 const uint8_t *line = nullptr;
                 unsigned bytes = 0;
-                if (blk && blk->isValid() && (!mshr->isForward || !pkt->hasData())) {
+                if (blk && blk->isValid() && !blk->isSet(CacheBlk::DataAbsentBit) &&
+                    pkt->cmd != MemCmd::InvalidateResp &&
+                    (!mshr->isForward || !pkt->hasData())) {
                     line = blk->data;
                     bytes = blkSize;
                 } else if (pkt->hasData() && pkt->getSize() == blkSize) {
@@ -1590,6 +1602,9 @@ Cache::sendHintViaMSHRTargets(MSHR *mshr, const PacketPtr pkt)
 PacketPtr
 Cache::evictBlock(CacheBlk *blk)
 {
+    panic_if(blk->isSet(CacheBlk::DataAbsentBit),
+             "%s: evicting %#lx without owner data", name(),
+             regenerateBlkAddr(blk));
     PacketPtr pkt = (blk->isSet(CacheBlk::DirtyBit) || writebackClean) ?
         writebackBlk(blk) : cleanEvictBlk(blk);
 
@@ -1828,6 +1843,17 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
         gem5_assert(!(isReadOnly && blk->isSet(CacheBlk::DirtyBit)),
             "Should never have a dirty block in a read-only cache %s\n",
             name());
+    }
+
+    if (blk_valid && blk->isSet(CacheBlk::DataAbsentBit)) {
+        // A deferred snoop may have been promised by this L2 MSHR before
+        // the full write was granted. Its L1D MSHR now owns that promise.
+        panic_if(pkt->isRead() && pkt->needsResponse() &&
+                 !pkt->mustCheckAbove() && !pkt->cacheResponding(),
+                 "%s: no L1D responder for %s", name(), pkt->print());
+        respond = false;
+        DPRINTF(Cache, "L2 owner snoop for %s responding %d\n",
+                pkt->print(), pkt->cacheResponding());
     }
 
     // Invalidate any prefetch's from below that would strip write permissions

@@ -1592,9 +1592,10 @@ BaseCache::functionalAccess(PacketPtr pkt, bool from_cpu_side)
     // we have it, but only declare it satisfied if we are the owner.
 
     // see if we have data at all (owned or otherwise)
-    bool have_data = blk && blk->isValid()
-        && pkt->trySatisfyFunctional(&cbpw, blk_addr, is_secure, blkSize,
-                                     blk->data);
+    bool have_data = blk && blk->isValid() &&
+        !blk->isSet(CacheBlk::DataAbsentBit) &&
+        pkt->trySatisfyFunctional(&cbpw, blk_addr, is_secure, blkSize,
+                                  pkt->isPrint() ? nullptr : blk->data);
 
     // data we have is dirty if marked as such or if we have an
     // in-service MSHR that is pending a modified line
@@ -1636,8 +1637,9 @@ BaseCache::updateBlockData(CacheBlk *blk, const PacketPtr cpkt,
     bool has_old_data)
 {
     DataUpdate data_update(regenerateBlkAddr(blk), blk->isSecure());
+    const bool missing = blk->isSet(CacheBlk::DataAbsentBit);
     if (ppDataUpdate->hasListeners()) {
-        if (has_old_data) {
+        if (has_old_data && !missing) {
             data_update.oldData = std::vector<uint64_t>(blk->data,
                 blk->data + (blkSize / sizeof(uint64_t)));
         }
@@ -1645,6 +1647,12 @@ BaseCache::updateBlockData(CacheBlk *blk, const PacketPtr cpkt,
 
     // Actually perform the data update
     if (cpkt) {
+        if (missing) {
+            assert(cpkt->hasData() && cpkt->getSize() == blkSize);
+            blk->clearCoherenceBits(CacheBlk::DataAbsentBit);
+            blk->setCoherenceBits(CacheBlk::ReadableBit);
+            DPRINTF(Cache, "Restored L2 data from %s\n", cpkt->print());
+        }
         cpkt->writeDataToBlock(blk->data, blkSize);
     }
 
@@ -2109,6 +2117,9 @@ BaseCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk, bool, bool)
     assert(pkt->isRequest());
 
     assert(blk && blk->isValid());
+    panic_if(blk->isSet(CacheBlk::DataAbsentBit) &&
+             (pkt->isRead() || pkt->isWrite()),
+             "%s: missing owner data for %s", name(), pkt->print());
     // Occasionally this is not true... if we are a lower-level cache
     // satisfying a string of Read and ReadEx requests from
     // upper-level caches, a Read will mark the block as shared but we
@@ -2214,6 +2225,12 @@ BaseCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk, bool, bool)
         assert(pkt->hasRespData());
         pkt->setDataFromBlock(blk->data, blkSize);
     } else if (pkt->isUpgrade() || isWholeLineWriteAcquire(pkt)) {
+        if (pkt->isFromStrictL1D() && isWholeLineWriteAcquire(pkt)) {
+            blk->setCoherenceBits(CacheBlk::DataAbsentBit);
+            blk->clearCoherenceBits(CacheBlk::ReadableBit);
+            DPRINTF(Cache, "Permission-only L2 grant for %#lx\n",
+                    pkt->getAddr());
+        }
         // A whole-line write grants ownership to the upstream cache while
         // keeping the inclusive copy in the tags.
         assert(!pkt->hasSharers());
