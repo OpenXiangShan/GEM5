@@ -204,7 +204,6 @@ class Decode
     void moveInstsToBuffer();
     /** Route a whole Fetch packet to the fast or normal arrival path. */
     void routeFetchPacket();
-    unsigned inFlightFetchGroups(ThreadID tid) const;
 
     void checkSquash();
 
@@ -314,11 +313,14 @@ class Decode
     /** Fetch to decode delay. */
     Cycles fetchToDecodeDelay;
 
+    /** Decode to fetch feedback delay for stage backpressure. */
+    Cycles decodeToFetchDelay;
+
     /** Whether packet routing may accept a whole packet early. */
     const bool enableFastFetch;
     /**
      * Use the packet-routing path even with enableFastFetch=false, retaining
-     * normal packet timing, buffering and in-flight group accounting.
+     * normal packet timing and buffering.
      */
     const bool packetRoutingEnabled;
 

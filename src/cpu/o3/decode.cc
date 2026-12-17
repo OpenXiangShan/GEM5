@@ -80,6 +80,7 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
       iewToDecodeDelay(params.iewToDecodeDelay),
       commitToDecodeDelay(params.commitToDecodeDelay),
       fetchToDecodeDelay(params.fetchToDecodeDelay),
+      decodeToFetchDelay(params.decodeToFetchDelay),
       enableFastFetch(params.enableFastFetch),
       packetRoutingEnabled(params.enablePredecode && params.numThreads == 1 &&
                            !params.enableTraceMode &&
@@ -138,8 +139,9 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
     }
     // This buffer preserves the fetch->decode pipeline contents when decode
     // stalls while TimeBuffer keeps advancing. Its depth matches the original
-    // forward pipeline window. Backpressure accounts for every normal group
-    // still in flight and the packet Fetch could send later in this tick.
+    // forward pipeline window; fetch is backpressured before full to absorb
+    // both the decode->fetch feedback delay and the request already issued in
+    // the current cycle before decode computes backpressure.
     // In SMT mode, each thread has its own stall buffer for isolation.
     const auto stallGroupDepth = fetchToDecodeDelay + 1;
     for (int i=0; i<numThreads; i++) {
@@ -783,26 +785,6 @@ Decode::routeFetchPacket()
     }
 }
 
-unsigned
-Decode::inFlightFetchGroups(ThreadID tid) const
-{
-    unsigned groups = 0;
-    // Decode runs before Fetch and updates the shared stall signal directly.
-    // Reserve all existing normal groups; allowing Fetch to send this cycle
-    // requires one more free group beyond this count.
-    for (int offset = 1; offset < static_cast<int>(fetchToDecodeDelay); ++offset) {
-        const auto &packet = *fetchQueue->getWire(-offset);
-        for (int index = 0; index < packet.size; ++index) {
-            if (packet.insts[index]->threadNumber == tid &&
-                (!packetRoutingEnabled || packet.normalFetchMask.test(index))) {
-                ++groups;
-                break;
-            }
-        }
-    }
-    return groups;
-}
-
 bool
 Decode::canStartEmptyFastFetch(ThreadID tid) const
 {
@@ -1006,6 +988,8 @@ Decode::tick()
             stallSig->fetchBlockReason[tid];
     };
 
+    const auto fetchFeedbackReserve = decodeToFetchDelay + Cycles(1);
+
     // Per-thread FIFO backpressure judgment
     // Each thread's stallBuffer is independent, so we check per-thread
     std::vector<bool> thread_fifo_bp(numThreads, false);
@@ -1014,7 +998,7 @@ Decode::tick()
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         if (!stallBuffer[tid].empty()) {
             thread_fifo_bp[tid] =
-                eachstallSize[tid].size() + inFlightFetchGroups(tid) >=
+                eachstallSize[tid].size() + fetchFeedbackReserve >=
                 eachstallSize[tid].capacity();
 
             if (thread_fifo_bp[tid] && stallSig->blockDecode[tid]) {
