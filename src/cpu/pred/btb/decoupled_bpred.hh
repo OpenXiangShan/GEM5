@@ -190,7 +190,8 @@ class DecoupledBPUWithBTB : public BPredUnit
     void fillAheadPipeline(FetchTarget &entry);
 
     // Tick helper functions
-    void requestNewPrediction(ThreadID tid);
+    void requestNewPrediction(ThreadID tid,
+                              bool ignore_override_bubbles = false);
 
 #ifndef NDEBUG
     void checkFoldedHistories(ThreadID tid, const char *reason);
@@ -219,7 +220,8 @@ class DecoupledBPUWithBTB : public BPredUnit
      * - Generates necessary bubbles
      * - Updates prediction state
      */
-    void generateFinalPredAndCreateBubbles(ThreadID tid);
+    void generateFinalPredAndCreateBubbles(
+        ThreadID tid, bool ignore_override_bubbles = false);
     void setPredictionSources(ThreadID tid);
     void fastTrainPredictors(ThreadID tid);
 

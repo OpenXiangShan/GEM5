@@ -371,7 +371,8 @@ DecoupledBPUWithBTB::tick()
         const auto before_first_enq = ftq.size(tid);
         processNewPrediction(tid);
 
-        // Ideal 2-taken with real override bubbles preserved:
+        // Ideal 2-taken with real override bubbles on the first prediction,
+        // and no override bubbles on the second serial prediction in the cycle:
         // Only when the first prediction started in this tick enqueued without
         // bubbles and no resolve priority block is pending, run one more full
         // serial prediction from the updated s0PC / history / RAS state.
@@ -383,7 +384,7 @@ DecoupledBPUWithBTB::tick()
             predictionsStarted++;
             dbpBtbStats.idealSecondPredictionRequests++;
             dbpBtbStats.predictionsStartedByThread[tid]++;
-            requestNewPrediction(tid);
+            requestNewPrediction(tid, true);
             const auto before_second_enq = ftq.size(tid);
             processNewPrediction(tid);
             if (ftq.size(tid) > before_second_enq) {
@@ -412,7 +413,8 @@ DecoupledBPUWithBTB::tick()
  * from each predictor component by sending the current PC and history
  */
 void
-DecoupledBPUWithBTB::requestNewPrediction(ThreadID tid)
+DecoupledBPUWithBTB::requestNewPrediction(ThreadID tid,
+                                          bool ignore_override_bubbles)
 {
     auto& thread = threads[tid];
     auto& predsOfEachStage = threads[tid].predsOfEachStage;
@@ -437,7 +439,7 @@ DecoupledBPUWithBTB::requestNewPrediction(ThreadID tid)
         components[i]->putPCHistory(thread.s0PC, thread.s0History, predsOfEachStage);  //s0History not used
     }
 
-    generateFinalPredAndCreateBubbles(tid);
+    generateFinalPredAndCreateBubbles(tid, ignore_override_bubbles);
 
     DPRINTF(Override, "Generating final prediction for PC %#lx\n", thread.s0PC);
 
@@ -446,7 +448,8 @@ DecoupledBPUWithBTB::requestNewPrediction(ThreadID tid)
 
 // Select a stage prediction and account for overrides of earlier stages.
 void
-DecoupledBPUWithBTB::generateFinalPredAndCreateBubbles(ThreadID tid)
+DecoupledBPUWithBTB::generateFinalPredAndCreateBubbles(
+    ThreadID tid, bool ignore_override_bubbles)
 {
     DPRINTF(Override, "In generateFinalPredAndCreateBubbles().\n");
 
@@ -492,6 +495,11 @@ DecoupledBPUWithBTB::generateFinalPredAndCreateBubbles(ThreadID tid)
     }
 
     fastTrainPredictors(tid);
+
+    if (ignore_override_bubbles) {
+        first_hit_stage = 0;
+        overrideReason = OverrideReason::NO_OVERRIDE;
+    }
 
     // 4. Record override bubbles and update statistics
     if (first_hit_stage > 0) {
