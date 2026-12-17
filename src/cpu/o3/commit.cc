@@ -102,7 +102,7 @@ Commit::processTrapEvent(ThreadID tid)
     // time of this event processing.
     trapSquash[tid] = true;
     // update priv mode
-    toIEW->commitInfo[0].clearInterrupt = true;
+    toIEW->commitInfo[tid].clearInterrupt = true;
 }
 
 Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUParams &params)
@@ -111,7 +111,8 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
         static std::vector<DynInstPtr> debug_insts;
 
         for (ThreadID tid = 0; tid < numThreads; tid++) {
-            if (cpu->curCycle() - this->lastCommitCycle[tid] > 40000) {
+            if (cpu->getContext(tid)->status() == gem5::ThreadContext::Active &&
+                cpu->curCycle() - this->lastCommitCycle[tid] > 40000) {
                 if (traceMaybeExitOnPipelineDrainFromStuckCheck()) {
                     return;
                 }
@@ -163,8 +164,6 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
       drainPending(false),
       drainImminent(false),
       trapLatency(params.trapLatency),
-      canHandleInterrupts(true),
-      avoidQuiesceLiveLock(false),
       stats(_cpu, this),
       archDBer(params.arch_db),
       mlpPredictor(nullptr)
@@ -220,7 +219,7 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
             (numPreDispatchThreads > 1 ? 2 : 1);
         fixedbuffer[tid] = boost::circular_buffer<RenameInput>(capacity);
     }
-    interrupt = NoFault;
+    canHandleInterrupts.fill(true);
 
     registerExitCallback([this]() {
         auto out_handle = simout.create("misPredIndirect.txt", false, true);
@@ -674,7 +673,8 @@ Commit::isDrained() const
      * checkpoint with a different CPU should have the same timing.
      */
     return rob->isEmpty() &&
-        interrupt == NoFault;
+        std::all_of(interrupt.begin(), interrupt.end(),
+                    [](const Fault &fault) { return fault == NoFault; });
 }
 
 void
@@ -694,6 +694,26 @@ Commit::takeOverFrom()
         committedBranchHistory[tid].clear();
     }
     rob->takeOverFrom();
+}
+
+bool
+Commit::readyToWait(ThreadID tid) const
+{
+    return commitStatus[tid] == Running && rob->isEmpty(tid) &&
+           !trapSquash[tid] && !tcSquash[tid];
+}
+
+void
+Commit::activateThread(ThreadID tid)
+{
+    lastCommitCycle[tid] = cpu->curCycle();
+    changedROBNumEntries[tid] = true;
+    checkEmptyROB[tid] = true;
+    if (commitPolicy == CommitPolicy::RoundRobin &&
+        std::find(priority_list.begin(), priority_list.end(), tid) ==
+            priority_list.end()) {
+        priority_list.push_back(tid);
+    }
 }
 
 void
@@ -1083,30 +1103,27 @@ Commit::tick()
 }
 
 void
-Commit::handleInterrupt()
+Commit::handleInterrupt(ThreadID tid)
 {
     // Verify that we still have an interrupt to handle
-    if (!cpu->checkInterrupts(0)) {
+    if (!cpu->checkInterrupts(tid)) {
         DPRINTF(Commit, "Pending interrupt is cleared by requestor before "
                 "it got handled. Restart fetching from the orig path.\n");
-        toIEW->commitInfo[0].clearInterrupt = true;
-        interrupt = NoFault;
-        avoidQuiesceLiveLock = true;
+        toIEW->commitInfo[tid].clearInterrupt = true;
+        interrupt[tid] = NoFault;
+        avoidQuiesceLiveLock[tid] = true;
         return;
     }
 
-    // Wait until all in flight instructions are finished before enterring
-    // the interrupt.
-    if (canHandleInterrupts && cpu->instList.empty()) {
+    // Sibling threads may keep retiring while this hart drains.
+    const bool inflight = cpu->hasInFlightInsts(tid);
+    if (canHandleInterrupts[tid] && !inflight) {
         // Squash or record that I need to squash this cycle if
         // an interrupt needed to be handled.
         DPRINTF(Commit, "Interrupt detected.\n");
 
-        // Clear the interrupt now that it's going to be handled
-        // toIEW->commitInfo[0].clearInterrupt = true;
-
-        assert(!thread[0]->noSquashFromTC);
-        thread[0]->noSquashFromTC = true;
+        assert(!thread[tid]->noSquashFromTC);
+        thread[tid]->noSquashFromTC = true;
 
         if (cpu->checker) {
             cpu->checker->handlePendingInt();
@@ -1115,69 +1132,56 @@ Commit::handleInterrupt()
         // CPU will handle interrupt. Note that we ignore the local copy of
         // interrupt. This is because the local copy may no longer be the
         // interrupt that the interrupt controller thinks is being handled.
-        const Fault pending_interrupt = cpu->getInterrupts();
+        const Fault pending_interrupt = cpu->getInterrupts(tid);
         if (cpu->difftestEnabled()) {
-            cpu->difftestRaiseIntr(pending_interrupt);
+            cpu->difftestRaiseIntr(pending_interrupt, tid);
         }
         traceLogHandleInterrupt(pending_interrupt);
-        cpu->mmu->setOldPriv(cpu->getContext(0));
-        cpu->processInterrupts(pending_interrupt);
+        cpu->mmu->setOldPriv(cpu->getContext(tid));
+        cpu->processInterrupts(pending_interrupt, tid);
 
-        thread[0]->noSquashFromTC = false;
+        thread[tid]->noSquashFromTC = false;
 
-        commitStatus[0] = TrapPending;
+        commitStatus[tid] = TrapPending;
 
-        interrupt = NoFault;
+        interrupt[tid] = NoFault;
 
         // Generate trap squash event.
         if (auto *tea = cpu->getTea()) {
-            tea->setFlush(0, 0, 0, false);
+            tea->setFlush(tid, 0, 0, false);
         }
         if (auto *dip = cpu->getDip()) {
             dip->setFlushCause(nullptr, Dip::UnknownFlush, SquashCause::Trap);
         }
-        generateTrapEvent(0, interrupt);
+        generateTrapEvent(tid, pending_interrupt);
 
-        avoidQuiesceLiveLock = false;
+        avoidQuiesceLiveLock[tid] = false;
     } else {
-        DPRINTF(Commit, "Interrupt pending: instruction is %sin "
-                "flight, ROB is %sempty\n",
-                canHandleInterrupts ? "not " : "",
-                cpu->instList.empty() ? "" : "not " );
+        DPRINTF(Commit, "[tid:%i] Interrupt pending, can handle %d, "
+                "in flight %d\n", tid, canHandleInterrupts[tid], inflight);
     }
 }
 
 void
-Commit::propagateInterrupt()
+Commit::propagateInterrupt(ThreadID tid)
 {
-    // Don't propagate intterupts if we are currently handling a trap or
-    // in draining and the last observable instruction has been committed.
-    if (commitStatus[0] == TrapPending || interrupt || trapSquash[0] ||
-            tcSquash[0] || drainImminent)
+    if (interrupt[tid] || drainImminent ||
+        commitStatus[tid] == TrapPending || trapSquash[tid] || tcSquash[tid]) {
         return;
-
-    // Process interrupts if interrupts are enabled, not in PAL
-    // mode, and no other traps or external squashes are currently
-    // pending.
-    // @todo: Allow other threads to handle interrupts.
-
-    // Get any interrupt that happened
-    interrupt = cpu->getInterrupts();
-
-    // Tell fetch that there is an interrupt pending.  This
-    // will make fetch wait until it sees a non PAL-mode PC,
-    // at which point it stops fetching instructions.
-    if (interrupt != NoFault)
-        toIEW->commitInfo[0].interruptPending = true;
+    }
+    interrupt[tid] = cpu->getInterrupts(tid);
+    if (interrupt[tid] != NoFault)
+        toIEW->commitInfo[tid].interruptPending = true;
 }
 
 void
 Commit::commit()
 {
     if (FullSystem) {
-        // Check if we have a interrupt and get read to handle it
-        if (cpu->checkInterrupts(0))
-            propagateInterrupt();
+        for (ThreadID tid : *activeThreads) {
+            if (cpu->checkInterrupts(tid))
+                propagateInterrupt(tid);
+        }
     }
 
     ////////////////////////////////////
@@ -1598,17 +1602,17 @@ Commit::commitInsts()
 
     DPRINTF(Commit, "Trying to commit instructions in the ROB.\n");
 
-    // Interrupt delivery must also run after the pipeline drains, when no
-    // commit group remains to enter the retirement loop. Interrupts currently
-    // target thread 0, so use its transaction state even in SMT mode.
-    if (interrupt != NoFault) {
-        if (executingHtmTransaction(0)) {
-            cpu->clearInterrupts(0);
-            toIEW->commitInfo[0].clearInterrupt = true;
-            interrupt = NoFault;
-            avoidQuiesceLiveLock = true;
+    // Deliver each hart's interrupt after its own pipeline drains.
+    for (ThreadID tid : *activeThreads) {
+        if (interrupt[tid] == NoFault)
+            continue;
+        if (executingHtmTransaction(tid)) {
+            cpu->clearInterrupts(tid);
+            toIEW->commitInfo[tid].clearInterrupt = true;
+            interrupt[tid] = NoFault;
+            avoidQuiesceLiveLock[tid] = true;
         } else {
-            handleInterrupt();
+            handleInterrupt(tid);
         }
     }
 
@@ -1862,8 +1866,7 @@ Commit::commitInsts()
                     committedTargetId[tid] = head_inst->getFtqId();
                     committedLoopIter[tid] = head_inst->getLoopIteration();
 
-                    if (tid == 0)
-                        canHandleInterrupts = !head_inst->isDelayedCommit();
+                    canHandleInterrupts[tid] = !head_inst->isDelayedCommit();
 
                     // at this point store conditionals should either have
                     // been completed or predicated false
@@ -1983,6 +1986,8 @@ Commit::commitInsts()
                     traceOnCommit(tid, head_inst);
 
                     head_inst->staticInst->advancePC(*pc[tid]);
+                    if (head_inst->wfiPending())
+                        cpu->waitAfterCommit(tid);
 
                     // Keep track of the last sequence number commited
                     lastCommitedSeqNum[tid] = head_inst->seqNum;
@@ -1993,7 +1998,7 @@ Commit::commitInsts()
                         squashAfter(tid, head_inst);
 
                     if (drainPending) {
-                        if (pc[tid]->microPC() == 0 && interrupt == NoFault &&
+                        if (pc[tid]->microPC() == 0 && interrupt[tid] == NoFault &&
                             !thread[tid]->trapPending) {
                             // Last architectually committed instruction.
                             // Squash the pipeline, stall fetch, and use
@@ -2038,8 +2043,8 @@ Commit::commitInsts()
                     //
                     // If we don't do this, we might end up in a live lock
                     // situation.
-                    if (!interrupt && avoidQuiesceLiveLock &&
-                        onInstBoundary && cpu->checkInterrupts(0))
+                    if (!interrupt[tid] && avoidQuiesceLiveLock[tid] &&
+                        onInstBoundary && cpu->checkInterrupts(tid))
                         squashAfter(tid, head_inst);
                 } else {
                     if (auto *tea = cpu->getTea()) {
@@ -2169,6 +2174,7 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
             !head_inst->isNonSpeculative();
         const bool needs_store_drain =
             head_inst->isMemRef() || head_inst->isReturn() ||
+            head_inst->isQuiesce() ||
             (is_ordering_barrier && !is_amo_fence_microop);
         const bool stores_drained =
             !needs_store_drain || iewStage->flushStores(tid, head_inst->seqNum);

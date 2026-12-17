@@ -694,6 +694,18 @@ CPU::tick()
         dip->tick();
     }
 
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        if (!pendingWfi[tid] || !commit.readyToWait(tid))
+            continue;
+        if (!hasInFlightInsts(tid)) {
+            // SquashAfter has discarded younger work and all stages have
+            // consumed the retirement/squash messages before deactivation.
+            pendingWfi[tid] = false;
+            if (!isDraining())
+                waitForInterrupt(tid);
+        }
+    }
+
     if (!tickEvent.scheduled()) {
         if (_status == SwitchedOut) {
             DPRINTF(O3CPU, "Switched out!\n");
@@ -846,12 +858,15 @@ CPU::activateContext(ThreadID tid)
 
     // Needs to set each stage to running as well.
     activateThread(tid);
+    commit.activateThread(tid);
 
     // We don't want to wake the CPU if it is drained. In that case,
     // we just want to flag the thread as active and schedule the tick
     // event from drainResume() instead.
     if (drainState() == DrainState::Drained)
         return;
+
+    fetch.wakeFromQuiesce(tid);
 
     // If we are time 0 or if the last activation time is in the past,
     // schedule the next tick and wake up the fetch unit
@@ -861,7 +876,6 @@ CPU::activateContext(ThreadID tid)
         // Be sure to signal that there's some activity so the CPU doesn't
         // deschedule itself.
         activityRec.activity();
-        fetch.wakeFromQuiesce();
 
         Cycles cycles(curCycle() - lastRunningCycle);
         // @todo: This is an oddity that is only here to match the stats
@@ -872,9 +886,8 @@ CPU::activateContext(ThreadID tid)
         lastActivatedCycle = curTick();
 
         _status = Running;
-
-        BaseCPU::activateContext(tid);
     }
+    BaseCPU::activateContext(tid);
 }
 
 void
@@ -1010,11 +1023,18 @@ CPU::removeThread(ThreadID tid)
 */
 }
 
+bool
+CPU::hasInFlightInsts(ThreadID tid) const
+{
+    return std::any_of(instList.begin(), instList.end(),
+        [tid](const DynInstPtr &inst) { return inst->threadNumber == tid; });
+}
+
 Fault
-CPU::getInterrupts()
+CPU::getInterrupts(ThreadID tid)
 {
     // Check if there are any outstanding interrupts
-    return interrupts[0]->getInterrupt();
+    return interrupts[tid]->getInterrupt();
 }
 
 int
@@ -1025,19 +1045,12 @@ CPU::getInterruptsNO()
 }
 
 void
-CPU::processInterrupts(const Fault &interrupt)
+CPU::processInterrupts(const Fault &interrupt, ThreadID tid)
 {
-    // Check for interrupts here.  For now can copy the code that
-    // exists within isa_fullsys_traits.hh.  Also assume that thread 0
-    // is the one that handles the interrupts.
-    // @todo: Possibly consolidate the interrupt checking code.
-    // @todo: Allow other threads to handle interrupts.
-
     assert(interrupt != NoFault);
-    interrupts[0]->updateIntrInfo();
-
-    DPRINTF(O3CPU, "Interrupt %s being handled\n", interrupt->name());
-    trap(interrupt, 0, nullptr);
+    interrupts[tid]->updateIntrInfo();
+    DPRINTF(O3CPU, "[tid:%i] Interrupt %s being handled\n", tid, interrupt->name());
+    trap(interrupt, tid, nullptr);
 }
 
 void

@@ -296,6 +296,10 @@ class CPU : public BaseCPU
     /** Remove Thread from Active Threads List */
     void suspendContext(ThreadID tid) override;
 
+    /** Apply retired WFI waits after all stages finish iterating activeThreads. */
+    bool isWfiPending(ThreadID tid) const { return pendingWfi[tid]; }
+    void waitAfterCommit(ThreadID tid) { pendingWfi[tid] = true; }
+
     /** Remove Thread from Active Threads List &&
      *  Remove Thread Context from CPU.
      */
@@ -366,13 +370,13 @@ class CPU : public BaseCPU
     void trap(const Fault &fault, ThreadID tid, const StaticInstPtr &inst);
 
     /** Returns the Fault for any valid interrupt. */
-    Fault getInterrupts();
+    Fault getInterrupts(ThreadID tid);
 
     /** Returns the Interrupt NO for any valid interrupt. */
     int getInterruptsNO();
 
     /** Processes any an interrupt fault. */
-    void processInterrupts(const Fault &interrupt);
+    void processInterrupts(const Fault &interrupt, ThreadID tid);
 
     /** Halts the CPU. */
     void halt() { panic("Halt not implemented!\n"); }
@@ -529,6 +533,7 @@ class CPU : public BaseCPU
      * of InstSeqNum to indicate no lower bound (safe for cleanup).
      */
     InstSeqNum getOldestInFlightSeqNum() const;
+    bool hasInFlightInsts(ThreadID tid) const;
 
   public:
 #ifndef NDEBUG
@@ -593,6 +598,7 @@ class CPU : public BaseCPU
 
     /** Active Threads List */
     std::list<ThreadID> activeThreads;
+    std::array<bool, MaxThreads> pendingWfi = {};
 
     /**
      *  This is a list of threads that are trying to exit. Each thread id

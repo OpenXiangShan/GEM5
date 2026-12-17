@@ -119,6 +119,12 @@ class Interrupts : public BaseInterrupts
         return tc->readMiscReg(MISCREG_NMIP) & tc->readMiscReg(MISCREG_NMIE);
     }
 
+    bool checkWfiWakeup() const override
+    {
+        // WFI ignores privilege, delegation and mstatus.MIE/SIE.
+        return checkNonMaskableInterrupt() || (ip & ie).any();
+    }
+
     bool checkInterrupt(int num) const { return ip[num] && ie[num]; }
     bool checkInterrupts() const
     {

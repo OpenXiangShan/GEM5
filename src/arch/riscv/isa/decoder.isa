@@ -2577,8 +2577,9 @@ decode QUADRANT {
                                             "wfi in user mode or TW enabled",
                                             machInst);
                             }
-                            // don't do anything for now
-                        }}, No_OpClass);
+                            xc->waitForInterrupt();
+                        }}, IsNonSpeculative, IsSerializeBefore,
+                            IsSerializeAfter, IsSquashAfter, IsQuiesce, No_OpClass);
                     }
                     0x9: sfence_vma({{
                         STATUS status = xc->readMiscReg(MISCREG_STATUS);

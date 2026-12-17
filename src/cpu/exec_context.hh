@@ -204,6 +204,13 @@ class ExecContext
     /** Returns a pointer to the ThreadContext. */
     virtual ThreadContext *tcBase() const = 0;
 
+    /** In-order CPUs wait now; O3 defers the wait until this instruction retires. */
+    virtual void waitForInterrupt()
+    {
+        auto *tc = tcBase();
+        tc->getCpuPtr()->waitForInterrupt(tc->threadId());
+    }
+
     /**
      * @{
      * @name ARM-Specific Interfaces

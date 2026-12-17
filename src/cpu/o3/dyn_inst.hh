@@ -243,6 +243,7 @@ class DynInst : public ExecContext, public RefCounted
         PinnedRegsWritten,       /// Pinned registers are written back
         PinnedRegsSquashDone,    /// Regs pinning status updated after squash
         RecoverInst,             /// Is a recover instruction
+        WfiPending,              /// Wait after architectural retirement
         BlockingInst,            /// Is a blocking instruction
         ThreadsyncWait,          /// Is a thread synchronization instruction
         SerializeBefore,         /// Needs to serialize on
@@ -1638,6 +1639,9 @@ class DynInst : public ExecContext, public RefCounted
 
     /** Returns the thread context. */
     gem5::ThreadContext *tcBase() const override { return thread->getTC(); }
+
+    void waitForInterrupt() override { status[WfiPending] = true; }
+    bool wfiPending() const { return status[WfiPending]; }
 
   public:
     /** Is this instruction's memory access strictly ordered? */

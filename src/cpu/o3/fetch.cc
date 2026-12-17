@@ -817,7 +817,7 @@ void
 Fetch::resetStage()
 {
     numInst = 0;
-    interruptPending = false;
+    interruptPending.fill(false);
     retryPkt.clear();
     if (retryTagRead.scheduled())
         cpu->deschedule(retryTagRead);
@@ -990,7 +990,8 @@ Fetch::drainSanityCheck() const
     assert(isDrained());
     assert(retryPkt.size() == 0);
     assert(!cacheBlocked);
-    assert(!interruptPending);
+    assert(std::none_of(interruptPending.begin(), interruptPending.end(),
+                        [](bool pending) { return pending; }));
 
     for (ThreadID i = 0; i < numThreads; ++i) {
         assert(fetchStatus[i] == Idle);
@@ -1036,12 +1037,10 @@ Fetch::drainStall(ThreadID tid)
 }
 
 void
-Fetch::wakeFromQuiesce()
+Fetch::wakeFromQuiesce(ThreadID tid)
 {
-    DPRINTF(Fetch, "Waking up from quiesce\n");
-    // Hopefully this is safe
-    // @todo: Allow other threads to wake from quiesce.
-    setThreadStatus(0, Running);
+    DPRINTF(Fetch, "[tid:%i] Waking up from quiesce\n", tid);
+    setThreadStatus(tid, Running);
 }
 
 void
@@ -1173,7 +1172,7 @@ Fetch::lookupAndUpdateNextPC(const DynInstPtr &inst, PCStateBase &next_pc,
                     fetchQueue[tid].size() < fetchQueueSize;
                 const bool can_cross_boundary =
                     !redirectPending[tid] &&
-                    (!checkInterrupt(next_pc.instAddr()) ||
+                    (!checkInterrupt(tid) ||
                      delayedCommit[tid]);
 
                 continued_to_next_target = target_matches && fits_window &&
@@ -1532,7 +1531,7 @@ Fetch::issueIcachePrefetchHints()
             activeThreads->end()) {
             continue;
         }
-        if ((tid == 0 && interruptPending) || fetchStatus[tid] == Idle ||
+        if (interruptPending[tid] || fetchStatus[tid] == Idle ||
             fetchStatus[tid] == Squashing ||
             fetchStatus[tid] == TrapPending) {
             continue;
@@ -1703,14 +1702,11 @@ void
 Fetch::handleInterrupts()
 {
     if (FullSystem) {
-        if (fromCommit->commitInfo[0].interruptPending) {
-            DPRINTF(Fetch, "Set interrupt pending.\n");
-            interruptPending = true;
-        }
-
-        if (fromCommit->commitInfo[0].clearInterrupt) {
-            DPRINTF(Fetch, "Clear interrupt pending.\n");
-            interruptPending = false;
+        for (ThreadID tid = 0; tid < numThreads; ++tid) {
+            if (fromCommit->commitInfo[tid].interruptPending)
+                interruptPending[tid] = true;
+            if (fromCommit->commitInfo[tid].clearInterrupt)
+                interruptPending[tid] = false;
         }
     }
 }
@@ -3187,7 +3183,10 @@ Fetch::getEligibleFetchTargetTid(
     std::array<bool, MaxThreads> eligible;
     eligible.fill(true);
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        eligible[tid] = !redirectPending[tid] && !excluded[tid];
+        eligible[tid] = !cpu->isWfiPending(tid) &&
+                        !redirectPending[tid] && !excluded[tid] &&
+                        cpu->getContext(tid)->status() ==
+                            gem5::ThreadContext::Active;
         if (fetchStatus[tid] == Idle || fetchStatus[tid] == Blocked ||
             fetchStatus[tid] == TrapPending ||
             fetchStatus[tid] == WaitingCache) {
@@ -3236,7 +3235,7 @@ Fetch::prepareFetchAddress(ThreadID tid, bool &status_change)
         // FTQ-to-I-cache request phase that follows instruction decoding.
         if (!macroop[tid] && !threads[tid].valid) {
             return true;
-        } else if (checkInterrupt(this_pc.instAddr()) && !delayedCommit[tid]) {
+        } else if (checkInterrupt(tid) && !delayedCommit[tid]) {
             // Stall CPU if an interrupt is posted
             ++fetchStats.miscStallCycles;
             DPRINTF(Fetch, "[tid:%i] Fetch is stalled!\n", tid);
@@ -3582,6 +3581,8 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
 void
 Fetch::performInstructionFetch(ThreadID tid)
 {
+    if (cpu->isWfiPending(tid))
+        return;
     if (isTraceMode()) {
         assert(traceFetch);
         if (traceFetch->maybeStallFetch(tid)) {
@@ -3678,7 +3679,7 @@ Fetch::sendNextCacheRequest(ThreadID tid, const PCStateBase &pc_state) {
     if (buffer.valid || fetchStatus[tid] != Running)
         return false;
 
-    if (cacheBlocked || (checkInterrupt(pc_state.instAddr()) &&
+    if (cacheBlocked || (checkInterrupt(tid) &&
                          !delayedCommit[tid])) {
         setAllFetchStalls(tid, cacheBlocked ? StallReason::IcacheStall :
                                              StallReason::IntStall);
