@@ -875,7 +875,14 @@ def build_xiangshan_system(args):
 
     TestCPUClass = get_xiangshan_cpu_class(args)
     ruby = bool(hasattr(args, 'ruby') and args.ruby)
-    num_threads = np * (2 if getattr(args, 'smt', False) else 1)
+    baseline = getattr(args, "ab_baseline_hart", None)
+    if baseline is not None and (
+        np != 1 or args.raw_cpt or not args.generic_rv_cpt
+        or not args.gcpt_restorer or getattr(args, "enable_trace_mode", False)
+    ):
+        raise ValueError("A+B baselines require one CPU, a GCPT and a single-hart restorer")
+    # Preserve both guest CLINT slots even on a single-thread Full1 CPU.
+    num_threads = np * (2 if getattr(args, "smt", False) or baseline is not None else 1)
 
     test_sys = makeBareMetalXiangshanSystem(
         'timing', SysConfig(mem=args.mem_size), None, np=np, ruby=ruby,
@@ -891,6 +898,7 @@ def build_xiangshan_system(args):
     else:
         print("Checkpoint mode: Using standard FS mode with normal MMU translation")
     test_sys.num_cpus = np
+    test_sys.ab_report_restore = getattr(args, "ab_report_restore", False)
     test_sys.xiangshan_system = True
     test_sys.enable_difftest = args.enable_difftest
     # Ruby/CHI executes writes inside its protocol and retains the legacy path.
@@ -914,6 +922,9 @@ def build_xiangshan_system(args):
             print("Trace mode: FS mode with functional TLB configured to bypass MMU translation issues")
     else:
         config_xiangshan_inputs(args, test_sys)
+        if baseline is not None:
+            test_sys.ab_baseline_hart = baseline
+            test_sys.gcpt_restorer_size_limit = 1 << 20
 
     return _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby)
 
@@ -938,6 +949,10 @@ def xiangshan_system_init(*, smt=False):
     parser = argparse.ArgumentParser()
     Options.addCommonOptions(parser, configure_xiangshan=True)
     parser.set_defaults(smt=smt)
+    parser.add_argument("--ab-report-restore", action="store_true",
+                        help="Log the first committed PC outside the A+B restorer")
+    parser.add_argument("--ab-baseline-hart", type=int, choices=(0, 1),
+                        help="Run only this guest hart from a dual-hart A+B GCPT")
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
     parser.add_argument(

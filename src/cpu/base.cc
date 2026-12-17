@@ -899,7 +899,7 @@ BaseCPU::GlobalStats::GlobalStats(statistics::Group *parent)
 int
 BaseCPU::difftestHartId(ThreadID tid) const
 {
-    return params().cpu_id * numThreads + tid;
+    return system->guestHart(params().cpu_id * numThreads + tid);
 }
 
 void

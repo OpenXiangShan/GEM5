@@ -110,6 +110,8 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
         static std::vector<DynInstPtr> debug_insts;
 
         for (ThreadID tid = 0; tid < numThreads; tid++) {
+            if (numThreads > 1 && cpu->system->parkedHart(tid))
+                continue;
             if (cpu->curCycle() - this->lastCommitCycle[tid] > 40000) {
                 if (traceMaybeExitOnPipelineDrainFromStuckCheck()) {
                     return;
@@ -591,6 +593,9 @@ void Commit::setROB(ROB *rob_ptr) { rob = rob_ptr; }
 void
 Commit::startupStage()
 {
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        awaitingAbRestore[tid] = cpu->system->params().ab_report_restore;
+
     rob->setActiveThreads(activeThreads);
     rob->resetEntries();
 
@@ -2374,6 +2379,12 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
     }
 
     committedPC[tid] = head_inst->pcState().instAddr();
+    if (awaitingAbRestore[tid] &&
+        (committedPC[tid] < 0x80000000 || committedPC[tid] >= 0x80100000)) {
+        awaitingAbRestore[tid] = false;
+        inform("A+B restored hart=%d tid=%d pc=%#x\n",
+               cpu->system->guestHart(tid), tid, committedPC[tid]);
+    }
 
     updateComInstStats(head_inst);
 

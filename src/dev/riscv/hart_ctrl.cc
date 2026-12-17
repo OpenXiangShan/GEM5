@@ -85,6 +85,9 @@ HartCtrl::write(PacketPtr pkt)
 void
 HartCtrl::tryWakeHart(ThreadID tid)
 {
+    if (sys->parkedHart(tid))
+        return;
+    tid = sys->hartContext(tid);
     panic_if(tid >= sys->threads.size(),
              "HartCtrl wake target %u out of system thread range %zu",
              tid, sys->threads.size());

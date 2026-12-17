@@ -179,6 +179,7 @@ int System::numSystemsRunning = 0;
 System::System(const Params &p)
     : SimObject(p), _systemPort("system_port"),
       multiThread(p.multi_thread),
+      abBaselineHart(p.ab_baseline_hart),
       init_param(p.init_param),
       physProxy(_systemPort, p.cache_line_size),
       workload(p.workload),

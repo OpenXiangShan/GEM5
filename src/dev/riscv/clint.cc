@@ -67,7 +67,9 @@ Clint::raiseInterruptPin(int id)
 
     for (int context_id = 0; context_id < nThread; context_id++) {
 
-        auto tc = system->threads[context_id];
+        if (system->parkedHart(context_id))
+            continue;
+        auto tc = system->threads[system->hartContext(context_id)];
 
         // Update misc reg file
         ISA* isa = dynamic_cast<ISA*>(tc->getIsaPtr());
@@ -132,7 +134,9 @@ uint32_t
 Clint::readMSIP(Register32& reg, const int thread_id)
 {
     // To avoid discrepancies if mip is externally set using remote_gdb etc.
-    auto tc = system->threads[thread_id];
+    if (system->parkedHart(thread_id))
+        return reg.get();
+    auto tc = system->threads[system->hartContext(thread_id)];
     RegVal mip = tc->readMiscReg(MISCREG_IP);
     uint32_t msip = bits<uint32_t>(mip, ExceptionCode::INT_SOFTWARE_MACHINE);
     reg.update(msip);
@@ -144,7 +148,9 @@ Clint::writeMSIP(Register32& reg, const uint32_t& data, const int thread_id)
 {
     reg.update(data);
     assert(data <= 1);
-    auto tc = system->threads[thread_id];
+    if (system->parkedHart(thread_id))
+        return;
+    auto tc = system->threads[system->hartContext(thread_id)];
     if (data > 0) {
         DPRINTF(Clint, "MSIP posted - thread: %d\n", thread_id);
         tc->getCpuPtr()->postInterrupt(tc->threadId(),

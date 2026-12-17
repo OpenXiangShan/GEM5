@@ -134,6 +134,8 @@ class System(SimObject):
     restore_from_gcpt = Param.Bool(False, "Restoring from Xiangshan gcpt")
     gcpt_file = Param.String("", "Xiangshan checkpoint image file")
     map_to_raw_cpt = Param.Bool(False, "Map physical memory to raw cpt with mmap")
+    ab_baseline_hart = Param.Int(-1, "Only restore this A+B guest hart (-1 for all)")
+    ab_report_restore = Param.Bool(False, "Log the first A+B commit outside the restorer")
     gcpt_restorer_file = Param.String("", "GCPT restorer image file")
     gcpt_restorer_size_limit = Param.Unsigned(0x700, "Enable riscv vector extension")
 

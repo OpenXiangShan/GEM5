@@ -317,6 +317,24 @@ class System : public SimObject, public PCEventScope
     Threads threads;
 
     const bool multiThread;
+    // A single-thread Full1 CPU runs the selected guest on context zero.
+    // Solo keeps the original SMT slot but never activates its sibling.
+    const int abBaselineHart;
+
+    bool parkedHart(int hart) const
+    {
+        return abBaselineHart >= 0 && hart != abBaselineHart;
+    }
+
+    ContextID hartContext(ContextID hart) const
+    {
+        return abBaselineHart >= 0 && !multiThread ? 0 : hart;
+    }
+
+    int guestHart(ContextID id) const
+    {
+        return abBaselineHart >= 0 && !multiThread ? abBaselineHart : id;
+    }
 
     using SimObject::schedule;
 
@@ -418,7 +436,7 @@ class System : public SimObject, public PCEventScope
 
     bool multiContextDifftest() const
     {
-        return enableDifftest && (multiCore() || multiThread);
+        return enableDifftest && (multiCore() || multiThread || abBaselineHart >= 0);
     }
 
     uint8_t *getGoldenMemPtr() const { return goldenMem; }

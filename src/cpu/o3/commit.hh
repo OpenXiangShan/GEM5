@@ -198,6 +198,7 @@ class Commit
     std::list<BranchInfo> branchLog;
 
     uint64_t lastCommitCycle[MaxThreads] = {0};
+    bool awaitingAbRestore[MaxThreads] = {};
 
     EventFunctionWrapper stuckCheckEvent;
 

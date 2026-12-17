@@ -665,7 +665,7 @@ ISA::readMiscReg(int misc_reg)
     }
     switch (misc_reg) {
       case MISCREG_HARTID:
-        return tc->contextId();
+        return tc->getSystemPtr()->guestHart(tc->contextId());
       case MISCREG_CYCLE:
         if (hpmCounterEnabled(MISCREG_CYCLE)) {
             DPRINTF(RiscvMisc, "Cycle counter at: %llu.\n",

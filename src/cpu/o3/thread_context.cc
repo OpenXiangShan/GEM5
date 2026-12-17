@@ -69,6 +69,9 @@ ThreadContext::takeOverFrom(gem5::ThreadContext *old_context)
 void
 ThreadContext::activate()
 {
+    if (cpu->system->multiThread && cpu->system->parkedHart(threadId()))
+        return;
+
     DPRINTF(O3CPU, "Calling activate on Thread Context %d\n",
             threadId());
 
