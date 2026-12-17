@@ -49,7 +49,12 @@ from m5.objects.Tags import *
 
 # Enum for cache clusivity, currently mostly inclusive or mostly
 # exclusive.
-class Clusivity(Enum): vals = ['mostly_incl', 'mostly_excl']
+class Clusivity(Enum):
+    vals = ['mostly_incl', 'mostly_excl']
+
+    @property
+    def is_mostly_exclusive(self):
+        return self.value == 'mostly_excl'
 
 class WriteAllocator(SimObject):
     type = 'WriteAllocator'
@@ -207,7 +212,7 @@ class Cache(BaseCache):
     cxx_class = 'gem5::Cache'
 
     forward_cached_writeback_clean = Param.Bool(
-        True, "Send clean victim data even when an upper cache holds the line"
+        False, "Send clean victim data even when an upper cache holds the line"
     )
 
 class NoncoherentCache(BaseCache):
