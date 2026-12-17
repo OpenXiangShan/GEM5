@@ -549,6 +549,8 @@ class CHI_RNF(CHI_Node):
                 self._cntrls.append(c)
                 self.connectController(c)
                 self._ll_cntrls.append(c)
+            if options.chi_l1d_refill_hint and isinstance(cpu.data_sequencer, XSSequencer):
+                cpu.data_sequencer.refill_hint_queue = cpu.l1d.datIn
 
     def getSequencers(self):
         return self._seqs
