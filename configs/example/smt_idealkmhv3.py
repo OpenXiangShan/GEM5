@@ -6,7 +6,7 @@ from m5.util import addToPath
 
 addToPath('../')
 
-from common import Simulation
+from common import PrefetcherConfig, Simulation
 from common.xiangshan import build_xiangshan_system, xiangshan_system_init
 from idealkmhv3 import setKmhV3IdealParams
 
@@ -117,6 +117,7 @@ if __name__ == '__m5_main__':
     args.bp_type = 'DecoupledBPUWithBTB'
     args.l2_size = '2MB'
     args.l3_size = '32MB'
+    PrefetcherConfig.apply_default_fdip_policy(args)
 
     if args.dramsim3_ini is None:
         gem5_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))

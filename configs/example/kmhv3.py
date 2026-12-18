@@ -17,7 +17,7 @@ from common.LSQBankConflict import set_lsq_bank_conflict_cache_params
 from common.FSConfig import *
 from common.SysPaths import *
 from common.Benchmarks import *
-from common import Simulation
+from common import PrefetcherConfig, Simulation
 from common.Caches import *
 from common.xiangshan import *
 from util.solver.runtime.integration import maybe_handle_solver_runtime
@@ -264,6 +264,7 @@ def main(set_params=setKmhV3Params):
     args.cdp_accuracy_threshold = 0.05
     args.cdp_use_accuracy_dependent_alignment = False
     args.cdp_use_sv48 = True
+    PrefetcherConfig.apply_default_fdip_policy(args)
 
     # Match the memories with the CPUs, based on the options for the test system
     TestMemClass = Simulation.setMemClass(args)
