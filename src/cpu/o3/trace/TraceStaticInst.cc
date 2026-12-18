@@ -170,20 +170,45 @@ TraceStaticInst::buildKey(const TraceInstruction &traceInstr)
         key.dstRegs[key.numDst++] = packed;
     };
 
+    uint8_t mapped_addr_srcs = 0;
     if (use_raw) {
-        for (const uint8_t r : traceInstr.getRawSrcRegs()) {
-            appendSrc(r);
+        const auto &raw_srcs = traceInstr.getRawSrcRegs();
+        const uint8_t raw_addr_count = std::min<uint8_t>(
+            traceInstr.getStoreAddrSrcCount(), raw_srcs.size());
+        for (uint8_t i = 0; i < raw_srcs.size(); ++i) {
+            const uint8_t before = key.numSrc;
+            appendSrc(raw_srcs[i]);
+            if (i < raw_addr_count && key.numSrc != before)
+                ++mapped_addr_srcs;
+        }
+        if (traceInstr.getStore() && mapped_addr_srcs >= 1 &&
+            key.numSrc > mapped_addr_srcs &&
+            key.numSrc - mapped_addr_srcs <= TraceInstruction::MAX_SRC_REGS) {
+            key.storeAddrSrcs = mapped_addr_srcs;
         }
         for (const uint8_t r : traceInstr.getRawDstRegs()) {
             appendDst(r);
         }
     } else {
         // Fallback if a test/caller populated only legacy normalized regs.
-        for (const uint8_t r : traceInstr.getSrcRegs()) {
-            if (key.numSrc < TraceInstruction::MAX_SRC_REGS && r != 0 && r < 32) {
+        const auto &srcs = traceInstr.getSrcRegs();
+        const uint8_t raw_addr_count = std::min<uint8_t>(
+            traceInstr.getStoreAddrSrcCount(), srcs.size());
+        for (uint8_t i = 0; i < srcs.size(); ++i) {
+            const uint8_t r = srcs[i];
+            if (key.numSrc < TraceInstruction::MAX_SRC_REGS && r != 0 &&
+                r < 32) {
                 key.srcRegs[key.numSrc++] =
                     TraceRegMap::packMappedReg(RegId(IntRegClass, r));
+                if (i < raw_addr_count) {
+                    ++mapped_addr_srcs;
+                }
             }
+        }
+        if (traceInstr.getStore() && mapped_addr_srcs >= 1 &&
+            key.numSrc > mapped_addr_srcs &&
+            key.numSrc - mapped_addr_srcs <= TraceInstruction::MAX_SRC_REGS) {
+            key.storeAddrSrcs = mapped_addr_srcs;
         }
         for (const uint8_t r : traceInstr.getDstRegs()) {
             if (key.numDst < TraceInstruction::MAX_DST_REGS && r != 0 && r < 32) {
@@ -214,7 +239,8 @@ TraceStaticInst::TraceStaticInst(const TraceStaticInstKey &key)
           opClassForKey(key)),
       traceInstType(static_cast<TraceInstruction::InstType>(key.instType)),
       instSizeBytes(key.instSizeBytes ? key.instSizeBytes : 4),
-      memAccessBytes(key.memAccessBytes)
+      memAccessBytes(key.memAccessBytes),
+      storeAddrSrcs(key.storeAddrSrcs)
 {
     setRegIdxArrays(
         reinterpret_cast<RegIdArrayPtr>(&TraceStaticInst::srcRegIdxArr),
@@ -243,9 +269,8 @@ TraceStaticInst::TraceStaticInst(const TraceStaticInstKey &key)
         flags[IsStore] = true;
         flags[IsFloating] = opClass() == FloatMemWriteOp;
         flags[IsInteger] = !flags[IsFloating];
-        // Keep IsSplitStoreAddr = false: trace stores carry up to 6 generic
-        // sources rather than RISC-V's fixed (src0=base, src1=data) layout,
-        // and LSQUnit handles non-split stores directly.
+        flags[IsSplitStoreAddr] =
+            (storeAddrSrcs > 0 && storeAddrSrcs < _numSrcRegs);
         if (memAccessBytes == 1) flags[IsOper8] = true;
         else if (memAccessBytes == 2) flags[IsOper16] = true;
         else if (memAccessBytes == 4) flags[IsOper32] = true;

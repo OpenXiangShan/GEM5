@@ -296,6 +296,7 @@ CBP2025TraceReader::parseInstruction(TraceInstruction &instr)
     } else if (isStore(cls)) {
         instr.addStoreAddress(
             mapTraceMemToVirtual(raw.effAddr, cfg), raw.memSize);
+        instr.setStoreAddrSrcCount(raw.hasRegOffset ? 2 : 1);
     }
 
     extractRegisterDeps(raw, cls, instr);

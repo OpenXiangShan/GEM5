@@ -29,6 +29,9 @@
 
 #include "arch/riscv/insts/mem.hh"
 
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <sstream>
 #include <string>
 
@@ -88,7 +91,32 @@ StoreData::execute(ExecContext *xc, Trace::InstRecord *) const
         return NoFault;
     }
 
-    auto data = inst->getRegOperand(inst->staticInst.get(), 0);
+    std::array<uint8_t, RiscvISA::VLENB> data{};
+    assert(memsize > 0 && memsize <= static_cast<int>(data.size()));
+    assert(memsize <= static_cast<int>(inst->sqIt->DataSize));
+    size_t offset = 0;
+    for (uint8_t i = 0; i < numSrcRegs(); ++i) {
+        const RegId &src = srcRegIdx(i);
+        const size_t rem = offset < static_cast<size_t>(memsize)
+                               ? static_cast<size_t>(memsize) - offset
+                               : 0;
+        const size_t count = std::min<size_t>(sizeof(uint64_t), rem);
+        if (src.is(VecRegClass)) {
+            RiscvISA::VecRegContainer value;
+            inst->getRegOperand(inst->staticInst.get(), i, &value);
+            if (count > 0) {
+                std::memcpy(data.data() + offset, value.as<uint8_t>(),
+                            std::min<size_t>(count, RiscvISA::VLENB));
+            }
+        } else {
+            const uint64_t value =
+                inst->getRegOperand(inst->staticInst.get(), i);
+            if (count > 0) {
+                std::memcpy(data.data() + offset, &value, count);
+            }
+        }
+        offset += count;
+    }
 
     if (inst->sqIt->instruction()->getFault() == NoFault) {
         // STD does not compute the address or initiate memory access.  It only
@@ -96,8 +124,8 @@ StoreData::execute(ExecContext *xc, Trace::InstRecord *) const
         // translation, and request state.
         // if instruction has already faulted, then skip executing std
         if (inst->sqIt->instruction()->memData)
-            memcpy(inst->sqIt->instruction()->memData, &data, memsize);
-        memcpy(inst->sqIt->data(), &data, memsize);
+            memcpy(inst->sqIt->instruction()->memData, data.data(), memsize);
+        memcpy(inst->sqIt->data(), data.data(), memsize);
         inst->sqIt->setStatus(o3::SplitStoreStatus::DataReady);
         inst->instQueue->recordAddrOrDataReady(inst);
         inst->sqIt->setStatus(o3::SplitStoreStatus::StdPipeFinish);
