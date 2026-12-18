@@ -64,6 +64,10 @@ class L2CacheWrapper : public ClockedObject
     void scheduleSendPrefetch(Tick ready = MaxTick);
     bool needPrefetch();
 
+    /** Send or drop clears the slot. Only port rejection needs a retry. */
+    void dispatchPrefetch(PortID id, PacketPtr &pending,
+                          bool &waiting_for_retry);
+
   public:
     L2CacheWrapper(const L2CacheWrapperParams &p);
 
