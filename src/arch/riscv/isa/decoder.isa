@@ -179,6 +179,10 @@ decode QUADRANT {
                 imm = CIMM5;
                 if (CIMM1 > 0)
                     imm |= ~((uint64_t)0x1F);
+                if (RC1 != 0 && imm == 0) {
+                    flags[IsMov] = true;
+                    flags[IsAddImm] = false;
+                }
             }}, {{
                 if ((RC1 == 0) != (imm == 0)) {
                     // HINT
@@ -200,12 +204,9 @@ decode QUADRANT {
                 imm = CIMM5;
                 if (CIMM1 > 0)
                     imm |= ~((uint64_t)0x1F);
+                flags[IsMov] = RC1 != 0 && imm == 0;
             }}, {{
-                if (RC1 == 0) {
-                    return std::make_shared<IllegalInstFault>(
-                            "source reg x0", machInst);
-                }
-                Rc1_sd = imm;
+                Rc1_sd = Rzero_sd + imm;
             }});
             0x3: decode RC1 {
                 0x2: c_addi16sp({{
@@ -415,10 +416,6 @@ decode QUADRANT {
                     NPC = Rc1;
                 }}, IsIndirectControl, IsUncondControl);
                 default: CROp::c_mv({{
-                    if (RC1 == 0) {
-                        return std::make_shared<IllegalInstFault>(
-                                "source reg x0", machInst);
-                    }
                     Rc1 = Rc2;
                 }}, IsMov);
             }
@@ -692,7 +689,10 @@ decode QUADRANT {
                 0x0: decode IMM12 {
                     0x0: mv({{
                         Rd_sd = Rs1_sd;
-                    }}, int64_t, {{ imm = 0; }}, IsMov);
+                    }}, int64_t, {{
+                        imm = 0;
+                        flags[IsMov] = RD != 0;
+                    }});
                     default: addi({{
                         Rd_sd = Rs1_sd + imm;
                     }}, int64_t, {{ imm = sext<12>(IMM12); }}, IsAddImm);
@@ -2439,12 +2439,12 @@ decode QUADRANT {
                     0x40, 0x42, 0x44, 0x46,
                     0x60, 0x62, 0x64, 0x66: decode RS2 {
                         0x1c, 0x1d, 0x1e, 0x1f: mop_r({{
-                            Rd = 0;
+                            Rd = Rzero;
                         }});
                     }
                     0x41, 0x43, 0x45, 0x47,
                     0x61, 0x63, 0x65, 0x67: mop_rr({{
-                        Rd = 0;
+                        Rd = Rzero;
                     }});
                 }
                 default: decode HFUNCT2 {
