@@ -37,7 +37,13 @@ L2CacheSlice::L2CacheSliceStats::L2CacheSliceStats(statistics::Group *parent)
       ADD_STAT(l1ReqPipeMCP2Stall, statistics::units::Count::get(),
                "Number of MCP2 stalls in L2MainPipe for L1 MSHR requests"),
       ADD_STAT(l1ReqPipeDirSramStall, statistics::units::Count::get(),
-               "Number of DirSram stalls in L2MainPipe for L1 MSHR requests")
+               "Number of DirSram stalls in L2MainPipe for L1 MSHR requests"),
+      ADD_STAT(writeCleanAccepted, statistics::units::Count::get(),
+               "Companion WriteCleans accepted into MSHR release slots"),
+      ADD_STAT(writeCleanRetries, statistics::units::Count::get(),
+               "Unsuccessful attempts to drain MSHR release slots"),
+      ADD_STAT(writeCleanDrained, statistics::units::Count::get(),
+               "Companion WriteCleans issued from MSHR release slots")
 {
 }
 
@@ -125,8 +131,26 @@ L2CacheSlice::processResponses()
         ready_responses.pop_front();
     }
 
-    // Reschedule for the next cycle if there is more work to do
-    if (!ready_responses.empty() && !processResponsesEvent.scheduled()) {
+    if (!pendingReleases.empty()) {
+        auto *mshr = pendingReleases.front();
+        pendingReleases.pop_front();
+        PacketPtr release = mshr->releaseBuffer.get();
+        if (cache_accessor->canDrainWriteClean(*mshr) &&
+            reqArb.arbitrate(TaskSource::L1WQ, curCycle()) &&
+            mainPipe.isTaskAvailable(release, TaskSource::L1WQ)) {
+            DPRINTF(L2CacheSlice, "Draining companion %s\n", release->print());
+            mainPipe.buildTask(release, TaskSource::L1WQ);
+            scheduleTickMainPipe();
+            cache_accessor->drainWriteClean(*mshr);
+            ++stats.writeCleanDrained;
+        } else {
+            pendingReleases.push_back(mshr);
+            ++stats.writeCleanRetries;
+        }
+    }
+
+    if ((!ready_responses.empty() || !pendingReleases.empty()) &&
+        !processResponsesEvent.scheduled()) {
         schedule(processResponsesEvent, nextCycle());
     }
 }
@@ -146,6 +170,18 @@ L2CacheSlice::innerMemPortRecvRespRetry()
 
 /* CPU-Side internal logic */
 bool
+L2CacheSlice::cpuSidePortTryTiming(PacketPtr pkt)
+{
+    assert(pkt->isClean() && !pending_l1_retry);
+    if (!requestBuffer.canBuffer(pkt)) {
+        DPRINTF(L2CacheSlice, "Buffer full before snooping %s\n", pkt->print());
+        pending_l1_retry = true;
+        return false;
+    }
+    return true;
+}
+
+bool
 L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
 {
     assert(!pending_l1_retry);
@@ -162,9 +198,20 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
     // If the request is from write_queue(WriteBackClean/CleanEvict etc.),
     // we cannot buffer it and just forward it to inner cache
     if (!pkt->needsResponse() && !is_prefetch) {
+        if (auto *mshr = cache_accessor->bufferWriteClean(pkt)) {
+            DPRINTF(L2CacheSlice, "Accepted companion %s blocked=%d buffered=%d\n",
+                    pkt->print(), inner_cache_blocked, requestBuffer.size());
+            pendingReleases.push_back(mshr);
+            ++stats.writeCleanAccepted;
+            if (!processResponsesEvent.scheduled()) {
+                schedule(processResponsesEvent, nextCycle());
+            }
+            return true;
+        }
         if (inner_cache_blocked || !requestBuffer.empty()) {
             DPRINTF(L2CacheSlice, "Inner cache busy, rejecting WQ request from CPU side\n");
             pending_l1_retry = true;
+            retry_write_clean = pkt->cmd == MemCmd::WriteClean;
             return false;
         }
         // directly send to inner cache
@@ -185,7 +232,7 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
     if (inner_cache_blocked || !requestBuffer.empty()) {
         // If the Wrapper is waiting for inner cache's retry or some pending requestes
         // are in the buffer, we cannot forward it directly to inner cache
-        if (requestBuffer.isFull()) {
+        if (!requestBuffer.canBuffer(pkt)) {
             DPRINTF(L2CacheSlice, "Buffer full, rejecting request from CPU side\n");
             pending_l1_retry = true;
             return false;
@@ -200,7 +247,7 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
     if (!innerCpuPortSendTimingReq(pkt, source)) {
         inner_cache_blocked = true;
         DPRINTF(L2CacheSlice, "Inner cache busy, try buffering request and blocking\n");
-        if (requestBuffer.isFull()) {
+        if (!requestBuffer.canBuffer(pkt)) {
             DPRINTF(L2CacheSlice, "Buffer full, rejecting request from CPU side\n");
             pending_l1_retry = true;
             return false;
@@ -211,6 +258,19 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
     }
     DPRINTF(L2CacheSlice, "Request forwarded directly to inner cache\n");
     return true;
+}
+
+void
+L2CacheSlice::innerCpuPortRecvTimingSnoopReq(PacketPtr pkt)
+{
+    if (pkt->isVictimProbe()) {
+        auto *state = pkt->findNextSenderState<Cache::VictimProbeState>();
+        assert(state);
+        if (!state->bufferedRequest) {
+            state->bufferedRequest = requestBuffer.findL1DRequest(pkt);
+        }
+    }
+    CacheWrapper::innerCpuPortRecvTimingSnoopReq(pkt);
 }
 
 void
@@ -233,6 +293,7 @@ L2CacheSlice::trySendFromBuffer()
     if (requestBuffer.empty() && !inner_cache_blocked && pending_l1_retry) {
         DPRINTF(L2CacheSlice, "No pending request in buffer, send retry to L1\n");
         pending_l1_retry = false;
+        retry_write_clean = false;
         cpu_side_port.sendRetryReq();
         return;
     }
@@ -246,6 +307,7 @@ L2CacheSlice::trySendFromBuffer()
             requestBuffer.size());
 
     const RequestBuffer::Entry entry = requestBuffer.front();
+    const bool retry_companion = retry_write_clean && entry.pkt->isClean();
 
     if (!innerCpuPortSendTimingReq(entry.pkt, entry.source)) {
         DPRINTF(L2CacheSlice, "Send delayed request failed, blocking again\n");
@@ -259,9 +321,11 @@ L2CacheSlice::trySendFromBuffer()
         }
     }
 
-    if (requestBuffer.empty() && !inner_cache_blocked && pending_l1_retry) {
-        DPRINTF(L2CacheSlice, "Buffer empty, sending retry to L1\n");
+    if ((requestBuffer.empty() || retry_companion) && !inner_cache_blocked &&
+        pending_l1_retry) {
+        DPRINTF(L2CacheSlice, "Sending retry to L1\n");
         pending_l1_retry = false;
+        retry_write_clean = false;
         cpu_side_port.sendRetryReq();
     }
 }

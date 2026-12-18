@@ -46,19 +46,26 @@
 #ifndef __MEM_CACHE_CACHE_HH__
 #define __MEM_CACHE_CACHE_HH__
 
+#include <algorithm>
 #include <cstdint>
+#include <deque>
+#include <memory>
+#include <set>
 #include <unordered_set>
+#include <vector>
 
 #include "base/compiler.hh"
 #include "base/types.hh"
 #include "mem/cache/base.hh"
 #include "mem/packet.hh"
+#include "sim/eventq.hh"
 
 namespace gem5
 {
 
 class CacheBlk;
 struct CacheParams;
+class CoherentXBar;
 class MSHR;
 
 /**
@@ -66,6 +73,8 @@ class MSHR;
  */
 class Cache : public BaseCache
 {
+    friend class CoherentXBar;
+
   protected:
 
     /**
@@ -92,6 +101,8 @@ class Cache : public BaseCache
 
     void recvTimingReq(PacketPtr pkt) override;
 
+    void recvTimingResp(PacketPtr pkt) override;
+
     void doWritebacks(PacketList& writebacks, Tick forward_time) override;
 
     void doWritebacksAtomic(PacketList& writebacks) override;
@@ -104,6 +115,59 @@ class Cache : public BaseCache
     void recvTimingSnoopReq(PacketPtr pkt) override;
 
     void recvTimingSnoopResp(PacketPtr pkt) override;
+
+    struct DeferredFill
+    {
+        MSHR *mshr;
+        Addr queuedAddr = 0;
+        bool queuedSecure = false;
+        bool queued = false;
+        unsigned retries = 0;
+        Tick retryAt = 0;
+    };
+
+    /** Try to finish a response or start the probe needed for its fill. */
+    bool tryTimingResp(DeferredFill &fill);
+    CacheBlk *selectRefillWay(PacketPtr pkt);
+    bool handleBusyVictim(MSHR &mshr);
+    void retryDeferredFills();
+    void recvVictimProbe(PacketPtr pkt);
+    bool prepareTimingAccess(PacketPtr pkt) override;
+    void acceptProbeData(CacheBlk *blk, PacketPtr probe);
+    PacketPtr takeVictimWriteClean(const PacketPtr probe);
+    void recvVictimWriteClean(PacketPtr pkt);
+    bool trySatisfyFunctionalFill(PacketPtr pkt) override;
+
+    struct VictimReservation
+    {
+        MSHR *mshr;
+        CacheBlk *blk;
+        Addr addr;
+        bool secure;
+        WriteQueueEntry *write;
+        Tick readyTick;
+        std::vector<std::unique_ptr<Packet>> pendingCleans;
+        std::unique_ptr<Packet> cleanEviction;
+    };
+
+    std::deque<DeferredFill> deferredFills;
+    std::deque<VictimReservation> victimReservations;
+    EventFunctionWrapper victimProbeEvent;
+    const unsigned sourceEntries;
+    std::vector<unsigned> sourceOccupancy;
+
+    // Shared across all L2 banks that probe this L1D.
+    const unsigned probeEntries;
+    const unsigned ackEntries;
+    std::deque<Tick> probeDepartures;
+    std::multiset<Tick> ackDepartures;
+    Tick nextProbeIssue = 0;
+
+    void scheduleVictimEvent(Tick when);
+    bool advanceVictimWrite(WriteQueueEntry *entry) override;
+    void snoopVictimWrite(WriteQueueEntry *entry, PacketPtr pkt);
+    bool isReservedVictimWay(const CacheBlk *blk) const override;
+    bool isReservedVictimLine(Addr addr, bool secure) const override;
 
     Cycles handleAtomicReqMiss(PacketPtr pkt, CacheBlk *&blk,
                                PacketList &writebacks) override;
@@ -132,7 +196,8 @@ class Cache : public BaseCache
      * @return The snoop delay incurred by the upwards snoop
      */
     uint32_t handleSnoop(PacketPtr pkt, CacheBlk *blk,
-                         bool is_timing, bool is_deferred, bool pending_inval, MSHR *deferring_mshr);
+                         bool is_timing, bool is_deferred, bool pending_inval,
+                         MSHR *deferring_mshr, PacketPtr release = nullptr);
 
     [[nodiscard]] PacketPtr evictBlock(CacheBlk *blk) override;
 
@@ -155,6 +220,16 @@ class Cache : public BaseCache
     bool isCachedAbove(PacketPtr pkt, bool is_timing = true);
 
   public:
+    bool supportsVictimProbes() const { return level() == 1 && !isReadOnly; }
+
+    struct VictimProbeState : Packet::SenderState
+    {
+        PacketPtr bufferedRequest = nullptr;
+        Cache *cleanReceiver = nullptr;
+        bool queued = false;
+        bool waitForIssue = false;
+    };
+
     /** Instantiates a basic cache object. */
     Cache(const CacheParams &p);
 

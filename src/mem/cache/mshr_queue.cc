@@ -98,12 +98,30 @@ MSHRQueue::allocate(Addr blk_addr, unsigned blk_size, PacketPtr pkt,
 void
 MSHRQueue::deallocate(MSHR* mshr)
 {
+    if (mshr->victimPending) {
+        assert(mshr->inService && !mshr->hasTargets());
+        releasingVictims.splice(releasingVictims.end(), allocatedList,
+                                mshr->allocIter);
+        return;
+    }
 
     DPRINTF(MSHR, "Deallocating all targets: %s", mshr->print());
     updateOccupancyStats(curTick());
     Queue<MSHR>::deallocate(mshr);
     DPRINTF(MSHR, "MSHR deallocated. Number in use: %lu/%lu\n",
             allocatedList.size(), numEntries);
+}
+
+void
+MSHRQueue::finishVictim(MSHR *mshr)
+{
+    assert(mshr->victimPending);
+    mshr->victimPending = false;
+    if (!mshr->hasTargets()) {
+        allocatedList.splice(allocatedList.end(), releasingVictims,
+                             mshr->allocIter);
+        deallocate(mshr);
+    }
 }
 
 void

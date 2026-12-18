@@ -288,6 +288,11 @@ class BaseCache : public ClockedObject, public CacheAccessor
                     const std::string &_label);
 
         bool hasSchedSendEvent() const { return _reqQueue.hasSchedSendEvent(); }
+
+        bool hasPendingSnoopResponse(PacketPtr pkt) const
+        {
+            return _snoopRespQueue.checkConflict(pkt, cache->blkSize);
+        }
     };
 
     /**
@@ -309,6 +314,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
         /** Return to normal operation and accept new requests. */
         void clearBlocked();
 
+        void retryWriteClean();
+
         bool isBlocked() const { return blocked; }
 
       protected:
@@ -324,6 +331,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
         bool blocked;
 
         bool mustSendRetry;
+        bool waitingForWriteBuffer = false;
 
         void processSendRetry();
         void scheduleRetryNextCycle();
@@ -340,6 +348,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
     {
       protected:
         virtual bool recvTimingSnoopResp(PacketPtr pkt) override;
+
+        bool tryAccessSlice(PacketPtr pkt);
 
         virtual bool tryTiming(PacketPtr pkt) override;
 
@@ -497,6 +507,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     void markInService(WriteQueueEntry *entry)
     {
+        if (inclusiveVictimProbe && advanceVictimWrite(entry)) {
+            return;
+        }
         bool wasFull = writeBuffer.isFull();
         writeBuffer.markInService(entry);
 
@@ -527,6 +540,10 @@ class BaseCache : public ClockedObject, public CacheAccessor
             cmd.isPrefetch() ||
             cmd.isLLSC();
     }
+
+    bool isWholeLineWriteAcquire(const PacketPtr pkt) const;
+    bool isL1DAlias(const PacketPtr pkt, const CacheBlk *blk) const;
+    virtual bool prepareTimingAccess(PacketPtr pkt) { return true; }
 
     /**
      * Regenerate block address using tags.
@@ -707,6 +724,25 @@ class BaseCache : public ClockedObject, public CacheAccessor
      * @param pkt The response packet
      */
     virtual void recvTimingResp(PacketPtr pkt);
+    bool shouldAllocateFill(const MSHR &mshr) const;
+    void completeTimingResp(PacketPtr pkt, CacheBlk *victim,
+                            bool can_allocate = true, Tick release_after = 0);
+    virtual bool advanceVictimWrite(WriteQueueEntry *entry) { return false; }
+    void onMSHRCapacityReleased(bool was_full);
+
+    virtual bool isReservedVictimWay(const CacheBlk *blk) const
+    {
+        return false;
+    }
+
+    /**
+     * Return true if the line is reserved by an in-flight inclusive
+     * victim probe.
+     */
+    virtual bool isReservedVictimLine(Addr addr, bool secure) const
+    {
+        return false;
+    }
 
     /**
      * Snoops bus transactions to maintain coherence.
@@ -757,6 +793,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
      * @param fromCpuSide from the CPU side port or the memory side port
      */
     virtual void functionalAccess(PacketPtr pkt, bool from_cpu_side);
+    virtual bool trySatisfyFunctionalFill(PacketPtr pkt) { return false; }
 
     /**
      * Update the data contents of a block. When no packet is provided no
@@ -942,7 +979,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     CacheBlk *handleFill(
         PacketPtr pkt, CacheBlk *blk, PacketList &writebacks, bool allocate,
         PrefetchSourceType prefetch_fill_source = PrefetchSourceType::PF_NONE,
-        bool *refill_need_data_read = nullptr);
+        bool *refill_need_data_read = nullptr, CacheBlk *victim = nullptr);
 
     /**
      * Allocate a new block and perform any necessary writebacks
@@ -959,7 +996,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     CacheBlk *allocateBlock(
         const PacketPtr pkt, PacketList &writebacks,
         PrefetchSourceType prefetch_fill_source = PrefetchSourceType::PF_NONE,
-        bool *evicted_dirty = nullptr);
+        bool *evicted_dirty = nullptr, CacheBlk *victim = nullptr);
     /**
      * Evict a cache block.
      *
@@ -1098,6 +1135,10 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     /** Do we forward snoops from mem side port through to cpu side port? */
     bool forwardSnoops;
+
+    const bool inclusiveVictimProbe;
+    // Set by the L1-to-L2 crossbar after validating its bound data cache.
+    bool strictL1D = false;
 
     /**
      * Clusivity with respect to the upstream cache, determining if we
@@ -1329,6 +1370,20 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
         /** Number of replacements of valid blocks. */
         statistics::Scalar replacements;
+        statistics::Scalar victimProbeAcks;
+        statistics::Scalar victimProbeDirtyAcks;
+        statistics::Scalar victimProbeRetries;
+        statistics::Scalar victimProbeTempFills;
+        statistics::Scalar victimProbeWaitTicks;
+        statistics::Scalar victimProbeReservations;
+        statistics::Scalar victimProbeReservedConflicts;
+        statistics::Scalar victimWayFallbacks;
+        statistics::Scalar victimWayBackoffs;
+        statistics::Scalar victimProbeDeferred;
+        statistics::Scalar victimSourceFull;
+        statistics::Scalar victimQueueFull;
+        statistics::Scalar victimAckFull;
+        statistics::Scalar victimProbeOverlaps;
 
         /** Number of bytes received */
         statistics::Scalar bytesRecv;
@@ -1545,6 +1600,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
         if (blocked == 0) {
             stats.blockedCycles[cause] += curCycle() - blockedCycle;
             cpuSidePort.clearBlocked();
+        } else if (cause == Blocked_NoWBBuffers) {
+            cpuSidePort.retryWriteClean();
         }
     }
 
@@ -1708,7 +1765,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
     {
         return cacheLevel == 1 && !isReadOnly;
     }
-    void onMSHRCapacityReleased(bool was_full);
     // Takes ownership of pkt. hit reports a local cache hit.
     MSHR *handlePrefetch(PacketPtr pkt, bool &hit);
 
@@ -1729,6 +1785,14 @@ public:
     bool icacheDataConflict(const std::array<std::vector<icache_banks::ReadRange>, 2> &ranges) const;
     bool supportsICacheBanks() const { return cacheLevel == 1 && isReadOnly && blkSize == 64; }
 
+    /**
+     * Probe whether a release can be served from a resident line while
+     * the cache is blocked, without an MSHR or a new write buffer entry.
+     */
+    bool probeRelease(const PacketPtr pkt) const;
+    MSHR *bufferWriteClean(PacketPtr pkt);
+    bool canDrainWriteClean(const MSHR &mshr);
+    void drainWriteClean(MSHR &mshr);
     void incHitUnderBlockServed() { stats.hitUnderBlockServed++; }
 
     // CacheAccessor overrided function

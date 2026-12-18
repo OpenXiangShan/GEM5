@@ -54,6 +54,7 @@
 #include "base/trace.hh"
 #include "base/types.hh"
 #include "debug/Cache.hh"
+#include "debug/CacheRepl.hh"
 #include "debug/CacheTags.hh"
 #include "debug/CacheVerbose.hh"
 #include "enums/Clusivity.hh"
@@ -61,19 +62,32 @@
 #include "mem/cache/cache_blk.hh"
 #include "mem/cache/mshr.hh"
 #include "mem/cache/tags/base.hh"
+#include "mem/cache/tags/base_set_assoc.hh"
 #include "mem/cache/write_queue_entry.hh"
 #include "mem/request.hh"
 #include "params/Cache.hh"
 #include "sim/cur_tick.hh"
+#include "sim/system.hh"
 
 namespace gem5
 {
 
 Cache::Cache(const CacheParams &p)
-    : BaseCache(p, p.system->cacheLineSize())
+    : BaseCache(p, p.system->cacheLineSize()),
+      victimProbeEvent([this] { retryDeferredFills(); }, name()),
+      sourceEntries(p.victim_source_entries),
+      sourceOccupancy(getActualSliceNum(), 0),
+      probeEntries(p.victim_probe_entries), ackEntries(p.victim_ack_entries)
 {
+    fatal_if(!sourceEntries || !probeEntries || !ackEntries,
+             "%s: victim queue capacities must be positive", name());
     assert(p.tags);
     assert(p.replacement_policy);
+    fatal_if(inclusiveVictimProbe &&
+             (level() != 2 || !dynamic_cast<BaseSetAssoc *>(tags) || compressor ||
+              p.hit_under_block || p.clusivity != enums::mostly_incl),
+             "%s: victim probes require a mostly_incl L2 with set-associative "
+             "uncompressed tags and hit_under_block disabled", name());
 }
 
 void
@@ -281,6 +295,569 @@ Cache::doWritebacksAtomic(PacketList& writebacks)
 
 
 void
+Cache::acceptProbeData(CacheBlk *blk, PacketPtr probe)
+{
+    panic_if(blk->isSet(CacheBlk::DataAbsentBit) &&
+             (!probe->isResponse() || !probe->hasData()),
+             "%s: missing dirty owner for %#lx", name(), probe->getAddr());
+    if (probe->isResponse() && probe->hasData()) {
+        updateBlockData(blk, probe, true);
+        blk->setCoherenceBits(CacheBlk::DirtyBit);
+        if (probe->responderHadWritable()) {
+            blk->setCoherenceBits(CacheBlk::WritableBit);
+        }
+    }
+}
+
+bool
+Cache::prepareTimingAccess(PacketPtr pkt)
+{
+    // Releases carry the data themselves. Maintenance requests coordinate
+    // their companion WriteClean through the normal coherence path.
+    if (pkt->isEviction() || pkt->cmd == MemCmd::WriteClean ||
+        pkt->req->isCacheMaintenance() || pkt->isExpressSnoop() ||
+        pkt->isStorePFTrain() || pkt->cmd == MemCmd::HardPFReq) {
+        return true;
+    }
+
+    const Addr addr = pkt->getBlockAddr(blkSize);
+    const bool secure = pkt->isSecure();
+    MSHR *pending = mshrQueue.findMatch(addr, secure);
+    // A permission grant cannot supply another target. Retry after the
+    // owner has been established, including on a resident upgrade.
+    if (pending && (isWholeLineWriteAcquire(pkt) ||
+                    isWholeLineWriteAcquire(pending->getTarget()->pkt))) {
+        return false;
+    }
+
+    auto *owner = pkt->isFromStrictL1D() ? pkt->findNextSenderState<MSHR>()
+                                        : nullptr;
+    const bool alias = owner && owner->aliasMiss;
+    CacheBlk *blk = tags->findBlock(addr, secure);
+    if (!blk || (!alias && !blk->isSet(CacheBlk::DataAbsentBit))) {
+        return true;
+    }
+
+    // Only commit an in-place snoop once the port has admitted this
+    // request. A busy SourceB or L1D leaves the request at its sender.
+    if (pending || sourceOccupancy[(addr / blkSize) %
+                                   sourceOccupancy.size()] >= sourceEntries) {
+        return false;
+    }
+    auto req = std::make_shared<Request>(
+        addr, blkSize, secure ? Request::SECURE : Request::Flags{},
+        Request::wbRequestorId);
+    Packet probe(req, MemCmd::ReadExReq, blkSize);
+    VictimProbeState state;
+    state.queued = true;
+    state.bufferedRequest = owner ? pkt : nullptr;
+    probe.pushSenderState(&state);
+    probe.allocate();
+    probe.setExpressSnoop();
+    probe.setVictimProbe();
+    cpuSidePort.sendTimingSnoopReq(&probe);
+    if (state.waitForIssue || probe.needsVictimProbeRetry()) {
+        return false;
+    }
+    acceptProbeData(blk, &probe);
+    pkt->headerDelay += probe.headerDelay + probe.payloadDelay;
+    DPRINTF(Cache, "L2 owner probe for %s alias %d dirty %d delay %u\n",
+            pkt->print(), alias, probe.isResponse() && probe.hasData(),
+            pkt->headerDelay);
+    return true;
+}
+
+void
+Cache::recvTimingResp(PacketPtr pkt)
+{
+    if (!inclusiveVictimProbe || pkt->req->isUncacheable()) {
+        BaseCache::recvTimingResp(pkt);
+        return;
+    }
+    auto *mshr = dynamic_cast<MSHR *>(pkt->senderState);
+    assert(mshr && !mshr->refillBuffer);
+    mshr->refillBuffer.reset(pkt);
+    DeferredFill fill{mshr};
+    if (!tryTimingResp(fill)) {
+        deferredFills.push_back(std::move(fill));
+        scheduleVictimEvent(deferredFills.back().retryAt);
+    }
+}
+
+CacheBlk *
+Cache::selectRefillWay(PacketPtr pkt)
+{
+    const auto occupied = [this](CacheBlk *blk) {
+        if (isReservedVictimWay(blk)) {
+            ++stats.victimProbeReservedConflicts;
+            return true;
+        }
+        if (!blk->isValid()) {
+            return false;
+        }
+        const Addr addr = regenerateBlkAddr(blk);
+        return mshrQueue.findMatch(addr, blk->isSecure()) ||
+               writeBuffer.findMatch(addr, blk->isSecure());
+    };
+
+    std::vector<CacheBlk *> evictions;
+    auto *preferred = tags->findVictim(pkt, pkt->isSecure(), blkSize * 8,
+                                       evictions);
+    if (preferred && !occupied(preferred)) {
+        return preferred;
+    }
+
+    CacheBlk *fallback = nullptr;
+    for (auto *entry : tags->getIndexingPolicy()->getPossibleEntries(
+             pkt->getAddr())) {
+        auto *candidate = static_cast<CacheBlk *>(entry);
+        if (candidate != preferred &&
+            (!fallback || candidate->getWay() < fallback->getWay()) &&
+            !occupied(candidate)) {
+            fallback = candidate;
+        }
+    }
+    if (fallback) {
+        ++stats.victimWayFallbacks;
+        DPRINTF(CacheRepl, "Refill %#lx fallback to set %u way %u\n",
+                pkt->getAddr(), fallback->getSet(), fallback->getWay());
+    }
+    return fallback;
+}
+
+bool
+Cache::tryTimingResp(DeferredFill &deferred)
+{
+    auto *mshr = deferred.mshr;
+    deferred.retryAt = clockEdge(Cycles(1));
+    if (mshr->releaseBuffer || mshr->victimPending) {
+        return false;
+    }
+    PacketPtr pkt = mshr->refillBuffer.get();
+    const bool fill = !mshr->isForward && !pkt->isError() &&
+        (pkt->isRead() || pkt->cmd == MemCmd::UpgradeResp ||
+         mshr->wasWholeLineWrite);
+    const bool allocate = fill && shouldAllocateFill(*mshr);
+
+    auto &queued = sourceOccupancy[(pkt->getAddr() / blkSize) %
+                                   sourceOccupancy.size()];
+    // Revalidate a queued victim on every attempt. If it changed or its
+    // holder disappeared, no SourceB credit may survive the retry.
+    bool was_queued = deferred.queued;
+    if (was_queued) {
+        assert(queued);
+        --queued;
+        deferred.queued = false;
+    }
+    if (isReservedVictimLine(pkt->getAddr(), pkt->isSecure())) {
+        // The target line is being replaced; wait for the eviction so
+        // the reserved way's data stays consistent.
+        ++stats.victimProbeDeferred;
+        return false;
+    }
+
+    CacheBlk *victim = nullptr;
+    if (allocate && !tags->findBlock(pkt->getAddr(), pkt->isSecure())) {
+        victim = selectRefillWay(pkt);
+        if (!victim) {
+            if (handleBusyVictim(*mshr)) {
+                return true;
+            }
+            constexpr unsigned backoffThreshold = 3;
+            if (deferred.retries < backoffThreshold) {
+                ++deferred.retries;
+            }
+            if (deferred.retries == backoffThreshold) {
+                deferred.retryAt = clockEdge(Cycles(20));
+                ++stats.victimWayBackoffs;
+                DPRINTF(CacheRepl, "Refill %#lx backoff until %llu\n",
+                        pkt->getAddr(), deferred.retryAt);
+            }
+            return false;
+        }
+    }
+
+    if (victim && victim->isValid()) {
+        const Addr addr = regenerateBlkAddr(victim);
+        const bool secure = victim->isSecure();
+        was_queued = was_queued && deferred.queuedAddr == addr &&
+                     deferred.queuedSecure == secure;
+
+        auto req = std::make_shared<Request>(
+            addr, blkSize, 0, Request::wbRequestorId);
+        if (secure) {
+            req->setFlags(Request::SECURE);
+        }
+        Packet probe(req, MemCmd::ReadExReq, blkSize);
+        VictimProbeState state;
+        state.queued = was_queued;
+        if (isBlocked() && !writeBuffer.isFull()) {
+            state.cleanReceiver = this;
+        }
+        probe.pushSenderState(&state);
+        probe.allocate();
+        probe.setExpressSnoop();
+        probe.setVictimProbe();
+        cpuSidePort.sendTimingSnoopReq(&probe);
+
+        if (state.waitForIssue) {
+            if (queued < sourceEntries) {
+                ++queued;
+                deferred.queued = true;
+                deferred.queuedAddr = addr;
+                deferred.queuedSecure = secure;
+            } else {
+                ++stats.victimSourceFull;
+            }
+            ++stats.victimProbeDeferred;
+            return false;
+        }
+        if (probe.needsVictimProbeRetry()) {
+            const bool completed = handleBusyVictim(*mshr);
+            if (!completed && was_queued) {
+                // A grant conflict prevents issue, retaining the SourceB slot.
+                ++queued;
+                deferred.queued = true;
+            }
+            return completed;
+        }
+
+        acceptProbeData(victim, &probe);
+        Tick done = curTick() + probe.headerDelay + probe.payloadDelay;
+        if (probe.isResponse()) {
+            ++stats.victimProbeAcks;
+            if (probe.hasData()) {
+                ++stats.victimProbeDirtyAcks;
+            }
+
+            done = std::max(clockEdge(Cycles(1)), done);
+            stats.victimProbeWaitTicks += done - curTick();
+            DPRINTF(CacheRepl, "Victim probe ack for %#lx (dirty %d), "
+                    "replacement with %#lx at tick %llu\n", addr,
+                    probe.hasData(), pkt->getAddr(), done);
+        }
+        assert(victim->isValid());
+        assert(addr == regenerateBlkAddr(victim));
+        if (!victimReservations.empty()) {
+            ++stats.victimProbeOverlaps;
+        }
+        mshr->victimPending = true;
+        completeTimingResp(mshr->refillBuffer.release(), victim, true, done);
+        auto *write = writeBuffer.findMatch(addr, secure);
+        const Tick ready = done + 2 * clockPeriod();
+        victimReservations.push_back({mshr, victim, addr, secure, write,
+                                      ready, {}, nullptr});
+        ++stats.victimProbeReservations;
+        DPRINTF(CacheRepl, "Granted refill in set %u way %u, victim %#lx "
+                "release eligible at %llu\n", victim->getSet(),
+                victim->getWay(), addr, done);
+        if (!write) {
+            scheduleVictimEvent(ready);
+        }
+        return true;
+    }
+
+    completeTimingResp(mshr->refillBuffer.release(), victim);
+    return true;
+}
+
+bool
+Cache::handleBusyVictim(MSHR &mshr)
+{
+    if (!isBlocked() || mshr.hasStrictL1DTarget()) {
+        ++stats.victimProbeRetries;
+        return false;
+    }
+
+    ++stats.victimProbeTempFills;
+    completeTimingResp(mshr.refillBuffer.release(), nullptr, false);
+    return true;
+}
+
+bool
+Cache::isReservedVictimWay(const CacheBlk *blk) const
+{
+    return std::any_of(victimReservations.begin(), victimReservations.end(),
+        [blk](const VictimReservation &r) { return r.blk == blk; });
+}
+
+bool
+Cache::isReservedVictimLine(Addr addr, bool secure) const
+{
+    const Addr line = addr & ~(Addr(blkSize - 1));
+    return std::any_of(victimReservations.begin(), victimReservations.end(),
+        [line, secure](const VictimReservation &r) {
+            return r.addr == line && r.secure == secure;
+        });
+}
+
+void
+Cache::scheduleVictimEvent(Tick when)
+{
+    if (!victimProbeEvent.scheduled() || when < victimProbeEvent.when()) {
+        reschedule(victimProbeEvent, when, true);
+    }
+}
+
+bool
+Cache::advanceVictimWrite(WriteQueueEntry *entry)
+{
+    for (auto &reservation : victimReservations) {
+        if (reservation.write == entry) {
+            auto &cleans = reservation.pendingCleans;
+            if (!cleans.empty()) {
+                entry->getTarget()->pkt = cleans.front().release();
+                cleans.erase(cleans.begin());
+                return true;
+            }
+            if (reservation.cleanEviction) {
+                entry->getTarget()->pkt = reservation.cleanEviction.release();
+                return true;
+            }
+            reservation.write = nullptr;
+            reservation.readyTick = std::max(reservation.readyTick,
+                                              clockEdge(Cycles(2)));
+            scheduleVictimEvent(reservation.readyTick);
+            break;
+        }
+    }
+    return false;
+}
+
+void
+Cache::snoopVictimWrite(WriteQueueEntry *entry, PacketPtr pkt)
+{
+    for (auto &reservation : victimReservations) {
+        if (reservation.write != entry) {
+            continue;
+        }
+        if (pkt->isInvalidate()) {
+            reservation.cleanEviction.reset();
+        }
+        PacketPtr write = entry->getTarget()->pkt;
+        if (!pkt->isClean() || (write->cmd != MemCmd::WritebackDirty &&
+                                write->cmd != MemCmd::WriteClean)) {
+            return;
+        }
+
+        auto req = std::make_shared<Request>(*write->req);
+        req->clearFlags(Request::DST_BITS);
+        req->setFlags(pkt->req->getDest());
+        auto clean = std::make_unique<Packet>(req, MemCmd::WriteClean,
+                                              blkSize, pkt->id);
+        if (pkt->req->getDest()) {
+            clean->setWriteThrough();
+        }
+        if (write->hasSharers()) {
+            clean->setHasSharers();
+        }
+        clean->allocate();
+        clean->setData(write->getConstPtr<uint8_t>());
+        if (write->cmd == MemCmd::WritebackDirty) {
+            if (!pkt->isInvalidate() && !write->isBlockCached()) {
+                reservation.cleanEviction = std::make_unique<Packet>(
+                    write->req, MemCmd::CleanEvict);
+            }
+            entry->getTarget()->pkt = clean.release();
+            delete write;
+        } else {
+            reservation.pendingCleans.push_back(std::move(clean));
+        }
+        pkt->setSatisfied();
+        return;
+    }
+}
+
+void
+Cache::retryDeferredFills()
+{
+    for (auto it = victimReservations.begin(); it != victimReservations.end();) {
+        if (it->write) {
+            ++it;
+        } else if (it->readyTick > curTick()) {
+            scheduleVictimEvent(it->readyTick);
+            ++it;
+        } else {
+            DPRINTF(CacheRepl, "Releasing reserved victim %#lx\n", it->addr);
+            const bool was_full = dcacheMainPipeEffectiveMSHRFull();
+            mshrQueue.finishVictim(it->mshr);
+            it = victimReservations.erase(it);
+            onMSHRCapacityReleased(was_full);
+        }
+    }
+
+    // A busy victim can depend on another response in this queue.
+    const size_t count = deferredFills.size();
+    for (size_t i = 0; i < count; ++i) {
+        auto fill = std::move(deferredFills.front());
+        deferredFills.pop_front();
+        if (fill.retryAt > curTick() || !tryTimingResp(fill)) {
+            scheduleVictimEvent(fill.retryAt);
+            deferredFills.push_back(std::move(fill));
+        }
+    }
+}
+
+PacketPtr
+Cache::takeVictimWriteClean(const PacketPtr probe)
+{
+    auto *entry = writeBuffer.findMatch(probe->getAddr(), probe->isSecure());
+    if (!entry || memSidePort.hasPendingSnoopResponse(probe)) {
+        return nullptr;
+    }
+
+    auto *target = entry->getTarget();
+    PacketPtr pkt = target->pkt;
+    if (pkt->cmd != MemCmd::WriteClean || !pkt->req->getDest() ||
+        target->readyTime > curTick()) {
+        return nullptr;
+    }
+
+    DPRINTF(CacheRepl, "Releasing queued %s for blocked victim\n", pkt->print());
+    markInService(entry);
+    return pkt;
+}
+
+void
+Cache::recvVictimWriteClean(PacketPtr pkt)
+{
+    assert(inclusiveVictimProbe && isBlocked() && !writeBuffer.isFull());
+    assert(pkt->cmd == MemCmd::WriteClean && pkt->req->getDest());
+
+    const Tick forward_time = clockEdge(forwardLatency) + pkt->headerDelay;
+    Cycles lat = lookupLatency;
+    CacheBlk *blk = nullptr;
+    PacketList writebacks;
+    const bool satisfied = access(pkt, blk, lat, writebacks);
+    assert(blk && writebacks.empty());
+
+    pkt->payloadDelay = 0;
+    if (satisfied) {
+        pkt->headerDelay = blk->getWhenReady() - clockEdge();
+        pendingDelete.reset(pkt);
+    } else {
+        pkt->headerDelay = 0;
+        allocateWriteBuffer(pkt, forward_time);
+    }
+}
+
+void
+Cache::recvVictimProbe(PacketPtr pkt)
+{
+    assert(supportsVictimProbes() && pkt->cmd == MemCmd::ReadExReq);
+    const Addr addr = pkt->getAddr();
+    const bool secure = pkt->isSecure();
+
+    MSHR *mshr = mshrQueue.findMatch(addr, secure);
+    WriteQueueEntry *wb_entry = writeBuffer.findMatch(addr, secure);
+    PacketPtr wb = wb_entry ? wb_entry->getTarget()->pkt : nullptr;
+    auto *probe_state = pkt->findNextSenderState<VictimProbeState>();
+    assert(probe_state);
+    while (!probeDepartures.empty() && probeDepartures.front() <= curTick()) {
+        probeDepartures.pop_front();
+    }
+    while (!ackDepartures.empty() && *ackDepartures.begin() <= curTick()) {
+        ackDepartures.erase(ackDepartures.begin());
+    }
+    if (probeDepartures.size() >= probeEntries) {
+        ++stats.victimQueueFull;
+        probe_state->waitForIssue = true;
+        return;
+    }
+    if (ackDepartures.size() >= ackEntries) {
+        ++stats.victimAckFull;
+        probe_state->waitForIssue = true;
+        return;
+    }
+    if (curTick() < nextProbeIssue) {
+        probe_state->waitForIssue = true;
+        return;
+    }
+    PacketPtr buffered = probe_state->bufferedRequest;
+    const bool buffered_downstream = mshr && buffered &&
+        buffered->findNextSenderState<MSHR>() == mshr;
+    if ((mshr && mshr->inService && !buffered_downstream) ||
+        memSidePort.hasPendingSnoopResponse(pkt) ||
+        (wb && wb->cmd == MemCmd::WriteClean)) {
+        pkt->setVictimProbeRetry();
+        return;
+    }
+
+    if (mshr) {
+        // The snoop precedes the pending request. Convert queued upgrades
+        // to requests that can refill the invalidated line.
+        mshr->handleSnoop(pkt, order++, buffered_downstream);
+        if (buffered_downstream) {
+            MSHR::replaceUpgrade(buffered, mshr);
+        }
+    }
+
+    CacheBlk *blk = tags->findBlock(addr, secure);
+    if (forwardSnoops && (blk || wb)) {
+        Packet inval(pkt->req, MemCmd::InvalidateReq, blkSize);
+        inval.setExpressSnoop();
+        cpuSidePort.sendTimingSnoopReq(&inval);
+    }
+
+    if (blk && blk->isSet(CacheBlk::DirtyBit)) {
+        pkt->setCacheResponding();
+        pkt->setDataFromBlock(blk->data, blkSize);
+        if (blk->isSet(CacheBlk::WritableBit)) {
+            pkt->setResponderHadWritable();
+        }
+    } else if (wb && wb->cmd == MemCmd::WritebackDirty) {
+        pkt->setCacheResponding();
+        pkt->setData(wb->getConstPtr<uint8_t>());
+        if (!wb->hasSharers()) {
+            pkt->setResponderHadWritable();
+        }
+    }
+    if (wb) {
+        assert(wb->isEviction() && wb_entry->getNumTargets() == 1);
+        markInService(wb_entry);
+        delete wb;
+    }
+    pkt->makeResponse();
+    if (!pkt->cacheResponding()) {
+        // An absent line also acknowledges a probe selected by the filter.
+        pkt->cmd = MemCmd::InvalidateResp;
+    }
+    // Approximate MainPipe admission at the end of the L1D lookup.
+    // Reserve response capacity up front for this synchronous snoop.
+    nextProbeIssue = clockEdge(Cycles(1));
+    probeDepartures.push_back(curTick() + pkt->headerDelay +
+                              lookupLatency * clockPeriod());
+    pkt->snoopDelay = (lookupLatency + forwardLatency) * clockPeriod();
+    if (blk) {
+        invalidateBlock(blk);
+    }
+}
+
+bool
+Cache::trySatisfyFunctionalFill(PacketPtr pkt)
+{
+    const auto satisfy = [&pkt](PacketPtr fill) {
+        if (pkt->isPrint()) {
+            // A PrintReq only walks the in-flight objects; it must not
+            // consume the fill's data (see Packet::trySatisfyFunctional).
+            // Mirror the MSHR/write-buffer handling and pass no data.
+            pkt->trySatisfyFunctional(fill, fill->getAddr(),
+                                      fill->isSecure(), fill->getSize(),
+                                      nullptr);
+            return false;
+        }
+        return pkt->trySatisfyFunctional(fill);
+    };
+
+    for (const auto &fill : deferredFills) {
+        if (satisfy(fill.mshr->refillBuffer.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void
 Cache::recvTimingSnoopResp(PacketPtr pkt)
 {
     DPRINTF(Cache, "%s for %s\n", __func__, pkt->print());
@@ -371,6 +948,12 @@ Cache::handleTimingReqMiss(PacketPtr pkt, CacheBlk *blk, Tick forward_time,
             allocateMissBuffer(pkt, forward_time);
         }
 
+        return;
+    }
+
+    if (inclusiveVictimProbe &&
+        (pkt->isWriteback() || pkt->cmd == MemCmd::WriteClean)) {
+        allocateWriteBuffer(pkt, forward_time);
         return;
     }
 
@@ -547,7 +1130,9 @@ Cache::createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
                         bool needsWritable,
                         bool is_whole_line_write) const
 {
-    is_whole_line_write &= doFastWriteline;
+    is_whole_line_write = (is_whole_line_write && doFastWriteline) ||
+        (!blk && cpu_pkt->isFromStrictL1D() &&
+         isWholeLineWriteAcquire(cpu_pkt));
 
     // should never see evictions here
     assert(!cpu_pkt->isEviction());
@@ -556,9 +1141,12 @@ Cache::createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
 
     if (cpu_pkt->req->isUncacheable() ||
         (!blkValid && cpu_pkt->isUpgrade()) ||
-        cpu_pkt->cmd == MemCmd::InvalidateReq || cpu_pkt->isClean()) {
+        (cpu_pkt->cmd == MemCmd::InvalidateReq &&
+         !isWholeLineWriteAcquire(cpu_pkt)) ||
+        cpu_pkt->isClean()) {
         // uncacheable requests and upgrades from upper-level caches
-        // that missed completely just go through as is
+        // that missed completely just go through as is. An inclusive L2
+        // acquires ownership and fills before granting a whole-line write.
         return nullptr;
     }
 
@@ -607,6 +1195,9 @@ Cache::createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
     }
     PacketPtr pkt = new Packet(cpu_pkt->req, cmd, blkSize);
     pkt->setLSQPtr(cpu_pkt->getLSQPtr());
+    if (is_whole_line_write) {
+        pkt->setWriteLineAcquire();
+    }
 
     // if there are upstream caches that have already marked the
     // packet as having sharers (not passing writable), pass that info
@@ -792,7 +1383,9 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
             if (prefetcher && target.lldpHint.valid && !is_error) {
                 const uint8_t *line = nullptr;
                 unsigned bytes = 0;
-                if (blk && blk->isValid() && (!mshr->isForward || !pkt->hasData())) {
+                if (blk && blk->isValid() && !blk->isSet(CacheBlk::DataAbsentBit) &&
+                    pkt->cmd != MemCmd::InvalidateResp &&
+                    (!mshr->isForward || !pkt->hasData())) {
                     line = blk->data;
                     bytes = blkSize;
                 } else if (pkt->hasData() && pkt->getSize() == blkSize) {
@@ -1108,6 +1701,9 @@ Cache::sendHintViaMSHRTargets(MSHR *mshr, const PacketPtr pkt)
 PacketPtr
 Cache::evictBlock(CacheBlk *blk)
 {
+    panic_if(blk->isSet(CacheBlk::DataAbsentBit),
+             "%s: evicting %#lx without owner data", name(),
+             regenerateBlkAddr(blk));
     PacketPtr pkt = (blk->isSet(CacheBlk::DirtyBit) || writebackClean) ?
         writebackBlk(blk) : cleanEvictBlk(blk);
 
@@ -1202,7 +1798,8 @@ Cache::doTimingSupplyResponse(PacketPtr req_pkt, const uint8_t *blk_data,
 
 uint32_t
 Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
-                   bool is_deferred, bool pending_inval, MSHR *deferring_mshr)
+                   bool is_deferred, bool pending_inval, MSHR *deferring_mshr,
+                   PacketPtr release)
 {
     DPRINTF(CacheVerbose, "%s: for %s, deferred: %i\n", __func__, pkt->print(), is_deferred);
     // deferred snoops can only happen in timing mode
@@ -1275,6 +1872,21 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
 
     bool respond = false;
     bool blk_valid = blk && blk->isValid();
+    if (release && pkt->isRead() && pkt->needsResponse() &&
+        !pkt->cacheResponding() && !pkt->mustCheckAbove() &&
+        !(blk_valid && blk->isSet(CacheBlk::DirtyBit))) {
+        assert(is_timing && !is_deferred && release->cmd == MemCmd::WriteClean);
+        pkt->setCacheResponding();
+        if (!release->hasSharers()) {
+            pkt->setResponderHadWritable();
+        }
+        if (!invalidate && !pkt->req->isUncacheable()) {
+            pkt->setHasSharers();
+            release->setHasSharers();
+        }
+        DPRINTF(Cache, "Supplying %s from pending companion\n", pkt->print());
+        doTimingSupplyResponse(pkt, release->getConstPtr<uint8_t>(), false, false);
+    }
     DPRINTF(Cache, "pkt %s is clean: %i\n", pkt->print(), pkt->isClean());
     if (pkt->isClean()) {
         if (blk_valid && blk->isSet(CacheBlk::DirtyBit)) {
@@ -1346,6 +1958,17 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
         gem5_assert(!(isReadOnly && blk->isSet(CacheBlk::DirtyBit)),
             "Should never have a dirty block in a read-only cache %s\n",
             name());
+    }
+
+    if (blk_valid && blk->isSet(CacheBlk::DataAbsentBit)) {
+        // A deferred snoop may have been promised by this L2 MSHR before
+        // the full write was granted. Its L1D MSHR now owns that promise.
+        panic_if(pkt->isRead() && pkt->needsResponse() &&
+                 !pkt->mustCheckAbove() && !pkt->cacheResponding(),
+                 "%s: no L1D responder for %s", name(), pkt->print());
+        respond = false;
+        DPRINTF(Cache, "L2 owner snoop for %s responding %d\n",
+                pkt->print(), pkt->cacheResponding());
     }
 
     // Invalidate any prefetch's from below that would strip write permissions
@@ -1443,6 +2066,11 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
 {
     DPRINTF(CacheVerbose, "%s: for %s\n", __func__, pkt->print());
 
+    if (pkt->isVictimProbe()) {
+        recvVictimProbe(pkt);
+        return;
+    }
+
     // no need to snoop requests that are not in range
     if (!inRange(pkt->getAddr())) {
         return;
@@ -1483,6 +2111,7 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
         return;
     }
 
+    PacketPtr release = mshr ? mshr->releaseBuffer.get() : nullptr;
     // A discarded prefetch fill is only a coherence holder retirement; it
     // never held a valid or writable copy to serve snoopers.
     WriteQueueEntry *wb_entry = writeBuffer.findMatch(blk_addr, is_secure);
@@ -1495,8 +2124,18 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
         // There should only be a single request responsible for generating
         // Writebacks/CleanEvicts.
         assert(wb_entry->getNumTargets() == 1);
+        if (inclusiveVictimProbe && (pkt->isClean() || pkt->isInvalidate())) {
+            snoopVictimWrite(wb_entry, pkt);
+        }
         PacketPtr wb_pkt = wb_entry->getTarget()->pkt;
         assert(wb_pkt->isEviction() || wb_pkt->cmd == MemCmd::WriteClean);
+        if (inclusiveVictimProbe && wb_pkt->cmd == MemCmd::WriteClean &&
+            isReservedVictimLine(blk_addr, is_secure)) {
+            release = wb_pkt;
+        }
+        if (inclusiveVictimProbe && mshr && mshr->matchesWriteClean(wb_pkt)) {
+            release = wb_pkt;
+        }
 
         if (pkt->isEviction()) {
             // if the block is found in the write queue, set the BLOCK_CACHED
@@ -1514,8 +2153,14 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
         // the difference being that instead of querying the block
         // state to determine if it is dirty and writable, we use the
         // command and fields of the writeback packet
-        bool respond = wb_pkt->cmd == MemCmd::WritebackDirty &&
-            pkt->needsResponse();
+        // A clean clears the L1D dirty bit before the inclusive L2 has
+        // received the line. Supply intervening reads from the queued
+        // data, keeping the WriteClean for the maintenance transaction.
+        const bool pending_clean = strictL1D && pkt->isRead() &&
+            wb_pkt->cmd == MemCmd::WriteClean &&
+            !(blk && blk->isSet(CacheBlk::DirtyBit));
+        const bool respond = pkt->needsResponse() &&
+            (wb_pkt->cmd == MemCmd::WritebackDirty || pending_clean);
         bool have_writable = !wb_pkt->hasSharers();
         bool invalidate = pkt->isInvalidate();
 
@@ -1551,7 +2196,8 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
     // We could be more selective and return here if the
     // request is non-exclusive or if the writeback is
     // exclusive.
-    uint32_t snoop_delay = handleSnoop(pkt, blk, true, false, false, nullptr);
+    uint32_t snoop_delay = handleSnoop(pkt, blk, true, false, false, nullptr,
+                                       release);
 
     // Override what we did when we first saw the snoop, as we now
     // also have the cost of the upwards snoops to account for

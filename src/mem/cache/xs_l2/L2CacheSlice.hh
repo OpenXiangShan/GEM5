@@ -68,12 +68,14 @@ class L2CacheSlice : public CacheWrapper
     bool inner_cache_blocked = false;
     // should we send retry to L1?
     bool pending_l1_retry = false;
+    bool retry_write_clean = false;
     EventFunctionWrapper trySendEvent;
 
     // For response pipeline logic
     std::deque<PacketPtr> ready_responses;
+    std::deque<MSHR *> pendingReleases;
 
-    CacheAccessor* cache_accessor = nullptr;
+    BaseCache* cache_accessor = nullptr;
 
     // lower priority events are scheduled earlier in the same tick
     const Event::Priority processResponsesPri = Event::Minimum_Pri;
@@ -96,6 +98,9 @@ class L2CacheSlice : public CacheWrapper
         statistics::Scalar l1ReqPipeSetConflict;
         statistics::Scalar l1ReqPipeMCP2Stall;
         statistics::Scalar l1ReqPipeDirSramStall;
+        statistics::Scalar writeCleanAccepted;
+        statistics::Scalar writeCleanRetries;
+        statistics::Scalar writeCleanDrained;
     };
     L2CacheSliceStats stats;
 
@@ -108,8 +113,10 @@ class L2CacheSlice : public CacheWrapper
     uint64_t pipeDirWriteStage = 3;
     bool dirReadBypass = false;
 
+    bool cpuSidePortTryTiming(PacketPtr pkt) override;
     bool cpuSidePortRecvTimingReq(PacketPtr pkt) override;
     void innerCpuPortRecvReqRetry() override;
+    void innerCpuPortRecvTimingSnoopReq(PacketPtr pkt) override;
     bool innerCpuPortSendTimingReq(PacketPtr pkt, TaskSource source);
     bool innerMemPortRecvTimingReq(PacketPtr pkt) override;
     void memSidePortRecvTimingSnoopReq(PacketPtr pkt) override;
