@@ -128,15 +128,11 @@ PrefetcherForwarder::nofityHitToDownStream(const PacketPtr &pkt)
     }
 }
 
-void
-PrefetcherForwarder::recvPrefetchFromCache(const PacketPtr &pkt)
+bool
+PrefetcherForwarder::admitIncomingPrefetchPacket(const PacketPtr &pkt)
 {
-    if (real_pf && !real_pf->ownsPrefetchRequest(pkt) &&
-        !real_pf->admitIncomingPrefetchPacket(pkt)) {
-        delete pkt;
-        return;
-    }
-    prefetch_queue.push(pkt);
+    return !real_pf || real_pf->ownsPrefetchRequest(pkt) ||
+           real_pf->admitIncomingPrefetchPacket(pkt);
 }
 
 bool
@@ -161,34 +157,12 @@ PrefetcherForwarder::notifyStaleMshrCanceled()
     }
 }
 
-PacketPtr
-PrefetcherForwarder::getPacket()
+void
+PrefetcherForwarder::recordIssuedPrefetchStats(const PacketPtr &pkt)
 {
-    if (prefetch_queue.empty()) {
-        return nullptr;
-    }
-    PacketPtr pkt = prefetch_queue.front();
-    prefetch_queue.pop();
     if (real_pf) {
         real_pf->recordIssuedPrefetchStats(pkt);
     }
-    return pkt;
-}
-
-bool
-PrefetcherForwarder::hasPendingPacket()
-{
-    return !prefetch_queue.empty();
-}
-
-Tick
-PrefetcherForwarder::nextPrefetchReadyTime() const
-{
-    if (prefetch_queue.empty()) {
-        return MaxTick;
-    }
-    // always ready
-    return curTick();
 }
 
 void
