@@ -603,11 +603,11 @@ class BTBMGSC : public TimedBaseBTBPredictor
     struct MgscMeta
     {
         std::unordered_map<Addr, MgscPrediction> preds;
-        std::vector<FoldedHistSnapshot> indexBwFoldedHist;
-        std::vector<std::vector<FoldedHistSnapshot>> indexLFoldedHist;
-        std::vector<FoldedHistSnapshot> indexIFoldedHist;
-        std::vector<FoldedHistSnapshot> indexGFoldedHist;
-        std::vector<FoldedHistSnapshot> indexPFoldedHist;
+        FoldedHistList indexBwFoldedHist;
+        LocalFoldedHistSnapshots indexLFoldedHist;
+        FoldedHistList indexIFoldedHist;
+        FoldedHistList indexGFoldedHist;
+        FoldedHistList indexPFoldedHist;
     };
 
     std::vector<std::shared_ptr<MgscMeta>> threadMeta;
