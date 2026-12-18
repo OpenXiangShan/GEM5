@@ -358,7 +358,7 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
         // the same packet. If only a peer held the line, carrying its bit
         // into lookupRequest() would keep the sending port as a holder.
         // Preserve any bit that was already set by an upstream cache.
-        if (!was_block_cached && pkt->cmd == MemCmd::WritebackClean)
+        if (!was_block_cached && pkt->isEviction())
             pkt->clearBlockCached();
 
         DPRINTF(CoherentXBar, "%s: src %s packet %s RETRY\n", __func__,
