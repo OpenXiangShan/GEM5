@@ -200,6 +200,9 @@ class XSCompositePrefetcher : public Queued
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, bool late,
                            PrefetchSourceType pf_source, bool miss_repeat) override;
 
+    void notifyPrefetchUseful(PrefetchSourceType source) override;
+    void prefetchUnused(PrefetchSourceType source) override;
+
     /** Update the RR right table after a prefetch fill */
     void notifyFill(const PacketPtr& pkt) override;
 

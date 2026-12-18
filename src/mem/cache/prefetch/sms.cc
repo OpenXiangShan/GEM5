@@ -1063,6 +1063,22 @@ XSCompositePrefetcher::updatePhtBits(bool accessed, bool early_update,
 }
 
 void
+XSCompositePrefetcher::notifyPrefetchUseful(PrefetchSourceType source)
+{
+    Queued::notifyPrefetchUseful(source);
+    if (enableBerti && source == PrefetchSourceType::Berti)
+        berti->recordOutcome(true);
+}
+
+void
+XSCompositePrefetcher::prefetchUnused(PrefetchSourceType source)
+{
+    Queued::prefetchUnused(source);
+    if (enableBerti && source == PrefetchSourceType::Berti)
+        berti->recordOutcome(false);
+}
+
+void
 XSCompositePrefetcher::notifyFill(const PacketPtr &pkt)
 {
     if (pkt->req->hasVaddr()) {

@@ -310,6 +310,9 @@ def addCommonOptions(parser, configure_xiangshan=False):
     parser.add_argument("--list-hwp-types",
                         action=ListHWP, nargs=0,
                         help="List available hardware prefetcher types")
+    parser.add_argument("--l1d-berti-feedback", action="store_true",
+                        help="Replace SStride with Berti and adapt best-delta "
+                             "coverage to unused L1D prefetches")
     parser.add_argument("--l1d-enable-spp", action="store_true", default=False,
                         help="""
                         Enable SPP component for L1 data prefetcher""")

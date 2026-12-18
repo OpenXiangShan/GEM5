@@ -534,6 +534,10 @@ def _configure_xs_composite(prefetcher, options, pf_buffer_enabled):
     else:
         _configure_xs_composite_default(prefetcher, options)
 
+    if options.l1d_berti_feedback:
+        prefetcher.enable_sstride = False
+        prefetcher.enable_berti = True
+        prefetcher.berti = BertiFeedbackPrefetcher(is_sub_prefetcher=True)
     if options.l1d_enable_spp:
         prefetcher.enable_spp = True
     if options.l1d_enable_cplx:

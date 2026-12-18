@@ -16,6 +16,7 @@
 #include "mem/cache/prefetch/associative_set.hh"
 #include "mem/cache/prefetch/queued.hh"
 #include "mem/packet.hh"
+#include "params/BertiFeedbackPrefetcher.hh"
 #include "params/BertiPrefetcher.hh"
 
 namespace gem5
@@ -124,6 +125,7 @@ class BertiPrefetcher : public Queued
 
 
     Cycles hitSearchLatency;
+    uint8_t minCoverage = 0;
     const bool aggressivePF;
     const bool useByteAddr;
     const bool triggerPht;
@@ -179,6 +181,8 @@ class BertiPrefetcher : public Queued
 
     BertiPrefetcher(const BertiPrefetcherParams &p);
 
+    virtual void recordOutcome(bool useful) {}
+
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses) override
     {
         panic("not implemented");
@@ -219,6 +223,20 @@ class BertiPrefetcher : public Queued
         }
     }
 
+};
+
+class BertiFeedbackPrefetcher : public BertiPrefetcher
+{
+  private:
+    uint16_t outcomes = 0;
+    uint16_t unused = 0;
+
+  public:
+    explicit BertiFeedbackPrefetcher(const BertiFeedbackPrefetcherParams &p)
+        : BertiPrefetcher(p)
+    {}
+
+    void recordOutcome(bool useful) override;
 };
 
 }

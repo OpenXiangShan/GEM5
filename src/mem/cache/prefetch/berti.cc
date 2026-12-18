@@ -14,6 +14,19 @@ namespace gem5
 namespace prefetch
 {
 
+void
+BertiFeedbackPrefetcher::recordOutcome(bool useful)
+{
+    // Count completed outcomes rather than issued requests.
+    constexpr unsigned window = 1024;
+    unused += !useful;
+    if (++outcomes == window) {
+        // Require L1 confidence if at least a quarter went unused.
+        minCoverage = unused >= window / 4 ? 4 : 0;
+        outcomes = unused = 0;
+    }
+}
+
 BertiPrefetcher::BertiStats::BertiStats(statistics::Group *parent)
     : statistics::Group(parent),
       ADD_STAT(trainOnHit, statistics::units::Count::get(), "Count of train on hit"),
@@ -262,7 +275,8 @@ BertiPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPrio
                 }
             }
         } else {
-            if (entry->bestDelta.status != NO_PREF) {
+            if (entry->bestDelta.status != NO_PREF &&
+                entry->bestDelta.coverageCounter >= minCoverage) {
                 DPRINTF(BertiPrefetcher, "Using best delta %d to prefetch\n", entry->bestDelta.delta);
                 Addr pf_addr = useByteAddr ? pfi.getAddr() + entry->bestDelta.delta
                                            : (blockIndex(pfi.getAddr()) + entry->bestDelta.delta) << lBlkSize;

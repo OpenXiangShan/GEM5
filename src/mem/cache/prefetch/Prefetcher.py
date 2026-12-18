@@ -430,6 +430,13 @@ class BertiPrefetcher(QueuedPrefetcher):
     trigger_pht = Param.Bool(True, "Use Berti's prediction to trigger PHT")
     dump_top_deltas = Param.Bool(True, "Dump top deltas on exit")
 
+
+class BertiFeedbackPrefetcher(BertiPrefetcher):
+    type = "BertiFeedbackPrefetcher"
+    cxx_class = "gem5::prefetch::BertiFeedbackPrefetcher"
+    cxx_header = "mem/cache/prefetch/berti.hh"
+
+
 class StridePrefetcherHashedSetAssociative(SetAssociative):
     type = 'StridePrefetcherHashedSetAssociative'
     cxx_class = 'gem5::prefetch::StridePrefetcherHashedSetAssociative'
