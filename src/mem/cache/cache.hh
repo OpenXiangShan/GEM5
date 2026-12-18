@@ -122,6 +122,8 @@ class Cache : public BaseCache
         Addr queuedAddr = 0;
         bool queuedSecure = false;
         bool queued = false;
+        unsigned retries = 0;
+        Tick retryAt = 0;
     };
 
     /** Try to finish a response or start the probe needed for its fill. */

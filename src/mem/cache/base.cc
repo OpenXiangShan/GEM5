@@ -3639,6 +3639,8 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "victim selections that hit a reserved way"),
     ADD_STAT(victimWayFallbacks, statistics::units::Count::get(),
              "L2 refills choosing a lower-priority free way"),
+    ADD_STAT(victimWayBackoffs, statistics::units::Count::get(),
+             "L2 refill backoffs after repeated occupied-way retries"),
     ADD_STAT(victimProbeDeferred, statistics::units::Count::get(),
              "fills deferred by an in-flight victim probe"),
     ADD_STAT(victimSourceFull, statistics::units::Count::get(),

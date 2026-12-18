@@ -380,7 +380,7 @@ Cache::recvTimingResp(PacketPtr pkt)
     DeferredFill fill{mshr};
     if (!tryTimingResp(fill)) {
         deferredFills.push_back(std::move(fill));
-        scheduleVictimEvent(clockEdge(Cycles(1)));
+        scheduleVictimEvent(deferredFills.back().retryAt);
     }
 }
 
@@ -429,6 +429,7 @@ bool
 Cache::tryTimingResp(DeferredFill &deferred)
 {
     auto *mshr = deferred.mshr;
+    deferred.retryAt = clockEdge(Cycles(1));
     if (mshr->releaseBuffer) {
         return false;
     }
@@ -459,7 +460,20 @@ Cache::tryTimingResp(DeferredFill &deferred)
     if (allocate && !tags->findBlock(pkt->getAddr(), pkt->isSecure())) {
         victim = selectRefillWay(pkt);
         if (!victim) {
-            return handleBusyVictim(*mshr);
+            if (handleBusyVictim(*mshr)) {
+                return true;
+            }
+            constexpr unsigned backoffThreshold = 3;
+            if (deferred.retries < backoffThreshold) {
+                ++deferred.retries;
+            }
+            if (deferred.retries == backoffThreshold) {
+                deferred.retryAt = clockEdge(Cycles(20));
+                ++stats.victimWayBackoffs;
+                DPRINTF(CacheRepl, "Refill %#lx backoff until %llu\n",
+                        pkt->getAddr(), deferred.retryAt);
+            }
+            return false;
         }
     }
 
@@ -606,13 +620,10 @@ Cache::retryDeferredFills()
     for (size_t i = 0; i < count; ++i) {
         auto fill = std::move(deferredFills.front());
         deferredFills.pop_front();
-        if (!tryTimingResp(fill)) {
+        if (fill.retryAt > curTick() || !tryTimingResp(fill)) {
+            scheduleVictimEvent(fill.retryAt);
             deferredFills.push_back(std::move(fill));
         }
-    }
-
-    if (!deferredFills.empty()) {
-        scheduleVictimEvent(clockEdge(Cycles(1)));
     }
 }
 
