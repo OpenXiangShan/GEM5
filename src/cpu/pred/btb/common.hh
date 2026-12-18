@@ -187,6 +187,7 @@ struct PathHistoryUpdate
     bool taken = false;
     Addr pc = 0;
     Addr target = 0;
+    bool unconditional = false;
 };
 
 // Which role this FTQ entry had when the predictor issued the pair.

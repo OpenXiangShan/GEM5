@@ -741,6 +741,7 @@ DecoupledBPUWithBTB::handleSquash(ThreadID tid, unsigned target_id,
     phist_update.taken =
         actually_taken && recovery_branch.pc == squash_pc.instAddr();
     if (phist_update.taken) {
+        phist_update.unconditional = !recovery_branch.isCond;
         phist_update.pc = squash_pc.instAddr();
         phist_update.target = redirect_pc;
     }

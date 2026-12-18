@@ -561,6 +561,10 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
             bpDBSwitches=bp_db_switches,
         )
         test_sys.cpu[i].branchPred.isDumpMisspredPC = True
+        if args.llbp_parallel:
+            test_sys.cpu[i].branchPred.tage = BTBTAGELastLevel(
+                coreClock=test_sys.cpu_clk_domain,
+            )
 
     # configure memory related
     if args.mem_type == 'DRAMsim3':
@@ -996,7 +1000,13 @@ def xiangshan_system_init(*, smt=False):
         default=False,
         help="Enable combined constant and stride load value prediction in kmhv3",
     )
-    parser.add_argument(
+    tage = parser.add_mutually_exclusive_group()
+    tage.add_argument(
+        "--llbp-parallel",
+        action="store_true",
+        help="Use a prefetched last-level predictor and keep training TAGE",
+    )
+    tage.add_argument(
         "--btb-tage-upper-bound",
         action="store_true",
         default=False,

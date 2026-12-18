@@ -43,6 +43,8 @@ namespace btb_pred
 namespace test {
 #endif
 
+struct LastLevelMeta;
+
 class BTBTAGE : public TimedBaseBTBPredictor
 {
     using defer = std::shared_ptr<void>;
@@ -462,6 +464,7 @@ public:
         std::vector<FoldedHistSnapshot> altTagFoldedHist;
         std::vector<FoldedHistSnapshot> indexFoldedHist;
         bitset history;     // for viewing
+        std::shared_ptr<LastLevelMeta> lastLevel;
         TageMeta() {}
     } TageMeta;
 

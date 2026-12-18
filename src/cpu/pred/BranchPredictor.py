@@ -1070,6 +1070,15 @@ class BTBTAGE(TimedBaseBTBPredictor):
     enableBankConflict = Param.Bool(False, "Enable bank conflict simulation")
     numDelay = 1
 
+
+class BTBTAGELastLevel(BTBTAGE):
+    type = 'BTBTAGELastLevel'
+    cxx_class = 'gem5::branch_prediction::btb_pred::BTBTAGELastLevel'
+    cxx_header = "cpu/pred/btb/last_level.hh"
+
+    coreClock = Param.ClockDomain("Core clock for context fetches")
+
+
 class BTBTAGEUpperBound(BTBTAGE):
     type = 'BTBTAGEUpperBound'
     cxx_class = 'gem5::branch_prediction::btb_pred::BTBTAGEUpperBound'
