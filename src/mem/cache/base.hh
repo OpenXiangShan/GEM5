@@ -51,6 +51,7 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <memory>
 #include <queue>
 #include <string>
 #include <unordered_set>
@@ -123,6 +124,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
     };
 
   public:
+    enum class PrefetchOutcome { CacheHit, Redundant, NoMSHR, Allocated };
+
     /**
      * Reasons for caches to be blocked.
      */
@@ -1709,10 +1712,23 @@ class BaseCache : public ClockedObject, public CacheAccessor
         return cacheLevel == 1 && !isReadOnly;
     }
     void onMSHRCapacityReleased(bool was_full);
-    // Takes ownership of pkt. hit reports a local cache hit.
-    MSHR *handlePrefetch(PacketPtr pkt, bool &hit);
+    enum class PrefetchIssuePath { MemSide, L1DMainPipe, L2MainPipe };
+
+    struct PrefetchResult
+    {
+        PrefetchOutcome status;
+        MSHR *mshr = nullptr; // Selected directly by the mem-side arbiter.
+    };
+    PrefetchResult handlePrefetch(std::unique_ptr<Packet> packet,
+                                  PrefetchIssuePath path);
 
 public:
+    /** Slice intake checks are independent of downstream port availability. */
+    bool canAcceptL2Prefetch(int pending) const;
+    bool hasMatchingL2Miss(PacketPtr pkt) const;
+    bool admitL2Prefetch(PacketPtr pkt);
+    PrefetchOutcome issueL2Prefetch(std::unique_ptr<Packet> pkt);
+
     /**
      * This cache should allocate a block on a line-sized write miss.
      */

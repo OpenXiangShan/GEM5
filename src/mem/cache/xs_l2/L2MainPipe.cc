@@ -18,7 +18,7 @@ L2MainPipe::L2MainPipe(L2CacheSlice* _owner, unsigned depth)
       cur_cycle(0)
 {
     scoreboardResources.resize(depth, PipelineResources::Free);
-    scoreboardTasks.resize(depth, PipelineTask(TaskSource::NoWhere, nullptr));
+    scoreboardTasks.resize(depth);
 
     // construct the taskResourceMap
     taskResourceMap[TaskSource::L1MSHR]        = PipelineResources::DirRead;
@@ -67,13 +67,28 @@ L2MainPipe::advance()
     scoreboardResources.pop_back();
     scoreboardTasks.pop_back();
     scoreboardResources.emplace_front(PipelineResources::Free);
-    scoreboardTasks.emplace_front(TaskSource::NoWhere, nullptr);
+    scoreboardTasks.emplace_front();
+
+    // Grants update the cache before a prefetch entering S3 checks for a miss.
+    auto &prefetch = scoreboardTasks[2].prefetch;
+    if (prefetch)
+        owner->issuePrefetch(std::move(prefetch));
+}
+
+int
+L2MainPipe::pendingPrefetchCount() const
+{
+    return (scoreboardTasks[0].prefetch != nullptr) +
+           (scoreboardTasks[1].prefetch != nullptr);
 }
 
 PipelineResources
 L2MainPipe::getExtraResources(PacketPtr pkt, TaskSource source) const
 {
     PipelineResources extra = PipelineResources::Free;
+    if (source == TaskSource::L2PF)
+        return extra;
+
     bool hit = owner->cache_accessor->findBlock(pkt->getAddr(), pkt->isSecure()) != nullptr;
     if (source == TaskSource::L1MSHR) {
         // acquire from L1 should write directory when hit in L2
@@ -192,9 +207,13 @@ L2MainPipe::isTaskAvailable(PacketPtr pkt, TaskSource source) const
 void
 L2MainPipe::buildTask(PacketPtr pkt, TaskSource source)
 {
-    scoreboardTasks[0].source = source;
-    scoreboardTasks[0].pkt = pkt;
-    scoreboardTasks[0].addr = pkt->getAddr();
+    auto &task = scoreboardTasks[0];
+    task.source = source;
+    task.addr = pkt->getAddr();
+    if (source == TaskSource::L2PF)
+        task.prefetch.reset(pkt);
+    else if (source == TaskSource::L2MSHRGrant)
+        task.grant = pkt;
     scoreboardResources[0] |= getPipelineResources(pkt, source);
 }
 
@@ -207,7 +226,7 @@ L2MainPipe::sendMSHRGrantPkt()
         bool isGrant = scoreboardTasks[i].source == TaskSource::L2MSHRGrant;
         bool needGrantBuf = scoreboardResources[i] & PipelineResources::GrantBuf;
         if (isGrant && needGrantBuf) {
-            PacketPtr pkt = scoreboardTasks[i].pkt;
+            PacketPtr pkt = scoreboardTasks[i].grant;
             if (!owner->inner_mem_port.sendTimingResp(pkt)) {
                 panic("L2 cache recvTimingResp failed");
             } else {
@@ -222,7 +241,9 @@ bool
 L2MainPipe::hasWork() const
 {
     return std::any_of(scoreboardTasks.begin(), scoreboardTasks.end(),
-                       [](PipelineTask s){ return s.source != TaskSource::NoWhere; });
+                       [](const PipelineTask &task) {
+                           return task.source != TaskSource::NoWhere;
+                       });
 }
 
 } // namespace gem5
