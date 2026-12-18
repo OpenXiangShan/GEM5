@@ -162,6 +162,46 @@ TEST_P(SnoopFilterTransactionTest, NormalAndInvalidatingStaleFillRetireHolder)
     EXPECT_EQ(holder, bit(1));
 }
 
+TEST_P(SnoopFilterTransactionTest, RetriedCleanEvictDoesNotRetireRefilledLine)
+{
+    auto &l1d = *ports[1];
+
+    Packet initial = makeCachePkt(MemCmd::ReadSharedReq);
+    sf->lookupRequest(&initial, l1d);
+    sf->finishRequest(false, LineAddr, false);
+    initial.makeResponse();
+    sf->updateResponse(&initial, l1d);
+
+    // A new request starts while an older CleanEvict is still pending.
+    Packet refill = makeCachePkt(MemCmd::ReadExReq);
+    sf->lookupRequest(&refill, l1d);
+    sf->finishRequest(false, LineAddr, false);
+
+    Packet evict = makeCachePkt(MemCmd::CleanEvict);
+    sf->lookupRequest(&evict, l1d);
+    EXPECT_TRUE(evict.isStaleCleanEvict());
+    sf->finishRequest(true, LineAddr, false);
+
+    // The refill completes before the old eviction is accepted on retry.
+    refill.makeResponse();
+    sf->updateResponse(&refill, l1d);
+
+    sf->lookupRequest(&evict, l1d);
+    sf->finishRequest(false, LineAddr, false);
+    EXPECT_FALSE(evict.isStaleCleanEvict());
+
+    SnoopFilterTestAccess::SnoopMask requested, holder;
+    ASSERT_TRUE(sf->lookupMasks(LineAddr, requested, holder));
+    EXPECT_TRUE(requested.none());
+    EXPECT_EQ(holder, bit(1));
+
+    // A later dirty writeback still retires the L1D holder normally.
+    Packet writeback = makeCachePkt(MemCmd::WritebackDirty);
+    sf->lookupRequest(&writeback, l1d);
+    sf->finishRequest(false, LineAddr, false);
+    EXPECT_FALSE(sf->lookupMasks(LineAddr, requested, holder));
+}
+
 TEST_P(SnoopFilterTransactionTest, SnoopResponseRetryAndConcurrentDemand)
 {
     auto &l1i = *ports[0];

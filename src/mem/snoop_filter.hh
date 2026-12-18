@@ -137,11 +137,12 @@ class SnoopFilter : public SimObject
      * call finishRequest once it is known if the request needs to
      * retry or not.
      *
-     * @param cpkt              Pointer to the request packet. Not changed.
+     * @param cpkt              Request packet. A racing CleanEvict may be
+     *                           marked until this request is accepted.
      * @param cpu_side_port     Response port where the request came from.
      * @return Pair of a vector of snoop target ports and lookup latency.
      */
-    std::pair<SnoopList, Cycles> lookupRequest(const Packet* cpkt,
+    std::pair<SnoopList, Cycles> lookupRequest(Packet* cpkt,
                                         const ResponsePort& cpu_side_port);
 
     /**
@@ -224,12 +225,13 @@ class SnoopFilter : public SimObject
         std::bitset<Bits> holder;
 
         bool retireHolder(std::bitset<Bits> port, bool block_cached,
-                          bool discarded)
+                          bool discarded, bool stale_clean_evict)
         {
-            if (!discarded && (holder & port).none()) {
+            if (!discarded && !stale_clean_evict &&
+                (holder & port).none()) {
                 return false;
             }
-            if (!block_cached) {
+            if (!block_cached && !stale_clean_evict) {
                 holder &= ~port;
             }
             return true;
@@ -255,9 +257,12 @@ class SnoopFilter : public SimObject
         {
             typename Cache::iterator it;
             SnoopItemFor<Bits> retryItem;
+            Packet *packet;
+            bool staleCleanEvict;
         } reqLookupResult;
 
-        SnoopState() : reqLookupResult{cachedLocations.end(), {0, 0}} {}
+        SnoopState() : reqLookupResult{cachedLocations.end(), {0, 0},
+                                       nullptr, false} {}
     };
 
     /**
@@ -325,7 +330,7 @@ class SnoopFilter : public SimObject
     void eraseIfNullEntry(SnoopState<Bits> &state, typename SnoopState<Bits>::Cache::iterator &it);
 
     template<size_t Bits>
-    std::pair<SnoopList, Cycles> lookupRequest(SnoopState<Bits> &state, const Packet *cpkt,
+    std::pair<SnoopList, Cycles> lookupRequest(SnoopState<Bits> &state, Packet *cpkt,
                                                const ResponsePort &cpu_side_port);
     template<size_t Bits>
     void finishRequest(SnoopState<Bits> &state, bool will_retry, Addr addr, bool is_secure);
