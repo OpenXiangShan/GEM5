@@ -927,8 +927,11 @@ IssueQue::issueToFu()
             continue;
         }
 
-        // Do not let replay requests starve the older issuing requests
-        if (issueHasOlderInsts(inst)) {
+        // Bank fast replay follows the RTL fast-replay priority path;
+        // other retries retain age priority over younger selections.
+        const bool bankFastReplay = inst->needBankConflictReplay() &&
+            inst->getLoadPipeSource() == DynInst::LoadPipeSource::FastReplay;
+        if (!bankFastReplay && issueHasOlderInsts(inst)) {
             DPRINTF(Schedule,
                     "replay [sn:%llu] detected an older issuing request, delay this replay.\n",
                     inst->seqNum);
@@ -936,9 +939,8 @@ IssueQue::issueToFu()
         }
 
         if (inst->isLoad()) {
-            // Loads selected here enter loadpipe S0 next cycle, so block on
-            // the mainpipe tag-write state predicted for that admission point.
-            if (scheduler->lsq->willDcacheRefillTagWriteNextCycle()) {
+            // First issue and replay enter the same LoadPipe S0.
+            if (scheduler->lsq->isDcacheRefillTagWrite()) {
                 incTagRefillBlockStats = true;
                 break;
             }
@@ -967,9 +969,9 @@ IssueQue::issueToFu()
             continue;
         }
         // Loads selected here enter loadpipe S0 next cycle, so block on
-        // the mainpipe tag-write state predicted for that admission point.
+        // the MainPipe next state, already advanced for that admission point.
         bool blockLoad = inst->isLoad() &&
-            scheduler->lsq->willDcacheRefillTagWriteNextCycle();
+            scheduler->lsq->isDcacheRefillTagWrite();
         if (blockLoad) {
             incTagRefillBlockStats = true;
         }

@@ -908,7 +908,12 @@ LSQ::isDrained() const
         drained = false;
     }
 
-    return drained && !hasDcachePrefetchInFlight();
+    if (hasDcacheMainPipeWork()) {
+        DPRINTF(Drain, "Not drained, DCache MainPipe work pending.\n");
+        drained = false;
+    }
+
+    return drained;
 }
 
 void
@@ -980,8 +985,9 @@ LSQ::tick()
 void
 LSQ::clearAddresses()
 {
+    // LoadPipe S1 competes with the MainPipe state at cycle start.
+    snapshotDcacheMainPipeBanksForLoadPipe(dcacheMainPipe);
     advanceDcacheMainPipe();
-    markDcacheMainPipeBusyBanks();
     recentlyloadAddr.clear();
 }
 
@@ -1007,6 +1013,20 @@ LSQ::advanceDcacheMainPipe()
         next_pipe.at(dcacheMainPipeIndex(DcacheMainPipeStage::S3TagWrite));
     auto &next_s4_data_write =
         next_pipe.at(dcacheMainPipeIndex(DcacheMainPipeStage::S4DataWrite));
+
+    // S0 observes the same pre-edge state for all three sources.
+    const DcacheMainPipeSlot *older[] = {
+        &s1_data_read, &s2_data_resp, &s3_tag_write
+    };
+    for (unsigned i = 0; i < dcacheMainPipeS0BusySets.size(); ++i) {
+        const auto &slot = *older[i];
+        auto &set = dcacheMainPipeS0BusySets[i];
+        set.reset();
+        if (slot.valid && !slot.req.isPrefetch())
+            set = slot.req.setKey;
+    }
+    dcacheMainPipeS0TagWrite = s3_tag_write.valid &&
+        s3_tag_write.req.needTagWrite;
 
     // S4 resources are modeled as always ready for now. Keeping the local
     // variable makes later resource backpressure additions contained here.
@@ -1066,31 +1086,23 @@ LSQ::advanceDcacheMainPipe()
         }
     }
 
-    if (!dcacheMainPipeRefillQ.empty()) {
-        const auto &queued_refill = dcacheMainPipeRefillQ.front();
-        if (canEnterDcacheMainPipe(queued_refill, next_pipe)) {
-            next_s1_data_read.valid = true;
-            next_s1_data_read.req = queued_refill;
+    auto &skid = dcacheMainPipeSkid;
+    // RTL in.ready is low for the whole cycle if the skid starts full.
+    if (!skid.valid) {
+        if (!dcacheMainPipeRefillQ.empty()) {
+            skid = {true, std::move(dcacheMainPipeRefillQ.front())};
             dcacheMainPipeRefillQ.pop();
-            ++stats.dcacheMainPipeRefillEnter;
-        } else {
-            ++stats.dcacheMainPipeRefillBlocked;
-            ++stats.dcacheMainPipeRefillBlockedByPipeResource;
-        }
-    } else {
-        auto &entry = dcachePrefetchEntry;
-        if (!entry.valid && readyDcachePrefetch()) {
-            // A pure prefetch looks up the tag without writing it or
-            // reading or writing the data array.
-            entry = {true, takeDcachePrefetch()};
-            entry.req.setKey = getDcacheSetKey(entry.req.addr);
-        }
-        if (entry.valid && canEnterDcacheMainPipe(entry.req, next_pipe)) {
-            DPRINTF(HWPrefetch, "MainPipe S0 accepted %#x\n", entry.req.addr);
-            next_s1_data_read = std::move(entry);
-            entry = {};
+        } else if (readyDcachePrefetch()) {
+            skid = {true, takeDcachePrefetch()};
+            skid.req.setKey = getDcacheSetKey(skid.req.addr);
         }
     }
+
+    // StoreBuffer is the last source to offer. Draining does not reopen
+    // the input, and a bypass has already used it for this cycle.
+    dcacheMainPipeInputOpen = !skid.valid;
+    if (skid.valid)
+        tryIssueDcacheMainPipeSkid(next_pipe);
 
     dcacheMainPipe = next_pipe;
 }
@@ -1105,35 +1117,6 @@ const LSQ::DcacheMainPipeSlot &
 LSQ::dcacheMainPipeStage(DcacheMainPipeStage stage) const
 {
     return dcacheMainPipe.at(dcacheMainPipeIndex(stage));
-}
-
-bool
-LSQ::willDcacheRefillTagWriteNextCycle() const
-{
-    const auto &s2_data_resp =
-        dcacheMainPipeStage(DcacheMainPipeStage::S2DataResp);
-    const auto &s3_tag_write =
-        dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite);
-    const auto &s4_data_write =
-        dcacheMainPipeStage(DcacheMainPipeStage::S4DataWrite);
-
-    // Keep these readiness rules aligned with advanceDcacheMainPipe().
-    const bool s4_can_go = true;
-    const bool s4_ready = !s4_data_write.valid || s4_can_go;
-    const bool s3_can_go = s4_ready;
-    const bool s3_ready = !s3_tag_write.valid || s3_can_go;
-    const bool s2_can_go = s3_ready;
-
-    const DcacheMainPipeSlot *next_s3 = nullptr;
-    if (s3_tag_write.valid && !s3_can_go) {
-        next_s3 = &s3_tag_write;
-    } else if (s2_data_resp.valid && s2_can_go) {
-        next_s3 = &s2_data_resp;
-    }
-
-    return next_s3 &&
-        next_s3->req.isRefill() &&
-        next_s3->req.needTagWrite;
 }
 
 LSQ::DcacheBankMask
@@ -1218,7 +1201,8 @@ LSQ::makeStoreBufferMainPipeRequest(
 }
 
 void
-LSQ::markDcacheMainPipeBusyBanks()
+LSQ::snapshotDcacheMainPipeBanksForLoadPipe(
+    const DcacheMainPipeBufferedPipe &current)
 {
     for (unsigned div = 0; div < dcacheSetDivNum; ++div) {
         std::fill(bankOccupied.at(div).begin(), bankOccupied.at(div).end(),
@@ -1235,9 +1219,9 @@ LSQ::markDcacheMainPipeBusyBanks()
     };
 
     const auto &s1_data_read =
-        dcacheMainPipeStage(DcacheMainPipeStage::S1DataRead);
+        current.at(dcacheMainPipeIndex(DcacheMainPipeStage::S1DataRead));
     const auto &s4_data_write =
-        dcacheMainPipeStage(DcacheMainPipeStage::S4DataWrite);
+        current.at(dcacheMainPipeIndex(DcacheMainPipeStage::S4DataWrite));
 
     if (s1_data_read.valid && s1_data_read.req.needDataRead) {
         mark_banks(s1_data_read.req, s1_data_read.req.readBanks);
@@ -1284,37 +1268,16 @@ LSQ::hasDcacheMainPipeDataArrayConflict() const
 }
 
 bool
-LSQ::isDcacheMainPipeSetBlocked(uint64_t set_key) const
-{
-    // S4 only models data write resource usage; it does not block S0 tag/meta
-    // reads by same-set conflict.
-    for (unsigned stage = static_cast<unsigned>(DcacheMainPipeStage::S1DataRead);
-         stage <= static_cast<unsigned>(DcacheMainPipeStage::S3TagWrite);
-         ++stage) {
-        const auto &pipe_stage =
-            dcacheMainPipeStage(static_cast<DcacheMainPipeStage>(stage));
-        // A pure prefetch in S1-S3 does not block later same-set requests
-        // because it does not modify the cache line.
-        if (pipe_stage.valid && !pipe_stage.req.isPrefetch() &&
-            pipe_stage.req.setKey == set_key) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool
 LSQ::canEnterDcacheMainPipe(
     const DcacheMainPipeRequest &request,
     const DcacheMainPipeBufferedPipe &next_pipe)
 {
-    const bool s0_tag_read_blocked =
-        dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite).valid &&
-        dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite).req.needTagWrite;
     const bool s1_backpressured =
         next_pipe.at(dcacheMainPipeIndex(DcacheMainPipeStage::S1DataRead)).valid;
+    const bool set_blocked = std::find(
+        dcacheMainPipeS0BusySets.begin(), dcacheMainPipeS0BusySets.end(),
+        request.setKey) != dcacheMainPipeS0BusySets.end();
 
-    bool blocked = false;
     if (s1_backpressured) {
         ++stats.dcacheMainPipeBlockedByS1Backpressure;
         if (request.isStoreBuffer()) {
@@ -1322,79 +1285,54 @@ LSQ::canEnterDcacheMainPipe(
         } else if (request.isRefill()) {
             ++stats.dcacheMainPipeRefillBlockedByS1Backpressure;
         }
-        blocked = true;
     }
-    if (s0_tag_read_blocked) {
-        if (request.isStoreBuffer()) {
+    if (request.isStoreBuffer()) {
+        if (dcacheMainPipeS0TagWrite)
             ++stats.dcacheMainPipeStoreBlockedByTagWrite;
-        }
-        blocked = true;
+        if (set_blocked)
+            ++stats.dcacheMainPipeStoreBlockedBySet;
     }
-    if (blocked) {
-        return false;
-    }
-    return !isDcacheMainPipeSetBlocked(request.setKey);
+    return !s1_backpressured && !dcacheMainPipeS0TagWrite && !set_blocked;
 }
 
-bool
-LSQ::canEnterStoreBufferDcacheMainPipe(const StoreBufferEntry &entry)
+void
+LSQ::tryIssueDcacheMainPipeSkid(DcacheMainPipeBufferedPipe &pipe)
 {
-    const auto req = makeStoreBufferMainPipeRequest(entry);
-    const bool s1_backpressured =
-        dcacheMainPipeStage(DcacheMainPipeStage::S1DataRead).valid;
-    const bool s0_tag_read_blocked =
-        dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite).valid &&
-        dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite).req.needTagWrite;
-
-    if (!dcacheMainPipeRefillQ.empty()) {
-        if (s1_backpressured) {
-            ++stats.dcacheMainPipeStoreBlockedByS1Backpressure;
+    auto &skid = dcacheMainPipeSkid;
+    const auto &req = skid.req;
+    assert(skid.valid && !dcacheMainPipeInputOpen);
+    if (!canEnterDcacheMainPipe(req, pipe)) {
+        if (req.isRefill()) {
+            ++stats.dcacheMainPipeRefillBlocked;
+            ++stats.dcacheMainPipeRefillBlockedByPipeResource;
         }
-        if (s0_tag_read_blocked) {
-            ++stats.dcacheMainPipeStoreBlockedByTagWrite;
-        }
-        ++stats.dcacheMainPipeStoreBlockedByRefill;
-        return false;
-    }
-    if (dcachePrefetchEntry.valid || readyDcachePrefetch())
-        return false;
-
-    bool blocked = false;
-    if (s1_backpressured) {
-        ++stats.dcacheMainPipeBlockedByS1Backpressure;
-        ++stats.dcacheMainPipeStoreBlockedByS1Backpressure;
-        blocked = true;
-    }
-    if (s0_tag_read_blocked) {
-        ++stats.dcacheMainPipeStoreBlockedByTagWrite;
-        blocked = true;
-    }
-    if (isDcacheMainPipeSetBlocked(req.setKey)) {
-        ++stats.dcacheMainPipeStoreBlockedBySet;
-        blocked = true;
-    }
-    if (blocked) {
-        return false;
+        return;
     }
 
-    return true;
+    if (req.isRefill())
+        ++stats.dcacheMainPipeRefillEnter;
+    else if (req.isStoreBuffer())
+        ++stats.dcacheMainPipeStoreEnter;
+
+    if (req.isPrefetch())
+        DPRINTF(HWPrefetch, "MainPipe S0 accepted %#x\n", req.addr);
+
+    auto &s1 = pipe.at(dcacheMainPipeIndex(DcacheMainPipeStage::S1DataRead));
+    s1 = std::exchange(skid, {});
 }
 
 void
 LSQ::enterStoreBufferDcacheMainPipe(StoreBufferEntry &entry, PacketPtr data_pkt)
 {
-    const auto req = makeStoreBufferMainPipeRequest(
+    assert(dcacheMainPipeInputOpen && !dcacheMainPipeSkid.valid);
+    dcacheMainPipeInputOpen = false;
+    dcacheMainPipeSkid = {true, makeStoreBufferMainPipeRequest(
         entry,
         [this, data_pkt](Tick tick) {
             return issueSbufferPacketFromDcacheMainPipe(data_pkt, tick);
-        });
-    auto &s1_data_read =
-        dcacheMainPipeStage(DcacheMainPipeStage::S1DataRead);
-    assert(!s1_data_read.valid);
-    s1_data_read.valid = true;
-    s1_data_read.req = req;
+        })};
     entry.inDcacheMainPipe = true;
-    ++stats.dcacheMainPipeStoreEnter;
+    tryIssueDcacheMainPipeSkid(dcacheMainPipe);
 }
 
 unsigned
@@ -1496,13 +1434,11 @@ LSQ::readyDcachePrefetch() const
 }
 
 bool
-LSQ::hasDcachePrefetchInFlight() const
+LSQ::hasDcacheMainPipeWork() const
 {
-    return dcachePrefetchEntry.valid ||
+    return !dcacheMainPipeRefillQ.empty() || dcacheMainPipeSkid.valid ||
         std::any_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
-                    [](const auto &slot) {
-                        return slot.valid && slot.req.isPrefetch();
-                    });
+                    [](const auto &slot) { return slot.valid; });
 }
 
 void
@@ -2032,7 +1968,10 @@ LSQ::sbufferEnterDcacheMainPipe(PacketPtr data_pkt)
     assert(!request->sbuffer_entry->sending);
     assert(!request->sbuffer_entry->inDcacheMainPipe);
 
-    if (!canEnterStoreBufferDcacheMainPipe(*request->sbuffer_entry)) {
+    if (!dcacheMainPipeInputOpen) {
+        if (!dcacheMainPipeRefillQ.empty() ||
+            (dcacheMainPipeSkid.valid && dcacheMainPipeSkid.req.isRefill()))
+            ++stats.dcacheMainPipeStoreBlockedByRefill;
         lastSbufferSendBlockedByMainPipe = true;
         ++stats.sbufferDcacheReqBlocked[request->sbuffer_entry->tid];
         ++stats.sbufferDcacheReqBlockedByMainPipe[
@@ -2360,10 +2299,7 @@ LSQ::recvReqRetry()
     iewStage->cacheUnblocked();
     cacheBlocked(false);
 
-    if (!retryReplayStoreBuffer()) {
-        retryBlockedStoreBuffer();
-    }
-
+    // StoreBuffer retries at writeback, after this cycle's input arbitration.
     for (ThreadID tid : *activeThreads) {
         thread[tid].recvRetry();
     }
@@ -3308,7 +3244,7 @@ LSQ::numStoresToSbuffer(ThreadID tid)
 bool
 LSQ::willWB()
 {
-    if (dcachePrefetchEntry.valid || readyDcachePrefetch() ||
+    if (dcacheMainPipeSkid.valid || readyDcachePrefetch() ||
         !dcacheMainPipeRefillQ.empty()) {
         return true;
     }

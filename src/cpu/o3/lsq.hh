@@ -50,6 +50,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <set>
 #include <string>
@@ -1486,20 +1487,20 @@ class LSQ
         const StoreBufferEntry &entry,
         DcacheMainPipeS2Callback on_s2_issue = {}) const;
 
-    void markDcacheMainPipeBusyBanks();
+    void snapshotDcacheMainPipeBanksForLoadPipe(
+        const DcacheMainPipeBufferedPipe &current);
 
     bool dcacheBankMaskAny(const DcacheBankMask &mask) const;
     bool dcacheBankMaskOverlap(const DcacheBankMask &lhs,
                                const DcacheBankMask &rhs) const;
 
     bool hasDcacheMainPipeDataArrayConflict() const;
-    bool isDcacheMainPipeSetBlocked(uint64_t set_key) const;
     bool canEnterDcacheMainPipe(
         const DcacheMainPipeRequest &request,
         const DcacheMainPipeBufferedPipe &next_pipe);
-    bool canEnterStoreBufferDcacheMainPipe(const StoreBufferEntry &entry);
+    void tryIssueDcacheMainPipeSkid(DcacheMainPipeBufferedPipe &pipe);
 
-    // Put a StoreBuffer request into fake S1 and attach its fake S2 issue hook.
+    // Accept a StoreBuffer request at the shared input and attach its S2 hook.
     void enterStoreBufferDcacheMainPipe(StoreBufferEntry &entry,
                                         PacketPtr data_pkt);
 
@@ -1515,11 +1516,15 @@ class LSQ
         std::function<bool()> ready,
         std::function<DcacheMainPipeRequest()> take);
     bool readyDcachePrefetch() const;
-    bool hasDcachePrefetchInFlight() const;
+    bool hasDcacheMainPipeWork() const;
 
     std::queue<DcacheMainPipeRequest> dcacheMainPipeRefillQ;
     DcacheMainPipeBufferedPipe dcacheMainPipe = {};
-    DcacheMainPipeSlot dcachePrefetchEntry;
+    DcacheMainPipeSlot dcacheMainPipeSkid;
+    bool dcacheMainPipeInputOpen = false;
+    bool dcacheMainPipeS0TagWrite = false;
+    // StoreBuffer offers its request after advanceDcacheMainPipe().
+    std::array<std::optional<uint64_t>, 3> dcacheMainPipeS0BusySets;
     std::function<bool()> dcachePrefetchReady;
     std::function<DcacheMainPipeRequest()> takeDcachePrefetch;
 
@@ -1529,8 +1534,6 @@ class LSQ
             dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite);
         return stage.valid && stage.req.isRefill() && stage.req.needTagWrite;
     }
-
-    bool willDcacheRefillTagWriteNextCycle() const;
 
   protected:
     /** D-cache is blocked */
