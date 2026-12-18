@@ -86,6 +86,7 @@ class MSHR : public QueueEntry, public Printable
   public:
     std::unique_ptr<Packet> refillBuffer;
     std::unique_ptr<Packet> releaseBuffer;
+    bool victimPending = false;
 
     enum class AllocationOwner
     {

@@ -101,6 +101,7 @@ class MSHRQueue : public Queue<MSHR>
      * Prevent prefetcher from taking all mshr entries
      */
     const int demandReserve;
+    MSHR::List releasingVictims;
 
     /** Tick at which the current occupancy accounting window starts. */
     Tick occupancyStartTick;
@@ -151,6 +152,7 @@ class MSHRQueue : public Queue<MSHR>
      * Deallocate a MSHR and its targets
      */
     void deallocate(MSHR *mshr) override;
+    void finishVictim(MSHR *mshr);
 
     /** Reset the occupancy integration window to start at @p now. */
     void resetOccupancyStats(Tick now);
