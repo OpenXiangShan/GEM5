@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <unordered_map>
 
 #include "base/types.hh"
@@ -68,10 +69,12 @@ class L2MainPipe
 
     /**
      * Build a task in the start stage.
-     * Only grants retain a packet for later delivery.
+     * Only grants and prefetches retain a packet for later stages.
      */
     void buildTask(Addr addr, TaskSource source, PipelineResources resources,
-                   PacketPtr grant = nullptr);
+                   PacketPtr pkt = nullptr);
+
+    int pendingPrefetchCount() const;
 
     /**
      * Send the MSHR grant packet from the pipeline.
@@ -101,19 +104,15 @@ class L2MainPipe
   private:
     struct PipelineTask
     {
-        TaskSource source;
-        PacketPtr pkt;
-        Addr addr;
-        PipelineTask(TaskSource source, PacketPtr pkt) : source(source), pkt(pkt), addr(0) {
-          if (pkt) {
-            addr = pkt->getAddr();
-          }
-        }
+        TaskSource source = TaskSource::NoWhere;
+        Addr addr = 0;
+        PacketPtr grant = nullptr;
+        std::unique_ptr<Packet> prefetch; // Owned from S1 until S3 lookup.
     };
 
     L2CacheSlice* owner;
     std::deque<PipelineResources> scoreboardResources; // Bitmask of PipelineResources
-    std::deque<PipelineTask> scoreboardTasks; // Bitmask of TaskSource
+    std::deque<PipelineTask> scoreboardTasks;
     std::unordered_map<TaskSource, PipelineResources> taskResourceMap;
     Cycles cur_cycle;
 
