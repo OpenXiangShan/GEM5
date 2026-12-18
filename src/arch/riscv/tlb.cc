@@ -229,6 +229,19 @@ TLB::l2ReplacementUnit(const TlbEntry *entry, int level) const
     return (entry - l2Tlb[level - 1]) / l2tlbPtesPerEntry(level);
 }
 
+size_t
+TLB::l1RefillWay()
+{
+    // L1 is fully associative: array indices are the ways of set 0.
+    // As in TLBStorage, the policy selects a way even during cold fills.
+    const size_t way = l1Replacement.getVictim(0, tlb.size());
+    if (tlb[way].trieHandle) {
+        stats.l1tlbEvictions++;
+        remove(way);
+    }
+    return way;
+}
+
 void
 TLB::touchL1(TlbEntry &entry)
 {
@@ -269,10 +282,6 @@ TLB::TLB(const Params &p) :
 {
     if (is_L1tlb) {
         DPRINTF(TLBVerbose, "tlb11\n");
-        for (size_t x = 0; x < size; x++) {
-            tlb[x].trieHandle = nullptr;
-            freeList.push_back(&tlb[x]);
-        }
         walker = p.walker;
         TLB *l2tlb;
         if (isStage2) {
@@ -796,13 +805,8 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
         return newEntry;
     }
 
-    if (freeList.empty()) {
-        stats.l1tlbEvictions++;
-        remove(l1Replacement.getVictim(0, size));
-    }
-
-    newEntry = freeList.front();
-    freeList.pop_front();
+    const size_t way = l1RefillWay();
+    newEntry = &tlb[way];
 
     Addr key = buildKey(vpn, entry.asid, translateMode);
     if (translateMode == gstage)
@@ -810,7 +814,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
     *newEntry = entry;
     newEntry->translateMode = translateMode;
     newEntry->lruSeq = nextSeq();
-    l1Replacement.reset(newEntry - tlb.data(), newEntry->lruSeq);
+    l1Replacement.reset(way, newEntry->lruSeq);
     newEntry->vaddr = vpn;
     newEntry->trieHandle = trie.insert(
         key, TlbEntryTrie::MaxBits - entry.logBytes + PGSHFT, newEntry);
@@ -1154,7 +1158,6 @@ TLB::remove(size_t idx)
     }
     trie.remove(tlb[idx].trieHandle);
     tlb[idx].trieHandle = nullptr;
-    freeList.push_back(&tlb[idx]);
     stats.l1tlbRemove++;
 }
 
@@ -2989,7 +2992,8 @@ TLB::serialize(CheckpointOut &cp) const
 
     // Only store the entries in use.
     printf("serialize\n");
-    uint32_t _size = size - freeList.size();
+    const uint32_t _size = std::count_if(tlb.begin(), tlb.end(),
+        [](const TlbEntry &entry) { return entry.trieHandle != nullptr; });
     SERIALIZE_SCALAR(_size);
     SERIALIZE_SCALAR(lruSeq);
 
@@ -3017,8 +3021,8 @@ TLB::unserialize(CheckpointIn &cp)
     UNSERIALIZE_SCALAR(lruSeq);
 
     for (uint32_t x = 0; x < _size; x++) {
-        TlbEntry *newEntry = freeList.front();
-        freeList.pop_front();
+        // Checkpoints store valid entries in way order without the holes.
+        TlbEntry *newEntry = &tlb[x];
 
         newEntry->unserializeSection(cp, csprintf("Entry%d", x));
         Addr key_vaddr = newEntry->vaddr;
@@ -3033,7 +3037,7 @@ TLB::unserialize(CheckpointIn &cp)
         }
         Addr key = buildKey(key_vaddr, newEntry->asid, 0);
         newEntry->trieHandle = trie.insert(key, trie_width, newEntry);
-        l1Replacement.reset(newEntry - tlb.data(), newEntry->lruSeq);
+        l1Replacement.reset(x, newEntry->lruSeq);
     }
 }
 
@@ -3109,7 +3113,7 @@ TLB::TlbStats::TlbStats(statistics::Group *parent)
       ADD_STAT(l1tlbRemove, statistics::units::Count::get(),
                "l1tlb remove num"),
       ADD_STAT(l1tlbEvictions, statistics::units::Count::get(),
-               "L1 TLB capacity evictions"),
+               "valid L1 TLB entries evicted on refill"),
       ADD_STAT(l1tlbUsedRemove, statistics::units::Count::get(),
                "l1tlb used remove"),
       ADD_STAT(l1tlbUnusedRemove, statistics::units::Count::get(),
