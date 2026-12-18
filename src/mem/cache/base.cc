@@ -71,6 +71,7 @@
 #include "mem/cache/compressors/base.hh"
 #include "mem/cache/mshr.hh"
 #include "mem/cache/prefetch/associative_set_impl.hh"
+#include "mem/cache/prefetch/icp_controller.hh"
 #include "mem/cache/queue_entry.hh"
 #include "mem/cache/tags/compressed_tags.hh"
 #include "mem/cache/tags/indexing_policies/set_associative.hh"
@@ -894,6 +895,11 @@ BaseCache::recvTimingReq(PacketPtr pkt)
         }
         DPRINTF(Cache, "Before hit notify, pkt has data: %i\n", pkt->hasData());
         ppHit->notify(pkt);
+        if (level() == 1 && prefetcher && blk && blk->isValid() &&
+            pkt->isRead() && pkt->isDemand()) {
+            if (auto *observer = prefetcher->correlationObserver())
+                observer->hit(pkt, blk->data, request_time);
+        }
 
         bool first_acc_after_pf = false;
         if (prefetcher && blk && blk->wasPrefetched()) {

@@ -88,6 +88,35 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
     assert(smallBOP);
     assert(learnedBOP);
     assert(lldp);
+    if (p.icp_mode) {
+        fatal_if(p.icp_mode > 1 || !p.icp_epoch || !p.icp_degree ||
+                 !p.icp_attempts || !p.icp_min_miss || p.block_size != 64 ||
+                 !p.use_virtual_addresses || !p.icp_paths || p.icp_paths > 7 ||
+                 p.icp_lookahead > 8 || p.icp_destination > 2 ||
+                 p.icp_pf_policy > 2 || p.icp_cdp_policy > 3 ||
+                 !p.icp_demand_levels || p.icp_demand_levels > 3 ||
+                 (p.icp_lookahead && (!p.icp_destination || !(p.icp_paths & 4))),
+                 "Invalid XS ICP configuration");
+        icp::Config cfg;
+        cfg.epoch = p.icp_epoch;
+        cfg.minMiss = p.icp_min_miss;
+        cfg.attempts = p.icp_attempts;
+        cfg.degree = p.icp_degree;
+        cfg.paths = p.icp_paths;
+        cfg.minAccuracy = p.icp_min_accuracy;
+        cfg.skipCovered = p.icp_skip_covered;
+        cfg.lookahead = p.icp_lookahead;
+        cfg.destination = p.icp_destination;
+        cfg.hitReplay = p.icp_hit_replay;
+        cfg.pfPolicy = p.icp_pf_policy;
+        cfg.cdpPolicy = p.icp_cdp_policy;
+        cfg.demandLevels = p.icp_demand_levels;
+        cfg.minDensity = p.icp_min_density;
+        cfg.floatLeaves = p.icp_float_leaves;
+        cfg.denseIndices = p.icp_dense_indices;
+        cfg.feedbackPrefetchOnly = p.icp_feedback_pf_only;
+        icpUnit = std::make_unique<icp::Controller>(*this, cfg);
+    }
     assert(isPowerOf2(regionSize));
     assert(regionBlks <= 64);
     assert(phtPFLevel >= 1 && phtPFLevel <= 3);
@@ -1131,6 +1160,14 @@ void
 XSCompositePrefetcher::regProbeListeners()
 {
     Queued::regProbeListeners();
+    if (icpUnit) {
+        fatal_if(!tlb || !cache || cache->level() != 1,
+                 "ICP requires L1D with a registered data TLB");
+        icpUnit->connect(params().icp_cpu);
+        icpObserver = icpUnit.get();
+        if (hintDownStream)
+            hintDownStream->icpObserver = icpObserver;
+    }
     if (enableLLDP)
         lldp->regProbeListeners();
 }
