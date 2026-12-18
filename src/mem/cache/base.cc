@@ -3637,6 +3637,8 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "ways reserved by in-flight L2 replacement probes"),
     ADD_STAT(victimProbeReservedConflicts, statistics::units::Count::get(),
              "victim selections that hit a reserved way"),
+    ADD_STAT(victimWayFallbacks, statistics::units::Count::get(),
+             "L2 refills choosing a lower-priority free way"),
     ADD_STAT(victimProbeDeferred, statistics::units::Count::get(),
              "fills deferred by an in-flight victim probe"),
     ADD_STAT(victimSourceFull, statistics::units::Count::get(),

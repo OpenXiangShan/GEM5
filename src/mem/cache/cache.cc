@@ -384,6 +384,47 @@ Cache::recvTimingResp(PacketPtr pkt)
     }
 }
 
+CacheBlk *
+Cache::selectRefillWay(PacketPtr pkt)
+{
+    const auto occupied = [this](CacheBlk *blk) {
+        if (isReservedVictimWay(blk)) {
+            ++stats.victimProbeReservedConflicts;
+            return true;
+        }
+        if (!blk->isValid()) {
+            return false;
+        }
+        const Addr addr = regenerateBlkAddr(blk);
+        return mshrQueue.findMatch(addr, blk->isSecure()) ||
+               writeBuffer.findMatch(addr, blk->isSecure());
+    };
+
+    std::vector<CacheBlk *> evictions;
+    auto *preferred = tags->findVictim(pkt, pkt->isSecure(), blkSize * 8,
+                                       evictions);
+    if (preferred && !occupied(preferred)) {
+        return preferred;
+    }
+
+    CacheBlk *fallback = nullptr;
+    for (auto *entry : tags->getIndexingPolicy()->getPossibleEntries(
+             pkt->getAddr())) {
+        auto *candidate = static_cast<CacheBlk *>(entry);
+        if (candidate != preferred &&
+            (!fallback || candidate->getWay() < fallback->getWay()) &&
+            !occupied(candidate)) {
+            fallback = candidate;
+        }
+    }
+    if (fallback) {
+        ++stats.victimWayFallbacks;
+        DPRINTF(CacheRepl, "Refill %#lx fallback to set %u way %u\n",
+                pkt->getAddr(), fallback->getSet(), fallback->getWay());
+    }
+    return fallback;
+}
+
 bool
 Cache::tryTimingResp(DeferredFill &deferred)
 {
@@ -416,46 +457,17 @@ Cache::tryTimingResp(DeferredFill &deferred)
 
     CacheBlk *victim = nullptr;
     if (allocate && !tags->findBlock(pkt->getAddr(), pkt->isSecure())) {
-        victim = deferred.victim;
-        if (!victim || (victim->isValid() &&
-                curTick() - victim->getAge() != deferred.victimInserted)) {
-            was_queued = false;
-            std::vector<CacheBlk *> evictions;
-            victim = tags->findVictim(pkt, pkt->isSecure(), blkSize * 8,
-                                      evictions);
-            deferred.victim = victim;
-            if (victim && victim->isValid()) {
-                deferred.victimInserted = curTick() - victim->getAge();
-            }
+        victim = selectRefillWay(pkt);
+        if (!victim) {
+            return handleBusyVictim(*mshr);
         }
-    }
-
-    if (victim && isReservedVictimWay(victim)) {
-        // Another fill owns this way until its probe completes. Drop the
-        // cached selection and retry once the way is released.
-        ++stats.victimProbeReservedConflicts;
-        DPRINTF(CacheRepl, "Victim %s is reserved by a pending probe\n",
-                victim->print());
-        deferred.victim = nullptr;
-        deferred.victimInserted = 0;
-        return false;
     }
 
     if (victim && victim->isValid()) {
         const Addr addr = regenerateBlkAddr(victim);
         const bool secure = victim->isSecure();
-        auto *victim_mshr = mshrQueue.findMatch(addr, secure);
-        // A cleaning MSHR is still an MSHR: handleEvictions() refuses
-        // to replace a line with any MSHR, so admitting a cleaning
-        // MSHR here would fall back to the temporary block and trip
-        // the strict-L1D panic when the fill completes. Defer until
-        // the cleaning MSHR has completed instead.
-        const bool can_receive_clean = isBlocked() && !writeBuffer.isFull() &&
-            !victim_mshr;
-        if ((victim_mshr && !can_receive_clean) ||
-            writeBuffer.findMatch(addr, secure)) {
-            return handleBusyVictim(*mshr);
-        }
+        was_queued = was_queued && deferred.queuedAddr == addr &&
+                     deferred.queuedSecure == secure;
 
         auto req = std::make_shared<Request>(
             addr, blkSize, 0, Request::wbRequestorId);
@@ -465,7 +477,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
         Packet probe(req, MemCmd::ReadExReq, blkSize);
         VictimProbeState state;
         state.queued = was_queued;
-        if (can_receive_clean) {
+        if (isBlocked() && !writeBuffer.isFull()) {
             state.cleanReceiver = this;
         }
         probe.pushSenderState(&state);
@@ -478,6 +490,8 @@ Cache::tryTimingResp(DeferredFill &deferred)
             if (queued < sourceEntries) {
                 ++queued;
                 deferred.queued = true;
+                deferred.queuedAddr = addr;
+                deferred.queuedSecure = secure;
             } else {
                 ++stats.victimSourceFull;
             }

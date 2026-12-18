@@ -119,13 +119,14 @@ class Cache : public BaseCache
     struct DeferredFill
     {
         MSHR *mshr;
-        CacheBlk *victim = nullptr;
-        Tick victimInserted = 0;
+        Addr queuedAddr = 0;
+        bool queuedSecure = false;
         bool queued = false;
     };
 
     /** Try to finish a response or start the probe needed for its fill. */
     bool tryTimingResp(DeferredFill &fill);
+    CacheBlk *selectRefillWay(PacketPtr pkt);
     bool handleBusyVictim(MSHR &mshr);
     void retryDeferredFills();
     void recvVictimProbe(PacketPtr pkt);
