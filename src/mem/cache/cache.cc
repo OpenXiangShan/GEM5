@@ -45,6 +45,7 @@
  */
 
 #include "mem/cache/cache.hh"
+#include "mem/cache/prefetch_matrix.hh"
 
 #include <cassert>
 #include <cstdio>
@@ -1059,6 +1060,8 @@ Cache::sendHintViaMSHRTargets(MSHR *mshr, const PacketPtr pkt)
 PacketPtr
 Cache::evictBlock(CacheBlk *blk)
 {
+    if (pfMatrix && blk != tempBlock)
+        pfMatrix->evict(blk);
     PacketPtr pkt = (blk->isSet(CacheBlk::DirtyBit) || writebackClean) ?
         writebackBlk(blk) : cleanEvictBlk(blk);
 
@@ -1599,6 +1602,8 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
             // will be allocated as Modified
             bool pending_modified_resp = !snoop_pkt.hasSharers();
             markInService(mshr, pending_modified_resp);
+            if (pfMatrix)
+                pfMatrix->sent(mshr, true);
 
             DPRINTF(Cache, "Upward snoop of prefetch for addr"
                     " %#x (%s) hit\n",
@@ -1612,6 +1617,8 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
                     mshr->blkAddr);
 
             // Deallocate the mshr target
+            if (pfMatrix)
+                pfMatrix->squash(mshr);
             if (mshrQueue.forceDeallocateTarget(mshr)) {
                 // Clear block if this deallocation resulted freed an
                 // mshr when all had previously been utilized

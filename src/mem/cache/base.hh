@@ -1382,6 +1382,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
         std::vector<std::unique_ptr<CacheCmdStats>> cmd;
     } stats;
 
+    std::unique_ptr<class PrefetchMatrix> pfMatrix;
+    void matrixAllocate(MSHR *mshr, PacketPtr pkt);
+
     /** Registers probes. */
     void regProbePoints() override;
 
@@ -1420,6 +1423,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
         MSHR *mshr = mshrQueue.allocate(pkt->getBlockAddr(blkSize), blkSize,
                                         pkt, time, order++,
                                         allocOnFill(pkt->cmd));
+
+        if (pfMatrix)
+            matrixAllocate(mshr, pkt);
 
         if (dcacheMainPipeEffectiveMSHRFull()) {
             setBlocked((BlockedCause)MSHRQueue_MSHRs);
