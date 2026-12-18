@@ -977,6 +977,7 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
                 late_pfq_src = itr->pfInfo.getXsMetadata().prefetchSource;
                 delete itr->pkt;
                 itr = pfq.erase(itr);
+                statsQueued.pfSquashedDemand_srcs[late_pfq_src]++;
                 statsQueued.pfRemovedDemand++;
             } else {
                 ++itr;
@@ -1173,6 +1174,12 @@ Queued::QueuedStats::QueuedStats(statistics::Group *parent)
              "number of prefetches that crossed the page"),
     ADD_STAT(pfUsefulSpanPage, statistics::units::Count::get(),
              "number of prefetches that is useful and crossed the page"),
+    ADD_STAT(pfEnqueued_srcs, statistics::units::Count::get(),
+             "Translated candidates inserted in this ready queue"),
+    ADD_STAT(pfSquashedDemand_srcs, statistics::units::Count::get(),
+             "Ready requests removed on same-line demand"),
+    ADD_STAT(pfSquashedFull_srcs, statistics::units::Count::get(),
+             "Ready requests removed for queue capacity"),
     ADD_STAT(pfRemovedFull_srcs, statistics::units::Count::get(),
         "src distribute of Removedfull prefetch"),
     ADD_STAT(pfControlCandidates, statistics::units::Count::get(),
@@ -1248,6 +1255,9 @@ Queued::QueuedStats::QueuedStats(statistics::Group *parent)
              "adaptive prefetch PFBad FIFO overflow evictions by source")
 {
     using namespace statistics;
+    pfEnqueued_srcs.init(NUM_PF_SOURCES).flags(total | nozero);
+    pfSquashedDemand_srcs.init(NUM_PF_SOURCES).flags(total | nozero);
+    pfSquashedFull_srcs.init(NUM_PF_SOURCES).flags(total | nozero);
     pfRemovedFull_srcs
         .init(NUM_PF_SOURCES)
         .flags(total | nozero);
@@ -1302,6 +1312,9 @@ Queued::QueuedStats::QueuedStats(statistics::Group *parent)
     }
     for (unsigned source = 0; source < NUM_PF_SOURCES; ++source) {
         const auto source_name = prefetchSourceTypeName(source);
+        pfEnqueued_srcs.subname(source, source_name);
+        pfSquashedDemand_srcs.subname(source, source_name);
+        pfSquashedFull_srcs.subname(source, source_name);
         pfRemovedFull_srcs.subname(source, source_name);
         pfControlCandidatesBySource.subname(source, source_name);
         pfControlAdmittedBySource.subname(source, source_name);
@@ -1631,6 +1644,8 @@ Queued::addToQueue(std::list<DeferredPacket> &queue,
                 /* update pointer */
                 it = prev;
         }
+        if (&queue == &pfq)
+            statsQueued.pfSquashedFull_srcs[it->pfInfo.getXsMetadata().prefetchSource]++;
         DPRINTF(HWPrefetch, "%s full (sz=%lu), removing lowest priority oldest packet, addr: %#x\n", queue_name,
                 queue.size(), it->pfInfo.getAddr());
         statsQueued.pfRemovedFull_srcs[it->pfInfo.getXsMetadata().prefetchSource]++;
@@ -1654,6 +1669,9 @@ Queued::addToQueue(std::list<DeferredPacket> &queue,
                     pfqSquashed.size());
         }
     }
+
+    if (&queue == &pfq)
+        statsQueued.pfEnqueued_srcs[dpp.pfInfo.getXsMetadata().prefetchSource]++;
 
     if ((queue.size() == 0) || (dpp <= queue.back())) {
         queue.emplace_back(dpp);
