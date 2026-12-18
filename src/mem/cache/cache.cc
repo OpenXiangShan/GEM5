@@ -430,7 +430,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
 {
     auto *mshr = deferred.mshr;
     deferred.retryAt = clockEdge(Cycles(1));
-    if (mshr->releaseBuffer) {
+    if (mshr->releaseBuffer || mshr->victimPending) {
         return false;
     }
     PacketPtr pkt = mshr->refillBuffer.get();
@@ -523,38 +523,38 @@ Cache::tryTimingResp(DeferredFill &deferred)
         }
 
         acceptProbeData(victim, &probe);
+        Tick done = curTick() + probe.headerDelay + probe.payloadDelay;
         if (probe.isResponse()) {
             ++stats.victimProbeAcks;
             if (probe.hasData()) {
                 ++stats.victimProbeDirtyAcks;
             }
 
-            // Keep the reclaimed data snoop-visible in the old way until
-            // the modeled ack arrives. No other allocation can use the way.
-            const Tick done = std::max(clockEdge(Cycles(1)),
-                curTick() + probe.headerDelay + probe.payloadDelay);
+            done = std::max(clockEdge(Cycles(1)), done);
             stats.victimProbeWaitTicks += done - curTick();
             DPRINTF(CacheRepl, "Victim probe ack for %#lx (dirty %d), "
                     "replacement with %#lx at tick %llu\n", addr,
                     probe.hasData(), pkt->getAddr(), done);
-            assert(victim->isValid());
-            assert(addr == regenerateBlkAddr(victim));
-            if (!victimReservations.empty()) {
-                ++stats.victimProbeOverlaps;
-            }
-            auto pos = std::upper_bound(victimReservations.begin(),
-                victimReservations.end(), done,
-                [](Tick tick, const VictimReservation &reservation) {
-                    return tick < reservation.readyTick;
-                });
-            victimReservations.insert(pos, VictimReservation{
-                mshr, victim, addr, secure, done});
-            ++stats.victimProbeReservations;
-            DPRINTF(CacheRepl, "Reserved victim %s until tick %llu\n",
-                    victim->print(), done);
-            scheduleVictimEvent(done);
-            return true;
         }
+        assert(victim->isValid());
+        assert(addr == regenerateBlkAddr(victim));
+        if (!victimReservations.empty()) {
+            ++stats.victimProbeOverlaps;
+        }
+        mshr->victimPending = true;
+        completeTimingResp(mshr->refillBuffer.release(), victim, true, done);
+        auto *write = writeBuffer.findMatch(addr, secure);
+        const Tick ready = done + 2 * clockPeriod();
+        victimReservations.push_back({mshr, victim, addr, secure, write,
+                                      ready});
+        ++stats.victimProbeReservations;
+        DPRINTF(CacheRepl, "Granted refill in set %u way %u, victim %#lx "
+                "release eligible at %llu\n", victim->getSet(),
+                victim->getWay(), addr, done);
+        if (!write) {
+            scheduleVictimEvent(ready);
+        }
+        return true;
     }
 
     completeTimingResp(mshr->refillBuffer.release(), victim);
@@ -599,20 +599,37 @@ Cache::scheduleVictimEvent(Tick when)
     }
 }
 
+bool
+Cache::advanceVictimWrite(WriteQueueEntry *entry)
+{
+    for (auto &reservation : victimReservations) {
+        if (reservation.write == entry) {
+            reservation.write = nullptr;
+            reservation.readyTick = std::max(reservation.readyTick,
+                                              clockEdge(Cycles(2)));
+            scheduleVictimEvent(reservation.readyTick);
+            break;
+        }
+    }
+    return false;
+}
+
 void
 Cache::retryDeferredFills()
 {
-    while (!victimReservations.empty() &&
-           victimReservations.front().readyTick <= curTick()) {
-        auto reservation = std::move(victimReservations.front());
-        victimReservations.pop_front();
-        DPRINTF(CacheRepl, "Releasing reserved victim %s\n",
-                reservation.blk->print());
-        completeTimingResp(reservation.mshr->refillBuffer.release(),
-                           reservation.blk);
-    }
-    if (!victimReservations.empty()) {
-        scheduleVictimEvent(victimReservations.front().readyTick);
+    for (auto it = victimReservations.begin(); it != victimReservations.end();) {
+        if (it->write) {
+            ++it;
+        } else if (it->readyTick > curTick()) {
+            scheduleVictimEvent(it->readyTick);
+            ++it;
+        } else {
+            DPRINTF(CacheRepl, "Releasing reserved victim %#lx\n", it->addr);
+            const bool was_full = dcacheMainPipeEffectiveMSHRFull();
+            mshrQueue.finishVictim(it->mshr);
+            it = victimReservations.erase(it);
+            onMSHRCapacityReleased(was_full);
+        }
     }
 
     // A busy victim can depend on another response in this queue.
@@ -778,11 +795,6 @@ Cache::trySatisfyFunctionalFill(PacketPtr pkt)
         return pkt->trySatisfyFunctional(fill);
     };
 
-    for (const auto &reservation : victimReservations) {
-        if (satisfy(reservation.mshr->refillBuffer.get())) {
-            return true;
-        }
-    }
     for (const auto &fill : deferredFills) {
         if (satisfy(fill.mshr->refillBuffer.get())) {
             return true;

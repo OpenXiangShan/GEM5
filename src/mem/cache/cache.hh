@@ -138,14 +138,13 @@ class Cache : public BaseCache
     void recvVictimWriteClean(PacketPtr pkt);
     bool trySatisfyFunctionalFill(PacketPtr pkt) override;
 
-    // Each accepted probe keeps its original MSHR and victim way until
-    // the modeled response arrives. Dirty and clean replies can reorder.
     struct VictimReservation
     {
         MSHR *mshr;
         CacheBlk *blk;
         Addr addr;
         bool secure;
+        WriteQueueEntry *write;
         Tick readyTick;
     };
 
@@ -163,6 +162,7 @@ class Cache : public BaseCache
     Tick nextProbeIssue = 0;
 
     void scheduleVictimEvent(Tick when);
+    bool advanceVictimWrite(WriteQueueEntry *entry) override;
     bool isReservedVictimWay(const CacheBlk *blk) const override;
     bool isReservedVictimLine(Addr addr, bool secure) const override;
 

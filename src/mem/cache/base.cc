@@ -1233,7 +1233,7 @@ BaseCache::shouldAllocateFill(const MSHR &mshr) const
 
 void
 BaseCache::completeTimingResp(PacketPtr pkt, CacheBlk *victim,
-                              bool can_allocate)
+                              bool can_allocate, Tick release_after)
 {
     assert(pkt->isResponse());
 
@@ -1495,7 +1495,7 @@ BaseCache::completeTimingResp(PacketPtr pkt, CacheBlk *victim,
 
     const Tick forward_time = clockEdge(forwardLatency) + pkt->headerDelay;
     // copy writebacks to write buffer
-    doWritebacks(writebacks, forward_time);
+    doWritebacks(writebacks, std::max(forward_time, release_after));
 
     DPRINTF(CacheVerbose, "%s: Leaving with %s\n", __func__, pkt->print());
     delete pkt;
@@ -2879,9 +2879,6 @@ BaseCache::allocateBlock(
     if (!victim)
         return nullptr;
 
-    // A way reserved by an in-flight inclusive replacement must not be
-    // allocated by another fill. The owner clears the reservation before
-    // completing its own fill, so any match here is a conflict.
     if (inclusiveVictimProbe && isReservedVictimWay(victim)) {
         ++stats.victimProbeReservedConflicts;
         DPRINTF(CacheRepl, "Victim %s is reserved by a pending probe\n",
@@ -3634,7 +3631,7 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
     ADD_STAT(victimProbeWaitTicks, statistics::units::Tick::get(),
              "ticks spent waiting for L2 replacement probe acknowledgements"),
     ADD_STAT(victimProbeReservations, statistics::units::Count::get(),
-             "ways reserved by in-flight L2 replacement probes"),
+             "ways reserved for L2 victim release"),
     ADD_STAT(victimProbeReservedConflicts, statistics::units::Count::get(),
              "victim selections that hit a reserved way"),
     ADD_STAT(victimWayFallbacks, statistics::units::Count::get(),
@@ -3650,7 +3647,7 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
     ADD_STAT(victimAckFull, statistics::units::Count::get(),
              "victim probe attempts blocked by full L1D response slots"),
     ADD_STAT(victimProbeOverlaps, statistics::units::Count::get(),
-             "probes accepted while another victim ack is pending"),
+             "L2 replacements accepted while another victim is reserved"),
     ADD_STAT(bytesRecv, statistics::units::Count::get(),
              "number of bytes received from lower cache."),
     ADD_STAT(multimshr, statistics::units::Count::get(),
@@ -4062,11 +4059,7 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
         }
     }
     if (cache.inclusiveVictimProbe &&
-        cache.isReservedVictimLine(pkt->getAddr(), pkt->isSecure()) &&
-        !pkt->isEviction() && pkt->cmd != MemCmd::WriteClean) {
-        // The line is being replaced by an in-flight victim probe.
-        // Admit releases so the victim data can still be updated, and
-        // stall ordinary accesses until the replacement completes.
+        cache.isReservedVictimLine(pkt->getAddr(), pkt->isSecure())) {
         mustSendRetry = true;
         cache.reschedule(sendRetryEvent, cache.nextCycle(), true);
         return false;

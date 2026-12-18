@@ -507,6 +507,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     void markInService(WriteQueueEntry *entry)
     {
+        if (inclusiveVictimProbe && advanceVictimWrite(entry)) {
+            return;
+        }
         bool wasFull = writeBuffer.isFull();
         writeBuffer.markInService(entry);
 
@@ -723,7 +726,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
     virtual void recvTimingResp(PacketPtr pkt);
     bool shouldAllocateFill(const MSHR &mshr) const;
     void completeTimingResp(PacketPtr pkt, CacheBlk *victim,
-                            bool can_allocate = true);
+                            bool can_allocate = true, Tick release_after = 0);
+    virtual bool advanceVictimWrite(WriteQueueEntry *entry) { return false; }
+    void onMSHRCapacityReleased(bool was_full);
 
     virtual bool isReservedVictimWay(const CacheBlk *blk) const
     {
@@ -732,8 +737,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     /**
      * Return true if the line is reserved by an in-flight inclusive
-     * victim probe. Releases are still admitted; ordinary accesses are
-     * stalled until the replacement completes.
+     * victim probe.
      */
     virtual bool isReservedVictimLine(Addr addr, bool secure) const
     {
@@ -1761,7 +1765,6 @@ class BaseCache : public ClockedObject, public CacheAccessor
     {
         return cacheLevel == 1 && !isReadOnly;
     }
-    void onMSHRCapacityReleased(bool was_full);
     // Takes ownership of pkt. hit reports a local cache hit.
     MSHR *handlePrefetch(PacketPtr pkt, bool &hit);
 
