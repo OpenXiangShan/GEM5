@@ -101,6 +101,7 @@ class MemCmd
         SoftPFReq,
         SoftPFExReq,
         HardPFReq,
+        HardPFExReq,
         SoftPFResp,
         HardPFResp,
         WriteLineReq,
@@ -673,6 +674,11 @@ class Packet : public Printable
     }
     bool isLLSC() const              { return cmd.isLLSC(); }
     bool isLockedRMW() const         { return cmd.isLockedRMW(); }
+    bool
+    isHWPrefetchReq() const
+    {
+        return cmd.isHWPrefetch() && isRequest();
+    }
     bool isError() const             { return cmd.isError(); }
     bool isPrint() const             { return cmd.isPrint(); }
     bool isFlush() const             { return cmd.isFlush(); }
@@ -1585,7 +1591,7 @@ class Packet : public Printable
     bool
     mustCheckAbove() const
     {
-        return cmd == MemCmd::HardPFReq || isEviction();
+        return isHWPrefetchReq() || isEviction();
     }
 
     /**

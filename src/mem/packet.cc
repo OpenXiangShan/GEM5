@@ -111,9 +111,12 @@ MemCmd::commandInfo[] =
     { {IsRead, NeedsWritable, IsInvalidate, IsRequest,
             IsSWPrefetch, NeedsResponse}, SoftPFResp, "SoftPFExReq" },
     /* HardPFReq */
+    { {IsRead, IsRequest, IsHWPrefetch, NeedsResponse, FromCache},
+            HardPFResp, "HardPFReq" },
+    /* HardPFExReq */
     { {IsRead, IsRequest, IsHWPrefetch, NeedsResponse, FromCache,
             NeedsWritable, IsInvalidate},
-            HardPFResp, "HardPFReq" },
+            HardPFResp, "HardPFExReq" },
     /* SoftPFResp */
     { {IsRead, IsResponse, IsSWPrefetch, HasData}, InvalidCmd, "SoftPFResp" },
     /* HardPFResp */
