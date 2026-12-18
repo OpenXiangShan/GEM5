@@ -549,8 +549,11 @@ BTBTAGEUpperBound::update(
 }
 
 void
-BTBTAGEUpperBound::checkFoldedHist(const bitset &history, const char *when)
+BTBTAGEUpperBound::checkFoldedHist(const bitset &history, ThreadID tid,
+                                   const char *when)
 {
+    (void)history;
+    (void)tid;
     (void)when;
     if (historySource == HistorySource::PathHash) {
         assert(exactPathHistory == history);

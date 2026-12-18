@@ -1606,6 +1606,11 @@ TEST_F(BTBTAGEUpperBoundPathHashTest, PredictionUsesPathHashHistorySnapshot) {
     bool predicted = predictTAGE(tage, 0x1000, {entry}, outcomeHistory, stagePreds);
 
     EXPECT_TRUE(predicted);
+
+    BTBTAGE *base = tage;
+    EXPECT_TRUE(base->usesPathHistory());
+    base->checkFoldedHist(pathHistoryB, 0, "base pointer path hash check");
+    base->checkFoldedHist(pathHistoryB, "base pointer two-arg check");
 }
 
 TEST_F(BTBTAGEUpperBoundPathHashTest, PredictionUsesIndirectOverridePathHashSnapshot) {
@@ -1686,6 +1691,16 @@ TEST_F(BTBTAGEUpperBoundPathHashTest, RecoverPHistUsesTakenControlPath) {
     tage->recoverPHist(
         pathHistoryBefore, HistoryRecoveryContext(stream), phist);
     tage->checkFoldedHist(pathHistoryAfter, "recover taken control path");
+}
+
+TEST_F(BTBTAGEUpperBoundTest, BasePointerUsesOutcomeHistoryCheck)
+{
+    BTBTAGE *base = tage;
+    EXPECT_FALSE(base->usesPathHistory());
+
+    boost::dynamic_bitset<> outcomeHistory(128, 0);
+    outcomeHistory[0] = true;
+    base->checkFoldedHist(outcomeHistory, 0, "base pointer outcome check");
 }
 
 
