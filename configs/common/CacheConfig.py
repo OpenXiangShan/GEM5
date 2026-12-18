@@ -43,6 +43,7 @@
 import math
 import m5
 from m5.objects import *
+from m5.proxy import Parent
 from m5.util import fatal
 from common.Caches import *
 from common.LSQBankConflict import set_lsq_bank_conflict_cache_params
@@ -199,6 +200,23 @@ def config_aligned_l2(options, system, l2_cache_class):
         # Connect the wrapper to the L1-L2 bus
         l2_wrapper.cpu_side = system.tol2bus_list[i].mem_side_ports
 
+
+def _configure_l2_clean_writebacks(system, classic_l2):
+    path = [system.tol3bus]
+    if classic_l2:
+        path.extend(system.l2_caches)
+    else:
+        for wrapper in system.l2_wrappers:
+            path.append(wrapper.xbar)
+            path.extend(s.inner_cache for s in wrapper.slices)
+
+    # Resolve after -P overrides, including changes to L3 clusivity.
+    for obj in path:
+        obj.forward_cached_writeback_clean = (
+            Parent.l3.clusivity.is_mostly_exclusive
+        )
+
+
 def config_cache(options, system):
     if options.external_memory_system and (options.caches or options.l2cache):
         print("External caches and internal caches are exclusive options.\n")
@@ -282,6 +300,7 @@ def config_cache(options, system):
             system.l3.mem_side = system.membus.cpu_side_ports
 
             system.l3.do_fast_writeline = not options.kmh_align
+            _configure_l2_clean_writebacks(system, options.classic_l2)
 
         for i in range(options.num_cpus):
             if options.l3cache:
