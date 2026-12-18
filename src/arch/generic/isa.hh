@@ -46,6 +46,7 @@
 #include "cpu/reg_class.hh"
 #include "mem/packet.hh"
 #include "mem/request.hh"
+#include "sim/faults.hh"
 #include "sim/sim_object.hh"
 
 namespace gem5
@@ -73,6 +74,13 @@ class BaseISA : public SimObject
 
     virtual uint64_t getExecutingAsid() const { return 0; }
     virtual bool inUserMode() const = 0;
+
+    /** Check ISA alignment rules after translation, using the whole access. */
+    virtual Fault checkMemoryAlignment(const RequestPtr &req, Addr addr,
+                                      unsigned size, bool is_load) const
+    {
+        return NoFault;
+    }
     virtual void copyRegsFrom(ThreadContext *src) = 0;
 
     const RegClasses &regClasses() const { return _regClasses; }

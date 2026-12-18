@@ -292,6 +292,8 @@ class Commit
 
     /** Deschedules a thread from scheduling */
     void deactivateThread(ThreadID tid);
+    void activateThread(ThreadID tid);
+    bool readyToWait(ThreadID tid) const;
 
     /** Is the CPU currently processing a HTM transaction? */
     bool executingHtmTransaction(ThreadID) const;
@@ -373,10 +375,10 @@ class Commit
     void squashAfter(ThreadID tid, const DynInstPtr &head_inst);
 
     /** Handles processing an interrupt. */
-    void handleInterrupt();
+    void handleInterrupt(ThreadID tid);
 
     /** Get fetch redirecting so we can handle an interrupt */
-    void propagateInterrupt();
+    void propagateInterrupt(ThreadID tid);
 
     /** Commits as many instructions as possible. */
     void commitInsts();
@@ -562,7 +564,7 @@ class Commit
     const Cycles trapLatency;
 
     /** The interrupt fault. */
-    Fault interrupt;
+    std::array<Fault, MaxThreads> interrupt = {};
 
     /** The commit PC state of each thread.  Refers to the instruction that
      * is currently being processed/committed.
@@ -594,13 +596,13 @@ class Commit
     UnifiedRenameMap *renameMap[MaxThreads];
 
     /** True if last committed microop can be followed by an interrupt */
-    bool canHandleInterrupts;
+    std::array<bool, MaxThreads> canHandleInterrupts;
 
     /** Have we had an interrupt pending and then seen it de-asserted because
         of a masking change? In this case the variable is set and the next time
         interrupts are enabled and pending the pipeline will squash to avoid
         a possible livelock senario.  */
-    bool avoidQuiesceLiveLock;
+    std::array<bool, MaxThreads> avoidQuiesceLiveLock = {};
 
     /** Updates commit stats based on this instruction. */
     void updateComInstStats(const DynInstPtr &inst);

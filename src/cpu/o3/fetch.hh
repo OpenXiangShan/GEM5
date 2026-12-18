@@ -329,8 +329,14 @@ class Fetch
      */
     void drainStall(ThreadID tid);
 
+    bool
+    hasProcessedSquash(ThreadID tid, const SquashVersion &version) const
+    {
+        return localSquashVer[tid].getVersion() == version.getVersion();
+    }
+
     /** Tells fetch to wake up from a quiesce instruction. */
-    void wakeFromQuiesce();
+    void wakeFromQuiesce(ThreadID tid);
 
     /** For priority-based fetch policies, need to keep update priorityList */
     void deactivateThread(ThreadID tid);
@@ -439,7 +445,7 @@ class Fetch
 
     /** Check if an interrupt is pending and that we need to handle
      */
-    bool checkInterrupt(Addr pc) { return interruptPending; }
+    bool checkInterrupt(ThreadID tid) { return interruptPending[tid]; }
 
     /** Squashes a specific thread and resets the PC. */
     void doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqNum seqNum,
@@ -817,7 +823,7 @@ class Fetch
     /** Checks if there is an interrupt pending.  If there is, fetch
      * must stop once it is not fetching PAL instructions.
      */
-    bool interruptPending;
+    std::array<bool, MaxThreads> interruptPending = {};
 
     /** Instruction port. Note that it has to appear after the fetch stage. */
     IcachePort icachePort;

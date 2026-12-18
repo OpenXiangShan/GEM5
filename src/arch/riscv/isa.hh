@@ -92,6 +92,9 @@ class ISA : public BaseISA
 #endif
 
   public:
+    Fault checkMemoryAlignment(const RequestPtr &req, Addr addr,
+                               unsigned size, bool is_load) const override;
+
     using Params = RiscvISAParams;
 
     void clear();

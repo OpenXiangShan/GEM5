@@ -424,6 +424,9 @@ class CheckerCPU : public BaseCPU, public ExecContext
     void dumpAndExit();
 
     ThreadContext *tcBase() const override { return tc; }
+
+    // The checked CPU applies WFI waits after retirement.
+    void waitForInterrupt() override {}
     SimpleThread *threadBase() { return thread; }
 
     InstResult unverifiedResult;
