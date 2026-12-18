@@ -58,8 +58,8 @@ class Decoder : public InstDecoder
 #if GEM5_ENABLE_MATRIX
     const ISA *isa;
 #endif
-    bool vtypeReady = true;
-    VTYPE machVtype;
+    // Use the VTYPE CSR reset value (vill=1) until setVtype() is called.
+    VTYPE machVtype = 1ULL << (XLEN - 1);
 
     /// A cache of decoded instruction objects.
     // Compressed and uncompressed instructions are both halfword aligned.
@@ -77,6 +77,7 @@ class Decoder : public InstDecoder
     Decoder(const RiscvDecoderParams &p);
 
     void reset() override;
+    void syncFromTC(const ThreadContext &tc) override;
 
     inline bool compressed(ExtMachInst inst) { return (inst & 0x3) < 0x3; }
     inline bool vconf(ExtMachInst inst) {
@@ -94,10 +95,6 @@ class Decoder : public InstDecoder
                                   PCStateBase &pc) override;
 
     void setVtype(VTYPE vtype);
-
-    void clearVtype();
-
-    bool stall() override;
 };
 
 } // namespace RiscvISA

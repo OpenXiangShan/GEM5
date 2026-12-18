@@ -481,6 +481,7 @@ BaseSimpleCPU::advancePC(const Fault &fault)
         curMacroStaticInst = nullStaticInstPtr;
         fault->invoke(threadContexts[curThread], curStaticInst);
         thread->decoder->reset();
+        thread->decoder->syncFromTC(*thread);
     } else {
         if (curStaticInst) {
             if (curStaticInst->isLastMicroop())

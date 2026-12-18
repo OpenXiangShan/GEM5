@@ -47,7 +47,6 @@
 #include <set>
 #include <string>
 
-#include "arch/riscv/decoder.hh"
 #include "arch/riscv/faults.hh"
 #include "arch/riscv/insts/static_inst.hh"
 #include "arch/riscv/pcstate.hh"
@@ -973,20 +972,6 @@ Commit::squashAfter(ThreadID tid, const DynInstPtr &head_inst)
     squashAfterInst[tid] = head_inst;
 }
 
-bool
-Commit::hasExecutedYoungerInst(ThreadID tid, InstSeqNum seq_num) const
-{
-    for (const auto &inst : rob->getInstList(tid)) {
-        if (!inst || inst->isSquashed()) {
-            continue;
-        }
-        if (inst->seqNum > seq_num && inst->isExecuted()) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void
 Commit::tick()
 {
@@ -1873,26 +1858,6 @@ Commit::commitInsts()
 
                     // Updates misc. registers.
                     head_inst->updateMiscRegs();
-                    if (head_inst->staticInst->isVectorConfig()) {
-                        auto vset = static_cast<RiscvISA::VConfOp *>(
-                            head_inst->staticInst.get());
-                        if (!(vset->vtypeIsImm)) {
-                            auto tc = head_inst->tcBase();
-                            RiscvISA::VTYPE new_vtype =
-                                head_inst->readMiscReg(
-                                    RiscvISA::MISCREG_VTYPE);
-                            tc->getDecoderPtr()->as<RiscvISA::Decoder>().setVtype(new_vtype);
-                        }
-                        if (hasExecutedYoungerInst(tid, head_inst->seqNum)) {
-                            DPRINTF(Commit,
-                                    "[tid:%i] [sn:%llu] Vector config "
-                                    "committed with executed younger "
-                                    "instructions in ROB, squash younger "
-                                    "instructions.\n",
-                                    tid, head_inst->seqNum);
-                            squashAfter(tid, head_inst);
-                        }
-                    }
                     if (head_inst->isFloating() && head_inst->isLoad()) {
                         RiscvISA::STATUS status = cpu->readMiscRegNoEffect(
                             RiscvISA::MiscRegIndex::MISCREG_STATUS, tid);

@@ -1,5 +1,37 @@
 output header {{
 
+inline bool
+validVecMemGroup(unsigned base, float emul, unsigned fields)
+{
+    if (emul < 0.125f || emul > 8)
+        return false;
+
+    // Even a fractional group occupies one register per segment field.
+    const unsigned regs = std::max(1U, static_cast<unsigned>(emul));
+    const unsigned total = fields * regs;
+    return base % regs == 0 && total <= 8 &&
+           base + total <= NumVecStandardRegs;
+}
+
+inline bool
+validVecMemGroups(ExtMachInst inst)
+{
+    const unsigned fields = inst.nf + 1;
+    if (inst.mop == 0 && inst.lumop == 0x08) // Whole-register transfer
+        return validVecMemGroup(inst.vd, fields, 1);
+    if (inst.mop == 0 && inst.lumop == 0x0b) // Mask transfer
+        return fields == 1;
+
+    const float lmul = getVflmul(inst.vtype8.vlmul);
+    const float emul = lmul * width_EEW(inst.width) / getSew(inst.vtype8.vsew);
+    if (inst.mop & 1) {
+        // Indexed operations have one EEW-sized index group for all fields.
+        return validVecMemGroup(inst.vs2, emul, 1) &&
+               validVecMemGroup(inst.vd, lmul, fields);
+    }
+    return validVecMemGroup(inst.vd, emul, fields);
+}
+
 inline uint32_t
 calc_memsize(uint32_t rs, uint32_t re, uint32_t sew, uint32_t rVl) {
     uint32_t vend = std::min(rVl, re);
@@ -14,6 +46,10 @@ calc_memsize(uint32_t rs, uint32_t re, uint32_t sew, uint32_t rVl) {
 
 }};
 
+def template VMemCheckGroups {{
+    if (!validVecMemGroups(machInst))
+        return new Unknown(machInst);
+}};
 
 def template VMemMacroDeclare {{
 
@@ -332,7 +368,7 @@ def template VleffConstructor {{
 {
 
     const int32_t elem_num_per_vreg = VLEN / eew;
-    const uint32_t num_microops = vflmul < 1 ? 1 : vflmul;
+    const uint32_t num_microops = get_emul(eew, sew, vflmul, false);
 
     StaticInstPtr microop;
     VectorMicroInfo vmi;

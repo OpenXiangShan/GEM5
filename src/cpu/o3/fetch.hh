@@ -1037,8 +1037,6 @@ public:
     /** Number of instructions in the first post-squash fetch batch. */
     unsigned postSquashFetchBatchSize[MaxThreads];
 
-    bool waitForVsetvl [MaxThreads];
-
     /** Value predictor */
     valuepred::VPUnit *valuePred;
 };

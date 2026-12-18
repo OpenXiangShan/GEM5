@@ -1193,8 +1193,7 @@ def format VectorMaskFormat(code, category, *flags) {{
     // Prestart bits remain undisturbed, and when
     // vstart >= vl (including vl == 0), vd is not
     // modified.
-    const uint64_t mask_vstart =
-        xc->readMiscReg(MISCREG_VSTART);
+    const uint64_t mask_vstart = readVectorStart(xc);
 
     if (mask_vstart < rVl) {
         for (uint32_t bit = rVl;

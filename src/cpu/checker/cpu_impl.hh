@@ -70,6 +70,7 @@ Checker<DynInstPtr>::advancePC(const Fault &fault)
         curMacroStaticInst = nullStaticInstPtr;
         fault->invoke(tc, curStaticInst);
         thread->decoder->reset();
+        thread->decoder->syncFromTC(*tc);
     } else {
         if (curStaticInst) {
             if (curStaticInst->isLastMicroop())
@@ -380,11 +381,10 @@ Checker<DynInstPtr>::verify(const DynInstPtr &completed_inst)
         // Take any faults here
         if (fault != NoFault) {
             if (FullSystem) {
-                fault->invoke(tc, curStaticInst);
+                advancePC(fault);
                 willChangePC = true;
                 set(newPCState, thread->pcState());
                 DPRINTF(Checker, "Fault, PC is now %s\n", *newPCState);
-                curMacroStaticInst = nullStaticInstPtr;
             }
         } else {
            advancePC(fault);
