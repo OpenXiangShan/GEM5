@@ -546,7 +546,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
         auto *write = writeBuffer.findMatch(addr, secure);
         const Tick ready = done + 2 * clockPeriod();
         victimReservations.push_back({mshr, victim, addr, secure, write,
-                                      ready});
+                                      ready, {}, nullptr});
         ++stats.victimProbeReservations;
         DPRINTF(CacheRepl, "Granted refill in set %u way %u, victim %#lx "
                 "release eligible at %llu\n", victim->getSet(),
@@ -604,6 +604,16 @@ Cache::advanceVictimWrite(WriteQueueEntry *entry)
 {
     for (auto &reservation : victimReservations) {
         if (reservation.write == entry) {
+            auto &cleans = reservation.pendingCleans;
+            if (!cleans.empty()) {
+                entry->getTarget()->pkt = cleans.front().release();
+                cleans.erase(cleans.begin());
+                return true;
+            }
+            if (reservation.cleanEviction) {
+                entry->getTarget()->pkt = reservation.cleanEviction.release();
+                return true;
+            }
             reservation.write = nullptr;
             reservation.readyTick = std::max(reservation.readyTick,
                                               clockEdge(Cycles(2)));
@@ -612,6 +622,50 @@ Cache::advanceVictimWrite(WriteQueueEntry *entry)
         }
     }
     return false;
+}
+
+void
+Cache::snoopVictimWrite(WriteQueueEntry *entry, PacketPtr pkt)
+{
+    for (auto &reservation : victimReservations) {
+        if (reservation.write != entry) {
+            continue;
+        }
+        if (pkt->isInvalidate()) {
+            reservation.cleanEviction.reset();
+        }
+        PacketPtr write = entry->getTarget()->pkt;
+        if (!pkt->isClean() || (write->cmd != MemCmd::WritebackDirty &&
+                                write->cmd != MemCmd::WriteClean)) {
+            return;
+        }
+
+        auto req = std::make_shared<Request>(*write->req);
+        req->clearFlags(Request::DST_BITS);
+        req->setFlags(pkt->req->getDest());
+        auto clean = std::make_unique<Packet>(req, MemCmd::WriteClean,
+                                              blkSize, pkt->id);
+        if (pkt->req->getDest()) {
+            clean->setWriteThrough();
+        }
+        if (write->hasSharers()) {
+            clean->setHasSharers();
+        }
+        clean->allocate();
+        clean->setData(write->getConstPtr<uint8_t>());
+        if (write->cmd == MemCmd::WritebackDirty) {
+            if (!pkt->isInvalidate() && !write->isBlockCached()) {
+                reservation.cleanEviction = std::make_unique<Packet>(
+                    write->req, MemCmd::CleanEvict);
+            }
+            entry->getTarget()->pkt = clean.release();
+            delete write;
+        } else {
+            reservation.pendingCleans.push_back(std::move(clean));
+        }
+        pkt->setSatisfied();
+        return;
+    }
 }
 
 void
@@ -2070,8 +2124,15 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
         // There should only be a single request responsible for generating
         // Writebacks/CleanEvicts.
         assert(wb_entry->getNumTargets() == 1);
+        if (inclusiveVictimProbe && (pkt->isClean() || pkt->isInvalidate())) {
+            snoopVictimWrite(wb_entry, pkt);
+        }
         PacketPtr wb_pkt = wb_entry->getTarget()->pkt;
         assert(wb_pkt->isEviction() || wb_pkt->cmd == MemCmd::WriteClean);
+        if (inclusiveVictimProbe && wb_pkt->cmd == MemCmd::WriteClean &&
+            isReservedVictimLine(blk_addr, is_secure)) {
+            release = wb_pkt;
+        }
         if (inclusiveVictimProbe && mshr && mshr->matchesWriteClean(wb_pkt)) {
             release = wb_pkt;
         }

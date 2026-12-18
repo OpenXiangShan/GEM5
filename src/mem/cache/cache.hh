@@ -146,6 +146,8 @@ class Cache : public BaseCache
         bool secure;
         WriteQueueEntry *write;
         Tick readyTick;
+        std::vector<std::unique_ptr<Packet>> pendingCleans;
+        std::unique_ptr<Packet> cleanEviction;
     };
 
     std::deque<DeferredFill> deferredFills;
@@ -163,6 +165,7 @@ class Cache : public BaseCache
 
     void scheduleVictimEvent(Tick when);
     bool advanceVictimWrite(WriteQueueEntry *entry) override;
+    void snoopVictimWrite(WriteQueueEntry *entry, PacketPtr pkt);
     bool isReservedVictimWay(const CacheBlk *blk) const override;
     bool isReservedVictimLine(Addr addr, bool secure) const override;
 
