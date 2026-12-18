@@ -295,6 +295,9 @@ DynInst::selectLldpChain()
 
 DynInst::~DynInst()
 {
+    // Requests retain their DynInst until completion; queued LLDP training
+    // owns its chain copy. Cached metadata keeps only the remaining fields.
+    xsMeta->lldpChain.reset();
     /*
      * The buffer this DynInst occupies also holds some of the structures it
      * points to. We need to call their destructors manually to make sure that
