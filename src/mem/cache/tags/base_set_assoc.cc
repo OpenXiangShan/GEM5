@@ -97,6 +97,36 @@ BaseSetAssoc::invalidate(CacheBlk *blk)
     replacementPolicy->invalidate(blk->replacementData);
 }
 
+CacheBlk*
+BaseSetAssoc::findBlock(Addr addr, bool is_secure) const
+{
+    // Extract block tag
+    Addr tag = extractTag(addr);
+
+    // Find possible entries that may contain the given address
+    const auto *view = indexingPolicy->getPossibleEntriesView(addr);
+    std::vector<ReplaceableEntry*> owned;
+    const auto &entries = view ? *view :
+        (owned = indexingPolicy->getPossibleEntries(addr));
+
+    // This store owns CacheBlk entries, so their tag methods are known.
+    for (const auto& location : entries) {
+        CacheBlk* blk = static_cast<CacheBlk*>(location);
+        int way = location->getWay();
+        if (blk->TaggedEntry::isValid() &&
+            blk->TaggedEntry::getTag() == tag &&
+            blk->isSecure() == is_secure) {
+            if ((blk->getWay() != way) && (blk->getWay() != DEFAULTWAYPRE))
+                panic("Unexpected way %d\n", blk->getWay());
+            blk->setHitWay(way);
+            return blk;
+        }
+    }
+
+    // Did not find block
+    return nullptr;
+}
+
 void
 BaseSetAssoc::moveBlock(CacheBlk *src_blk, CacheBlk *dest_blk)
 {
