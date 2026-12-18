@@ -13,6 +13,8 @@
 #ifndef __MEM_CACHE_REPLACEMENT_POLICIES_XS_DRRIP_RP_HH__
 #define __MEM_CACHE_REPLACEMENT_POLICIES_XS_DRRIP_RP_HH__
 
+#include <vector>
+
 #include "base/sat_counter.hh"
 #include "base/statistics.hh"
 #include "mem/cache/replacement_policies/base.hh"
@@ -41,6 +43,9 @@ namespace replacement_policy
 class XSDRRIP : public Base
 {
   public:
+    enum class Access { Demand, Release, Prefetch, PrefetchRelease, Unknown };
+    static Access classify(bool release, bool prefetch);
+
     // Working mode
     enum Mode
     {
@@ -66,9 +71,8 @@ class XSDRRIP : public Base
         // Used for req_type bit[3]
         bool originBit;
 
-        // Set ID (used only in DRRIP mode)
-        // Used in Set Dueling to determine which policy to use
-        unsigned setId;
+        // Index of the PSEL counter for this entry.
+        unsigned slice;
 
         // Set type (used only in DRRIP mode)
         // Pre-computed in instantiateEntry() to avoid repeated calculation
@@ -78,7 +82,7 @@ class XSDRRIP : public Base
         uint8_t setType;
 
         // Default constructor
-        XSDRRIPReplData() : rrpv(2), valid(false), originBit(false), setId(0), setType(2)
+        XSDRRIPReplData() : rrpv(2), valid(false), originBit(false), slice(0), setType(2)
         {
         }
     };
@@ -113,7 +117,8 @@ class XSDRRIP : public Base
 
     // Policy Selection Counter (used only in DRRIP mode)
     // Tracks relative performance of SRRIP and BRRIP
-    mutable SatCounter32 pselCounter;
+    const unsigned numSlices;
+    std::vector<SatCounter32> pselCounters;
 
     // Current number of instantiated entries
     // Used for allocating set IDs
@@ -134,6 +139,8 @@ class XSDRRIP : public Base
         statistics::Scalar followerUseBrrip;
         /** Current PSEL counter value */
         statistics::Scalar pselValue;
+        statistics::Vector hitsByAccess;
+        statistics::Vector fillsByAccess;
     } duelingStats;
 
     /**
@@ -149,30 +156,7 @@ class XSDRRIP : public Base
      */
     bool useBRRIP(const std::shared_ptr<ReplacementData>& replacement_data) const;
 
-    /**
-     * Determine RRPV value for a cache access
-     *
-     * Extracts access characteristics from packet and decides RRPV based on:
-     * - Access type (first-use vs reuse)
-     * - Operation type (acquire vs release)
-     * - Request source (demand vs prefetch)
-     * - Cache status (hit vs refill)
-     * - Replacement mode (SRRIP vs BRRIP)
-     *
-     * Internal encoding matches XiangShan RTL req_type:
-     *   bit[3]: 0=first-use, 1=reuse
-     *   bit[2]: 0=acquire(read), 1=release(write/evict)
-     *   bit[1]: 0=non-prefetch, 1=prefetch
-     *   bit[0]: 0=non-refill, 1=refill
-     *
-     * @param pkt Packet pointer
-     * @param replacement_data Replacement data (used to read originBit)
-     * @param use_brrip Whether to use BRRIP logic (vs SRRIP)
-     * @return RRPV value (0-3)
-     */
-    uint8_t getRRPV(const PacketPtr pkt,
-                    const std::shared_ptr<ReplacementData>& replacement_data,
-                    bool use_brrip) const;
+    uint8_t getRRPV(Access access, bool reuse, bool use_brrip) const;
 
   public:
     typedef XSDRRIPRPParams Params;
@@ -203,6 +187,9 @@ class XSDRRIP : public Base
 
     void reset(const std::shared_ptr<ReplacementData>& replacement_data) const
                                                                      override;
+
+    void touch(const std::shared_ptr<ReplacementData>& data, Access access);
+    void reset(const std::shared_ptr<ReplacementData>& data, Access access);
 
     /**
      * Find victim for replacement
