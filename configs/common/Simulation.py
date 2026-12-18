@@ -771,6 +771,38 @@ def run(options, root, testsys, cpu_class):
     if exit_event.getCode() != 0:
         print("Simulated exit code not 0! Exit code is", exit_event.getCode())
 
+def _configure_pf_matrix(options, system):
+    shadow = getattr(options, "pf_matrix_shadow", False)
+    sources = [s.strip() for s in getattr(
+        options, "pf_matrix_exclude", "").split(",") if s.strip()]
+    if sources and not shadow:
+        fatal("--pf-matrix-exclude requires --pf-matrix-shadow")
+    if not (shadow or getattr(options, "pf_matrix", False)):
+        return
+    if getattr(options, "ruby", False):
+        fatal("The prefetch matrix requires Classic caches")
+    caches = [cpu.dcache for cpu in system.cpu if hasattr(cpu, "dcache")]
+    for wrapper in getattr(system, "l2_wrappers", []):
+        caches.extend(s.inner_cache for s in wrapper.slices)
+    caches.extend(getattr(system, "l2_caches", []))
+    if hasattr(system, "l3"):
+        caches.append(system.l3)
+    if not caches:
+        fatal("The prefetch matrix requires a data cache")
+    for cache in caches:
+        cache.pf_matrix = True
+        if shadow:
+            # These policies use no global random draws. Never share their
+            # replacement data or dueling counters with the real tags.
+            if cache.replacement_policy.type not in (
+                    "TreePLRURP", "LRURP", "XSDRRIPRP"):
+                fatal("Unsupported shadow policy at %s", cache.path())
+            cache.pf_matrix_exclude = sources
+            cache.pf_matrix_rp = [
+                cache.replacement_policy(_memo={}) for _ in range(3 if sources else 2)
+            ]
+
+
 def run_vanilla(options, root, testsys, cpu_class):
     # Setup global stat filtering.
     stat_root_simobjs = []
@@ -821,6 +853,7 @@ def run_vanilla(options, root, testsys, cpu_class):
 
     checkpoint_dir = None
     root.apply_config(options.param)
+    _configure_pf_matrix(options, testsys)
     m5.instantiate(checkpoint_dir)
 
     # Handle the max tick settings now that tick frequency was resolved
