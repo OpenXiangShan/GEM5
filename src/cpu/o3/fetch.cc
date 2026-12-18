@@ -2863,8 +2863,11 @@ Fetch::handleCommitSignals(ThreadID tid)
         DPRINTF(Fetch, "Treating as trap squash\n", tid);
         const auto trap_pc = fromCommit->commitInfo[tid].pc->as<RiscvISA::PCState>();
         assert(dbpbtb);
-        dbpbtb->trapSquash(fromCommit->commitInfo[tid].squashedTargetId, fromCommit->commitInfo[tid].committedPC,
-                           trap_pc, tid, fromCommit->commitInfo[tid].squashedLoopIter);
+        dbpbtb->trapSquash(
+            fromCommit->commitInfo[tid].squashedTargetId,
+            fromCommit->commitInfo[tid].committedPC, trap_pc, tid,
+            fromCommit->commitInfo[tid].squashedLoopIter,
+            fromCommit->commitInfo[tid].trapCommittedBranches);
     } else {
         if (fromCommit->commitInfo[tid].pc && fromCommit->commitInfo[tid].squashedTargetId != 0) {
             DPRINTF(Fetch, "Squash with stream id and target id from IEW\n");

@@ -490,8 +490,11 @@ class DecoupledBPUWithBTB : public BPredUnit
                           const InstSeqNum seq, ThreadID tid, const unsigned &currentLoopIter);
 
     // Not a control. But target is actually disturbed
-    void trapSquash(unsigned fsq_id, Addr last_committed_pc,
-                    const PCStateBase &inst_pc, ThreadID tid, const unsigned &currentLoopIter);
+    void trapSquash(
+        unsigned fsq_id, Addr last_committed_pc,
+        const PCStateBase &inst_pc, ThreadID tid,
+        const unsigned &currentLoopIter,
+        const std::vector<BranchOutcome> &committed_branches);
 
     void commit(
         FetchTargetId fsqID, ThreadID tid,
@@ -570,13 +573,15 @@ class DecoupledBPUWithBTB : public BPredUnit
         SquashType squashType);
 
     // Common logic for squash handling
-    void handleSquash(ThreadID tid, unsigned target_id,
-                      SquashType squash_type,
-                      const PCStateBase &squash_pc,
-                      Addr redirect_pc,
-                      bool is_conditional = false,
-                      bool actually_taken = false,
-                      const BranchInfo *control_branch = nullptr);
+    void handleSquash(
+        ThreadID tid, unsigned target_id,
+        SquashType squash_type,
+        const PCStateBase &squash_pc,
+        Addr redirect_pc,
+        bool is_conditional = false,
+        bool actually_taken = false,
+        const BranchInfo *control_branch = nullptr,
+        const std::vector<BranchOutcome> *trap_committed_branches = nullptr);
 
     BranchInfo makeBranchInfo(Addr control_pc, Addr target_pc,
                               const DynInstPtr &inst,
