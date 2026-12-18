@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include <base/types.hh>
@@ -11,6 +13,7 @@ namespace gem5
 {
 namespace mem_util
 {
+    class CompressedPager;
     // a 4k zero page
     bool isPageZero(uint8_t *page, std::size_t size);
 
@@ -29,6 +32,7 @@ namespace mem_util
         size_t memSize;
         uint8_t *rootPMem = nullptr;
         std::vector<uint8_t *> branchPMems;
+        std::unique_ptr<CompressedPager> compressedPager;
 
         uint8_t* createSharedReadOnlyRoot(std::size_t size);
 
@@ -39,6 +43,8 @@ namespace mem_util
         void syncRootUpdates();
 
         void initRootFromExistingFile(int fd, const char* file_path);
+
+        void initCompressedImage(const char *path, std::size_t size);
     };
 }  // namespace mem_util
 }  // namespace gem5
