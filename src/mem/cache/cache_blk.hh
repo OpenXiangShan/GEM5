@@ -212,7 +212,10 @@ class CacheBlk : public TaggedEntry
         clearCoherenceBits(AllBits);
 
         setTaskId(context_switch_task_id::Unknown);
-        this->_xsMeta.invalidate();
+        _validXsMetadata = false;
+        _xsInstMeta = nullptr;
+        _prefetchSource = PF_NONE;
+        _prefetchDepth = 0;
         setWhenReady(MaxTick);
         setRefCount(0);
         setDemandHits(0);
@@ -268,7 +271,7 @@ class CacheBlk : public TaggedEntry
     void clearPrefetched()
     {
         _prefetched = false;
-        _xsMeta.prefetchDepth = 0;
+        _prefetchDepth = 0;
     }
 
 
@@ -276,7 +279,7 @@ class CacheBlk : public TaggedEntry
     {
         _prefetched = false;
         _ever_prefetched = false;
-        _xsMeta.prefetchDepth = 0;
+        _prefetchDepth = 0;
     }
 
     /** Marks this blocks as a recently prefetched block. */
@@ -321,7 +324,16 @@ class CacheBlk : public TaggedEntry
     uint32_t getTaskId() const { return _taskId; }
 
     /** get the XS metadata associated to this block. */
-    Request::XsMetadata getXsMetadata() const { return _xsMeta; }
+    Request::XsMetadata
+    getXsMetadata() const
+    {
+        Request::XsMetadata result;
+        result.validXsMetadata = _validXsMetadata;
+        result.instXsMetadata = _xsInstMeta;
+        result.prefetchSource = _prefetchSource;
+        result.prefetchDepth = _prefetchDepth;
+        return result;
+    }
 
     /** Get the requestor id associated to this block. */
     uint32_t getSrcRequestorId() const { return _srcRequestorId; }
@@ -517,7 +529,10 @@ class CacheBlk : public TaggedEntry
     /** Set the XS metadata. */
     void setXsMetadata(const Request::XsMetadata &xs_meta)
     {
-        _xsMeta = xs_meta;
+        _validXsMetadata = xs_meta.validXsMetadata;
+        _xsInstMeta = xs_meta.instXsMetadata;
+        _prefetchSource = xs_meta.prefetchSource;
+        _prefetchDepth = xs_meta.prefetchDepth;
     }
 
   protected:
@@ -526,12 +541,13 @@ class CacheBlk : public TaggedEntry
 
   private:
     /** Whether this block is an unaccessed hardware prefetch. */
-    bool _prefetched = false;
+    bool _prefetched : 1;
 
-    bool _ever_prefetched = false;
+    bool _ever_prefetched : 1;
 
     /** Whether there is a pending invalidate on this block. */
-    bool _needInvalidate = false;
+    bool _needInvalidate : 1;
+    bool _validXsMetadata : 1;
 
   protected:
     // The following setters have been marked as protected because their
@@ -558,7 +574,9 @@ class CacheBlk : public TaggedEntry
     /** Task Id associated with this block */
     uint32_t _taskId = 0;
 
-    Request::XsMetadata _xsMeta;
+    o3::XsDynInstMetaPtr _xsInstMeta;
+    PrefetchSourceType _prefetchSource = PF_NONE;
+    int _prefetchDepth = 0;
 
     /** holds the source requestor ID for this block. */
     int _srcRequestorId = 0;

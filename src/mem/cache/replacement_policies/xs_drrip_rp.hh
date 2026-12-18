@@ -147,7 +147,7 @@ class XSDRRIP : public Base
      * @param replacement_data Replacement data containing pre-computed setType
      * @return true=use BRRIP logic, false=use SRRIP logic
      */
-    bool useBRRIP(const std::shared_ptr<ReplacementData>& replacement_data) const;
+    bool useBRRIP(ReplacementData *replacement_data) const;
 
     /**
      * Determine RRPV value for a cache access
@@ -171,7 +171,7 @@ class XSDRRIP : public Base
      * @return RRPV value (0-3)
      */
     uint8_t getRRPV(const PacketPtr pkt,
-                    const std::shared_ptr<ReplacementData>& replacement_data,
+                    ReplacementData *replacement_data,
                     bool use_brrip) const;
 
   public:
@@ -182,26 +182,26 @@ class XSDRRIP : public Base
     /**
      * Invalidate replacement data
      */
-    void invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+    void invalidate(ReplacementData *replacement_data)
                                                                     override;
 
     /**
      * Touch entry (called on hit)
      */
-    void touch(const std::shared_ptr<ReplacementData>& replacement_data,
+    void touch(ReplacementData *replacement_data,
                const PacketPtr pkt) override;
 
-    void touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+    void touch(ReplacementData *replacement_data) const
                                                                      override;
 
     /**
      * Reset entry (called on miss refill)
      * Updates PSEL counter in DRRIP mode
      */
-    void reset(const std::shared_ptr<ReplacementData>& replacement_data,
+    void reset(ReplacementData *replacement_data,
                const PacketPtr pkt) override;
 
-    void reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+    void reset(ReplacementData *replacement_data) const
                                                                      override;
 
     /**
@@ -213,7 +213,7 @@ class XSDRRIP : public Base
     /**
      * Instantiate replacement data
      */
-    std::shared_ptr<ReplacementData> instantiateEntry() override;
+    ReplacementData *instantiateEntry() override;
 };
 
 } // namespace replacement_policy

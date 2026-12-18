@@ -46,7 +46,7 @@ SecondChance::SecondChance(const Params &p)
 
 void
 SecondChance::useSecondChance(
-    const std::shared_ptr<SecondChanceReplData>& replacement_data) const
+    SecondChanceReplData *replacement_data) const
 {
     // Reset FIFO data
     FIFO::reset(replacement_data);
@@ -57,34 +57,34 @@ SecondChance::useSecondChance(
 
 void
 SecondChance::invalidate(
-    const std::shared_ptr<ReplacementData>& replacement_data)
+    ReplacementData *replacement_data)
 {
     FIFO::invalidate(replacement_data);
 
     // Do not give a second chance to invalid entries
-    std::static_pointer_cast<SecondChanceReplData>(
+    static_cast<SecondChanceReplData*>(
         replacement_data)->hasSecondChance = false;
 }
 
 void
 SecondChance::touch(
-    const std::shared_ptr<ReplacementData>& replacement_data) const
+    ReplacementData *replacement_data) const
 {
     FIFO::touch(replacement_data);
 
     // Whenever an entry is touched, it is given a second chance
-    std::static_pointer_cast<SecondChanceReplData>(
+    static_cast<SecondChanceReplData*>(
         replacement_data)->hasSecondChance = true;
 }
 
 void
 SecondChance::reset(
-    const std::shared_ptr<ReplacementData>& replacement_data) const
+    ReplacementData *replacement_data) const
 {
     FIFO::reset(replacement_data);
 
     // Entries are inserted with a second chance
-    std::static_pointer_cast<SecondChanceReplData>(
+    static_cast<SecondChanceReplData*>(
         replacement_data)->hasSecondChance = false;
 }
 
@@ -97,8 +97,8 @@ SecondChance::getVictim(const ReplacementCandidates& candidates) const
     // Search for invalid entries, as they have the eviction priority
     for (const auto& candidate : candidates) {
         // Cast candidate's replacement data
-        std::shared_ptr<SecondChanceReplData> candidate_replacement_data =
-            std::static_pointer_cast<SecondChanceReplData>(
+        SecondChanceReplData *candidate_replacement_data =
+            static_cast<SecondChanceReplData*>(
                 candidate->replacementData);
 
         // Stop iteration if found an invalid entry
@@ -116,8 +116,8 @@ SecondChance::getVictim(const ReplacementCandidates& candidates) const
         victim = FIFO::getVictim(candidates);
 
         // Cast victim's replacement data for code readability
-        std::shared_ptr<SecondChanceReplData> victim_replacement_data =
-            std::static_pointer_cast<SecondChanceReplData>(
+        SecondChanceReplData *victim_replacement_data =
+            static_cast<SecondChanceReplData*>(
                 victim->replacementData);
 
         // If victim has a second chance, use it and repeat search
@@ -132,10 +132,10 @@ SecondChance::getVictim(const ReplacementCandidates& candidates) const
     return victim;
 }
 
-std::shared_ptr<ReplacementData>
+ReplacementData *
 SecondChance::instantiateEntry()
 {
-    return std::shared_ptr<ReplacementData>(new SecondChanceReplData());
+    return allocateEntry<SecondChanceReplData>();
 }
 
 } // namespace replacement_policy

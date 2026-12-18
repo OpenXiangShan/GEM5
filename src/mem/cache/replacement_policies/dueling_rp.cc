@@ -56,12 +56,12 @@ Dueling::Dueling(const Params &p)
 }
 
 void
-Dueling::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+Dueling::invalidate(ReplacementData *replacement_data)
 {
-    std::shared_ptr<DuelerReplData> casted_replacement_data =
-        std::static_pointer_cast<DuelerReplData>(replacement_data);
+    DuelerReplData *casted_replacement_data =
+        static_cast<DuelerReplData*>(replacement_data);
 
-    auto duler = static_cast<Dueler*>(std::static_pointer_cast<DuelerReplData>(replacement_data).get());
+    auto duler = static_cast<Dueler*>(static_cast<DuelerReplData*>(replacement_data));
     bool team_a = getReplType(duler);
     if (team_a) {
         replPolicyA->invalidate(casted_replacement_data->replData);
@@ -71,13 +71,13 @@ Dueling::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
 }
 
 void
-Dueling::touch(const std::shared_ptr<ReplacementData>& replacement_data,
+Dueling::touch(ReplacementData *replacement_data,
     const PacketPtr pkt)
 {
-    std::shared_ptr<DuelerReplData> casted_replacement_data =
-        std::static_pointer_cast<DuelerReplData>(replacement_data);
+    DuelerReplData *casted_replacement_data =
+        static_cast<DuelerReplData*>(replacement_data);
 
-    auto duler = static_cast<Dueler*>(std::static_pointer_cast<DuelerReplData>(replacement_data).get());
+    auto duler = static_cast<Dueler*>(static_cast<DuelerReplData*>(replacement_data));
     bool team_a = getReplType(duler);
     if (team_a) {
         replPolicyA->touch(casted_replacement_data->replData, pkt);
@@ -87,12 +87,12 @@ Dueling::touch(const std::shared_ptr<ReplacementData>& replacement_data,
 }
 
 void
-Dueling::touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+Dueling::touch(ReplacementData *replacement_data) const
 {
-    std::shared_ptr<DuelerReplData> casted_replacement_data =
-        std::static_pointer_cast<DuelerReplData>(replacement_data);
+    DuelerReplData *casted_replacement_data =
+        static_cast<DuelerReplData*>(replacement_data);
 
-    auto duler = static_cast<Dueler*>(std::static_pointer_cast<DuelerReplData>(replacement_data).get());
+    auto duler = static_cast<Dueler*>(static_cast<DuelerReplData*>(replacement_data));
     bool team_a = getReplType(duler);
     if (team_a) {
         replPolicyA->touch(casted_replacement_data->replData);
@@ -102,13 +102,13 @@ Dueling::touch(const std::shared_ptr<ReplacementData>& replacement_data) const
 }
 
 void
-Dueling::reset(const std::shared_ptr<ReplacementData>& replacement_data,
+Dueling::reset(ReplacementData *replacement_data,
     const PacketPtr pkt)
 {
-    std::shared_ptr<DuelerReplData> casted_replacement_data =
-        std::static_pointer_cast<DuelerReplData>(replacement_data);
+    DuelerReplData *casted_replacement_data =
+        static_cast<DuelerReplData*>(replacement_data);
 
-    auto duler = static_cast<Dueler*>(std::static_pointer_cast<DuelerReplData>(replacement_data).get());
+    auto duler = static_cast<Dueler*>(static_cast<DuelerReplData*>(replacement_data));
     bool team_a = getReplType(duler);
     if (team_a) {
         replPolicyA->reset(casted_replacement_data->replData, pkt);
@@ -120,16 +120,16 @@ Dueling::reset(const std::shared_ptr<ReplacementData>& replacement_data,
     // implies in the replacement of an entry, which was either caused by
     // a miss, an external invalidation, or the initialization of the table
     // entry (when warming up)
-    duelingMonitor.sample(static_cast<Dueler*>(casted_replacement_data.get()));
+    duelingMonitor.sample(static_cast<Dueler*>(casted_replacement_data));
 }
 
 void
-Dueling::reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+Dueling::reset(ReplacementData *replacement_data) const
 {
-    std::shared_ptr<DuelerReplData> casted_replacement_data =
-        std::static_pointer_cast<DuelerReplData>(replacement_data);
+    DuelerReplData *casted_replacement_data =
+        static_cast<DuelerReplData*>(replacement_data);
 
-    auto duler = static_cast<Dueler*>(std::static_pointer_cast<DuelerReplData>(replacement_data).get());
+    auto duler = static_cast<Dueler*>(static_cast<DuelerReplData*>(replacement_data));
     bool team_a = getReplType(duler);
     if (team_a) {
         replPolicyA->reset(casted_replacement_data->replData);
@@ -141,7 +141,7 @@ Dueling::reset(const std::shared_ptr<ReplacementData>& replacement_data) const
     // implies in the replacement of an entry, which was either caused by
     // a miss, an external invalidation, or the initialization of the table
     // entry (when warming up)
-    duelingMonitor.sample(static_cast<Dueler*>(casted_replacement_data.get()));
+    duelingMonitor.sample(static_cast<Dueler*>(casted_replacement_data));
 }
 
 ReplaceableEntry*
@@ -155,8 +155,8 @@ Dueling::getVictim(const ReplacementCandidates& candidates) const
 
     // // If the entry is a sample, it can only be used with a certain policy.
     auto duler = static_cast<Dueler*>(
-        std::static_pointer_cast<DuelerReplData>(
-            candidates[0]->replacementData).get());
+        static_cast<DuelerReplData*>(
+            candidates[0]->replacementData));
 
     bool team_a = getReplType(duler);
 
@@ -170,10 +170,10 @@ Dueling::getVictim(const ReplacementCandidates& candidates) const
 
     // Create a temporary list of replacement candidates which re-routes the
     // replacement data of the selected team
-    std::vector<std::shared_ptr<ReplacementData>> dueling_replacement_data;
+    std::vector<ReplacementData *> dueling_replacement_data;
     for (auto& candidate : candidates) {
-        std::shared_ptr<DuelerReplData> dueler_repl_data =
-            std::static_pointer_cast<DuelerReplData>(
+        DuelerReplData *dueler_repl_data =
+            static_cast<DuelerReplData*>(
             candidate->replacementData);
 
         // Copy the original entry's data, re-routing its replacement data
@@ -194,10 +194,11 @@ Dueling::getVictim(const ReplacementCandidates& candidates) const
     return victim;
 }
 
-std::shared_ptr<ReplacementData>
+ReplacementData *
 Dueling::instantiateEntry()
 {
-    DuelerReplData* replacement_data = new DuelerReplData(replPolicyA->instantiateEntry());
+    auto *replacement_data = allocateEntry<DuelerReplData>(
+        replPolicyA->instantiateEntry());
 
     int set_index = block_num / num_ways_per_slice;
     block_num++;
@@ -213,7 +214,7 @@ Dueling::instantiateEntry()
     }
 
     // duelingMonitor.initEntry(static_cast<Dueler*>(replacement_data));
-    return std::shared_ptr<DuelerReplData>(replacement_data);
+    return replacement_data;
 }
 
 bool

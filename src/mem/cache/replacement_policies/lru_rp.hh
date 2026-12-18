@@ -72,7 +72,7 @@ class LRU : public Base
      *
      * @param replacement_data Replacement data to be invalidated.
      */
-    void invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+    void invalidate(ReplacementData *replacement_data)
                                                                     override;
 
     /**
@@ -81,7 +81,7 @@ class LRU : public Base
      *
      * @param replacement_data Replacement data to be touched.
      */
-    void touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+    void touch(ReplacementData *replacement_data) const
                                                                      override;
 
     /**
@@ -90,7 +90,7 @@ class LRU : public Base
      *
      * @param replacement_data Replacement data to be reset.
      */
-    void reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+    void reset(ReplacementData *replacement_data) const
                                                                      override;
 
     /**
@@ -105,9 +105,9 @@ class LRU : public Base
     /**
      * Instantiate a replacement data entry.
      *
-     * @return A shared pointer to the new replacement data.
+     * @return A pointer to data owned by this replacement policy.
      */
-    std::shared_ptr<ReplacementData> instantiateEntry() override;
+    ReplacementData *instantiateEntry() override;
 };
 
 } // namespace replacement_policy

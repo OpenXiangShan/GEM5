@@ -29,7 +29,6 @@
 #include "mem/cache/replacement_policies/lru_rp.hh"
 
 #include <cassert>
-#include <memory>
 
 #include "params/LRURP.hh"
 #include "sim/cur_tick.hh"
@@ -47,26 +46,26 @@ LRU::LRU(const Params &p)
 }
 
 void
-LRU::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+LRU::invalidate(ReplacementData *replacement_data)
 {
     // Reset last touch timestamp
-    std::static_pointer_cast<LRUReplData>(
+    static_cast<LRUReplData*>(
         replacement_data)->lastTouchTick = Tick(0);
 }
 
 void
-LRU::touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+LRU::touch(ReplacementData *replacement_data) const
 {
     // Update last touch timestamp
-    std::static_pointer_cast<LRUReplData>(
+    static_cast<LRUReplData*>(
         replacement_data)->lastTouchTick = curTick();
 }
 
 void
-LRU::reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+LRU::reset(ReplacementData *replacement_data) const
 {
     // Set last touch timestamp
-    std::static_pointer_cast<LRUReplData>(
+    static_cast<LRUReplData*>(
         replacement_data)->lastTouchTick = curTick();
 }
 
@@ -80,9 +79,9 @@ LRU::getVictim(const ReplacementCandidates& candidates) const
     ReplaceableEntry* victim = candidates[0];
     for (const auto& candidate : candidates) {
         // Update victim entry if necessary
-        if (std::static_pointer_cast<LRUReplData>(
+        if (static_cast<LRUReplData*>(
                     candidate->replacementData)->lastTouchTick <
-                std::static_pointer_cast<LRUReplData>(
+                static_cast<LRUReplData*>(
                     victim->replacementData)->lastTouchTick) {
             victim = candidate;
         }
@@ -91,10 +90,10 @@ LRU::getVictim(const ReplacementCandidates& candidates) const
     return victim;
 }
 
-std::shared_ptr<ReplacementData>
+ReplacementData *
 LRU::instantiateEntry()
 {
-    return std::make_shared<LRUReplData>();
+    return allocateEntry<LRUReplData>();
 }
 
 } // namespace replacement_policy

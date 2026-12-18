@@ -70,7 +70,7 @@
 #define __MEM_CACHE_REPLACEMENT_POLICIES_TREE_PLRU_RP_HH__
 
 #include <cstdint>
-#include <memory>
+#include <deque>
 #include <vector>
 
 #include "mem/cache/replacement_policies/base.hh"
@@ -121,9 +121,9 @@ class TreePLRU : public Base
     uint64_t count;
 
     /**
-     * Holds the latest temporary tree instance created by instantiateEntry().
+     * Owns every set tree for this replacement policy lifetime.
      */
-    PLRUTree* treeInstance;
+    std::deque<PLRUTree> trees;
 
   protected:
     /**
@@ -144,7 +144,7 @@ class TreePLRU : public Base
          * that accesses to a replacement data entry updates the PLRU bits of
          * all other replacement data entries in its set.
          */
-        std::shared_ptr<PLRUTree> tree;
+        PLRUTree *tree;
 
         /**
          * Default constructor. Invalidate data.
@@ -152,7 +152,7 @@ class TreePLRU : public Base
          * @param index Index of the corresponding entry in the tree.
          * @param tree The shared tree pointer.
          */
-        TreePLRUReplData(const uint64_t index, std::shared_ptr<PLRUTree> tree);
+        TreePLRUReplData(const uint64_t index, PLRUTree *tree);
     };
 
   public:
@@ -166,7 +166,7 @@ class TreePLRU : public Base
      *
      * @param replacement_data Replacement data to be invalidated.
      */
-    void invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+    void invalidate(ReplacementData *replacement_data)
                                                                     override;
 
     /**
@@ -175,7 +175,7 @@ class TreePLRU : public Base
      *
      * @param replacement_data Replacement data to be touched.
      */
-    void touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+    void touch(ReplacementData *replacement_data) const
                                                                      override;
 
     /**
@@ -184,7 +184,7 @@ class TreePLRU : public Base
      *
      * @param replacement_data Replacement data to be reset.
      */
-    void reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+    void reset(ReplacementData *replacement_data) const
                                                                      override;
 
     /**
@@ -205,9 +205,9 @@ class TreePLRU : public Base
      * Therefore, it is essential that entries that share the same replacement
      * data call this function consecutively.
      *
-     * @return A shared pointer to the new replacement data.
+     * @return A pointer to data owned by this replacement policy.
      */
-    std::shared_ptr<ReplacementData> instantiateEntry() override;
+    ReplacementData *instantiateEntry() override;
 };
 
 } // namespace replacement_policy

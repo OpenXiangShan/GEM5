@@ -30,7 +30,6 @@
 #define __MEM_CACHE_REPLACEMENT_POLICIES_REPLACEABLE_ENTRY_HH__
 
 #include <cstdint>
-#include <memory>
 
 #include "base/compiler.hh"
 #include "base/cprintf.hh"
@@ -81,7 +80,7 @@ class ReplaceableEntry
      * Replacement data associated to this entry.
      * It must be instantiated by the replacement policy before being used.
      */
-    std::shared_ptr<replacement_policy::ReplacementData> replacementData;
+    replacement_policy::ReplacementData *replacementData = nullptr;
 
     /**
      * Set both the set and way. Should be called only once.

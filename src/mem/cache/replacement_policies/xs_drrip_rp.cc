@@ -8,7 +8,6 @@
 #include "mem/cache/replacement_policies/xs_drrip_rp.hh"
 
 #include <cassert>
-#include <memory>
 
 #include "base/logging.hh"
 #include "params/XSDRRIPRP.hh"
@@ -40,10 +39,10 @@ XSDRRIP::XSDRRIP(const Params &p)
 }
 
 bool
-XSDRRIP::useBRRIP(const std::shared_ptr<ReplacementData>& replacement_data) const
+XSDRRIP::useBRRIP(ReplacementData *replacement_data) const
 {
-    std::shared_ptr<XSDRRIPReplData> casted_data =
-        std::static_pointer_cast<XSDRRIPReplData>(replacement_data);
+    XSDRRIPReplData *casted_data =
+        static_cast<XSDRRIPReplData*>(replacement_data);
 
     // SRRIP mode or SRRIP dedicated set → use SRRIP logic
     if (mode == SRRIP_MODE || casted_data->setType == 0) {
@@ -68,7 +67,7 @@ XSDRRIP::useBRRIP(const std::shared_ptr<ReplacementData>& replacement_data) cons
 
 uint8_t
 XSDRRIP::getRRPV(const PacketPtr pkt,
-                 const std::shared_ptr<ReplacementData>& replacement_data,
+                 ReplacementData *replacement_data,
                  bool use_brrip) const
 {
     // Extract access characteristics from packet
@@ -79,8 +78,8 @@ XSDRRIP::getRRPV(const PacketPtr pkt,
     bool is_refill = false;
 
     if (pkt) {
-        std::shared_ptr<XSDRRIPReplData> casted_replacement_data =
-            std::static_pointer_cast<XSDRRIPReplData>(replacement_data);
+        XSDRRIPReplData *casted_replacement_data =
+            static_cast<XSDRRIPReplData*>(replacement_data);
 
         // Reuse: block has been accessed before (originBit=1)
         is_reuse = casted_replacement_data->originBit;
@@ -128,10 +127,10 @@ XSDRRIP::getRRPV(const PacketPtr pkt,
 }
 
 void
-XSDRRIP::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+XSDRRIP::invalidate(ReplacementData *replacement_data)
 {
-    std::shared_ptr<XSDRRIPReplData> casted_replacement_data =
-        std::static_pointer_cast<XSDRRIPReplData>(replacement_data);
+    XSDRRIPReplData *casted_replacement_data =
+        static_cast<XSDRRIPReplData*>(replacement_data);
 
     casted_replacement_data->valid = false;
     casted_replacement_data->originBit = false;
@@ -139,11 +138,11 @@ XSDRRIP::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
 }
 
 void
-XSDRRIP::touch(const std::shared_ptr<ReplacementData>& replacement_data,
+XSDRRIP::touch(ReplacementData *replacement_data,
                const PacketPtr pkt)
 {
-    std::shared_ptr<XSDRRIPReplData> casted_replacement_data =
-        std::static_pointer_cast<XSDRRIPReplData>(replacement_data);
+    XSDRRIPReplData *casted_replacement_data =
+        static_cast<XSDRRIPReplData*>(replacement_data);
 
     // Decide which logic to use based on mode and pre-computed set type
     bool use_brrip = useBRRIP(replacement_data);
@@ -156,21 +155,21 @@ XSDRRIP::touch(const std::shared_ptr<ReplacementData>& replacement_data,
 }
 
 void
-XSDRRIP::touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+XSDRRIP::touch(ReplacementData *replacement_data) const
 {
-    std::shared_ptr<XSDRRIPReplData> casted_replacement_data =
-        std::static_pointer_cast<XSDRRIPReplData>(replacement_data);
+    XSDRRIPReplData *casted_replacement_data =
+        static_cast<XSDRRIPReplData*>(replacement_data);
 
     // No packet info, set RRPV=0
     casted_replacement_data->rrpv.reset();
 }
 
 void
-XSDRRIP::reset(const std::shared_ptr<ReplacementData>& replacement_data,
+XSDRRIP::reset(ReplacementData *replacement_data,
                const PacketPtr pkt)
 {
-    std::shared_ptr<XSDRRIPReplData> casted_replacement_data =
-        std::static_pointer_cast<XSDRRIPReplData>(replacement_data);
+    XSDRRIPReplData *casted_replacement_data =
+        static_cast<XSDRRIPReplData*>(replacement_data);
 
     // DRRIP mode: update PSEL counter (only in leader sets)
     if (mode == DRRIP_MODE) {
@@ -203,10 +202,10 @@ XSDRRIP::reset(const std::shared_ptr<ReplacementData>& replacement_data,
 }
 
 void
-XSDRRIP::reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+XSDRRIP::reset(ReplacementData *replacement_data) const
 {
-    std::shared_ptr<XSDRRIPReplData> casted_replacement_data =
-        std::static_pointer_cast<XSDRRIPReplData>(replacement_data);
+    XSDRRIPReplData *casted_replacement_data =
+        static_cast<XSDRRIPReplData*>(replacement_data);
 
     // No packet info, use default RRPV
     // Depends on mode: SRRIP=2, BRRIP=3
@@ -223,13 +222,13 @@ XSDRRIP::getVictim(const ReplacementCandidates& candidates) const
 
     // Find entry with maximum RRPV
     ReplaceableEntry* victim = candidates[0];
-    std::shared_ptr<XSDRRIPReplData> victim_repl_data =
-        std::static_pointer_cast<XSDRRIPReplData>(
+    XSDRRIPReplData *victim_repl_data =
+        static_cast<XSDRRIPReplData*>(
             victim->replacementData);
 
     for (const auto& candidate : candidates) {
-        std::shared_ptr<XSDRRIPReplData> candidate_repl_data =
-            std::static_pointer_cast<XSDRRIPReplData>(
+        XSDRRIPReplData *candidate_repl_data =
+            static_cast<XSDRRIPReplData*>(
                 candidate->replacementData);
 
         // Prioritize selecting invalid entry
@@ -251,8 +250,8 @@ XSDRRIP::getVictim(const ReplacementCandidates& candidates) const
     // Perform aging
     if (increcement > 0) {
         for (const auto& candidate : candidates) {
-            std::shared_ptr<XSDRRIPReplData> candidate_repl_data =
-                std::static_pointer_cast<XSDRRIPReplData>(
+            XSDRRIPReplData *candidate_repl_data =
+                static_cast<XSDRRIPReplData*>(
                     candidate->replacementData);
 
             if (candidate_repl_data->valid) {
@@ -264,10 +263,10 @@ XSDRRIP::getVictim(const ReplacementCandidates& candidates) const
     return victim;
 }
 
-std::shared_ptr<ReplacementData>
+ReplacementData *
 XSDRRIP::instantiateEntry()
 {
-    auto repl_data = std::make_shared<XSDRRIPReplData>();
+    auto repl_data = allocateEntry<XSDRRIPReplData>();
 
     // Allocate set ID
     // entryCount / numWays = set index

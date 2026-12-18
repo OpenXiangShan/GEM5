@@ -29,7 +29,6 @@
 #include "mem/cache/replacement_policies/random_rp.hh"
 
 #include <cassert>
-#include <memory>
 
 #include "base/random.hh"
 #include "params/RandomRP.hh"
@@ -47,23 +46,23 @@ Random::Random(const Params &p)
 }
 
 void
-Random::invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+Random::invalidate(ReplacementData *replacement_data)
 {
     // Unprioritize replacement data victimization
-    std::static_pointer_cast<RandomReplData>(
+    static_cast<RandomReplData*>(
         replacement_data)->valid = false;
 }
 
 void
-Random::touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+Random::touch(ReplacementData *replacement_data) const
 {
 }
 
 void
-Random::reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+Random::reset(ReplacementData *replacement_data) const
 {
     // Unprioritize replacement data victimization
-    std::static_pointer_cast<RandomReplData>(
+    static_cast<RandomReplData*>(
         replacement_data)->valid = true;
 }
 
@@ -80,7 +79,7 @@ Random::getVictim(const ReplacementCandidates& candidates) const
     // Visit all candidates to search for an invalid entry. If one is found,
     // its eviction is prioritized
     for (const auto& candidate : candidates) {
-        if (!std::static_pointer_cast<RandomReplData>(
+        if (!static_cast<RandomReplData*>(
                     candidate->replacementData)->valid) {
             victim = candidate;
             break;
@@ -90,10 +89,10 @@ Random::getVictim(const ReplacementCandidates& candidates) const
     return victim;
 }
 
-std::shared_ptr<ReplacementData>
+ReplacementData *
 Random::instantiateEntry()
 {
-    return std::shared_ptr<ReplacementData>(new RandomReplData());
+    return allocateEntry<RandomReplData>();
 }
 
 } // namespace replacement_policy

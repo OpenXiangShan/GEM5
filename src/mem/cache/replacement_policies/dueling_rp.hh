@@ -29,7 +29,6 @@
 #ifndef __MEM_CACHE_REPLACEMENT_POLICIES_DUELING_RP_HH__
 #define __MEM_CACHE_REPLACEMENT_POLICIES_DUELING_RP_HH__
 
-#include <memory>
 
 #include "base/compiler.hh"
 #include "base/statistics.hh"
@@ -69,10 +68,10 @@ class Dueling : public Base
      */
     struct DuelerReplData : ReplacementData, Dueler
     {
-        std::shared_ptr<ReplacementData> replData;
+        ReplacementData *replData;
 
         /** Default constructor. Initialize sub-replacement data. */
-        DuelerReplData(const std::shared_ptr<ReplacementData>& repl_data)
+        DuelerReplData(ReplacementData *repl_data)
           : ReplacementData(), Dueler(), replData(repl_data)
         {
         }
@@ -105,19 +104,19 @@ class Dueling : public Base
     Dueling(const Params &p);
     ~Dueling() = default;
 
-    void invalidate(const std::shared_ptr<ReplacementData>& replacement_data)
+    void invalidate(ReplacementData *replacement_data)
                                                                     override;
-    void touch(const std::shared_ptr<ReplacementData>& replacement_data,
+    void touch(ReplacementData *replacement_data,
         const PacketPtr pkt) override;
-    void touch(const std::shared_ptr<ReplacementData>& replacement_data) const
+    void touch(ReplacementData *replacement_data) const
                                                                      override;
-    void reset(const std::shared_ptr<ReplacementData>& replacement_data,
+    void reset(ReplacementData *replacement_data,
         const PacketPtr pkt) override;
-    void reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+    void reset(ReplacementData *replacement_data) const
                                                                      override;
     ReplaceableEntry* getVictim(const ReplacementCandidates& candidates) const
                                                                      override;
-    std::shared_ptr<ReplacementData> instantiateEntry() override;
+    ReplacementData *instantiateEntry() override;
 
     bool getReplType(Dueler* dueler) const;
 };

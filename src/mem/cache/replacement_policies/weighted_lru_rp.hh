@@ -32,7 +32,6 @@
 #ifndef __MEM_CACHE_REPLACEMENT_POLICIES_WEIGHTED_LRU_RP_HH__
 #define __MEM_CACHE_REPLACEMENT_POLICIES_WEIGHTED_LRU_RP_HH__
 
-#include <memory>
 
 #include "base/types.hh"
 #include "mem/cache/replacement_policies/lru_rp.hh"
@@ -66,15 +65,15 @@ class WeightedLRU : public LRU
     ~WeightedLRU() = default;
 
     using Base::touch;
-    void touch(const std::shared_ptr<ReplacementData>& replacement_data,
+    void touch(ReplacementData *replacement_data,
                                         int occupancy) const;
 
     /**
      * Instantiate a replacement data entry.
      *
-     * @return A shared pointer to the new replacement data.
+     * @return A pointer to data owned by this replacement policy.
      */
-    std::shared_ptr<ReplacementData> instantiateEntry() override;
+    ReplacementData *instantiateEntry() override;
 
     /**
      * Find replacement victim using weight.
