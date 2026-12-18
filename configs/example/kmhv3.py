@@ -64,6 +64,9 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         cpu.numPhysFloatRegs = 256
         cpu.enable_storeSet_train = True
         cpu.EnablePHASTMDP = False
+        cpu.SSITSize = 512
+        cpu.LFSTSize = 16
+        cpu.LFSTEntrySize = 2
 
         # dispatch
         cpu.enableDispatchStage = False
