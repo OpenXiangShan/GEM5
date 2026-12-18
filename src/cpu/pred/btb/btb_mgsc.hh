@@ -16,6 +16,7 @@
 #include "base/sat_counter.hh"
 #include "base/types.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/pred/btb/call_stack_history.hh"
 #include "cpu/pred/btb/common.hh"
 #include "cpu/pred/btb/folded_hist.hh"
 #include "cpu/pred/btb/timed_base_pred.hh"
@@ -159,6 +160,14 @@ class BTBMGSC : public TimedBaseBTBPredictor
 
   public:
     ~BTBMGSC();
+
+    void sizeCallHistories(unsigned targets);
+    void clearCallHistory(ThreadID tid) { historyState(tid).calls.clear(); }
+    void advanceCallHistory(ThreadID tid, const DirectionHistoryUpdate &update,
+                            const BranchInfo &terminal, bool takenTerminal);
+    void recoverCallHistory(const HistoryRecoveryContext &context,
+                            const DirectionHistoryUpdate &update,
+                            const BranchInfo &terminal, bool takenTerminal);
 
     void tickStart() override;
 
@@ -389,6 +398,7 @@ class BTBMGSC : public TimedBaseBTBPredictor
 
     struct ThreadHistoryState
     {
+        CallStackHistory calls;
         std::vector<GlobalBwFoldedHist> indexBwFoldedHist;
         std::vector<std::vector<LocalFoldedHist>> indexLFoldedHist;
         std::vector<ImliFoldedHist> indexIFoldedHist;
@@ -397,6 +407,16 @@ class BTBMGSC : public TimedBaseBTBPredictor
     };
 
     std::vector<ThreadHistoryState> threadHistory;
+
+    // Five signed six-bit counter tables. Every physical row has eight lanes.
+    using CallRow = std::array<int8_t, 8>;
+    using CallIndices = std::array<unsigned, 5>;
+    std::array<std::vector<CallRow>, 5> callTables;
+    void readCallRows(Addr startPC, ThreadID tid);
+    unsigned callLane(Addr pc) const
+    {
+        return (pc >> (instShiftAmt + 1)) & (CallRow{}.size() - 1);
+    }
 
     // The actual MGSC prediction tables (table x index x line)
     std::vector<std::vector<std::vector<int16_t>>> bwTable;
@@ -570,6 +590,7 @@ class BTBMGSC : public TimedBaseBTBPredictor
         static auto &gTable(BTBMGSC &mgsc) { return mgsc.gTable; }
         static auto &pTable(BTBMGSC &mgsc) { return mgsc.pTable; }
         static auto &biasTable(BTBMGSC &mgsc) { return mgsc.biasTable; }
+        static const auto &callTables(const BTBMGSC &mgsc) { return mgsc.callTables; }
 
         static auto &updateThreshold(BTBMGSC &mgsc) { return mgsc.updateThreshold; }
         static auto &pUpdateThreshold(BTBMGSC &mgsc) { return mgsc.pUpdateThreshold; }
@@ -589,6 +610,11 @@ class BTBMGSC : public TimedBaseBTBPredictor
             return mgsc.posHash(pc, tableIdx);
         }
 
+        static CallIndices callIndices(const BTBMGSC &mgsc)
+        {
+            return mgsc.threadMeta[0]->callIndices;
+        }
+
         static const std::unordered_map<Addr, MgscPrediction> &preds(const BTBMGSC &mgsc, ThreadID tid = 0)
         {
             return mgsc.threadMeta.at(tid)->preds;
@@ -602,6 +628,9 @@ class BTBMGSC : public TimedBaseBTBPredictor
     // Metadata for MGSC predictions
     struct MgscMeta
     {
+        CallStackHistory::Checkpoint callCheckpoint;
+        CallIndices callIndices{};
+        std::array<int16_t, 8> callSum{};
         std::unordered_map<Addr, MgscPrediction> preds;
         std::vector<FoldedHistSnapshot> indexBwFoldedHist;
         std::vector<std::vector<FoldedHistSnapshot>> indexLFoldedHist;
