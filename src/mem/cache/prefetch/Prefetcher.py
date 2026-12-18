@@ -918,6 +918,12 @@ class CompoundBOPPrefetcher(QueuedPrefetcher):
 
     delivery_model = Param.Bool(
         False, "Model delivery Compound BOP ports, queues and phase fences")
+    delivery_pool_votes = Param.Unsigned(
+        0, "Minimum votes for one in-pool nomination per phase, 0 disables")
+    delivery_pool_domain = Param.Unsigned(
+        0, "Nominee scoring domain: 0 by distance, 1 V, 2 P")
+    delivery_pool_scale = Param.Unsigned(
+        1, "Multiplier for the winning delta, or 0 to double only near deltas")
     delivery_borrow_port = Param.Bool(
         False, "Let Global use the free physical input after logical gating")
     delivery_third_entries = Param.Unsigned(

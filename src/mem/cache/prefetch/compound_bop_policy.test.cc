@@ -8,6 +8,23 @@ namespace gem5::prefetch::compound_bop
 namespace
 {
 
+TEST(Delivery, PoolDistanceAndRanking)
+{
+    EXPECT_EQ(poolDelta(17, 0), 34);
+    EXPECT_EQ(poolDelta(-31, 0), -62);
+    EXPECT_EQ(poolDelta(-32, 0), -32);
+    EXPECT_EQ(poolDelta(896, 0), 896);
+    EXPECT_EQ(poolDelta(-78, 1), -78);
+    EXPECT_EQ(poolDelta(-78, 2), -156);
+    std::vector<StudentEntry> pool{
+        {true, Family::VBOP, 120, 0, 0, 12},
+        {true, Family::VBOP, 34, 0, 0, 23, false, true},
+        {true, Family::VBOP, 72, 0, 0, 26, true}};
+    EXPECT_EQ(pickBest(pool, Family::VBOP), 1);
+    pool[1].confidence = -1;
+    EXPECT_EQ(pickVictim(pool, Family::VBOP), 1);
+}
+
 TEST(Delivery, ThirdOffsetCreditsOnlyAdditionalCoverage)
 {
     // Events: both, Extra only, Global only, neither.

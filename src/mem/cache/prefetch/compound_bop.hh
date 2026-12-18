@@ -187,6 +187,8 @@ class CompoundBOP : public Queued
         statistics::Distribution studentDelayQueueOccupancyDist;
         statistics::Scalar teacherFallbackIssueCount;
         statistics::Scalar globalProposed;
+        statistics::Scalar poolAdmitted;
+        statistics::Scalar poolFixedEvictions;
         statistics::Scalar globalOpportunities;
         statistics::Scalar globalTrainCount;
         statistics::Scalar globalCoverageGain;
@@ -233,6 +235,9 @@ class CompoundBOP : public Queued
     };
 
     const bool delivery;
+    const unsigned poolVotes;
+    const unsigned poolDomain;
+    const unsigned poolScale;
     const bool borrowPort;
     const unsigned thirdEntries;
     const bool globalMarginal;
@@ -351,6 +356,9 @@ class CompoundBOP : public Queued
     std::vector<uint32_t> timedCrossOverlap;
     std::deque<StudentDelayQueueEntry> studentDelayQueue;
     std::vector<BopDiscovery> discovery;
+    std::vector<BopDiscovery> poolDiscovery;
+    BopRegionHistory poolRegion{8};
+    std::deque<uint16_t> poolHistory;
     std::optional<Addr> globalReadyLine;
     std::optional<BopRegionHistory> regionHistory;
     std::deque<BopRegionHistory::Source> routeHistory;
@@ -451,6 +459,7 @@ class CompoundBOP : public Queued
     uint32_t overlapFor(size_t lhs, size_t rhs) const;
     void updateStudentEntryConfidence();
     void insertTeacherWinner(int64_t offset);
+    void admitPoolNominee();
     void finishStudentPhase(const std::vector<int64_t> &teacher_winners);
     void clearStudentPhase(bool extra_changed);
 

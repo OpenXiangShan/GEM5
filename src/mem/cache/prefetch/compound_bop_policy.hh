@@ -429,7 +429,15 @@ struct StudentEntry
     uint32_t currentCoverage = 0;
     // The family still specifies scoring latency and the downstream gate.
     bool global = false;
+    // A regular pool member learned from a delta outside the Teacher list.
+    bool discovered = false;
 };
+
+inline int64_t
+poolDelta(int16_t delta, unsigned scale)
+{
+    return int64_t(delta) * (scale ? scale : (std::abs(delta) < 32 ? 2 : 1));
+}
 
 inline auto
 selectionKey(const StudentEntry &entry)

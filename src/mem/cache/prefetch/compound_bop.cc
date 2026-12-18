@@ -83,6 +83,9 @@ CompoundBOP::familyIndex(Family family)
 CompoundBOP::CompoundBOP(const CompoundBOPPrefetcherParams &p)
     : Queued(p),
       delivery(p.delivery_model),
+      poolVotes(p.delivery_pool_votes),
+      poolDomain(p.delivery_pool_domain),
+      poolScale(p.delivery_pool_scale),
       borrowPort(p.delivery_borrow_port),
       thirdEntries(p.delivery_third_entries),
       globalMarginal(p.delivery_global_marginal),
@@ -392,6 +395,15 @@ CompoundBOP::CompoundBOP(const CompoundBOPPrefetcherParams &p)
     rrRight.resize(rrEntries);
 
     studentEntries.resize(firstGlobal);
+    fatal_if(poolVotes && (!delivery || globalMode != GlobalMode::Off ||
+            poolVotes > 255 || poolDomain > 2 || poolScale > 8),
+        "%s: invalid delivery nomination configuration", name());
+    if (poolVotes) {
+        std::vector<int> fixed = p.vbop_offsets;
+        fixed.insert(fixed.end(), p.pbop_offsets.begin(), p.pbop_offsets.end());
+        poolDiscovery.emplace_back(1, 1, 31, fixed);
+        poolDiscovery.emplace_back(1, 32, 1024, fixed);
+    }
     for (unsigned slot = 0; slot < firstGlobal; ++slot) {
         studentEntries[slot].family = slot < studentVBOPSlots ?
             Family::VBOP : Family::PBOP;
@@ -520,6 +532,14 @@ CompoundBOP::enqueueRR(Addr addr, std::optional<uint8_t> source)
 void
 CompoundBOP::consumeHistory(const DelayQueueEntry &ready)
 {
+    if (poolVotes) {
+        const uint16_t line = ready.rrEntry.fullAddr >> lBlkSize;
+        poolRegion.insert(line, 0);
+        if (poolHistory.size() == 16) {
+            poolHistory.pop_front();
+        }
+        poolHistory.push_back(line);
+    }
     if (regionHistory && ready.source) {
         regionHistory->insert(ready.rrEntry.fullAddr >> lBlkSize,
                               *ready.source);
@@ -971,6 +991,62 @@ CompoundBOP::insertTeacherWinner(int64_t offset)
         stats.studentVBOPInjectedCount++;
     } else {
         stats.studentPBOPInjectedCount++;
+    }
+}
+
+void
+CompoundBOP::admitPoolNominee()
+{
+    const auto near = poolDiscovery[0].finishPhase();
+    const auto far = poolDiscovery[1].finishPhase();
+    const auto winner = far.count > near.count ? far : near;
+    if (winner.count < poolVotes) {
+        return;
+    }
+    const int64_t offset = compound_bop::poolDelta(winner.offset, poolScale);
+    if (std::abs(offset) > 1024 ||
+            std::any_of(teacherOffsets.begin(), teacherOffsets.end(),
+                [offset](const auto &e) { return e.offset == offset; })) {
+        return;
+    }
+    stats.globalProposed++;
+    const Family family = (poolDomain == 1 ||
+        (!poolDomain && std::abs(offset) >= 32)) ? Family::VBOP : Family::PBOP;
+    // One discovered member per domain. Protect selected offsets and
+    // the fresh Teacher admission even if the Teacher used the last slot.
+    std::optional<unsigned> prior, empty, victim;
+    for (unsigned i = familySlotBegin(family); i < familySlotEnd(family); ++i) {
+        const auto &e = studentEntries[i];
+        if (!e.valid) {
+            if (!empty) {
+                empty = i;
+            }
+            continue;
+        }
+        const bool selected = std::any_of(studentSelectedOffsets.begin(),
+            studentSelectedOffsets.end(),
+            [&e](const auto &s) { return s.offset == e.offset; });
+        if (e.discovered) {
+            if (selected || e.offset == offset) {
+                return;
+            }
+            prior = i;
+        } else if (!selected && e.confidence < 0 &&
+                (!victim || compound_bop::victimKey(e) <
+                            compound_bop::victimKey(studentEntries[*victim]))) {
+            victim = i;
+        }
+    }
+    const auto target = prior ? prior : (empty ? empty : victim);
+    if (target) {
+        auto &entry = studentEntries[*target];
+        if (entry.valid && !entry.discovered) {
+            stats.poolFixedEvictions++;
+        }
+        stats.poolAdmitted++;
+        DPRINTF(CompoundBOP, "I %u %d %d %u\n", *target,
+            entry.valid ? entry.offset : 0, offset, unsigned(winner.count));
+        entry = {true, family, offset, 0.0, 0, 0, false, true};
     }
 }
 
@@ -1670,8 +1746,9 @@ CompoundBOP::finishStudentPhase(
             studentSelectedOffsets.push_back({
                 studentEntries[primary].offset,
                 studentEntries[primary].family,
-                studentEntries[primary].global});
-            if (studentEntries[primary].global) {
+                studentEntries[primary].global ||
+                studentEntries[primary].discovered});
+            if (studentSelectedOffsets.back().global) {
                 stats.globalPrimary++;
             }
             stats.studentPrimaryOffsetDist.sample(
@@ -1707,8 +1784,9 @@ CompoundBOP::finishStudentPhase(
                     studentSelectedOffsets.push_back({
                         studentEntries[*extra].offset,
                         studentEntries[*extra].family,
-                        studentEntries[*extra].global});
-                    if (studentEntries[*extra].global) {
+                        studentEntries[*extra].global ||
+                        studentEntries[*extra].discovered});
+                    if (studentSelectedOffsets.back().global) {
                         stats.globalExtra++;
                     }
                 }
@@ -1766,6 +1844,9 @@ CompoundBOP::finishStudentPhase(
     updateStudentEntryConfidence();
     for (const auto winner : teacher_winners) {
         insertTeacherWinner(winner);
+    }
+    if (poolVotes) {
+        admitPoolNominee();
     }
     if (!globalRoute) {
         nominateGlobalOffsets();
@@ -2173,6 +2254,17 @@ CompoundBOP::commitTraining(const PrefetchInfo &pfi, bool merged)
         source = uint8_t((pfi.getPC() >> 1) ^ (pfi.getPC() >> 9));
     }
     enqueueRR(addr, source);
+    if (poolVotes && miss) {
+        const auto line = addr >> lBlkSize;
+        if (const auto near = poolRegion.lookup(line)) {
+            const int delta = compound_bop::tapDelta(line, near->line);
+            poolDiscovery[0].observe(curCycle(), 32768 + delta, true, 32768);
+        }
+        if (poolHistory.size() == 16) {
+            const int delta = compound_bop::tapDelta(line, poolHistory.front());
+            poolDiscovery[1].observe(curCycle(), 32768 + delta, true, 32768);
+        }
+    }
     std::vector<int64_t> teacher_winners;
     const bool phase_end = runTeacherTests(addr, pfi, teacher_winners);
     const bool read_filter = globalVerify >= Verification::FilterNative ||
@@ -2297,7 +2389,7 @@ CompoundBOP::issueOffsets(const PrefetchInfo &pfi, std::optional<uint8_t> source
         gated[1].global != gated[2].global));
     for (size_t rank = 0; rank < gated.size(); ++rank) {
         Family port = gated[rank].family;
-        if (delivery && rank == 1 && gated[rank].global) {
+        if (delivery && !poolVotes && rank == 1 && gated[rank].global) {
             const auto physical = compound_bop::globalPort(
                 port, gated.front().family, borrowPort);
             assert(physical);
@@ -2518,6 +2610,10 @@ CompoundBOP::CompoundBOPStats::CompoundBOPStats(
           "Accesses issuing the cold-start global Teacher fallback"),
       ADD_STAT(globalProposed, statistics::units::Count::get(),
           "Out-of-list candidates nominated for the next phase"),
+      ADD_STAT(poolAdmitted, statistics::units::Count::get(),
+          "Discovered deltas admitted to the fixed Student pool"),
+      ADD_STAT(poolFixedEvictions, statistics::units::Count::get(),
+          "Fixed members evicted by discovered deltas"),
       ADD_STAT(globalOpportunities, statistics::units::Count::get(),
           "Global pair wins or successful Extra verification windows"),
       ADD_STAT(globalTrainCount, statistics::units::Count::get(),
