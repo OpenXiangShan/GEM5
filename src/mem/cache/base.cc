@@ -44,6 +44,7 @@
  */
 
 #include "mem/cache/base.hh"
+#include "mem/cache/prefetch_matrix.hh"
 
 #include <algorithm>
 #include <cstdio>
@@ -204,6 +205,8 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
 
     tempBlock = new TempCacheBlk(blkSize);
     tags->tagsInit();
+    if (p.pf_matrix)
+        pfMatrix = std::make_unique<PrefetchMatrix>(this, p, blkSize);
     for (int i = 0; i < size / assoc / blkSize; i++) {
         for (int j = 0; j < assoc; j++)
             wayPreTable[i].push_back(DEFAULTWAYPRE);
@@ -315,6 +318,13 @@ BaseCache::init()
     cpuSidePort.sendRangeChange();
     forwardSnoops = cpuSidePort.isSnooping();
     mshrQueue.resetOccupancyStats(curTick());
+}
+
+void
+BaseCache::matrixAllocate(MSHR *mshr, PacketPtr pkt)
+{
+    if (pkt->cmd.isHWPrefetch())
+        pfMatrix->allocate(mshr, pkt);
 }
 
 void
@@ -578,6 +588,8 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
                 // delay of the xbar.
                 mshr->allocateTarget(pkt, forward_time, order++,
                                      allocOnFill(pkt->cmd));
+                if (pfMatrix)
+                    pfMatrix->demand(pkt, blk, mshr, false);
                 if (mshr->getNumTargets() >= numTarget) {
                     noTargetMSHR = mshr;
                     setBlocked(Blocked_NoTargets);
@@ -632,6 +644,8 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
             // a miss (outbound) just as forwardLatency, neglecting the
             // lookupLatency component.
             allocateMissBuffer(pkt, forward_time);
+            if (pfMatrix)
+                pfMatrix->demand(pkt, blk, nullptr, false);
 
         }
     }
@@ -790,6 +804,8 @@ BaseCache::recvTimingReq(PacketPtr pkt)
     }
 
     if (satisfied) {
+        if (pfMatrix)
+            pfMatrix->demand(pkt, blk, nullptr, true);
         // notify before anything else as later handleTimingReqHit might turn
         // the packet in a response
         if (blk && !pkt->isWrite()) {
@@ -1134,6 +1150,13 @@ BaseCache::recvTimingResp(PacketPtr pkt)
             // were deferred as we couldn't guarrantee a writable copy
             mshr->promoteWritable();
         }
+    }
+
+    if (pfMatrix) {
+        const bool installed = is_fill && !is_error && pkt->isRead() &&
+            pkt->hasData() && blk && blk != tempBlock && blk->isValid();
+        pfMatrix->complete(mshr, pkt, installed ? blk : nullptr,
+                           pure_prefetch_fill);
     }
 
     serviceMSHRTargets(mshr, pkt, blk);
@@ -1547,6 +1570,8 @@ BaseCache::getNextQueueEntry()
                 if (pf_type == PrefetchSourceType::SStream)
                     prefetcher->streamPflate();
                 // free the request and packet
+                if (pfMatrix)
+                    pfMatrix->duplicate(pf_type, PrefetchMatrix::CacheHit);
                 delete pkt;
             } else if (mshrQueue.findMatch(pf_addr, pkt->isSecure())) {
                 DPRINTF(HWPrefetch, "Prefetch %#x has hit in a MSHR, "
@@ -1555,6 +1580,8 @@ BaseCache::getNextQueueEntry()
                 if (pf_type == PrefetchSourceType::SStream)
                     prefetcher->streamPflate();
                 // free the request and packet
+                if (pfMatrix)
+                    pfMatrix->duplicate(pf_type, PrefetchMatrix::MshrHit);
                 delete pkt;
             } else if (writeBuffer.findMatch(pf_addr, pkt->isSecure())) {
                 DPRINTF(HWPrefetch, "Prefetch %#x has hit in the "
@@ -1563,6 +1590,8 @@ BaseCache::getNextQueueEntry()
                 if (pf_type == PrefetchSourceType::SStream)
                     prefetcher->streamPflate();
                 // free the request and packet
+                if (pfMatrix)
+                    pfMatrix->duplicate(pf_type, PrefetchMatrix::WbHit);
                 delete pkt;
             } else {
                 // Update statistic on number of prefetches issued
@@ -2483,6 +2512,8 @@ BaseCache::allocateBlock(
 void
 BaseCache::invalidateBlock(CacheBlk *blk)
 {
+    if (pfMatrix && blk != tempBlock && blk->isValid())
+        pfMatrix->invalidate(blk, regenerateBlkAddr(blk));
     static uint64_t _inval_cnt{0};
     // notify prefetcher to send some info to lower level per 128 cache invalidations
     if ((_inval_cnt++ % 128) == 127) {
@@ -2780,6 +2811,8 @@ BaseCache::sendMSHRQueuePacket(MSHR* mshr)
         // it gets retried
         return true;
     } else {
+        if (pfMatrix)
+            pfMatrix->sent(mshr, false);
         // As part of the call to sendTimingReq the packet is
         // forwarded to all neighbouring caches (and any caches
         // above them) as a snoop. Thus at this point we know if

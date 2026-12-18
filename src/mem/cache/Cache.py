@@ -189,6 +189,11 @@ class BaseCache(ClockedObject):
         "Whether this cache can offload prefetches to downstream caches when mshr is full"
     )
 
+    pf_matrix = Param.Bool(False, "Observe hardware prefetch lifetimes")
+    pf_matrix_exclude = VectorParam.String([], "Sources omitted by background shadow")
+    pf_matrix_rp = VectorParam.BaseReplacementPolicy(
+        [], "Independent tag-only shadow replacement policies")
+
     simulate_dcache_refill = Param.Bool(
         False,
         "If true, simulate Dcache refill behavior (LSQ pending flag/stats) on L1 fills",

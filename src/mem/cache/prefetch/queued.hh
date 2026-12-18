@@ -337,6 +337,9 @@ class Queued : public Base
         statistics::Scalar icpTranslationFailed, icpFiltered, icpQueueFull;
         statistics::Scalar pfSpanPage;
         statistics::Scalar pfUsefulSpanPage;
+        statistics::Vector pfEnqueued_srcs;
+        statistics::Vector pfSquashedDemand_srcs;
+        statistics::Vector pfSquashedFull_srcs;
         statistics::Vector pfRemovedFull_srcs;
         statistics::Scalar pfControlCandidates;
         statistics::Scalar pfControlAdmitted;
