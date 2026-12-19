@@ -594,6 +594,9 @@ class CDP(QueuedPrefetcher):
     cxx_class = 'gem5::prefetch::CDP'
     cxx_header = "mem/cache/prefetch/cdp.hh"
     use_virtual_addresses = True
+    tlb_retry_interval = Param.Cycles(10,
+        "Cycles before a CDP source entry can retry a TLB miss; "
+        "0 waits for translation completion")
     prefetch_on_access = False
     prefetch_on_pf_hit = True
     on_read = True
@@ -1464,6 +1467,9 @@ class L2CompositeWithWorkerPrefetcher(CompositeWithWorkerPrefetcher):
     type = 'L2CompositeWithWorkerPrefetcher'
     cxx_class = 'gem5::prefetch::L2CompositeWithWorkerPrefetcher'
     cxx_header = "mem/cache/prefetch/l2_composite_with_worker.hh"
+
+    leaf_return_extra_cycles = Param.Cycles(0,
+        "Extra cycles for a cached leaf requested by buffered L2 VBOP or CDP")
 
     cdp = Param.CDP(CDP(is_sub_prefetcher=True), "")
     cmc = Param.CMCPrefetcher(CMCPrefetcher(is_sub_prefetcher=True), "")

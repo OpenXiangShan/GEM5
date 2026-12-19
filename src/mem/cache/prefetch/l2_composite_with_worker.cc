@@ -57,11 +57,13 @@ L2CompositeWithWorkerPrefetcher::L2CompositeWithWorkerPrefetcher(const L2Composi
             constexpr unsigned pbopEntries = 2;
             largeBOP->enableXsRtlPfFramework(
                 *this, destinationLevel, vbopEntries, "vbopBuffer");
+            largeBOP->getRequestBuffer()->setLeafReturnExtraCycles(p.leaf_return_extra_cycles);
             smallBOP->enableXsRtlPfFramework(
                 *this, destinationLevel, pbopEntries, "pbopBuffer");
         }
         if (enableCDP) {
             cdp->enableXsRtlPfFramework(*this);
+            cdp->getRequestBuffer()->setLeafReturnExtraCycles(p.leaf_return_extra_cycles);
         }
     }
 }
@@ -164,13 +166,14 @@ L2CompositeWithWorkerPrefetcher::selectBufferForTranslation()
 void
 L2CompositeWithWorkerPrefetcher::processPrefetchBuffers()
 {
-    auto *buffer = selectBufferForTranslation();
-    if (!buffer) {
-        return;
+    if (auto *buffer = selectBufferForTranslation()) {
+        buffer->issueTranslation();
     }
 
-    buffer->issueTranslation();
-    // A synchronous callback may have changed the set of waiting blocks.
+    // CDP selects a slot for the next cycle, even when the port was idle.
+    if (auto *cdp_buffer = getRequestBuffer(OutputSource::Cdp)) {
+        cdp_buffer->selectTranslationCandidate();
+    }
     if (selectBufferForTranslation()) {
         schedulePrefetchBufferProcessing();
     }
@@ -304,6 +307,15 @@ L2CompositeWithWorkerPrefetcher::admitIncomingPrefetchPacket(const PacketPtr &pk
     } else {
         return Queued::admitIncomingPrefetchPacket(pkt);
     }
+}
+
+void
+L2CompositeWithWorkerPrefetcher::probeNotify(const PacketPtr &pkt, bool miss)
+{
+    if (xsRtlPfFrameworkEnabled() && enableCDP) {
+        cdp->trainPhysicalFilter(pkt, miss);
+    }
+    CompositeWithWorkerPrefetcher::probeNotify(pkt, miss);
 }
 
 void

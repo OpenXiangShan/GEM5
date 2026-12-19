@@ -86,6 +86,7 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     void hintData(const lldp::Hint &hint, const PacketPtr &demand,
                   const uint8_t *data, unsigned size) override;
 
+    void probeNotify(const PacketPtr &pkt, bool miss) override;
     void notify(const PacketPtr &pkt, const PrefetchInfo &pfi) override;
 
     void recvCustomInfoFrmUpStream(CustomPfInfo& info) override;

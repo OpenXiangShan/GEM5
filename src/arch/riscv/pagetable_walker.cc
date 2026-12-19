@@ -436,7 +436,9 @@ Walker::doL2TLBHitSchedule(TLB &source, const RequestPtr &req, ThreadContext *tc
     DPRINTF(PageTableWalker2, "schedule %d\n", curCycle());
     L2TlbState l2state;
     l2state.source = &source;
-    const Tick ready = curTick() + cyclesToTicks(Cycles(delaytick));
+    const Cycles extra = (translateMode == direct && translation) ?
+        translation->cachedLeafReturnExtraCycles() : Cycles(0);
+    const Tick ready = curTick() + cyclesToTicks(Cycles(delaytick) + extra);
     l2state.readyTick = ready;
     l2state.req = req;
     l2state.tc = tc;
@@ -599,6 +601,7 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
     if (portBlocked)
         return false;
 
+    pkt->req->setFlags(Request::PT_WALK);
     WalkerSenderState* walker_state = new WalkerSenderState(sendingState);
     if (l0Read) {
         walker_state->readAddr = pkt->getAddr();

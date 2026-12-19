@@ -20,20 +20,34 @@ namespace
 class PrefetchTranslationCallback final : public BaseMMU::Translation
 {
   public:
-    PrefetchTranslationCallback(
-        System &system, std::function<void(std::optional<Addr>)> complete)
-        : system(system), complete(std::move(complete))
-    {}
+    PrefetchTranslationCallback(System &system, std::function<void(std::optional<Addr>)> complete,
+                                std::function<void()> on_miss, Cycles leaf_return_extra)
+        : system(system), complete(std::move(complete)), onMiss(std::move(on_miss)), leafReturnExtra(leaf_return_extra)
+    {
+    }
 
     void markDelayed() override {}
+    Cycles cachedLeafReturnExtraCycles() const override { return leafReturnExtra; }
 
-    void
-    finish(const Fault &fault, const RequestPtr &req, ThreadContext *,
-           BaseMMU::Mode) override
+    void notifyL1TlbMiss() override
+    {
+        if (onMiss) {
+            // The walker can still refill the TLB and call finish later.
+            complete = {};
+            auto notify = std::exchange(onMiss, {});
+            notify();
+        }
+    }
+
+    void finish(const Fault &fault, const RequestPtr &req, ThreadContext *, BaseMMU::Mode) override
     {
         std::unique_ptr<PrefetchTranslationCallback> self(this);
-        if (fault == NoFault && req->hasPaddr() && !req->isUncacheable() &&
-            system.isMemAddr(req->getPaddr())) {
+        if (!complete) {
+            DPRINTFS(HWPrefetch, &system, "Prefetch TLB background completion va=%#x fault=%d\n", req->getVaddr(),
+                     fault != NoFault);
+            return;
+        }
+        if (fault == NoFault && req->hasPaddr() && !req->isUncacheable() && system.isMemAddr(req->getPaddr())) {
             complete(req->getPaddr());
         } else {
             complete(std::nullopt);
@@ -43,6 +57,8 @@ class PrefetchTranslationCallback final : public BaseMMU::Translation
   private:
     System &system;
     std::function<void(std::optional<Addr>)> complete;
+    std::function<void()> onMiss;
+    const Cycles leafReturnExtra;
 };
 
 } // anonymous namespace
@@ -115,25 +131,29 @@ BufferedPrefetchRequest::prepareForBuffering(Queued &owner,
 }
 
 void
-BufferedPrefetchRequest::requestTranslation(Queued &owner,
-    std::function<void(std::optional<Addr>)> complete) const
+BufferedPrefetchRequest::requestTranslation(Queued &owner, std::function<void(std::optional<Addr>)> complete,
+                                            std::function<void()> on_l1_miss, Cycles leaf_return_extra) const
 {
     // The callback may complete synchronously and remove the buffer entry.
-    const RequestPtr translation_request = request;
+    // A background walk must also have a distinct Request from a later retry.
+    RequestPtr translation_request = request;
+    if (on_l1_miss) {
+        translation_request = std::make_shared<Request>(*request);
+        // The copy constructor omits the cached prefetch source and depth.
+        translation_request->setXsMetadata(request->getXsMetadata());
+    }
     auto *tc = owner.system->threads[translation_request->contextId()];
-    auto *translation = new PrefetchTranslationCallback(
-        *owner.system, std::move(complete));
+    auto *translation =
+        new PrefetchTranslationCallback(*owner.system, std::move(complete), std::move(on_l1_miss), leaf_return_extra);
     const auto source = translation_request->getPFSource();
     BaseTLB *target = owner.translationTlb(source);
-    DPRINTFS(HWPrefetch, &owner, "VA translation %s vaddr %#x target %s\n",
-             prefetchSourceTypeName(source), translation_request->getVaddr(),
-             target->name());
+    DPRINTFS(HWPrefetch, &owner, "VA translation %s vaddr %#x target %s extra cycles %u\n",
+             prefetchSourceTypeName(source), translation_request->getVaddr(), target->name(),
+             uint64_t(leaf_return_extra));
     if (owner.functionalTLB) {
-        target->translateFunctional(translation_request, tc, translation,
-                                    BaseMMU::Read);
+        target->translateFunctional(translation_request, tc, translation, BaseMMU::Read);
     } else {
-        target->translateTiming(translation_request, tc, translation,
-                                BaseMMU::Read);
+        target->translateTiming(translation_request, tc, translation, BaseMMU::Read);
     }
 }
 
@@ -192,12 +212,6 @@ PFRequestBuffer::PFRequestBuffer(Queued &owner, unsigned capacity,
     fatal_if(!capacity, "Invalid prefetch block buffer capacity %u", capacity);
 }
 
-void
-PFRequestBuffer::setPaFilter(std::function<bool(Addr)> filter)
-{
-    paFilter = std::move(filter);
-}
-
 bool
 PFRequestBuffer::sameContext(const Request &a, const Request &b) const
 {
@@ -211,6 +225,24 @@ PFRequestBuffer::samePage(const Request &a, const Request &b) const
 {
     return a.hasVaddr() && b.hasVaddr() && sameContext(a, b) &&
         owner.samePage(a.getVaddr(), b.getVaddr());
+}
+
+bool
+PFRequestBuffer::usesFunctionalTlb() const
+{
+    return owner.functionalTLB;
+}
+
+Addr
+PFRequestBuffer::physicalAddress(Addr translatedPage, Addr virtualAddress) const
+{
+    return owner.pageAddress(translatedPage) + owner.pageOffset(virtualAddress);
+}
+
+bool
+PFRequestBuffer::isMemoryAddress(Addr paddr) const
+{
+    return owner.system->isMemAddr(paddr);
 }
 
 bool
@@ -241,6 +273,7 @@ PFRequestBuffer::tryInsert(const Queued::AddrPriority &candidate,
 bool
 PFRequestBuffer::tryInsert(BufferedPrefetchRequest incoming)
 {
+    prepareEntryForInsert(incoming);
     // Scan past holes to catch duplicates and in-flight page translations.
     unsigned free_slot = entries.size();
     uint64_t translation_id = 0;
@@ -261,17 +294,15 @@ PFRequestBuffer::tryInsert(BufferedPrefetchRequest incoming)
         ++stats.droppedFull;
         return false;
     }
-    if (incoming.paddr && paFilter && paFilter(*incoming.paddr)) {
-        ++stats.filtered;
-        return false;
-    }
     entries[free_slot] = Entry{std::move(incoming), nextHandle++, translation_id};
+    entryInserted(free_slot);
     const auto &request = entries[free_slot]->request;
     // A merged block waits for the existing callback to wake the sender.
     if (request.paddr) {
-        owner.notifyPrefetchReady(request.readyTick);
+        entryBecameReady(request.readyTick);
     } else if (translation_id) {
         ++stats.mergedTranslations;
+        entryJoinedTranslation();
     } else {
         owner.schedulePrefetchBufferProcessing();
     }
@@ -315,7 +346,23 @@ PFRequestBuffer::issueTranslation()
     ++stats.translationRequests;
     oldest->request.requestTranslation(owner, [this, id](auto pa) {
         finishTranslation(id, pa);
-    });
+    }, {}, leafReturnExtra);
+}
+
+void
+PFRequestBuffer::entryBecameReady(Tick readyTick)
+{
+    owner.notifyPrefetchReady(readyTick);
+}
+
+void
+PFRequestBuffer::eraseEntry(size_t slot)
+{
+    assert(slot < entries.size());
+    if (!entries[slot])
+        return;
+    entryRemoved(slot, entries[slot]->handle);
+    entries[slot].reset();
 }
 
 void
@@ -323,23 +370,23 @@ PFRequestBuffer::finishTranslation(uint64_t id, std::optional<Addr> translatedPa
 {
     Tick readyTick = MaxTick;
     bool released = false;
-    for (auto &entry : entries) {
+    for (size_t slot = 0; slot < entries.size(); ++slot) {
+        auto &entry = entries[slot];
         if (!entry || entry->translationId != id) {
             continue;
         }
         if (!translatedPa) {
             ++stats.translationFaults;
-            entry.reset();
+            eraseEntry(slot);
             released = true;
             continue;
         }
 
         // Each block joined to this translation keeps its own page offset.
-        const Addr paddr = owner.pageAddress(*translatedPa) +
-            owner.pageOffset(entry->request.request->getVaddr());
-        if (!owner.system->isMemAddr(paddr) || (paFilter && paFilter(paddr))) {
+        const Addr paddr = physicalAddress(*translatedPa, entry->request.request->getVaddr());
+        if (!isMemoryAddress(paddr)) {
             ++stats.filtered;
-            entry.reset();
+            eraseEntry(slot);
             released = true;
             continue;
         }
@@ -351,7 +398,7 @@ PFRequestBuffer::finishTranslation(uint64_t id, std::optional<Addr> translatedPa
     }
     // One completion can make several blocks ready at different ticks.
     if (readyTick != MaxTick) {
-        owner.notifyPrefetchReady(readyTick);
+        entryBecameReady(readyTick);
     }
     if (released) {
         owner.schedulePrefetchBufferProcessing();
@@ -389,12 +436,13 @@ PFRequestBuffer::peekReadyPrefetch(Tick now) const
 PacketPtr
 PFRequestBuffer::takeReadyPrefetch(uint64_t handle)
 {
-    for (auto &entry : entries) {
+    for (size_t slot = 0; slot < entries.size(); ++slot) {
+        auto &entry = entries[slot];
         if (entry && entry->handle == handle && entry->request.paddr &&
             entry->request.readyTick <= curTick()) {
             auto *pkt = entry->request.createPacket(owner,
                                                    *entry->request.paddr);
-            entry.reset();
+            eraseEntry(slot);
             return pkt;
         }
     }

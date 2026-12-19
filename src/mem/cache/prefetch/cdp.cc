@@ -55,6 +55,9 @@ namespace prefetch
 {
 CDP::CDP(const CDPParams &p)
     : Queued(p),
+      tlbRetryInterval(p.tlb_retry_interval),
+      sendDegreeEvent([this] { sendDegreeCandidate(); }, name() + ".sendDegree",
+                      false, Event::Default_Pri + 2),
       enableCoordinate(p.enable_coordinate),
       depth_threshold(1),
       degree(3),
@@ -122,6 +125,20 @@ CDP::CDPStats::CDPStats(statistics::Group *parent)
                "Number of times the prefetcher was triggered in rxNotify"),
       ADD_STAT(triggeredInCalcPf, statistics::units::Count::get(),
                "Number of times the prefetcher was triggered in calculatePrefetch"),
+      ADD_STAT(degreeOffered, statistics::units::Count::get(),
+               "Candidates offered to the detection lanes"),
+      ADD_STAT(degreePublished, statistics::units::Count::get(),
+               "Candidates published by the detection lanes"),
+      ADD_STAT(degreeDequeued, statistics::units::Count::get(),
+               "Candidates presented to the CDP source table"),
+      ADD_STAT(degreeOfferedByLaneAndOrigin, statistics::units::Count::get(),
+               "Candidate blocks offered by lane and detection trigger"),
+      ADD_STAT(degreePublishedByLane, statistics::units::Count::get(),
+               "Candidate blocks committed to each lane"),
+      ADD_STAT(degreeDequeuedByLane, statistics::units::Count::get(),
+               "Candidate blocks presented to the source table by lane"),
+      ADD_STAT(degreeBatchesByLaneAndOccupancy, statistics::units::Count::get(),
+               "Offered batches by lane and queue occupancy at admission"),
       ADD_STAT(dataNotifyCalled, statistics::units::Count::get(),
                "Number of times the prefetcher was called in hitNotify"),
       ADD_STAT(dataNotifyExitBlockNotFound, statistics::units::Count::get(),
@@ -135,11 +152,32 @@ CDP::CDPStats::CDPStats(statistics::Group *parent)
       ADD_STAT(dataNotifyNoVA, statistics::units::Count::get(),
                "Number of times the prefetcher exited hitNotify due to no VA"),
       ADD_STAT(usefulInsertFilter, statistics::units::Count::get(),
-               "Number of useful prefetch hit decrs filterTable"),
+               "Useful observations submitted to the physical-address filter"),
       ADD_STAT(unusefulInsertFilter, statistics::units::Count::get(),
-               "Number of not useful prefetch hit incrs filterTable"),
+               "Unused prefetch observations submitted to the physical-address filter"),
       ADD_STAT(actualFilted, statistics::units::Count::get(),
-               "Number of times prefetch req is filted by filterTable"),
+               "Prefetch candidates rejected by the physical-address filter"),
+      ADD_STAT(filterSendPending, statistics::units::Cycle::get(),
+               "Cycles with a send query waiting for the shared filter port"),
+      ADD_STAT(filterSendGrants, statistics::units::Count::get(),
+               "Send queries granted the shared read port"),
+      ADD_STAT(filterBlockedByTrainRead, statistics::units::Cycle::get(),
+               "Pending send queries blocked by a training read"),
+      ADD_STAT(filterBlockedByTrainWrite, statistics::units::Cycle::get(),
+               "Pending send queries blocked by a training write"),
+      ADD_STAT(filterTrainReads, statistics::units::Count::get(),
+               "Training reads granted the shared filter port"),
+      ADD_STAT(filterTrainWrites, statistics::units::Count::get(),
+               "Training updates using the shared filter port"),
+      ADD_STAT(filterTrainDemandHits, statistics::units::Count::get(),
+               "L2 data demand hits sent to the physical-address filter"),
+      ADD_STAT(filterTrainPrefetchMshrMerges, statistics::units::Count::get(),
+               "Demand merges into a prefetch MSHR sent to the "
+               "physical-address filter"),
+      ADD_STAT(filterSendLookups, statistics::units::Count::get(),
+               "Send-side lookups of the physical-address filter"),
+      ADD_STAT(filterSendTagHits, statistics::units::Count::get(),
+               "Send-side filter lookups that matched a region tag"),
       ADD_STAT(dataNotifyNoData, statistics::units::Count::get(),
                "Number of times the prefetcher exited hitNotify due to no data"),
       ADD_STAT(missNotifyCalled, statistics::units::Count::get(),
@@ -150,6 +188,12 @@ CDP::CDPStats::CDPStats(statistics::Group *parent)
       ADD_STAT(inserted, statistics::units::Count::get(), "Number of prefetches inserted")
 {
     ThrottlingActionDist.init(0, 5, 1).flags(statistics::nozero);
+    degreeOfferedByLaneAndOrigin.init(DetectPipes, 2);
+    degreeOfferedByLaneAndOrigin.ysubname(0, "CacheHit");
+    degreeOfferedByLaneAndOrigin.ysubname(1, "Refill");
+    degreePublishedByLane.init(DetectPipes);
+    degreeDequeuedByLane.init(DetectPipes);
+    degreeBatchesByLaneAndOccupancy.init(DetectPipes, DegreeQueueSize + 1);
 }
 
 void
@@ -195,16 +239,19 @@ CDP::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addre
                         "Illegal byte order in \
                             CDP::notifyFill(const PacketPtr &pkt)\n");
             }
-            for (Addr pt_addr : scanPointer(addr, addrs)) {
+            for (unsigned word : scanPointerWords(addrs)) {
+                const Addr pt_addr = addrs[word];
+                DegreeBatch batch;
                 vpnTable.update(cdpVpnKey(pt_addr), enable_thro, isLowConfidence());
-                sendPFWithFilter(pfi, blockAddress(pt_addr), addresses, 30, PrefetchSourceType::CDP, 1);
+                sendPFWithFilter(pfi, blockAddress(pt_addr), addresses, 30, PrefetchSourceType::CDP, 1, batch);
                 for (int i = 1; i < degree; i++) {
                     if (shouldIssueDegreeExtension(getCdpTrueAccuracy())) {
                         Addr next_pf_addr = blockAddress(pt_addr) + (i * 0x40);
                         vpnTable.update(cdpVpnKey(next_pf_addr), enable_thro, isLowConfidence());
-                        sendPFWithFilter(pfi, next_pf_addr, addresses, 1, PrefetchSourceType::CDP, 1);
+                        sendPFWithFilter(pfi, next_pf_addr, addresses, 1, PrefetchSourceType::CDP, 1, batch);
                     }
                 }
+                enqueueDegreeBatch(word, batch, DetectionOrigin::CacheHit);
                 cdpStats.triggeredInCalcPf++;
             }
         }
@@ -213,7 +260,9 @@ CDP::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addre
         DPRINTF(CDPUseful, "Miss addr: %#llx\n", addr);
     }
     if (!is_l1_prefetch && !is_l2_prefetch) {
-        recordUsedPrefetch(pfi.getPaddr());
+        if (!xsRtlPfFrameworkEnabled()) {
+            recordUsedPrefetch(pfi.getPaddr());
+        }
         addToVpnTable(pfi.getAddr(), pf_hit_cdp);
     }
     return;
@@ -318,6 +367,7 @@ CDP::notifyWithData(const PacketPtr &pkt, bool is_l1_use, std::vector<AddrPriori
                     cdpStats.dataNotifyExitDepth++;
                     return;
                 }
+                DegreeBatch batch;
                 int next_depth = 0;
                 if (pf_depth == 0) {
                     next_depth = 4;
@@ -326,14 +376,17 @@ CDP::notifyWithData(const PacketPtr &pkt, bool is_l1_use, std::vector<AddrPriori
                 }
                 vpnTable.update(vpn_key, enable_thro, isLowConfidence());
                 sendPFWithFilter(pkt, blockAddress(test_addr2), addresses, 29 + next_depth, PrefetchSourceType::CDP,
-                                 next_depth);
+                                 next_depth, batch);
                 for (int i = 1; i < degree; i++) {
                     if (shouldIssueDegreeExtension(trueAccuracy)) {
                         Addr next_pf_addr = blockAddress(test_addr2) + (i * 0x40);
                         vpnTable.update(cdpVpnKey(next_pf_addr), enable_thro, isLowConfidence());
                         sendPFWithFilter(pkt, next_pf_addr, addresses, 1, PrefetchSourceType::CDP,
-                                     next_depth);
+                                     next_depth, batch);
                     }
+                }
+                if (!is_l1_use) {
+                    enqueueDegreeBatch(of, batch, DetectionOrigin::Refill);
                 }
                 cdpStats.triggeredInRxNotify++;
                 sentCount++;
@@ -359,6 +412,11 @@ CDP::pfHitNotify(float accuracy, PrefetchSourceType pf_source, const PacketPtr &
     } else {
         enable_prf_filter[pf_source] = false;
     }
+    // In buffer mode only L2 hits and refills trigger pointer detection.
+    // L1 use still updates the accuracy feedback above.
+    if (xsRtlPfFrameworkEnabled())
+        return;
+
     notifyWithData(pkt, true, addresses);
     if (pkt->req->hasVaddr()) {
         addToVpnTable(pkt->req->getVaddr(), false);
@@ -367,29 +425,37 @@ CDP::pfHitNotify(float accuracy, PrefetchSourceType pf_source, const PacketPtr &
 
 bool
 CDP::sendPFWithFilter(const PacketPtr &pkt, Addr addr, std::vector<AddrPriority> &addresses,
-    int prio, PrefetchSourceType pfSource, int pf_depth)
+    int prio, PrefetchSourceType pfSource, int pf_depth, DegreeBatch &batch)
 {
     PrefetchInfo pfi(pkt, pkt->req->getVaddr(), false);
     pfi.setTriggerInfo(pkt);
-    return sendPFWithFilter(pfi, addr, addresses, prio, pfSource, pf_depth);
+    return sendPFWithFilter(pfi, addr, addresses, prio, pfSource, pf_depth, batch);
 }
 
 void
 CDP::enableXsRtlPfFramework(Queued &owner)
 {
-    requestBuffer.emplace(owner, 16, true, "cdpBuffer");
-    requestBuffer->setPaFilter([this](Addr addr) { return needFilter(addr); });
+    degreeQueues.emplace(owner);
+    requestBuffer.emplace(owner, 16, true, "cdpBuffer", tlbRetryInterval,
+        [this](Addr addr) { return needFilter(addr); },
+        [this](bool sendPending) { return grantFilterRead(sendPending); });
 }
 
 bool
 CDP::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriority> &addresses,
-    int prio, PrefetchSourceType pfSource, int pf_depth)
+    int prio, PrefetchSourceType pfSource, int pf_depth, DegreeBatch &batch)
 {
     if (xsRtlPfFrameworkEnabled()) {
         AddrPriority candidate(addr, prio, pfSource, pfi.trigger_info);
         candidate.depth = pf_depth;
         // CDP requests translation even for targets on the trigger page.
-        return requestBuffer->tryInsert(candidate, 2, false);
+        auto prepared = BufferedPrefetchRequest::prepareForBuffering(
+            degreeQueues->bufferOwner, candidate, 2, false);
+        if (!prepared) {
+            return false;
+        }
+        batch.push_back(std::move(*prepared));
+        return true;
     } else {
         Addr filter_key = sharedBlockFilterKey(pfi, addr);
         if (pfLRUFilter->contains(filter_key)) {
@@ -406,6 +472,63 @@ CDP::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriori
 }
 
 void
+CDP::enqueueDegreeBatch(unsigned word, DegreeBatch &batch,
+                        DetectionOrigin origin)
+{
+    if (batch.empty())
+        return;
+
+    auto &queues = *degreeQueues;
+    const unsigned lane = word % DetectPipes;
+    auto &queue = queues.lanes[lane];
+    cdpStats.degreeOffered += batch.size();
+    // Publish the generated batch together. A dequeue on this edge does
+    // not make space for the current batch until the next edge.
+    const unsigned occupied = queue.size() +
+        (queues.lastDrain == curTick() && queues.lastLane == lane);
+    cdpStats.degreeOfferedByLaneAndOrigin[lane][static_cast<unsigned>(origin)] +=
+        batch.size();
+    ++cdpStats.degreeBatchesByLaneAndOccupancy[lane][occupied];
+    if (occupied + batch.size() > DegreeQueueSize) {
+        return;
+    }
+
+    for (auto &request : batch)
+        queue.push_back({std::move(request), nextCycle()});
+    cdpStats.degreePublished += batch.size();
+    cdpStats.degreePublishedByLane[lane] += batch.size();
+    if (!sendDegreeEvent.scheduled())
+        schedule(sendDegreeEvent, nextCycle());
+}
+
+void
+CDP::sendDegreeCandidate()
+{
+    auto &queues = *degreeQueues;
+    for (unsigned i = 0; i < DetectPipes; ++i) {
+        const unsigned lane = (queues.nextLane + i) % DetectPipes;
+        auto &queue = queues.lanes[lane];
+        if (queue.empty())
+            continue;
+
+        // Entries enqueued on this edge become visible on the next edge.
+        if (queue.front().visibleAt > curTick())
+            continue;
+        requestBuffer->tryInsert(std::move(queue.front().request));
+        queue.pop_front();
+        ++cdpStats.degreeDequeued;
+        ++cdpStats.degreeDequeuedByLane[lane];
+        queues.lastDrain = curTick();
+        queues.lastLane = lane;
+        queues.nextLane = (lane + 1) % DetectPipes;
+        break;
+    }
+    if (std::any_of(queues.lanes.begin(), queues.lanes.end(),
+                    [](const auto &queue) { return !queue.empty(); }))
+        schedule(sendDegreeEvent, nextCycle());
+}
+
+void
 CDP::addToVpnTable(Addr addr, bool pf_hit_cdp)
 {
     Addr vpn_key = cdpVpnKey(addr);
@@ -418,7 +541,75 @@ CDP::addToVpnTable(Addr addr, bool pf_hit_cdp)
 }
 
 void
+CDP::trainPhysicalFilter(const PacketPtr &pkt, bool miss)
+{
+    const auto &req = pkt->req;
+    if (!pkt->isDemand() || pkt->isStorePFTrain() || req->isPrefetch() ||
+        req->isInstFetch() || req->isPTWalk() || req->isUncacheable() ||
+        req->isCacheMaintenance()) {
+        return;
+    }
+
+    if (miss) {
+        // A demand merging into a prefetch-only MSHR approximates mergeA.
+        if (!pkt->missOnLatePf) {
+            return;
+        }
+        ++cdpStats.filterTrainPrefetchMshrMerges;
+    } else {
+        ++cdpStats.filterTrainDemandHits;
+    }
+    recordUsedPrefetch(pkt->getAddr());
+}
+
+void
 CDP::insertFilterTable(Addr addr, bool useful)
+{
+    if (xsRtlPfFrameworkEnabled()) {
+        pendingFilterTraining.push_back({addr, useful, nextCycle()});
+        requestBuffer->wakeOutputPipeline();
+    } else {
+        updateFilterTable(addr, useful);
+    }
+}
+
+bool
+CDP::grantFilterRead(bool sendPending)
+{
+    // Training updates retire in read order, two cycles after their grant.
+    // A useful observation on a missing tag has no writeback.
+    const bool writeback = filterWriteStage &&
+        updateFilterTable(filterWriteStage->addr, filterWriteStage->useful);
+    filterWriteStage = filterReadStage;
+    filterReadStage.reset();
+
+    const bool trainingPending = !pendingFilterTraining.empty() &&
+        pendingFilterTraining.front().readyTick <= curTick();
+    bool sendGranted = false;
+    cdpStats.filterSendPending += sendPending;
+    if (writeback) {
+        ++cdpStats.filterTrainWrites;
+        cdpStats.filterBlockedByTrainWrite += sendPending;
+    } else if (trainingPending && (!sendPending || preferFilterTraining)) {
+        filterReadStage = pendingFilterTraining.front();
+        pendingFilterTraining.pop_front();
+        ++cdpStats.filterTrainReads;
+        cdpStats.filterBlockedByTrainRead += sendPending;
+        preferFilterTraining = false;
+    } else if (sendPending) {
+        ++cdpStats.filterSendGrants;
+        sendGranted = true;
+        preferFilterTraining = true;
+    }
+
+    if (!pendingFilterTraining.empty() || filterReadStage || filterWriteStage) {
+        requestBuffer->wakeOutputPipeline();
+    }
+    return sendGranted;
+}
+
+bool
+CDP::updateFilterTable(Addr addr, bool useful)
 {
     Addr filter_addr = filterTableAddr(addr);
     Addr filter_tag = filter_addr / filterRegionBlks;
@@ -438,17 +629,20 @@ CDP::insertFilterTable(Addr addr, bool useful)
         entry->setFilter(filter_addr);
         filterTable.insertEntry(filter_tag, true, entry);
     }
+    return entry != nullptr;
 }
 
 bool
 CDP::needFilter(Addr addr)
 {
+    ++cdpStats.filterSendLookups;
     Addr filter_addr = filterTableAddr(addr);
     Addr filter_tag = filter_addr / filterRegionBlks;
 
     FilterTableEntry* entry = filterTable.findEntry(filter_tag, true);
 
     if (entry) {
+        ++cdpStats.filterSendTagHits;
         bool f = entry->needFilter(filter_addr);
         if (f) {
             cdpStats.actualFilted++;

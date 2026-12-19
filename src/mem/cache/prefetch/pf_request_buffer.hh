@@ -1,6 +1,7 @@
 #ifndef __MEM_CACHE_PREFETCH_PF_REQUEST_BUFFER_HH__
 #define __MEM_CACHE_PREFETCH_PF_REQUEST_BUFFER_HH__
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -26,7 +27,8 @@ struct BufferedPrefetchRequest
         unsigned destination, bool allow_same_page = true);
     /** Translate through the source's TLB and report the PA or a failure. */
     void requestTranslation(Queued &owner,
-        std::function<void(std::optional<Addr>)> complete) const;
+        std::function<void(std::optional<Addr>)> complete,
+        std::function<void()> on_l1_miss = {}, Cycles leaf_return_extra = Cycles(0)) const;
     /** Build a packet for the selected block using the buffered metadata. */
     PacketPtr createPacket(const Queued &owner, Addr paddr,
                            std::optional<Addr> vaddr = {}) const;
@@ -46,22 +48,25 @@ class PFRequestBuffer
     PFRequestBuffer(Queued &owner, unsigned capacity,
         bool merge_page_translations = false, const char *stats_name = nullptr);
 
+    virtual ~PFRequestBuffer() = default;
+
     /** Admit a distinct block if the source has a free slot. */
     bool tryInsert(const Queued::AddrPriority &candidate,
                    unsigned destination, bool allow_same_page = true);
-    /** Register a PA filter that returns true for blocks to drop. */
-    void setPaFilter(std::function<bool(Addr)> filter);
-    bool hasPendingTranslation() const;
+    bool tryInsert(BufferedPrefetchRequest incoming);
+    void setLeafReturnExtraCycles(Cycles extra) { leafReturnExtra = extra; }
+    virtual void selectTranslationCandidate() {}
+    virtual bool hasPendingTranslation() const;
     /** Start translation for the oldest eligible block. */
-    void issueTranslation();
+    virtual void issueTranslation();
     /** Return the earliest ready tick among blocks with a PA, or MaxTick. */
-    Tick nextPrefetchReadyTime() const;
+    virtual Tick nextPrefetchReadyTime() const;
     /** Peek at the oldest ready block without consuming it. */
-    std::optional<ReadyPrefetch> peekReadyPrefetch(Tick now) const;
+    virtual std::optional<ReadyPrefetch> peekReadyPrefetch(Tick now) const;
     /** Consume the selected block if its handle is still valid and ready. */
-    PacketPtr takeReadyPrefetch(uint64_t handle);
+    virtual PacketPtr takeReadyPrefetch(uint64_t handle);
 
-  private:
+  protected:
     /** A block keeps its slot from admission through translation and issue. */
     struct Entry
     {
@@ -79,7 +84,7 @@ class PFRequestBuffer
     const bool mergePageTranslations; // Share in-flight lookups within a page
     std::vector<std::optional<Entry>> entries;
     uint64_t nextHandle = 1;
-    std::function<bool(Addr)> paFilter;
+    Cycles leafReturnExtra = Cycles(0);
 
     /** Per-source admission and translation counters. */
     struct Stats : statistics::Group
@@ -93,13 +98,24 @@ class PFRequestBuffer
         statistics::Scalar filtered;            // Blocks rejected by PA checks
     } stats;
 
-    bool tryInsert(BufferedPrefetchRequest incoming);
-    /** Update or drop every block sharing the completed translation. */
-    void finishTranslation(uint64_t id, std::optional<Addr> translatedPa);
     bool sameContext(const Request &a, const Request &b) const;
     bool samePage(const Request &a, const Request &b) const;
     bool duplicate(const Entry &entry,
                    const BufferedPrefetchRequest &request) const;
+    bool usesFunctionalTlb() const;
+    Addr physicalAddress(Addr translatedPage, Addr virtualAddress) const;
+    bool isMemoryAddress(Addr paddr) const;
+
+    void eraseEntry(size_t slot);
+
+    virtual void prepareEntryForInsert(BufferedPrefetchRequest &request) {}
+    virtual void entryInserted(size_t slot) {}
+    virtual void entryBecameReady(Tick readyTick);
+    virtual void entryJoinedTranslation() {}
+    virtual void entryRemoved(size_t slot, uint64_t handle) {}
+
+  private:
+    void finishTranslation(uint64_t id, std::optional<Addr> translatedPa);
 };
 
 } // namespace gem5::prefetch

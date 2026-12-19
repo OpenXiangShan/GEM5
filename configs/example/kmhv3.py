@@ -215,6 +215,8 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
                 system.l2_caches[i].replacement_policy = XSDRRIPRP(mode=2, num_sets=4096)
             else:
                 l2_wrapper = system.l2_wrappers[i]
+                if hasattr(l2_wrapper.prefetcher, 'leaf_return_extra_cycles'):
+                    l2_wrapper.prefetcher.leaf_return_extra_cycles = 5
                 l2_wrapper.data_sram_banks = 2
                 l2_wrapper.dir_sram_banks = 2
                 l2_wrapper.pipe_dir_write_stage = 3

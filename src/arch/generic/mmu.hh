@@ -67,6 +67,12 @@ class BaseMMU : public SimObject
          */
         virtual void markDelayed() = 0;
 
+        /** Report the initial first-level TLB miss to interested prefetchers. */
+        virtual void notifyL1TlbMiss() {}
+
+        /** Extra return latency requested by this client for a cached leaf. */
+        virtual Cycles cachedLeafReturnExtraCycles() const { return Cycles(0); }
+
         /*
          * The memory for this object may be dynamically allocated, and it may
          * be responsible for cleaning itself up which will happen in this

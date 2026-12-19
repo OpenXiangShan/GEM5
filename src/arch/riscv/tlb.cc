@@ -2253,6 +2253,9 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
             return result.second;
         }
 
+        if (is_prefetch && translation && !from_miss_queue)
+            translation->notifyL1TlbMiss();
+
         std::pair<bool, Fault> l2_result =
             prepareTwoStageL2(req, tc, translation, mode);
         if (l2_result.second != NoFault) {
@@ -2337,6 +2340,8 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
     TlbEntry *back_pre[L_L2SUM] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     const bool is_prefetch = req->isPrefetch();
     e[0] = lookup(vaddr, satp.asid, mode, false, true, direct, is_prefetch);
+    if (!e[0] && is_prefetch && translation && !from_miss_queue)
+        translation->notifyL1TlbMiss();
     if (!is_prefetch) {
         if (e[0]) {
             stats.l1InitialLookupHits++;

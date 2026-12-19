@@ -37,8 +37,8 @@
 #ifndef __MEM_CACHE_PREFETCH_CDP_HH__
 #define __MEM_CACHE_PREFETCH_CDP_HH__
 
-#define BITMASK(bits) ((1ull << (bits)) - 1)
-#define BITS(x, hi, lo) (((x) >> (lo)) & BITMASK((hi) - (lo) + 1))
+#include <array>
+#include <deque>
 #include <list>
 #include <map>
 #include <optional>
@@ -52,11 +52,14 @@
 #include "debug/CDPHotVpns.hh"
 #include "mem/cache/base.hh"
 #include "mem/cache/prefetch/associative_set_impl.hh"
-#include "mem/cache/prefetch/pf_request_buffer.hh"
+#include "mem/cache/prefetch/cdp_request_buffer.hh"
 #include "mem/cache/prefetch/queued.hh"
 #include "mem/packet.hh"
 #include "params/CDP.hh"
 #include "sim/system.hh"
+
+#define BITMASK(bits) ((1ull << (bits)) - 1)
+#define BITS(x, hi, lo) (((x) >> (lo)) & BITMASK((hi) - (lo) + 1))
 
 #ifdef SIG_DEBUG_PRINT
 #define SIG_DP(x) x
@@ -73,7 +76,44 @@ namespace prefetch
 {
 class CDP : public Queued
 {
-    std::optional<PFRequestBuffer> requestBuffer;
+    std::optional<CDPRequestBuffer> requestBuffer;
+    const Cycles tlbRetryInterval;
+    struct FilterTraining
+    {
+        Addr addr;
+        bool useful;
+        Tick readyTick;
+    };
+    // Preserve the training callbacks and their order in the port experiment.
+    std::deque<FilterTraining> pendingFilterTraining;
+    std::optional<FilterTraining> filterReadStage;
+    std::optional<FilterTraining> filterWriteStage;
+    bool preferFilterTraining = true;
+    bool grantFilterRead(bool sendPending);
+    bool updateFilterTable(Addr addr, bool useful);
+    static constexpr unsigned DetectPipes = 4;
+    static constexpr unsigned DegreeQueueSize = 8;
+    using DegreeBatch = std::vector<BufferedPrefetchRequest>;
+    enum class DetectionOrigin { CacheHit, Refill };
+    struct DegreeQueues
+    {
+        explicit DegreeQueues(Queued &owner) : bufferOwner(owner) {}
+        Queued &bufferOwner;
+        struct Candidate
+        {
+            BufferedPrefetchRequest request;
+            Tick visibleAt;
+        };
+        std::array<std::deque<Candidate>, DetectPipes> lanes;
+        unsigned nextLane = 0;
+        unsigned lastLane = DetectPipes;
+        Tick lastDrain = MaxTick;
+    };
+    std::optional<DegreeQueues> degreeQueues;
+    EventFunctionWrapper sendDegreeEvent;
+    void enqueueDegreeBatch(unsigned word, DegreeBatch &batch,
+                            DetectionOrigin origin);
+    void sendDegreeCandidate();
 
     std::vector<bool> enable_prf_filter;
     std::vector<bool> enable_prf_filter2;
@@ -439,9 +479,9 @@ class CDP : public Queued
         rivalCoverage = info.coverage;
     }
     bool sendPFWithFilter(const PacketPtr &pkt, Addr addr, std::vector<AddrPriority> &addresses,
-        int prio, PrefetchSourceType pfSource, int pf_depth);
+        int prio, PrefetchSourceType pfSource, int pf_depth, DegreeBatch &batch);
     bool sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriority> &addresses,
-        int prio, PrefetchSourceType pfSource, int pf_depth);
+        int prio, PrefetchSourceType pfSource, int pf_depth, DegreeBatch &batch);
 
     bool shouldIssueDegreeExtension(float accuracy) const;
 
@@ -464,6 +504,7 @@ class CDP : public Queued
 
     void addToVpnTable(Addr vaddr, bool pf_hit_cdp);
 
+    void trainPhysicalFilter(const PacketPtr &pkt, bool miss);
     void insertFilterTable(Addr addr, bool useful);
     bool needFilter(Addr addr);
     void recordUsedPrefetch(Addr addr);
@@ -530,12 +571,11 @@ class CDP : public Queued
         return lowConf;
     }
 
-    std::vector<Addr> scanPointer(Addr addr, std::vector<uint64_t> addrs)
+    std::vector<unsigned> scanPointerWords(const std::vector<uint64_t> &addrs)
     {
-        uint64_t test_addr;
-        std::vector<Addr> ans;
-        for (int of = 0; of < 8; of++) {
-            test_addr = addrs[of];
+        std::vector<unsigned> ans;
+        for (unsigned of = 0; of < 8; of++) {
+            const uint64_t test_addr = addrs[of];
             int align_bit = BITS(test_addr, 1, 0);
             int vpn0 = BITS(test_addr, 20, 12);
             bool flag = true;
@@ -544,9 +584,8 @@ class CDP : public Queued
                 vpn0 == 0 || align_bit != 0) {
                 flag = false;
             }
-            Addr test_addr2 = Addr(test_addr);
             if (flag) {
-                ans.push_back(test_addr2);
+                ans.push_back(of);
             }
         }
         return ans;
@@ -565,6 +604,13 @@ class CDP : public Queued
         mutable statistics::Distribution ThrottlingActionDist;
         statistics::Scalar triggeredInRxNotify;
         statistics::Scalar triggeredInCalcPf;
+        statistics::Scalar degreeOffered;
+        statistics::Scalar degreePublished;
+        statistics::Scalar degreeDequeued;
+        statistics::Vector2d degreeOfferedByLaneAndOrigin;
+        statistics::Vector degreePublishedByLane;
+        statistics::Vector degreeDequeuedByLane;
+        statistics::Vector2d degreeBatchesByLaneAndOccupancy;
         statistics::Scalar dataNotifyCalled;
         statistics::Scalar dataNotifyExitBlockNotFound;
         statistics::Scalar dataNotifyExitFilter;
@@ -574,6 +620,16 @@ class CDP : public Queued
         statistics::Scalar usefulInsertFilter;
         statistics::Scalar unusefulInsertFilter;
         statistics::Scalar actualFilted;
+        statistics::Scalar filterSendPending;
+        statistics::Scalar filterSendGrants;
+        statistics::Scalar filterBlockedByTrainRead;
+        statistics::Scalar filterBlockedByTrainWrite;
+        statistics::Scalar filterTrainReads;
+        statistics::Scalar filterTrainWrites;
+        statistics::Scalar filterTrainDemandHits;
+        statistics::Scalar filterTrainPrefetchMshrMerges;
+        statistics::Scalar filterSendLookups;
+        statistics::Scalar filterSendTagHits;
         statistics::Scalar dataNotifyNoData;
         statistics::Scalar missNotifyCalled;
         statistics::Scalar pfHitCDP;
