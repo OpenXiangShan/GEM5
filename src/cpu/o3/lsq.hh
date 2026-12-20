@@ -1203,9 +1203,6 @@ class LSQ
     uint64_t
     getDcacheBankSetKey(Addr vaddr) const;
 
-    uint64_t
-    getDcacheDivBankSetKey(Addr vaddr) const;
-
     unsigned bankNum(Addr a) const
     {
         return (a >> dcacheBankOffsetBits) & (numBank - 1);
@@ -1580,7 +1577,6 @@ class LSQ
     const unsigned dcacheBankBytes;
     const unsigned dcacheBankOffsetBits;
     const unsigned dcacheBankIndexBits;
-    const unsigned dcacheSetBankBits;
 
     bool _enableLdMissReplay;
     bool _enableLdHitUnderCacheBlock;

@@ -643,7 +643,6 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       dcacheBankOffsetBits(params.DcacheBankBytes ?
                            floorLog2(params.DcacheBankBytes) : 0),
       dcacheBankIndexBits(numBank ? floorLog2(numBank) : 0),
-      dcacheSetBankBits(params.DcacheSetBits + dcacheBankIndexBits),
       _enableLdMissReplay(params.EnableLdMissReplay),
       _enableLdHitUnderCacheBlock(params.EnableLdHitUnderCacheBlock),
       _enablePipeNukeCheck(params.EnablePipeNukeCheck),
@@ -728,7 +727,7 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
     panic_if(!isPowerOf2(dcacheSetDivNum),
              "DcacheSetDivNum must be power of two (got %u)\n",
              dcacheSetDivNum);
-    panic_if(dcacheSetBankBits >= 64,
+    panic_if(dcacheSetBits + dcacheBankIndexBits >= 64,
              "DcacheSetBits too large for bank conflict model (setBits=%u)\n",
              dcacheSetBits);
     panic_if(dcacheSetDivNum > (1ULL << dcacheSetBits),
@@ -1413,15 +1412,8 @@ uint64_t
 LSQ::getDcacheBankSetKey(Addr vaddr) const
 {
     // Vaddr: [TagBits][setIndex][bankIndex][dataOffset]
-    // BankSetKey: [setIndex][bankIndex]
+    // The full set index already includes the low division bits.
     return (getDcacheSetKey(vaddr) << dcacheBankIndexBits) | bankNum(vaddr);
-}
-
-uint64_t
-LSQ::getDcacheDivBankSetKey(Addr vaddr) const
-{
-    return (static_cast<uint64_t>(getDcacheDiv(vaddr)) << dcacheSetBankBits) |
-        getDcacheBankSetKey(vaddr);
 }
 
 bool
@@ -1447,7 +1439,7 @@ LSQ::loadBankConflictedCheck(Addr vaddr, unsigned size)
         touched_banks.push_back({
             bankNum(bank_vaddr),
             getDcacheDiv(bank_vaddr),
-            getDcacheDivBankSetKey(bank_vaddr),
+            getDcacheBankSetKey(bank_vaddr),
             false
         });
         // Take care of misaligned situation.

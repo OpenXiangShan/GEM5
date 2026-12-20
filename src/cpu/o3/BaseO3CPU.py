@@ -337,7 +337,10 @@ class BaseO3CPU(BaseCPU):
         2,
         "Dcache bank interleave granularity in bytes for LSQ bank conflict model")
     DcacheSetBits = Param.Unsigned(8, "Dcache set bits for LSQ bank conflict model")
-    DcacheSetDivNum = Param.Unsigned(1, "Dcache set div num for LSQ bank conflict model (power of two)")
+    DcacheSetDivNum = Param.Unsigned(
+        1, "Power-of-two L1D bank partitions selected by low set bits "
+        "(1 shares banks across all sets, 2 separates even and odd sets)"
+    )
     EnableLdMissReplay = Param.Bool(True, "Replay Cache missed load instrution from ReplayQueue if True")
     EnableLdHitUnderCacheBlock = Param.Bool(
         False, "Allow loads to probe the cache while the D-cache rejects misses")
