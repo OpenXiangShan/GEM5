@@ -66,7 +66,7 @@ Tick
 MCSim::MemoryPort::recvAtomic(PacketPtr pkt)
 {
     mem.access(pkt);
-    return pkt->cacheResponding() ? 0 : mem.atomicLatency;
+    return pkt->cacheResponding() ? 0 : 50000;
 }
 
 bool
@@ -86,7 +86,6 @@ MCSim::MCSim(const MCSimParams &p)
       port(*this),
       queueSize(p.queue_size),
       clockHz(uint64_t(p.cpu_freq_mhz) * 1'000'000),
-      atomicLatency(p.atomic_latency),
       tickEvent([this] { tick(); }, name())
 {
 }

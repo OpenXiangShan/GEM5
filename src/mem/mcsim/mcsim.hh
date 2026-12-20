@@ -74,7 +74,6 @@ class MCSim : public AbstractMemory
     MemoryPort port;
     const unsigned queueSize;
     const uint64_t clockHz;
-    const Tick atomicLatency;
     EventFunctionWrapper tickEvent;
     std::list<Pending> pending;
     std::unique_ptr<Packet> pendingDelete;
