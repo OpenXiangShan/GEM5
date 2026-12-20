@@ -407,6 +407,7 @@ class Scheduler : public SimObject
     std::vector<bool> opPipelined;
     std::vector<std::vector<IQGroup>> dispTable;
     std::vector<IssueQue*> issueQues;
+    IQGroup storeDataFirst;
     std::vector<std::vector<IssueQue*>> wakeMatrix;
     uint32_t combinedFus;
 
