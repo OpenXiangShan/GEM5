@@ -1001,6 +1001,11 @@ IssueQue::issueToFu()
             issuedStore++;
         }
         addToFu(inst);
+        // With at least two issue stages OG0 is visible on admission.
+        // A one-stage STD or a replay wakes loads on next cycle's SQ write.
+        if (inst->isSplitStoreData() && scheduleToExecDelay > 1) {
+            inst->instQueue->wakeStoreDataWaiters(inst);
+        }
         cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtIssueReadReg);
         issued++;
     }
@@ -1959,6 +1964,15 @@ Scheduler::Scheduler(const SchedulerParams& params)
         }
     }
 
+    // A resident C_FF load can use an STD grant in this cycle's load
+    // arbitration. Keep selection, RF priorities and queue IDs unchanged.
+    storeDataFirst = issueQues;
+    auto firstLoad = std::find_if(storeDataFirst.begin(), storeDataFirst.end(),
+        [](const IssueQue *iq) { return iq->numLoadPipe > 0; });
+    std::stable_partition(firstLoad, storeDataFirst.end(), [](const IssueQue *iq) {
+        return iq->readyQclassify[StoreDataOp] && iq->scheduleToExecDelay > 1;
+    });
+
     wakeMatrix.resize(issueQues.size());
     auto findIQbyname = [this](std::string name) -> IssueQue* {
         IssueQue* ret = nullptr;
@@ -2149,11 +2163,13 @@ Scheduler::issueAndSelect()
     }
     std::fill(wrRfPortOccupancy.begin(), wrRfPortOccupancy.end(), std::make_tuple(nullptr, 0, 0));
 
-    for (auto iq : issueQues) {
-        // Check both sources at the point of issue. A replay can be
-        // ready even when the normal issue pipeline is empty.
-        if (!iq->replayQ.empty() || iq->toFu->size)
+    const auto &issueOrder = iew->instQueue.hasResidentStoreDataWaiters()
+        ? storeDataFirst : issueQues;
+    for (auto *iq : issueOrder) {
+        // An earlier STD grant can populate a load's replayQ in this loop.
+        if (!iq->replayQ.empty() || iq->toFu->size) {
             iq->issueToFu();
+        }
     }
     if (instsToFu.size() < intel_fewops) {
         stats.exec_stall_cycle++;
