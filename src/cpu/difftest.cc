@@ -91,15 +91,32 @@ NemuProxy::NemuProxy(int coreid, const char *ref_so, bool enable_sdcard_diff, bo
 {
     handle = openDiffTestHandle(ref_so);
     printf("Using %s for difftest\n", ref_so);
-    if (!handle) {
-        printf("%s\n", dlerror());
-        assert(0);
-    }
+    fatal_if(!handle, "Cannot load NEMU REF %s: %s", ref_so, dlerror());
 
+    const auto *reg_size = static_cast<const unsigned *>(
+        dlsym(handle, "DIFFTEST_REG_SIZE"));
+    // Pre-FCSR references copy only the prefix and may lack the size export.
+    // Keep that path for legacy runs, never for the new single-core COW mode.
+    const bool legacy = !reg_size ||
+        *reg_size == offsetof(riscv64_CPU_regfile, fcsr);
+    fatal_if(legacy && enable_mem_dedup && !multi_core,
+             "Single-core memory deduplication requires a pinned FCSR REF");
+    fatal_if(!legacy && *reg_size != sizeof(riscv64_CPU_regfile),
+             "NEMU register size %u does not match GEM5 (%u)",
+             *reg_size, sizeof(riscv64_CPU_regfile));
+    refHasFcsr = !legacy;
+    if (legacy)
+        warn("Using legacy NEMU register layout without FCSR comparison");
+    else
+        inform("NEMU register state: %u bytes, FCSR comparison enabled\n",
+               *reg_size);
+
+    refGetPmem = (uint8_t *(*)())dlsym(handle, "get_pmem");
     if (enable_mem_dedup) {
         this->ref_get_backed_memory =
             (void (*)(void *backed_mem, size_t n))dlsym(handle, "difftest_get_backed_memory");
-        assert(this->ref_get_backed_memory);
+        fatal_if(!ref_get_backed_memory || !refGetPmem,
+                 "NEMU REF lacks the memory attachment verification API");
     }
 
     this->memcpy = (void (*)(paddr_t, void *, size_t, bool))dlsym(
@@ -168,6 +185,20 @@ NemuProxy::NemuProxy(int coreid, const char *ref_so, bool enable_sdcard_diff, bo
     assert(nemu_init);
 
     nemu_init();
+    fatal_if(!enable_mem_dedup && refGetPmem && !refGetPmem(),
+             "NEMU REF requires external memory; enable memory deduplication "
+             "or select a non-dedup REF");
+}
+
+void
+RefProxy::attachBackedMemory(void *memory, size_t size)
+{
+    fatal_if(!ref_get_backed_memory || !refGetPmem,
+             "REF does not support verified memory attachment");
+    ref_get_backed_memory(memory, size);
+    fatal_if(refGetPmem() != memory,
+             "NEMU REF did not attach GEM5 backing memory; rebuild the REF "
+             "with CONFIG_ENABLE_MEM_DEDUP=y and CONFIG_USE_MMAP=n");
 }
 
 void
