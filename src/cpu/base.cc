@@ -214,6 +214,8 @@ BaseCPU::BaseCPU(const Params &p, bool is_checker)
     recentCommittedStores.resize(numThreads);
     syncVisibleStoreReplayArmed.resize(numThreads, false);
     if (enableDifftest) {
+        fatal_if(enableMemDedup != system->enabledMemDedup(),
+                 "DiffTest memory deduplication must match the system");
         assert(params().difftest_ref_so.length() > 2);
         for (ThreadID tid = 0; tid < numThreads; ++tid) {
             diffAllStates[tid] = std::make_shared<DiffAllStates>();
@@ -1156,6 +1158,20 @@ BaseCPU::diffWithNEMU(ThreadID tid, InstSeqNum seq)
         }
     }
 
+    if (diffAllStates->proxy->hasFcsr()) {
+        const auto fcsr =
+            (readMiscRegNoEffect(RiscvISA::MISCREG_FRM, tid) & 0x7) << 5 |
+            (readMiscRegNoEffect(RiscvISA::MISCREG_FFLAGS, tid) & 0x1f);
+        diffAllStates->gem5RegFile.fcsr = fcsr;
+        const auto ref_fcsr = diffAllStates->referenceRegFile.fcsr;
+        if (fcsr != ref_fcsr) {
+            diffMsg << csprintf("Diff at fcsr: REF %#lx, GEM5 %#lx\n",
+                                ref_fcsr, fcsr);
+            if (!diff_at)
+                diff_at = ValueDiff;
+        }
+    }
+
     // always check some CSR regs
     {
         // mstatus
@@ -1736,15 +1752,9 @@ BaseCPU::difftestStep(ThreadID tid, InstSeqNum seq)
                 auto start = pmemStart + pmemSize * difftestHartId(tid);
                 diffAllStates->proxy->memcpy(0x80000000u, start, pmemSize, DUT_TO_REF);
             } else if (enableMemDedup) {
-                if (system->multiContextDifftest()) {
-                    assert(goldenMemPtr);
-                    assert(diffAllStates->proxy->ref_get_backed_memory);
-                    diffAllStates->proxy->ref_get_backed_memory(
-                        system->createCopyOnWriteBranch(), pmemSize);
-                } else {
-                    assert(diffAllStates->proxy->ref_get_backed_memory);
-                    diffAllStates->proxy->ref_get_backed_memory(system->createCopyOnWriteBranch(), pmemSize);
-                }
+                assert(!system->multiContextDifftest() || goldenMemPtr);
+                diffAllStates->proxy->attachBackedMemory(
+                    system->createCopyOnWriteBranch(), pmemSize);
             } else {
                 diffAllStates->proxy->memcpy_init(0x80000000u, pmemStart, pmemSize, DUT_TO_REF);
             }
