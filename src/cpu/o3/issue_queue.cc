@@ -927,11 +927,8 @@ IssueQue::issueToFu()
             continue;
         }
 
-        // Bank fast replay follows the RTL fast-replay priority path;
-        // other retries retain age priority over younger selections.
-        const bool bankFastReplay = inst->needBankConflictReplay() &&
-            inst->getLoadPipeSource() == DynInst::LoadPipeSource::FastReplay;
-        if (!bankFastReplay && issueHasOlderInsts(inst)) {
+        // Do not let replay requests starve the older issuing requests
+        if (issueHasOlderInsts(inst)) {
             DPRINTF(Schedule,
                     "replay [sn:%llu] detected an older issuing request, delay this replay.\n",
                     inst->seqNum);
@@ -939,7 +936,8 @@ IssueQue::issueToFu()
         }
 
         if (inst->isLoad()) {
-            // First issue and replay enter the same LoadPipe S0.
+            // A reissued load reaches S0 next cycle. MainPipe has already
+            // advanced to that cycle's state.
             if (scheduler->lsq->isDcacheRefillTagWrite()) {
                 incTagRefillBlockStats = true;
                 break;

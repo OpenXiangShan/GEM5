@@ -985,7 +985,8 @@ LSQ::tick()
 void
 LSQ::clearAddresses()
 {
-    // LoadPipe S1 competes with the MainPipe state at cycle start.
+    // Record MainPipe S1 reads and S4 writes before advancing, so LoadPipe
+    // S1 checks the Bank occupancy of the current cycle.
     snapshotDcacheMainPipeBanksForLoadPipe(dcacheMainPipe);
     advanceDcacheMainPipe();
     recentlyloadAddr.clear();
