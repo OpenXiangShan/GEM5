@@ -248,7 +248,7 @@ class TemporalPrefetcher(QueuedPrefetcher):
     throttle_cycles = Param.Unsigned(4, "Minimum cycles between TP packet issues")
     enable_accuracy_monitor = Param.Bool(True, "Pause TP after inaccurate windows")
     accuracy_window = Param.Unsigned(1000, "Resolved TP lines per accuracy window")
-    unused_threshold = Param.Unsigned(900, "Unused lines triggering TP backoff")
+    unused_threshold = Param.Unsigned(800, "Unused lines triggering TP backoff")
     backoff_cycles = Param.Unsigned(100000, "Cycles to suspend TP sends")
     on_write = False
     on_inst = False

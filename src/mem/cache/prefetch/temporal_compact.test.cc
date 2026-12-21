@@ -32,13 +32,16 @@ TEST(TemporalConfidence, SeparateNearbyGapLoadsAndKeepFeedbackLocal)
 
 TEST(TemporalAccuracy, ExactBoundaryAndCooldown)
 {
-    AccuracyMonitor monitor(true, 1000, 900, 100000);
+    AccuracyMonitor monitor(true, 1000, 800, 100000);
+    // Match TPMonitorTest: a healthy window with 799 unused lines.
     for (unsigned i = 0; i < 999; ++i)
-        EXPECT_EQ(monitor.observe(i, i < 101), AccuracyMonitor::None);
+        EXPECT_EQ(monitor.observe(i, i < 201), AccuracyMonitor::None);
     EXPECT_EQ(monitor.observe(999, false), AccuracyMonitor::Healthy);
+    // The 800th unused line arrives early. Wait for the last outcome.
     for (unsigned i = 0; i < 999; ++i)
-        EXPECT_EQ(monitor.observe(1000 + i, i < 100), AccuracyMonitor::None);
-    EXPECT_EQ(monitor.observe(1999, false), AccuracyMonitor::Disable);
+        EXPECT_EQ(monitor.observe(1000 + i, i >= 800), AccuracyMonitor::None);
+    EXPECT_FALSE(monitor.paused(1998));
+    EXPECT_EQ(monitor.observe(1999, true), AccuracyMonitor::Disable);
     EXPECT_TRUE(monitor.paused(1999));
     EXPECT_EQ(monitor.pausedCycles(2008), 9);
     EXPECT_TRUE(monitor.paused(101998));

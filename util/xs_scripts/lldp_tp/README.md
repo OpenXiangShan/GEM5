@@ -45,7 +45,7 @@ L2 只保留这类依赖信息。
 | `lldp.base_threshold` | 3 | 重放所需的一致基址样本数 |
 | `tp.enable_accuracy_monitor` | True | 启用发送暂停 |
 | `tp.accuracy_window` | 1000 | 一个窗口内已知结果的 TP 行数 |
-| `tp.unused_threshold` | 900 | 达到此未用行数就暂停 |
+| `tp.unused_threshold` | 800 | 窗口结束时未使用行数达到或超过此值就暂停 |
 | `tp.backoff_cycles` | 100000 | 暂停的周期数 |
 
 监控统计首次需求命中和未使用淘汰，覆盖原生和协同 TP 请求。

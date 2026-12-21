@@ -43,13 +43,21 @@ def simulate(name, source, insts, defines=(), params=()):
             if len(parts) > 1 and parts[1].isdigit():
                 stats[parts[0]] = int(parts[1])
     assert stats["simInsts"] >= insts, out
-    return out, stats
+    config = configparser.ConfigParser(strict=False, interpolation=None)
+    config.read(out / "config.ini")
+    if not params:
+        tp = config["system.cpu.dcache.prefetcher.tp"]
+        assert tp.getboolean("enable_accuracy_monitor")
+        assert tp.getint("accuracy_window") == 1000
+        assert tp.getint("unused_threshold") == 800
+        assert tp.getint("backoff_cycles") == 100000
+    return out, stats, config
 
 
 def check_addresses(reverse):
     name = "sfence" if reverse else "shadd"
-    out, stats = simulate(name, "shadd.S", 34800,
-                          ["-DREVERSE"] if reverse else [])
+    out, stats, _ = simulate(name, "shadd.S", 34800,
+                             ["-DREVERSE"] if reverse else [])
     symbols = subprocess.check_output([PREFIX + "nm", out / "test.elf"],
                                       text=True)
     addr = {s: int(a, 16) for a, _, s in
@@ -104,10 +112,9 @@ def check_monitor(enabled, joint=False):
     params = ["accuracy_window=8", "unused_threshold=3",
               "backoff_cycles=30000", f"enable_accuracy_monitor={enabled}"]
     name = "joint" if joint else ("monitor" if enabled else "control")
-    out, stats = simulate(name, "monitor.S", 310000 if joint else 380000,
-                          ["-DJOINT"] if joint else [], params)
-    config = configparser.ConfigParser(strict=False, interpolation=None)
-    config.read(out / "config.ini")
+    out, stats, config = simulate(name, "monitor.S",
+                                  310000 if joint else 380000,
+                                  ["-DJOINT"] if joint else [], params)
     period = config.getint("system.cpu_clk_domain", "clock")
     resume = pauses = resumed = 0
     with (out / "trace.log").open() as lines:
