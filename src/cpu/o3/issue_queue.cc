@@ -1355,7 +1355,12 @@ void
 Scheduler::SpecWakeupCompletion::process()
 {
     to_issue_queue->wakeUpDependents(inst, true);
-    (*owner)[inst->seqNum].erase(this);
+    auto it = owner->find(inst->seqNum);
+    if (it != owner->end()) {
+        it->second.erase(this);
+        if (it->second.empty())
+            owner->erase(it);
+    }
 }
 
 const char*
