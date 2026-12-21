@@ -20,7 +20,7 @@ on:
           - 'idealkmhv3.py'
           - 'smt_idealkmhv3.py'
       benchmark_type:
-        description: 'Benchmark coverage type'
+        description: 'Benchmark coverage. spec17-1.0c keeps the original checkpoints. gcc16-spec17-1.0c selects the newer release.'
         required: true
         type: choice
         default: 'spec06-rva23-novec-gcc16-1.0c'
@@ -36,6 +36,7 @@ on:
           - gcc12-spec06-0.8c
           - gcc12-spec06-1.0c
           - spec17-1.0c
+          - gcc16-spec17-1.0c
           - spec06-rvv-1.0c
           - spec06int-rvv-0.8c
           - gcc15-spec26-0.3c
@@ -59,44 +60,133 @@ on:
         type: string
         default: ''
       distributed_servers:
-        description: 'Optional distributed server list. Use default for node020-node029,node033-node034,node036-node039; leave empty for old single-runner parallel path'
+        description: 'For single-core SPEC, leave empty or use default for automatic distribution, or list worker nodes.'
         required: false
         type: string
         default: ''
       distributed_jobs_per_server:
-        description: 'Distributed jobs per server'
+        description: 'Maximum jobs per server, capped at 16 for single-core SPEC slices.'
         required: false
         type: number
-        default: 32
+        default: 16
       branch:
         description: 'Branch, tag or SHA to test (leave empty for current branch)'
         required: false
         type: string
+
+permissions:
+  contents: read
 
 jobs:
   setup:
     runs-on: ubuntu-latest
     outputs:
       config_path: ${{ steps.resolve.outputs.config_path }}
-      pr_sha: ${{ steps.resolve.outputs.pr_sha }}
+      slices: ${{ steps.resolve.outputs.slices }}
     steps:
       - name: Resolve parameters
         id: resolve
+        env:
+          BENCH: ${{ inputs.benchmark_type }}
+          CONFIG: ${{ inputs.configuration }}
         run: |
-          if [[ "${{ github.event.inputs.benchmark_type }}" == gcc12-spec06-smt-* ]]; then
-            echo "config_path=configs/example/smt_idealkmhv3.py" >> $GITHUB_OUTPUT
-          else
-            echo "config_path=configs/example/${{ github.event.inputs.configuration }}" >> $GITHUB_OUTPUT
+          if [[ "$BENCH" == gcc12-spec06-smt-* ]]; then
+            CONFIG=smt_idealkmhv3.py
           fi
+          slices=false
+          case "$BENCH" in
+            gcc12-spec06-[01].*|gcc15-spec06-*|spec06-rva23-novec-gcc16-*|spec17-1.0c|gcc16-spec17-1.0c|gcc15-spec26-*)
+              if [[ "$CONFIG" != smt_* ]]; then slices=true; fi
+              ;;
+          esac
+          if [[ "$BENCH" == gcc16-spec17-1.0c && "$slices" != true ]]; then
+            echo 'GCC16 SPEC17 requires a single-core configuration' >&2
+            exit 1
+          fi
+          {
+            echo "config_path=configs/example/$CONFIG"
+            echo "slices=$slices"
+          } >> "$GITHUB_OUTPUT"
 
-          if [ -n "${{ github.event.inputs.branch }}" ]; then
-            echo "pr_sha=${{ github.event.inputs.branch }}" >> $GITHUB_OUTPUT
+  spec_slices:
+    needs: setup
+    if: needs.setup.outputs.slices == 'true'
+    runs-on: [self-hosted, node]
+    timeout-minutes: 720
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.branch || github.sha }}
+          persist-credentials: false
+      - name: Check out the scheduler from the workflow revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .perf-workflow
+          sparse-checkout: util/xs_scripts/ci
+          persist-credentials: false
+      - name: Verify the selected checkpoints and replay REF before building
+        working-directory: .perf-workflow
+        env:
+          PERF_INPUTS: ${{ toJSON(inputs) }}
+          CONFIG_PATH: ${{ needs.setup.outputs.config_path }}
+        run: python3 -m util.xs_scripts.ci.run_perf_ci --repo "$GITHUB_WORKSPACE" --config-path "$CONFIG_PATH" --dry-run
+      - uses: ./.github/actions/build-dramsim
+      - name: Build GEM5 fast
+        env:
+          VECTOR_TYPE: ${{ inputs.vector_type }}
+        run: |
+          export GEM5_HOME="$PWD"
+          if [[ -f util/nemu_ref/resolve.py ]]; then
+            GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py normal)"
           else
-            echo "pr_sha=${{ github.sha }}" >> $GITHUB_OUTPUT
+            GCBV_REF_SO="$(python3 .perf-workflow/util/xs_scripts/ci/legacy_ref.py)"
           fi
+          test -r "$GCBV_REF_SO"
+          export GCBV_REF_SO
+          if [[ "$VECTOR_TYPE" == simple ]]; then
+            bash util/pgo/basic_pgo_new_vector.sh
+          else
+            bash util/pgo/basic_pgo_new.sh
+          fi
+      - name: Run SPEC slices
+        id: perf
+        working-directory: .perf-workflow
+        env:
+          PERF_INPUTS: ${{ toJSON(inputs) }}
+          CONFIG_PATH: ${{ needs.setup.outputs.config_path }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: python3 -m util.xs_scripts.ci.run_perf_ci --repo "$GITHUB_WORKSPACE" --config-path "$CONFIG_PATH"
+      - name: Score the verified checkpoints
+        env:
+          ARCHIVE: ${{ steps.perf.outputs.archive }}
+          SCORE_SCRIPT: ${{ steps.perf.outputs.score_script }}
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          rsync -a --exclude=/.git --exclude=/results /nfs/home/share/gem5_ci/gem5_data_proc/ "$tmp/scorer/"
+          mkdir "$tmp/spec_all"
+          while IFS= read -r name; do
+            ln -s -- "$ARCHIVE/spec_all/$name" "$tmp/spec_all/$name"
+          done < "$ARCHIVE/passed.lst"
+          cd "$tmp/scorer"
+          export GEM5_HOME="$GITHUB_WORKSPACE"
+          export PYTHONPATH="$PWD:/nfs/home/yanyue/.local/lib/python3.12/site-packages:${PYTHONPATH:-}"
+          bash -e "example-scripts/$SCORE_SCRIPT" "$tmp/spec_all" "$ARCHIVE/cluster.json" > "$ARCHIVE/score.txt"
+          {
+            echo '### Performance result'
+            echo '```'
+            tail -n 42 "$ARCHIVE/score.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.perf.outputs.artifact_name }}
+          path: ${{ steps.perf.outputs.archive }}/score.txt
 
   perf_test:
     needs: setup
+    if: needs.setup.outputs.slices != 'true'
     uses: ./.github/workflows/gem5-perf-template.yml
     with:
       config_path: ${{ needs.setup.outputs.config_path }}
@@ -105,7 +195,7 @@ jobs:
       vector_type: ${{ github.event.inputs.vector_type }}
       extra_args: ${{ github.event.inputs.extra_args }}
       distributed_servers: ${{ github.event.inputs.distributed_servers }}
-      distributed_jobs_per_server: ${{ fromJSON(github.event.inputs.distributed_jobs_per_server || '32') }}
-      pr_sha: ${{ needs.setup.outputs.pr_sha }}
+      distributed_jobs_per_server: ${{ fromJSON(github.event.inputs.distributed_jobs_per_server || '16') }}
+      pr_sha: ${{ inputs.branch || github.sha }}
       check_result: true
       timeout_minutes: 720

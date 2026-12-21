@@ -53,6 +53,16 @@ llvm-pgo/
 *.profdata
 *.profraw
 *nemu*
+# Keep the pinned REF inputs and their CI checks visible to git.
+!/util/nemu_ref/
+!/tests/
+/tests/*
+!/tests/pyunit/
+/tests/pyunit/*
+!/tests/pyunit/nemu_ref/
+!/tests/pyunit/util/
+/tests/pyunit/util/*
+!/tests/pyunit/util/pyunit_ci_cow.py
 ready-to-run/
 *.out
 .cursorrules
