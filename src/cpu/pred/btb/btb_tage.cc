@@ -531,6 +531,20 @@ BTBTAGE::getPredictionMeta(ThreadID tid) {
     return threadMeta[tid];
 }
 
+TimedBaseBTBPredictor::SpeculativeCheckpoint
+BTBTAGE::saveSpeculativeState(ThreadID tid)
+{
+    const auto &state = historyState(tid);
+    TageMeta snapshot;
+    snapshot.tagFoldedHist = snapshotFoldedHist(state.tagFoldedHist);
+    snapshot.altTagFoldedHist = snapshotFoldedHist(state.altTagFoldedHist);
+    snapshot.indexFoldedHist = snapshotFoldedHist(state.indexFoldedHist);
+    return [this, tid, snapshot = std::move(snapshot), meta = threadMeta[tid]] {
+        recoverFoldedHist(tid, snapshot);
+        threadMeta[tid] = meta;
+    };
+}
+
 void
 BTBTAGE::refreshPredictionMeta(Addr startPC,
                                const bitset &history,
@@ -1256,16 +1270,20 @@ BTBTAGE::recoverFoldedHist(const HistoryRecoveryContext &context)
     auto predMeta =
         std::static_pointer_cast<TageMeta>(
             context.predMetas[getComponentIdx()]);
-    assert(predMeta->tagFoldedHist.size() == numPredictors);
-    assert(predMeta->altTagFoldedHist.size() == numPredictors);
-    assert(predMeta->indexFoldedHist.size() == numPredictors);
+    recoverFoldedHist(context.tid, *predMeta);
+}
+
+void
+BTBTAGE::recoverFoldedHist(ThreadID tid, const TageMeta &meta)
+{
+    assert(meta.tagFoldedHist.size() == numPredictors);
+    assert(meta.altTagFoldedHist.size() == numPredictors);
+    assert(meta.indexFoldedHist.size() == numPredictors);
+    auto &state = historyState(tid);
     for (int i = 0; i < numPredictors; i++) {
-        threadHistory[context.tid].tagFoldedHist[i].recover(
-            predMeta->tagFoldedHist[i]);
-        threadHistory[context.tid].altTagFoldedHist[i].recover(
-            predMeta->altTagFoldedHist[i]);
-        threadHistory[context.tid].indexFoldedHist[i].recover(
-            predMeta->indexFoldedHist[i]);
+        state.tagFoldedHist[i].recover(meta.tagFoldedHist[i]);
+        state.altTagFoldedHist[i].recover(meta.altTagFoldedHist[i]);
+        state.indexFoldedHist[i].recover(meta.indexFoldedHist[i]);
     }
 }
 

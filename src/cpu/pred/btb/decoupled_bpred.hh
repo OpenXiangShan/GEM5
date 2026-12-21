@@ -65,6 +65,21 @@ class DecoupledBPUWithBTB : public BPredUnit
 
   public:
     typedef DecoupledBPUWithBTBParams Params;
+    class AlternateCheckpoint
+    {
+        friend class DecoupledBPUWithBTB;
+        const DecoupledBPUWithBTB *owner;
+        TimedBaseBTBPredictor::SpeculativeCheckpoint restore;
+
+        AlternateCheckpoint(const DecoupledBPUWithBTB *owner,
+            TimedBaseBTBPredictor::SpeculativeCheckpoint restore)
+            : owner(owner), restore(std::move(restore))
+        {}
+
+      public:
+        AlternateCheckpoint() : owner(nullptr) {}
+        explicit operator bool() const { return bool(restore); }
+    };
 
     DecoupledBPUWithBTB(const Params &params);
 
@@ -156,6 +171,7 @@ class DecoupledBPUWithBTB : public BPredUnit
     const uint64_t h2pAgeInsts;
     H2PTable h2pTable;
     uint64_t h2pAgeRemaining;
+    bool alternateQuery = false;
 
     const unsigned twoTakenMaxRunAhead;
     const bool twoTakenFilterIndirectCallsAndReturns;
@@ -169,6 +185,9 @@ class DecoupledBPUWithBTB : public BPredUnit
     bool ftqFull(ThreadID tid) const;
     void classifyH2PBranches(FetchTarget &target, FullBTBPrediction &prediction);
     void trainH2P(const BranchOutcome &branch, const FetchTarget &target);
+    AlternateCheckpoint checkpointAlternateState();
+    TimedBaseBTBPredictor::SpeculativeCheckpoint enterAlternate(
+        const AlternateCheckpoint &state = {});
 
     bool isThreadActive(ThreadID tid) const;
     bool canStartPrediction(ThreadID tid) const;
@@ -372,6 +391,17 @@ class DecoupledBPUWithBTB : public BPredUnit
      * - Statistics collection
      */
     void tick();
+
+    // A fork is query-local; trained tables and the live FTQ remain shared.
+    // Retain the source's TAGE metadata when saving a request: an ID alone can
+    // be reused after squash. An expired source returns an empty checkpoint.
+    // Use only with one thread and the standard MBTB/TAGE pair;
+    // no SMT or UpperBound shadow state.
+    AlternateCheckpoint startAlternate(FetchTargetId targetId,
+        const std::shared_ptr<void> &sourceTageMeta,
+        const BranchInfo &branch, bool predictedTaken);
+    FullBTBPrediction predictAlternate(const AlternateCheckpoint &state, Addr pc);
+    void advanceAlternate(AlternateCheckpoint &state, FullBTBPrediction &prediction);
 
     void squash(const InstSeqNum &squashed_sn, ThreadID tid)
     {
