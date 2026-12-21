@@ -71,7 +71,8 @@ Tick
 MCSim::MemoryPort::recvAtomic(PacketPtr pkt)
 {
     mem.access(pkt);
-    return pkt->cacheResponding() ? 0 : 50 * sim_clock::as_int::ns;
+    return pkt->cacheResponding() ? 0 :
+        50 * sim_clock::Frequency / 1'000'000'000;
 }
 
 bool
