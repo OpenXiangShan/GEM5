@@ -413,20 +413,35 @@ def config_xiangshan_inputs(args: argparse.Namespace, sys):
     return gcpt_restorer, ref_so
 
 def config_difftest(cpu_list, args, sys):
+    single_cow = getattr(args, "enable_mem_dedup", False)
     if not args.enable_difftest:
+        if single_cow:
+            fatal("--enable-mem-dedup requires DiffTest")
         return
-    else:
-        if len(cpu_list) > 1 or args.smt:
-            sys.enable_mem_dedup = True
-            for cpu in cpu_list:
-                cpu.enable_mem_dedup = True
-                cpu.enable_difftest = True
-                cpu.difftest_ref_so = args.difftest_ref_so
-        else:
-            # sys.enable_mem_dedup = True
-            # cpu_list[0].enable_mem_dedup = True
-            cpu_list[0].enable_difftest = True
-            cpu_list[0].difftest_ref_so = args.difftest_ref_so
+
+    if single_cow and len(cpu_list) == 1 and not args.smt:
+        # NEMU requires the supplied COW window to equal its compiled MSIZE.
+        # Check the release configuration before handing memory to the REF.
+        config = str(args.difftest_ref_so) + ".config"
+        if os.path.isfile(config):
+            with open(config) as source:
+                settings = dict(line.strip().split("=", 1) for line in source
+                                if line.startswith("CONFIG_") and "=" in line)
+            if settings.get("CONFIG_ENABLE_MEM_DEDUP") != "y":
+                fatal("The selected NEMU REF does not support memory deduplication")
+            size = sum(r.size() for r in sys.mem_ranges)
+            if int(settings.get("CONFIG_MSIZE", "0"), 0) != size:
+                fatal("NEMU CONFIG_MSIZE does not match guest RAM (%d bytes)", size)
+
+    dedup = len(cpu_list) > 1 or args.smt or single_cow
+    if dedup:
+        sys.enable_mem_dedup = True
+    for cpu in cpu_list:
+        if dedup:
+            cpu.enable_mem_dedup = True
+        cpu.enable_difftest = True
+        cpu.difftest_ref_so = args.difftest_ref_so
+
 
 def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
     np = args.num_cpus
