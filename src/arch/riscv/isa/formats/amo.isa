@@ -288,6 +288,15 @@ def template AtomicMemOpRMWConstructor {{
     }
 }};
 
+// Reject misaligned atomics before either CPU path can touch memory.
+def template CheckAtomicAlignment {{
+        if (EA % sizeof(Mem) != 0) {
+            const auto code = isLoadReserved() ? LOAD_ADDR_MISALIGNED
+                                               : STORE_ADDR_MISALIGNED;
+            return std::make_shared<AddressFault>(EA, 0, code);
+        }
+}};
+
 // execute() templates
 
 def template LoadReservedExecute {{
@@ -300,6 +309,7 @@ def template LoadReservedExecute {{
         %(op_decl)s;
         %(op_rd)s;
         %(ea_code)s;
+        %(CheckAtomicAlignment)s
 
         {
             Fault fault =
@@ -325,6 +335,7 @@ def template StoreCondExecute {{
         %(op_decl)s;
         %(op_rd)s;
         %(ea_code)s;
+        %(CheckAtomicAlignment)s
 
         %(memacc_code)s;
 
@@ -355,6 +366,7 @@ def template AtomicMemOpRMWExecute {{
         %(op_decl)s;
         %(op_rd)s;
         %(ea_code)s;
+        %(CheckAtomicAlignment)s
         %(amoop_code)s;
 
         assert(amo_op);
@@ -386,6 +398,7 @@ def template LoadReservedInitiateAcc {{
         %(op_src_decl)s;
         %(op_rd)s;
         %(ea_code)s;
+        %(CheckAtomicAlignment)s
 
         return initiateMemRead(xc, traceData, EA, Mem, memAccessFlags);
     }
@@ -401,6 +414,7 @@ def template StoreCondInitiateAcc {{
         %(op_decl)s;
         %(op_rd)s;
         %(ea_code)s;
+        %(CheckAtomicAlignment)s
         %(memacc_code)s;
 
         {
@@ -426,6 +440,7 @@ def template AtomicMemOpRMWInitiateAcc {{
         %(op_src_decl)s;
         %(op_rd)s;
         %(ea_code)s;
+        %(CheckAtomicAlignment)s
         %(amoop_code)s;
 
         assert(amo_op);

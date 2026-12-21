@@ -58,6 +58,8 @@ class BaseInterrupts : public SimObject
      * Return whether there are any interrupts waiting to be recognized.
      */
     virtual bool checkInterrupts() const = 0;
+    /** Interrupt condition used by an architectural wait, before global masks. */
+    virtual bool checkWfiWakeup() const { return checkInterrupts(); }
     /*
      * Return an interrupt to process. This should return an interrupt exactly
      * when checkInterrupts returns true.
