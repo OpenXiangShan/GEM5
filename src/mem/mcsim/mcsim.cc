@@ -21,7 +21,7 @@ constexpr Addr AddressLimit = 32ULL << 30;
 bool modelInUse = false;
 
 // Packet::trySatisfyFunctional skips masked timing writes and does not apply
-// functional write masks. Preserve the byte enables on both packets here.
+// functional write masks. Preserve enabled bytes on masked writes here.
 void
 overlay(PacketPtr src, PacketPtr dst)
 {
@@ -30,14 +30,19 @@ overlay(PacketPtr src, PacketPtr dst)
 
     const Addr start = std::max(src->getAddr(), dst->getAddr());
     const Addr end = std::min(src->getAddr() + src->getSize(), dst->getAddr() + dst->getSize());
-    const auto &srcMask = src->req->getByteEnable();
-    const auto &dstMask = dst->req->getByteEnable();
     const auto *from = src->getConstPtr<uint8_t>();
     // Packet::getPtr() rejects masked writes even for an enabled byte.
     auto *to = const_cast<uint8_t *>(dst->getConstPtr<uint8_t>());
+    const auto enabled = [](PacketPtr pkt, Addr addr) {
+        if (!pkt->isMaskedWrite())
+            return true;
+        const auto &mask = pkt->req->getByteEnable();
+        const Addr base = pkt->req->getPaddr();
+        return addr >= base && addr - base < mask.size() && mask[addr - base];
+    };
     for (Addr a = start; a < end; ++a) {
         const auto i = a - src->getAddr(), j = a - dst->getAddr();
-        if ((srcMask.empty() || srcMask[i]) && (dstMask.empty() || dstMask[j]))
+        if (enabled(src, a) && enabled(dst, a))
             to[j] = from[i];
     }
 }
