@@ -43,7 +43,7 @@ def build(source, output, lock, variant, jobs):
         export_tree(source / path, commit, work / path)
 
     fragments = [HERE / "common.config"]
-    if variant in ("normal", "normal-dedup"):
+    if variant in ("normal", "normal-dedup", "normal-dedup-4g"):
         fragments.append(HERE / "scalar.config")
     fragments.append(HERE / f"{variant}.config")
     config = work / "configs" / "gem5-ci_defconfig"
@@ -118,10 +118,14 @@ def main():
     args = parser.parse_args()
     lock = json.loads((HERE / "lock.json").read_text())
     variants = args.variant or lock["variants"]
-    if args.jobs < 1 or not set(variants) <= set(lock["variants"]):
+    if args.jobs < 1 or not set(variants) <= {*lock["variants"], "normal-dedup-4g"}:
         parser.error("Invalid jobs or variant")
     for variant in variants:
-        build(args.source.resolve(), args.output.resolve(), lock,
+        # Keep the shared release and its lock digest immutable.
+        spec = lock
+        if variant == "normal-dedup-4g":
+            spec = dict(lock, release=lock["release"] + "-gap4g")
+        build(args.source.resolve(), args.output.resolve(), spec,
               variant, args.jobs)
 
 

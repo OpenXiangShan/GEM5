@@ -110,6 +110,13 @@ jobs:
             util/nemu_ref
           persist-credentials: false
 
+      - name: Verify the selected GAP checkpoints and REF windows before building
+        if: inputs.benchmark_type == 'gap-1.0c'
+        working-directory: .perf-workflow
+        env:
+          PERF_INPUTS: ${{ toJSON(inputs) }}
+        run: python3 -m util.xs_scripts.ci.run_perf_ci --repo "$GITHUB_WORKSPACE" --dry-run
+
       - uses: ./.github/actions/build-dramsim
       - name: Build GEM5 fast
         env:
@@ -118,10 +125,11 @@ jobs:
           export GEM5_HOME="$PWD"
           resolver=util/nemu_ref/resolve.py
           if [[ "$BENCHMARK_TYPE" == gap-1.0c && ! -f "$resolver" ]]; then
-            resolver=".perf-workflow/$resolver"
-            echo "Using the workflow's pinned normal REF for this legacy checkout"
+            GCBV_REF_SO="$(python3 .perf-workflow/util/xs_scripts/ci/legacy_ref.py)"
+            echo "Using the private-memory REF for the legacy register layout"
+          else
+            GCBV_REF_SO="$(python3 "$resolver" normal)"
           fi
-          GCBV_REF_SO="$(python3 "$resolver" normal)"
           export GCBV_REF_SO
           bash util/pgo/basic_pgo_new.sh
 
@@ -130,6 +138,7 @@ jobs:
         working-directory: .perf-workflow
         env:
           PERF_INPUTS: ${{ toJSON(inputs) }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: python3 -m util.xs_scripts.ci.run_perf_ci --repo "$GITHUB_WORKSPACE"
 
       - name: Report host instructions per simulated instruction

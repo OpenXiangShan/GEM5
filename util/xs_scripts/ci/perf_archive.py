@@ -46,6 +46,8 @@ def create_archive(args, repo, profile, selected, extra, ref, nodes):
         run_number=number,
         branch=os.getenv("GITHUB_REF_NAME", ""),
         workflow_run_id=os.getenv("GITHUB_RUN_ID", ""),
+        workflow_sha=os.getenv("WORKFLOW_SHA", ""),
+        specific_benchmarks=args.specific_benchmarks,
         benchmark_type=profile.benchmark_type,
         checkpoint_root=profile.root,
         extra_args=shlex.join(extra),

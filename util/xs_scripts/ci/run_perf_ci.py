@@ -16,7 +16,9 @@ from .benchmarks import (
     resolve_benchmark,
     workloads,
 )
+from .gap_refs import archive_gap_refs, resolve_gap_refs
 from .hosts import parse_server_list
+from .legacy_ref import legacy_ref
 from .runner import (
     CHECKPOINT_ENV,
     Job,
@@ -74,43 +76,62 @@ def run(args):
         # The last argument is the gem5 configuration script.
         cmd.insert(-1, str(Path(__file__).resolve().with_name("perf_stat.py")))
     slots = config.jobs_per_server
+    guests = {}
+    refs = {}
     if is_gap:
         weights = json.loads(profile.weights.read_text())
+        for w in selected:
+            key = w.name.rsplit("_", 1)[0]
+            guest = weights[key].get("guest_ram_gib")
+            if type(guest) is not int or guest not in GAP_HOST_GIB:
+                raise ValueError(f"Invalid guest_ram_gib for {key}: {guest}")
+            guests[w.name] = guest
+        refs, cow = resolve_gap_refs(repo, set(guests.values()), ref, args.gcbv_ref_so)
+        if cow:
+            extra.append("--enable-mem-dedup")
+        # A mixed run has no single reference. Retain a manifest per size.
+        unique = set(refs.values())
+        ref = next(iter(unique)) if len(unique) == 1 else None
 
     def job_spec(w):
         options = w.arguments(profile.trace_format)
         if not is_gap:
-            return cmd + options + extra, 0
-        key = w.name.rsplit("_", 1)[0]
-        guest = weights[key].get("guest_ram_gib")
-        if type(guest) is not int or guest not in GAP_HOST_GIB:
-            raise ValueError(f"Invalid guest_ram_gib for {key}: {guest}")
+            return cmd + options + extra, env, 0
+        guest = guests[w.name]
         options += [
             f"--mem-size={guest}GB",
             f"--warmup-insts-no-switch={GAP_WARMUP}",
             f"--maxinsts={GAP_MAX_INSTS}",
         ]
-        return cmd + extra + options, GAP_HOST_GIB[guest]
+        job_env = dict(env, GCBV_REF_SO=str(refs[guest]))
+        return cmd + extra + options, job_env, GAP_HOST_GIB[guest]
 
     nodes = config.names()
     if args.dry_run:
         print(
             f"{profile.benchmark_type}: {len(selected)} workloads; hosts={','.join(nodes)}"
         )
-        command, host_gib = job_spec(selected[0])
-        if is_gap:
-            print(
-                f"Max jobs/node={slots}, first job host budget={host_gib} GiB"
-            )
-        print(shlex.join(command))
+        examples = {}
+        for w in selected:
+            examples.setdefault(guests.get(w.name), w)
+        for guest, example in examples.items():
+            command, job_env, host_gib = job_spec(example)
+            if is_gap:
+                print(
+                    f"Max jobs/node={slots}, host budget={host_gib} GiB, "
+                    f"guest={guest} GiB, REF={job_env['GCBV_REF_SO']}"
+                )
+            print(shlex.join(command))
         return 0
 
     directory = create_archive(
         args, repo, profile, selected, extra, ref, nodes
     )
+    if is_gap:
+        archive_gap_refs(directory, refs)
     jobs = []
     for w in selected:
-        command, host_gib = job_spec(w)
+        command, job_env, host_gib = job_spec(w)
         jobs.append(
             Job(
                 "",
@@ -118,7 +139,7 @@ def run(args):
                 w.image,
                 directory / "spec_all" / w.name,
                 command,
-                env,
+                job_env,
                 host_memory_gib=host_gib,
             )
         )
@@ -222,14 +243,13 @@ def prepare_command(repo, profile, args):
     custom_ref = mode.ref_env == "GCBV_REF_SO" and args.gcbv_ref_so
     if custom_ref:
         ref = Path(args.gcbv_ref_so)
+    elif mode_name == "gap" and not (repo / "util/nemu_ref/resolve.py").is_file():
+        ref = legacy_ref()
+        print("Using the legacy GAP REF without COW", flush=True)
     elif isinstance(mode.reference, Path):
         ref = mode.reference
     else:
         resolver = repo / "util/nemu_ref/resolve.py"
-        if mode_name == "gap" and not resolver.is_file():
-            # Match the PGO build when the tested commit predates REF locks.
-            util = Path(__file__).resolve().parents[2]
-            resolver = util / "nemu_ref/resolve.py"
         output = subprocess.check_output(
             [sys.executable, resolver, mode.reference], text=True
         )
@@ -270,7 +290,7 @@ def main():
     parser.add_argument(
         "--local-jobs",
         type=int,
-        default=int(os.getenv("xsgem5_para_jobs", 63)),
+        default=int(os.getenv("xsgem5_para_jobs", "63")),
     )
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument(

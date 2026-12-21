@@ -83,7 +83,7 @@ on:
         type: string
         default: ''
       gcbv_ref_so:
-        description: 'Custom single-core REF (leave empty for the pinned REF, normal for GAP). Custom dedup REF needs --enable-mem-dedup in extra_args'
+        description: 'Leave empty for automatic REF selection. GAP uses per-size COW on compatible commits. A custom GAP REF must use private memory.'
         required: false
         type: string
         default: ''
