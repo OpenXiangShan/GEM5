@@ -24,6 +24,9 @@ class TemporalPrefetcher : public Queued
     std::array<uint64_t, 5> lastPoolCounters{};
     BaseCPU *trainingCPU;
     const unsigned throttleCycles;
+    temporal::AccuracyMonitor monitor;
+    uint64_t pausedBaseline{0};
+    void resolveLine(bool useful);
     Tick nextSend{0};
     Tick nextIssue{0};
     uint64_t candidateId{0};
@@ -64,6 +67,9 @@ class TemporalPrefetcher : public Queued
             recorderReplacements, metaHits, metaBlocked, issueBlocked,
             issueProbes, metaProbes, candidates, queued, useful, late, dropped,
             ownerExpired;
+        statistics::Scalar monitorHits, monitorUnused, accuracyWindows,
+            backoffs, pausedCycles, backoffDrops, pausedGroups,
+            pausedCooperative;
         statistics::Vector trainRoles, recordRoles;
         statistics::Vector roleSets, filterSets, samplerSets, recorderSets,
             metaSets, confidenceSets;

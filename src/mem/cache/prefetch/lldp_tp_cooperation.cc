@@ -709,8 +709,7 @@ LldpTpCooperation::ruleCurrent(const PacketPtr &pkt, const lldp::Hint &hint)
     if (row < 0 || lldp.table[row].generation != hint.generation)
         return false;
     const auto &sub = lldp.table[row].consumers[0];
-    return sub.valid && sub.cConf >= lldp.consumerThreshold &&
-        sub.immConf >= lldp.immediateThreshold && sub.chain.trainable();
+    return lldp.qualified(sub);
 }
 
 bool

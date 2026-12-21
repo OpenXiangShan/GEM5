@@ -1462,6 +1462,8 @@ class LSQ
 
     bool willDcacheRefillTagWriteNextCycle() const;
 
+    void flushLldpValues(ThreadID tid);
+
   protected:
     /** D-cache is blocked */
     bool _cacheBlocked;

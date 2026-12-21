@@ -35,6 +35,7 @@ class LLDPrefetcher : public Queued
         bool valid{false};
         Addr consumerPC{0};
         lldp::ReplayDescriptor chain;
+        lldp::ScaledBase base;
         int16_t loadImm{0}; // Signed 12-bit direct-load displacement.
         uint8_t loadSizeLog2{0}; // 2 functional bits.
         bool loadSigned{false};
@@ -131,6 +132,7 @@ class LLDPrefetcher : public Queued
     const uint8_t producerThreshold;
     const uint8_t consumerThreshold;
     const uint8_t immediateThreshold;
+    const uint8_t baseThreshold;
     const unsigned maxChainDepth;
     const bool enableFpDirect;
     BaseCPU *trainingCPU;
@@ -145,11 +147,25 @@ class LLDPrefetcher : public Queued
         { parent.dependenceTrain(meta); }
     };
     ProbeListenerPtr<DependenceListener> dependenceListener;
+    class FlushListener : public ProbeListenerArgBase<ContextID>
+    {
+        LLDPrefetcher &parent;
+      public:
+        FlushListener(LLDPrefetcher &p, std::string name)
+            : ProbeListenerArgBase(std::move(name)), parent(p) {}
+        void notify(const ContextID &context) override
+        { parent.translationFlush(context); }
+    };
+    ProbeListenerPtr<FlushListener> flushListener;
+    void translationFlush(ContextID context);
+    void cancelScaled(uint64_t oldGeneration);
     struct LLDPStats : public statistics::Group
     {
         LLDPStats(statistics::Group *parent);
         statistics::Scalar trainAccepted, trainDropped, trainSquashed;
         statistics::Scalar dualSourceReplayExcluded;
+        statistics::Scalar shAddSamples, shAddUnpaired, shAddChanged,
+            shAddBlocked, shAddStale, shAddIssued;
         statistics::Vector candidatesByType;
         statistics::Scalar producerWrites, producerReplacements;
         statistics::Scalar producerMatches, pipelineBypasses;
@@ -193,6 +209,7 @@ class LLDPrefetcher : public Queued
     int findProducer(Addr pc, ContextID context) const;
     int findConsumer(const Entry &entry, Addr pc) const;
     static bool hasFpDependency(const Entry &entry);
+    bool qualified(const SubEntry &sub) const;
     void learningTick();
     Update makeUpdate(LookupTraining training);
     void commitUpdate(const Update &update);

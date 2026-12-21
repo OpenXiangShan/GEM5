@@ -71,6 +71,7 @@
 #include "debug/HtmCpu.hh"
 #include "debug/LSQUnit.hh"
 #include "debug/LoadPipeline.hh"
+#include "mem/lldp.hh"
 #include "mem/packet.hh"
 #include "mem/port.hh"
 
@@ -290,7 +291,8 @@ class LSQUnit
      * contructor is deleted explicitly. However, STL vector requires
      * a valid copy constructor for the base type at compile time.
      */
-    LSQUnit(const LSQUnit &l) : loadPipeCount(0), storePipeCount(0),
+    LSQUnit(const LSQUnit &l) : lldpValues(0),
+        loadPipeCount(0), storePipeCount(0),
         physicalSQEntries(0),
         virtualSQEnabled(false), addrOrDataReadyNums(0),
         maxRARQEntries(0), maxRAWQEntries(0),
@@ -706,6 +708,7 @@ class LSQUnit
     StoreQueue storeQueue;
     /** The load queue. */
     LoadQueue loadQueue;
+    lldp::ProducerValues lldpValues;
 
     /** Points to the last position of continuously completed instructions from the beginning in loadQueue */
     size_t loadCompletedIdx;

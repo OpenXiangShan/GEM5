@@ -192,6 +192,8 @@ class CPU : public BaseCPU
     CPU(const BaseO3CPUParams &params);
 
     ProbePointArg<XsDynInstMetaPtr> *ppLldpDependenceTrain;
+    ProbePointArg<ContextID> *ppLldpTranslationFlush = nullptr;
+    void flushLldpTranslation(ThreadID tid);
     ProbePointArg<PacketPtr> *ppInstAccessComplete;
     ProbePointArg<std::pair<DynInstPtr, PacketPtr> > *ppDataAccessComplete;
 

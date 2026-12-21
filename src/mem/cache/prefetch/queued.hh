@@ -41,6 +41,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <list>
 #include <utility>
 
@@ -431,6 +432,8 @@ class Queued : public Base
     { return false; }
     virtual void prefetchDropped(const DeferredPacket &dpp)
     {}
+    unsigned cancelPending(
+        const std::function<bool(const DeferredPacket &)> &cancel);
 
     /**
      * Checks whether the specified prefetch request is already in the

@@ -67,6 +67,8 @@ class XsDynInstMeta : public RefCounted
     InstSeqNum seqNum;
 
     lldp::Chain lldpChain;
+    bool lldpAwaitAddress{false};
+    std::optional<Addr> lldpBaseSample;
     int64_t lldpLoadImm{0};
     ContextID lldpContext{InvalidContextID};
     bool lldpLoad{false};
