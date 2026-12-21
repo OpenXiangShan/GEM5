@@ -290,52 +290,135 @@ def execute(root, plan, scenarios, jobs):
                         deadline=time.monotonic() + 10 * 3600)
     verify_stage(root, plan, scenarios)
 
-METRICS = ("stp_a", "stp_b", "f_min_a", "f_min_b", "d_max_a", "d_max_b",
-           "u_a", "u_b", "pair_a_full1_efficiency", "pair_b_full1_efficiency",
+
+PAIR_COLUMNS = {
+    "stp_a": "STP A", "stp_b": "STP B",
+    "f_min_a": "F_min A", "f_min_b": "F_min B",
+    "d_max_a": "D_max A", "d_max_b": "D_max B",
+    "u_a": "U A", "u_b": "U B",
+}
+METRICS = (*PAIR_COLUMNS, "pair_a_full1_efficiency", "pair_b_full1_efficiency",
            "partition_cost_b")
+THREAD_METRICS = ("full1_ipc", "solo_a_ipc", "solo_b_ipc", "pair_a_ipc",
+                  "pair_b_ipc", "s_i_a", "s_i_b", "e_i_a", "e_i_b", "p_i_a", "p_i_b")
 
 
-def weighted_rows(points, summaries):
+def weighted_rows(points, summaries, metrics=METRICS):
     groups = defaultdict(list)
     for point in points:
         groups[point["group"]].append(point)
     rows = []
     for group, members in groups.items():
         total = sum(point["weight"] for point in members)
-        metrics = {
+        values = {
             k: sum(point["weight"] * summaries[point["name"]][k]
-                   for point in members) / total for k in METRICS
+                   for point in members) / total for k in metrics
         }
-        rows.append(dict(workload=group, points=len(members), selected_weight=total, **metrics))
-    means = {key: sum(row[key] for row in rows) / len(rows) for key in METRICS}
+        rows.append(dict(workload=group, points=len(members), selected_weight=total, **values))
+    means = {key: sum(row[key] for row in rows) / len(rows) for key in metrics}
     return rows + [dict(workload="equal_group_mean", points=len(points),
                         selected_weight="", **means)]
+
+
+def weighted_thread_rows(points, results):
+    # Keep guest harts separate even though both Full1 runs use hardware TID 0.
+    by_hart = {0: {}, 1: {}}
+    for result in results:
+        for thread in result["threads"]:
+            by_hart[thread["thread_id"]][result["pair"]] = thread
+    names = {point["group"]: point["harts"] for point in points}
+    weighted = [weighted_rows(points, by_hart[hart], THREAD_METRICS) for hart in (0, 1)]
+    rows = []
+    for group in zip(*weighted):
+        for hart, row in enumerate(group):
+            thread = names.get(row["workload"], ("", ""))[hart]
+            rows.append(dict(thread_id=hart, thread=thread, **row))
+    return rows
+
+
+def normalized_ipc_rows(threads, pairs):
+    # P_i and E_i already use each point's own Full1 IPC as the denominator.
+    by_workload = {row["workload"]: row for row in pairs}
+    rows = []
+    for thread in threads:
+        pair = by_workload[thread["workload"]]
+        for mode in ("a", "b"):
+            retention = thread[f"e_i_{mode}"]
+            rows.append(dict(
+                workload=thread["workload"], thread_id=thread["thread_id"],
+                thread=thread["thread"], mode=mode.upper(),
+                full_norm=1.0, solo_norm=thread[f"p_i_{mode}"], pair_norm=retention,
+                s_i=thread[f"s_i_{mode}"], e_i=retention,
+                u=pair[f"u_{mode}"], f_min=pair[f"f_min_{mode}"],
+            ))
+    return rows
+
+
+def hart_label(row):
+    hart = str(row["thread_id"])
+    return f"{hart} ({row['thread']})" if row["thread"] else hart
 
 
 def report(root, plan):
     results = [analyze.compute(item) for item in analyze.load_manifests(root / "manifest.json")]
     summaries = {r["summary"]["pair"]: r["summary"] for r in results}
     rows = weighted_rows(plan["points"], summaries)
+    threads = weighted_thread_rows(plan["points"], results)
+    normalized = normalized_ipc_rows(threads, rows)
     out = root / "results"
     analyze.write_batch_outputs(results, out)
-    with (out / "weighted.csv").open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
-        writer.writeheader()
-        writer.writerows(rows)
+    for name, data in (("weighted.csv", rows), ("weighted_threads.csv", threads),
+                       ("normalized_ipc.csv", normalized)):
+        with (out / name).open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=data[0].keys())
+            writer.writeheader()
+            writer.writerows(data)
     lines = [
         "## A+B overlap fairness", "",
         f"Verified {len(results)*6} baselines and {len(results)*2} Pair runs "
         f"across {len(results)} selected point(s).",
         f"First thread to {plan['warmup']:,} instructions resets stats. "
         f"First thread to {plan['maxinsts']:,} ends the run.",
-        "Weights are normalized within each selected group. Groups have equal weight in the final row.",
         "A uses dynamic sharing. B uses SpMT.", "",
-        "| Workload | Points | STP A | STP B | F_min A | F_min B | D_max A | D_max B |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "Ratios are computed per point before weighting. Weights are normalized within "
+        "each selected group. Each group contributes equally to `equal_group_mean`.",
+        "U (Unfairness) is the largest slowdown divided by the smallest. "
+        "A value of 1 means equal slowdown.", "",
+        "| Workload | Points | " + " | ".join(PAIR_COLUMNS.values()) + " |",
+        "|---|---:|" + "---:|" * len(PAIR_COLUMNS),
     ]
     for row in rows:
-        values = " | ".join(f"{row[k]:.4f}" for k in METRICS[:6])
+        values = " | ".join(f"{row[k]:.4f}" for k in PAIR_COLUMNS)
         lines.append(f"| {row['workload']} | {row['points']} | {values} |")
+    lines.extend([
+        "", "### Per-thread IPC and performance retention", "",
+        "Full_i is the single-thread Full1 baseline. Solo runs hart i alone in the "
+        "selected SMT mode. Pair runs both harts together.",
+        "`S_i = Pair / Solo` and `E_i = Pair / Full_i` (performance retention).", "",
+        "| Workload | Hart i | Mode | Full_i (IPC) | Solo (IPC) | Pair (IPC) | S_i | E_i |",
+        "|---|---|---|---:|---:|---:|---:|---:|",
+    ])
+    for row in threads:
+        for mode in ("a", "b"):
+            lines.append(
+                f"| {row['workload']} | {hart_label(row)} | {mode.upper()} | {row['full1_ipc']:.4f} | "
+                f"{row[f'solo_{mode}_ipc']:.4f} | {row[f'pair_{mode}_ipc']:.4f} | "
+                f"{row[f's_i_{mode}']:.4f} | {row[f'e_i_{mode}']:.2%} |"
+            )
+    lines.extend([
+        "", "### Normalized IPC (Full IPC = 1.0)", "",
+        "Each hart uses its own Full1 IPC at each point. Solo and Pair show "
+        "`Solo / Full_i` and `Pair / Full_i`. E_i shows the same Pair ratio as a percentage.",
+        "S_i uses Solo as its baseline. U and F_min describe both harts in the same mode.", "",
+        "| Workload | Hart i | Mode | Full | Solo | Pair | S_i | E_i | U | F_min |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for row in normalized:
+        lines.append(
+            f"| {row['workload']} | {hart_label(row)} | {row['mode']} | "
+            f"{row['full_norm']:.4f} | {row['solo_norm']:.4f} | {row['pair_norm']:.4f} | "
+            f"{row['s_i']:.4f} | {row['e_i']:.2%} | {row['u']:.4f} | {row['f_min']:.4f} |"
+        )
     summary = "\n".join(lines) + "\n"
     (out / "summary.md").write_text(summary)
     print(summary)

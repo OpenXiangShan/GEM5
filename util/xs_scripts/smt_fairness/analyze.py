@@ -726,6 +726,7 @@ def compute(manifest: Manifest) -> dict[str, Any]:
                 "d_i_b": slowdown(s_i_b),
                 "e_i_a": _ratio(pair_a.ipc, full1.ipc, f"{thread.name}: E_i^A"),
                 "e_i_b": _ratio(pair_b.ipc, full1.ipc, f"{thread.name}: E_i^B"),
+                "p_i_a": _ratio(solo_a.ipc, full1.ipc, f"{thread.name}: P_i^A"),
                 "p_i_b": _ratio(solo_b.ipc, full1.ipc, f"{thread.name}: P_i^B"),
                 "partition_cost_i": _ratio(
                     solo_b.ipc, full1.ipc, f"{thread.name}: PartitionCost"

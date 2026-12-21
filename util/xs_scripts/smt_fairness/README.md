@@ -88,9 +88,41 @@ nominal target. Check `pairs.json` for actual ROI counts and
 validated windows for performance studies. The progress period is 10000
 cycles and the example slowdown limit is 1.5. The short run only tests
 the pipeline. The existing analyzer produces per-point summaries and
-progress windows. `results/weighted.csv` normalizes selected weights
-within each combination, then averages the combinations equally. It
-describes only the selected overlap points.
+progress windows.
+
+### Reading the CI summary
+
+The job publishes `results/summary.md`. The first table compares STP,
+F_min, D_max and U (Unfairness) for A and B. The second table shows each
+guest hart and workload in both modes.
+
+| Metric | Meaning for hart i |
+| --- | --- |
+| Full_i | Full1 IPC on the single-thread core, shared by both comparisons |
+| Solo | IPC with only hart i running in the selected SMT mode |
+| Pair | IPC of hart i with both harts running in that mode |
+| S_i | Pair / Solo, the speedup relative to the same SMT mode |
+| E_i | Pair / Full_i, the percentage of full-core performance retained |
+
+The **Normalized IPC (Full IPC = 1.0)** table uses each hart's Full1 IPC
+at the same point as its reference. Full is 1.0, Solo is Solo / Full_i
+(`p_i_a` or `p_i_b`), and Pair is Pair / Full_i. E_i displays the
+normalized Pair value as a percentage. S_i still compares Pair to Solo.
+Both hart rows show the same pair-level U and F_min for each mode.
+At each point, F_min is the smaller S_i and U is the larger S_i divided
+by the smaller S_i.
+
+Each point contributes its own IPCs and ratios, including S_i, E_i and U.
+Weights are normalized within each selected combination. The
+`equal_group_mean` rows average combinations equally, keeping harts 0 and 1
+separate for per-thread metrics. A ratio of the displayed mean IPCs can
+therefore differ from the displayed mean ratio.
+
+`results/weighted.csv` contains the pair metrics. `results/weighted_threads.csv`
+contains one row per combination and hart with both modes and the same
+per-hart means as the job summary. `results/normalized_ipc.csv` mirrors
+the normalized table with one row per combination, hart and mode.
+Both CSVs store E_i as a fraction.
 
 ### Rebuilding the single-participant restorer
 

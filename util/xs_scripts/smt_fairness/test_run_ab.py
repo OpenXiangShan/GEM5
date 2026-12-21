@@ -1,3 +1,4 @@
+import csv
 import json
 from pathlib import Path
 import sys
@@ -110,6 +111,69 @@ class TestAB(unittest.TestCase):
         self.assertEqual(first["stp_a"], 3)
         self.assertAlmostEqual(second["stp_a"], 7)
         self.assertEqual(average["stp_a"], 5)
+
+    def test_report_weights_point_ratios_by_hart_and_mode(self):
+        self.plan["points"].extend([
+            dict(self.point, name="ab_2", weight=0.5),
+            dict(self.point, name="bc_1", group="bc", weight=0.1, harts=["b", "c"]),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ab.save(root / "manifest.json", {"pairs": ab.manifest(self.plan)["pairs"]})
+            for point in self.plan["points"]:
+                # Vary the denominators so averaging IPCs first gives different ratios.
+                scale = 2 if point["name"] == "ab_2" else 1
+                counts = {
+                    "full1_h0": (200 * scale,), "full1_h1": (400,),
+                    "solo_a_h0": (160 * scale, 0), "solo_a_h1": (0, 200),
+                    "solo_b_h0": (100, 0), "solo_b_h1": (0, 160),
+                    "pair_a": (80, 150), "pair_b": (90, 80),
+                }
+                for scenario, commits in counts.items():
+                    out = root / "runs" / point["name"] / scenario / "m5out"
+                    out.mkdir(parents=True)
+                    stats = ["system.cpu.numCycles 100"]
+                    stats.extend(f"system.cpu.commit.instsCommitted::{i} {count}"
+                                 for i, count in enumerate(commits))
+                    (out / "stats.txt").write_text("\n".join(stats))
+            with patch.object(ab.analyze, "audit_pair_configs", return_value={}), \
+                    patch("builtins.print"):
+                ab.report(root, self.plan)
+
+            summary = (root / "results/summary.md").read_text()
+            self.assertIn("| D_max A | D_max B | U A | U B |", summary)
+            self.assertIn("| 2.5000 | 1.8000 |", summary)
+            self.assertIn("| ab | 0 (a) | A | 3.3333 | 2.6667 | 0.8000 | 0.3333 | 26.67% |", summary)
+            self.assertIn("| ab | 1 (b) | B | 4.0000 | 1.6000 | 0.8000 | 0.5000 | 20.00% |", summary)
+            self.assertIn("| equal_group_mean | 0 | A | 2.6667 | 2.1333 | 0.8000 | "
+                          "0.4167 | 33.33% |", summary)
+            with (root / "results/weighted_threads.csv").open() as stream:
+                rows = {(r["workload"], r["thread_id"]): r for r in csv.DictReader(stream)}
+            self.assertEqual(len(rows), 6)
+            self.assertEqual(rows["bc", "1"]["thread"], "c")
+            self.assertAlmostEqual(float(rows["ab", "0"]["e_i_b"]), 0.3)
+            self.assertAlmostEqual(float(rows["equal_group_mean", "0"]["s_i_a"]), 5 / 12)
+
+            self.assertIn("Normalized IPC (Full IPC = 1.0)", summary)
+            self.assertIn("| Full | Solo | Pair | S_i | E_i | U | F_min |", summary)
+            self.assertIn("| ab | 0 (a) | A | 1.0000 | 0.8000 | 0.2667 | 0.3333 | "
+                          "26.67% | 2.5000 | 0.3333 |", summary)
+            self.assertIn("| ab | 1 (b) | B | 1.0000 | 0.4000 | 0.2000 | 0.5000 | "
+                          "20.00% | 1.8000 | 0.5000 |", summary)
+            self.assertIn("| equal_group_mean | 1 | A | 1.0000 | 0.5000 | 0.3750 | "
+                          "0.7500 | 37.50% | 2.0000 | 0.4167 |", summary)
+            with (root / "results/normalized_ipc.csv").open() as stream:
+                normalized = {(r["workload"], r["thread_id"], r["mode"]): r
+                              for r in csv.DictReader(stream)}
+            self.assertEqual(len(normalized), 12)
+            for row in normalized.values():
+                self.assertEqual(float(row["full_norm"]), 1.0)
+                self.assertEqual(row["pair_norm"], row["e_i"])
+            # Mean of 100/200 and 100/400 with weights 1:2, before averaging groups.
+            self.assertAlmostEqual(float(normalized["ab", "0", "B"]["solo_norm"]), 1 / 3)
+            overall = normalized["equal_group_mean", "0", "B"]
+            self.assertAlmostEqual(float(overall["solo_norm"]), 5 / 12)
+            self.assertAlmostEqual(float(overall["pair_norm"]), 0.375)
 
 
 if __name__ == "__main__":
