@@ -299,6 +299,8 @@ MessageBuffer::enqueue(MsgPtr message, Tick current_time, Tick delta,
     assert(m_consumer != NULL);
     m_consumer->scheduleEventAbsolute(arrival_time);
     m_consumer->storeEventInfo(m_vnet_id);
+    if (enqueueObserver)
+        enqueueObserver(*message, arrival_time);
 }
 
 Tick

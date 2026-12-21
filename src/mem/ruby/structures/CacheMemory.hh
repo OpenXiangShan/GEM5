@@ -64,8 +64,12 @@
 namespace gem5
 {
 
+namespace replacement_policy { class XSDRRIP; }
+
 namespace ruby
 {
+
+class XSMicroArchAdapter;
 
 class CacheMemory : public SimObject
 {
@@ -103,6 +107,10 @@ class CacheMemory : public SimObject
 
     // find an unused entry and sets the tag appropriate for the address
     AbstractCacheEntry* allocate(Addr address, AbstractCacheEntry* new_entry);
+    AbstractCacheEntry* allocate(Addr address, AbstractCacheEntry* entry,
+                                 bool request, bool release, bool prefetch);
+    void touchTransaction(AbstractCacheEntry* entry, bool normal_request,
+                          bool release, bool prefetch);
     void allocateVoid(Addr address, AbstractCacheEntry* new_entry)
     {
         allocate(address, new_entry);
@@ -149,6 +157,7 @@ class CacheMemory : public SimObject
 
     bool checkResourceAvailable(CacheResourceType res, Addr addr);
     void recordRequestType(CacheRequestType requestType, Addr addr);
+    Cycles xsDemandIssueDelay(Addr addr);
 
     // hardware transactional memory
     void htmAbortTransaction();
@@ -162,6 +171,8 @@ class CacheMemory : public SimObject
     Addr getAddressAtIdx(int idx) const;
 
   private:
+    void installEntry(Addr address, AbstractCacheEntry* entry);
+
     // convert a Address to its location in the cache
     int64_t addressToCacheSet(Addr address) const;
 
@@ -186,10 +197,12 @@ class CacheMemory : public SimObject
     /** We use the replacement policies from the Classic memory system. */
     replacement_policy::Base *m_replacementPolicy_ptr;
 
+    replacement_policy::XSDRRIP *const xsReplacement;
     BankedArray dataArray;
     BankedArray tagArray;
     ALUFreeListArray atomicALUArray;
 
+    XSMicroArchAdapter *const xsAdapter;
     int m_level;
     int m_cache_size;
     int m_cache_num_sets;

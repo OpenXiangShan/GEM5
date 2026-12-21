@@ -224,6 +224,8 @@ structure (CacheMemory, external = "yes") {
   AbstractCacheEntry getNullEntry();
   AbstractCacheEntry allocate(Addr, AbstractCacheEntry);
   AbstractCacheEntry allocate(Addr, AbstractCacheEntry, bool);
+  AbstractCacheEntry allocate(Addr, AbstractCacheEntry, bool, bool, bool);
+  void touchTransaction(AbstractCacheEntry, bool, bool, bool);
   void allocateVoid(Addr, AbstractCacheEntry);
   void deallocate(Addr);
   AbstractCacheEntry lookup(Addr);
@@ -234,6 +236,7 @@ structure (CacheMemory, external = "yes") {
   void setMRU(Addr, int);
   void setMRU(AbstractCacheEntry);
   void recordRequestType(CacheRequestType, Addr);
+  Cycles xsDemandIssueDelay(Addr);
   bool checkResourceAvailable(CacheResourceType, Addr);
 
   // hardware transactional memory
