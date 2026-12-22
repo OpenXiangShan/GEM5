@@ -14,9 +14,6 @@ import time
 
 REPO = Path(__file__).resolve().parents[4]
 IMAGE_DIR = Path("/nfs/share/gem5_ci/matrix")
-REFERENCE = Path(
-    "/nfs/share/gem5_ci/ref/matrix/af9d4ce51fc2/riscv64-nemu-interpreter-so"
-)
 REQUIRED_CAPABILITIES = 3  # xsai-blas RVV and AME
 # Run larger cases first when fewer workers are available.
 CASES = (
@@ -167,7 +164,14 @@ def run(args):
     resource.setrlimit(resource.RLIMIT_CORE, (0, core_limit))
     images = select_images(args.image_dir.resolve(), args.case)
     binary = args.gem5.resolve()
-    reference = args.reference.resolve()
+    reference = args.reference
+    if reference is None:
+        output_path = subprocess.check_output(
+            [sys.executable, REPO / "util/nemu_ref/resolve.py", "matrix"],
+            text=True,
+        )
+        reference = Path(output_path.strip())
+    reference = reference.resolve()
     for path in (binary, reference):
         if not path.is_file():
             raise FileNotFoundError(path)
@@ -246,7 +250,7 @@ def main():
     runner.add_argument(
         "--gem5", type=Path, default=REPO / "build/RISCV_MATRIX/gem5.opt"
     )
-    runner.add_argument("--reference", type=Path, default=REFERENCE)
+    runner.add_argument("--reference", type=Path)
     runner.add_argument("--image-dir", type=Path, default=IMAGE_DIR)
     runner.add_argument("--jobs", type=int, default=2)
     runner.add_argument("--timeout", type=int, default=1800)

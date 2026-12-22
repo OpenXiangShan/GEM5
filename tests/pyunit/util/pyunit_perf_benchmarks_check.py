@@ -692,14 +692,13 @@ class RunnerTest(unittest.TestCase):
             enable_bpu_profiler=False,
         )
         xscc = MODULE.resolve_benchmark("xscc-spec06-1.0c")
-        mode = MODULE.CHECKPOINT_MODES[xscc.mode]
-        self.assertEqual(mode.reference.parent.name, "normal-dedup-32g")
-        with patch.dict(
-            MODULE.CHECKPOINT_MODES, {xscc.mode: replace(mode, reference=ref)}
-        ):
+        with patch(
+            "ci.run_perf_ci.subprocess.check_output", return_value=str(ref)
+        ) as resolve:
             _, extra, env, _ = prepare_command(self.root, xscc, args)
-            self.assertEqual(env["GCBV_REF_SO"], str(ref))
-            self.assertEqual(extra, ["--enable-mem-dedup", "--mem-size=32GB"])
+        self.assertEqual(resolve.call_args.args[0][-1], "normal-dedup-32g")
+        self.assertEqual(env["GCBV_REF_SO"], str(ref))
+        self.assertEqual(extra, ["--enable-mem-dedup", "--mem-size=32GB"])
         smt = MODULE.resolve_benchmark("gcc16-spec17-smt-1.0c")
         with patch(
             "ci.run_perf_ci.subprocess.check_output", return_value=str(ref)

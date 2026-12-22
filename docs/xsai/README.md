@@ -27,7 +27,7 @@ Matrix 的私有 Cache 当前需要接入 classic L2。`--raw-cpt` 用于平坦�
 Matrix 版本的 GEM5 使用 1544 字节寄存器布局的 NEMU REF，即使运行时关闭 Matrix 后端也是如此。共享 CI 服务器可直接使用下面的 REF，其他环境可换成本地编译的共享库。
 
 ```bash
-export GCBV_REF_SO=/nfs/share/gem5_ci/ref/matrix/af9d4ce51fc2/riscv64-nemu-interpreter-so
+GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py matrix)"
 ./build/RISCV_MATRIX/gem5.opt -r -d m5out/matrix-difftest \
     configs/example/kmhv2.py --matrix --classic-l2 \
     --raw-cpt --generic-rv-cpt="$image" --warmup-insts-no-switch=0 \
@@ -39,7 +39,10 @@ export GCBV_REF_SO=/nfs/share/gem5_ci/ref/matrix/af9d4ce51fc2/riscv64-nemu-inter
 
 ### 自行编译 Matrix REF
 
-共享 REF 使用 NEMU `af9d4ce51fc2`。从 GEM5 根目录执行下面的命令，在新目录 `../NEMU-matrix` 中按版本清单检出 NEMU 和四个依赖。构建需要 `jq`、`flex` 和 `bison`。[NEMU 提交](https://github.com/OpenXiangShan/NEMU/commit/af9d4ce51fc2087156b09f26d64a8e1cfb83332f) · [版本清单](../../util/nemu_ref/lock.json)
+Matrix 与其他变体共用 [NEMU 版本和依赖](../../util/nemu_ref/lock.json)，
+[Matrix 配置](../../util/nemu_ref/matrix.config) 指定 AME 参数和控制状态。
+从 GEM5 根目录执行以下命令，在新目录 `../NEMU-matrix` 中准备源码和依赖。
+构建需要 `jq`、`flex` 和 `bison`。
 
 ```bash
 set -e
@@ -47,7 +50,6 @@ lock="$PWD/util/nemu_ref/lock.json"
 git clone --no-checkout "$(jq -r .repository "$lock")" ../NEMU-matrix
 cd ../NEMU-matrix
 git checkout --detach "$(jq -r .commit "$lock")"
-export NEMU_HOME="$PWD"
 
 clone_dep() {
     git clone --no-checkout "https://github.com/$2.git" "$1"
@@ -58,20 +60,11 @@ clone_dep resource/gcpt_restore OpenXiangShan/LibCheckpointAlpha
 clone_dep resource/LibCheckpoint OpenXiangShan/LibCheckpoint
 clone_dep resource/nanopb nanopb/nanopb
 
-cat > matrix.config <<'EOF'
-CONFIG_RV_AME=y
-CONFIG_RV_AME_TLEN=65536
-CONFIG_RV_AME_TRLEN=512
-CONFIG_RV_AME_MLEN=32
-CONFIG_RV_AME_MSYNC_32=y
-CONFIG_DIFFTEST_AMU_CTRL=y
-CONFIG_TVAL_EX_II=y
-EOF
-cat "configs/$(jq -r .base_defconfig "$lock")" matrix.config > configs/riscv64-gem5-matrix-ref_defconfig
-make riscv64-gem5-matrix-ref_defconfig
-diff -u <(sort matrix.config) <(grep -Fxf matrix.config .config | sort)
-make -j32
-export GCBV_REF_SO="$NEMU_HOME/build/riscv64-nemu-interpreter-so"
+cd - >/dev/null
+root="$(mktemp -d)"
+python3 util/nemu_ref/build.py --source ../NEMU-matrix --variant matrix \
+    --output "$root/$(jq -r .release "$lock")" --jobs 32
+GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py matrix --root "$root")"
 ```
 
 ## 访存与同步
