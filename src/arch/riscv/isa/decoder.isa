@@ -586,6 +586,26 @@ decode QUADRANT {
                 0x1: fence_i({{
                 }}, uint64_t, IsNonSpeculative, IsSerializeAfter, No_OpClass);
             }
+            0x2: decode RD {
+                0x0: decode FUNCT12 {
+                    0x4: CBMOp::cbo_zero({{
+                        auto pm = (PrivilegeMode)xc->readMiscReg(MISCREG_PRV);
+                        bool virt = xc->readMiscReg(MISCREG_VIRMODE);
+                        bool men = bits(xc->readMiscReg(MISCREG_MENVCFG), 7);
+                        bool sen = bits(xc->readMiscReg(MISCREG_SENVCFG), 7);
+                        bool hen = bits(xc->readMiscReg(MISCREG_HENVCFG), 7);
+                        if ((pm != PRV_M && !men) ||
+                            (!virt && pm == PRV_U && !sen)) {
+                            return std::make_shared<IllegalInstFault>(
+                                "cbo.zero disabled by envcfg", machInst);
+                        }
+                        if (virt && (!hen || (pm == PRV_U && !sen))) {
+                            return std::make_shared<HVFault>();
+                        }
+                        Mem = 0;
+                    }}, mem_flags=[CACHE_BLOCK_ZERO]);
+                }
+            }
         }
 
         0x04: decode FUNCT3 {
@@ -2428,9 +2448,22 @@ decode QUADRANT {
         }}, IsDirectControl, IsUncondControl);
 
         0x1c: decode FUNCT3 {
-            format LoadH {
-                0x04:  decode HFUNCT2{
-                    0x643: hlvx_hu({{
+            0x4: decode FUNCT7 {
+                format MopOp {
+                    // MOP.R fixes bits 24:22 to 111; bits 21:20 are its number.
+                    0x40, 0x42, 0x44, 0x46,
+                    0x60, 0x62, 0x64, 0x66: decode RS2 {
+                        0x1c, 0x1d, 0x1e, 0x1f: mop_r({{
+                            Rd = 0;
+                        }});
+                    }
+                    0x41, 0x43, 0x45, 0x47,
+                    0x61, 0x63, 0x65, 0x67: mop_rr({{
+                        Rd = 0;
+                    }});
+                }
+                default: decode HFUNCT2 {
+                    0x643: LoadH::hlvx_hu({{
                         Rd = Mem_uh;
                     }},inst_flags = IsHInst);
                 }
