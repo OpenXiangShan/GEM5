@@ -430,7 +430,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
 {
     auto *mshr = deferred.mshr;
     deferred.retryAt = clockEdge(Cycles(1));
-    if (mshr->releaseBuffer || mshr->victimPending) {
+    if (mshr->writeCleanBuffer || mshr->victimPending) {
         return false;
     }
     PacketPtr pkt = mshr->refillBuffer.get();
@@ -1799,7 +1799,7 @@ Cache::doTimingSupplyResponse(PacketPtr req_pkt, const uint8_t *blk_data,
 uint32_t
 Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
                    bool is_deferred, bool pending_inval, MSHR *deferring_mshr,
-                   PacketPtr release)
+                   PacketPtr write_clean)
 {
     DPRINTF(CacheVerbose, "%s: for %s, deferred: %i\n", __func__, pkt->print(), is_deferred);
     // deferred snoops can only happen in timing mode
@@ -1872,20 +1872,22 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
 
     bool respond = false;
     bool blk_valid = blk && blk->isValid();
-    if (release && pkt->isRead() && pkt->needsResponse() &&
+    if (write_clean && pkt->isRead() && pkt->needsResponse() &&
         !pkt->cacheResponding() && !pkt->mustCheckAbove() &&
         !(blk_valid && blk->isSet(CacheBlk::DirtyBit))) {
-        assert(is_timing && !is_deferred && release->cmd == MemCmd::WriteClean);
+        assert(is_timing && !is_deferred &&
+               write_clean->cmd == MemCmd::WriteClean);
         pkt->setCacheResponding();
-        if (!release->hasSharers()) {
+        if (!write_clean->hasSharers()) {
             pkt->setResponderHadWritable();
         }
         if (!invalidate && !pkt->req->isUncacheable()) {
             pkt->setHasSharers();
-            release->setHasSharers();
+            write_clean->setHasSharers();
         }
         DPRINTF(Cache, "Supplying %s from pending companion\n", pkt->print());
-        doTimingSupplyResponse(pkt, release->getConstPtr<uint8_t>(), false, false);
+        doTimingSupplyResponse(pkt, write_clean->getConstPtr<uint8_t>(),
+                               false, false);
     }
     DPRINTF(Cache, "pkt %s is clean: %i\n", pkt->print(), pkt->isClean());
     if (pkt->isClean()) {
@@ -2111,7 +2113,7 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
         return;
     }
 
-    PacketPtr release = mshr ? mshr->releaseBuffer.get() : nullptr;
+    PacketPtr write_clean = mshr ? mshr->writeCleanBuffer.get() : nullptr;
     // A discarded prefetch fill is only a coherence holder retirement; it
     // never held a valid or writable copy to serve snoopers.
     WriteQueueEntry *wb_entry = writeBuffer.findMatch(blk_addr, is_secure);
@@ -2131,10 +2133,10 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
         assert(wb_pkt->isEviction() || wb_pkt->cmd == MemCmd::WriteClean);
         if (inclusiveVictimProbe && wb_pkt->cmd == MemCmd::WriteClean &&
             isReservedVictimLine(blk_addr, is_secure)) {
-            release = wb_pkt;
+            write_clean = wb_pkt;
         }
         if (inclusiveVictimProbe && mshr && mshr->matchesWriteClean(wb_pkt)) {
-            release = wb_pkt;
+            write_clean = wb_pkt;
         }
 
         if (pkt->isEviction()) {
@@ -2197,7 +2199,7 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
     // request is non-exclusive or if the writeback is
     // exclusive.
     uint32_t snoop_delay = handleSnoop(pkt, blk, true, false, false, nullptr,
-                                       release);
+                                       write_clean);
 
     // Override what we did when we first saw the snoop, as we now
     // also have the cost of the upwards snoops to account for

@@ -758,17 +758,17 @@ BaseCache::bufferWriteClean(PacketPtr pkt)
     }
     auto *mshr = mshrQueue.findMatch(pkt->getBlockAddr(blkSize),
                                      pkt->isSecure());
-    if (!mshr || !mshr->matchesWriteClean(pkt) || mshr->releaseBuffer) {
+    if (!mshr || !mshr->matchesWriteClean(pkt) || mshr->writeCleanBuffer) {
         return nullptr;
     }
-    mshr->releaseBuffer.reset(pkt);
+    mshr->writeCleanBuffer.reset(pkt);
     return mshr;
 }
 
 bool
 BaseCache::canDrainWriteClean(const MSHR &mshr)
 {
-    PacketPtr pkt = mshr.releaseBuffer.get();
+    PacketPtr pkt = mshr.writeCleanBuffer.get();
     assert(pkt && mshr.matchesWriteClean(pkt));
     const int slice = getSliceIdx(pkt->getAddr());
     return mshr.inService && !writeBuffer.isFull() &&
@@ -779,7 +779,7 @@ void
 BaseCache::drainWriteClean(MSHR &mshr)
 {
     assert(canDrainWriteClean(mshr));
-    recvTimingReq(mshr.releaseBuffer.release());
+    recvTimingReq(mshr.writeCleanBuffer.release());
 }
 
 bool

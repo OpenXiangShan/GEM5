@@ -39,11 +39,11 @@ L2CacheSlice::L2CacheSliceStats::L2CacheSliceStats(statistics::Group *parent)
       ADD_STAT(l1ReqPipeDirSramStall, statistics::units::Count::get(),
                "Number of DirSram stalls in L2MainPipe for L1 MSHR requests"),
       ADD_STAT(writeCleanAccepted, statistics::units::Count::get(),
-               "Companion WriteCleans accepted into MSHR release slots"),
+               "Companion WriteCleans accepted into MSHR WriteClean buffers"),
       ADD_STAT(writeCleanRetries, statistics::units::Count::get(),
-               "Unsuccessful attempts to drain MSHR release slots"),
+               "Unsuccessful attempts to drain MSHR WriteClean buffers"),
       ADD_STAT(writeCleanDrained, statistics::units::Count::get(),
-               "Companion WriteCleans issued from MSHR release slots")
+               "Companion WriteCleans issued from MSHR WriteClean buffers")
 {
 }
 
@@ -131,25 +131,26 @@ L2CacheSlice::processResponses()
         ready_responses.pop_front();
     }
 
-    if (!pendingReleases.empty()) {
-        auto *mshr = pendingReleases.front();
-        pendingReleases.pop_front();
-        PacketPtr release = mshr->releaseBuffer.get();
+    if (!pendingWriteCleans.empty()) {
+        auto *mshr = pendingWriteCleans.front();
+        pendingWriteCleans.pop_front();
+        PacketPtr write_clean = mshr->writeCleanBuffer.get();
         if (cache_accessor->canDrainWriteClean(*mshr) &&
             reqArb.arbitrate(TaskSource::L1WQ, curCycle()) &&
-            mainPipe.isTaskAvailable(release, TaskSource::L1WQ)) {
-            DPRINTF(L2CacheSlice, "Draining companion %s\n", release->print());
-            mainPipe.buildTask(release, TaskSource::L1WQ);
+            mainPipe.isTaskAvailable(write_clean, TaskSource::L1WQ)) {
+            DPRINTF(L2CacheSlice, "Draining companion %s\n",
+                    write_clean->print());
+            mainPipe.buildTask(write_clean, TaskSource::L1WQ);
             scheduleTickMainPipe();
             cache_accessor->drainWriteClean(*mshr);
             ++stats.writeCleanDrained;
         } else {
-            pendingReleases.push_back(mshr);
+            pendingWriteCleans.push_back(mshr);
             ++stats.writeCleanRetries;
         }
     }
 
-    if ((!ready_responses.empty() || !pendingReleases.empty()) &&
+    if ((!ready_responses.empty() || !pendingWriteCleans.empty()) &&
         !processResponsesEvent.scheduled()) {
         schedule(processResponsesEvent, nextCycle());
     }
@@ -201,7 +202,7 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
         if (auto *mshr = cache_accessor->bufferWriteClean(pkt)) {
             DPRINTF(L2CacheSlice, "Accepted companion %s blocked=%d buffered=%d\n",
                     pkt->print(), inner_cache_blocked, requestBuffer.size());
-            pendingReleases.push_back(mshr);
+            pendingWriteCleans.push_back(mshr);
             ++stats.writeCleanAccepted;
             if (!processResponsesEvent.scheduled()) {
                 schedule(processResponsesEvent, nextCycle());

@@ -85,7 +85,9 @@ class MSHR : public QueueEntry, public Printable
 
   public:
     std::unique_ptr<Packet> refillBuffer;
-    std::unique_ptr<Packet> releaseBuffer;
+    // Accept the companion WriteClean even when L2 is blocked so the
+    // clean request and the upstream write queue can both make progress.
+    std::unique_ptr<Packet> writeCleanBuffer;
     bool victimPending = false;
 
     enum class AllocationOwner

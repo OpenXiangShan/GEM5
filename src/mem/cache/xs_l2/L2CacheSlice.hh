@@ -73,7 +73,7 @@ class L2CacheSlice : public CacheWrapper
 
     // For response pipeline logic
     std::deque<PacketPtr> ready_responses;
-    std::deque<MSHR *> pendingReleases;
+    std::deque<MSHR *> pendingWriteCleans;
 
     BaseCache* cache_accessor = nullptr;
 
