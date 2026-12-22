@@ -1297,7 +1297,7 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
             if (walker->l2tlb == nullptr)
                 panic("walker->l2tlb is none\n");
             
-            if (deferPtwLevelRead(twoStageLevel, nextRead, oldSize, flags, oldRead)) {
+            if (deferPtwLevelRead(currentPtwResourceLevel(), nextRead, oldSize, flags, oldRead)) {
                 read = nullptr;
                 walker->retryPtwLevelBlockedStates();
                 return fault;
