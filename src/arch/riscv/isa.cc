@@ -83,6 +83,8 @@ namespace RiscvISA
     [MISCREG_IMPID]         = "IMPID",
     [MISCREG_HARTID]        = "HARTID",
     [MISCREG_STATUS]        = "STATUS",
+    // Zicfilp architectural ELP state, maintained by O3 Commit.
+    [MISCREG_ZICFILP_ELP]   = "ZICFILP_ELP",
     [MISCREG_IP]            = "IP",
     [MISCREG_IE]            = "IE",
     [MISCREG_CYCLE]         = "CYCLE",
@@ -191,6 +193,8 @@ namespace RiscvISA
     [MISCREG_MTVEC]         = "MTVEC",
     [MISCREG_MCOUNTEREN]    = "MCOUNTEREN",
     [MISCREG_MENVCFG]       = "MENVCFG",
+    // Zicfilp MLPE CSR mapping.
+    [MISCREG_MSECCFG]       = "MSECCFG",
     [MISCREG_MSCRATCH]      = "MSCRATCH",
     [MISCREG_MEPC]          = "MEPC",
     [MISCREG_MCAUSE]        = "MCAUSE",
@@ -828,6 +832,11 @@ ISA::setMiscReg(int misc_reg, RegVal val)
                 evaluateSstcTimers();
             }
             break;
+          // Zicfilp MLPE is the implemented mseccfg field. Preserve only
+          // this field in the current GEM5 security-configuration model.
+          case MISCREG_MSECCFG:
+            setMiscRegNoEffect(misc_reg, val & MSECCFG_MLPE);
+            break;
           case MISCREG_IP:
             {
                 auto ic = dynamic_cast<RiscvISA::Interrupts *>(
@@ -1101,6 +1110,21 @@ ISA::unserialize(CheckpointIn &cp)
 {
     DPRINTF(Checkpoint, "Unserializing Riscv Misc Registers\n");
     UNSERIALIZE_CONTAINER(miscRegFile);
+    // Zicfilp: pre-extension checkpoints lack two slots in the middle of
+    // the register file. Restore their positions before timer/Matrix fixups.
+    size_t expectedRegs = NUM_MISCREGS;
+#if GEM5_ENABLE_MATRIX
+    if (!cp.entryExists(Serializable::currentSection(), "matrix_checkpoint_version")) {
+        expectedRegs -= (MISCREG_HSTATUS - MISCREG_XMCSR) +
+                        (MISCREG_MCFG7 - MISCREG_MCFG0 + 1);
+    }
+#endif
+    if (miscRegFile.size() <= expectedRegs - 2) {
+        if (miscRegFile.size() > MISCREG_ZICFILP_ELP)
+            miscRegFile.insert(miscRegFile.begin() + MISCREG_ZICFILP_ELP, 0);
+        if (miscRegFile.size() > MISCREG_MSECCFG)
+            miscRegFile.insert(miscRegFile.begin() + MISCREG_MSECCFG, 0);
+    }
 #if GEM5_ENABLE_MATRIX
     unserializeMatrixState(cp);
 #else

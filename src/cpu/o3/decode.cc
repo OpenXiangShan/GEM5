@@ -43,7 +43,10 @@
 #include <queue>
 
 #include "arch/generic/pcstate.hh"
+#include "arch/riscv/faults.hh"
 #include "arch/riscv/insts/fusion.hh"
+#include "arch/riscv/insts/static_inst.hh"
+#include "arch/riscv/regs/misc.hh"
 #include "base/trace.hh"
 #include "config/the_isa.hh"
 #include "cpu/inst_seq.hh"
@@ -51,6 +54,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/trace/TraceRecoveryRules.hh"
+#include "cpu/o3/zicfilp.hh"
 #include "debug/Activity.hh"
 #include "debug/Counters.hh"
 #include "debug/Decode.hh"
@@ -165,6 +169,7 @@ Decode::startupStage()
 void
 Decode::clearStates(ThreadID tid)
 {
+    speculativeELP[tid] = false;
     decodedBranchHistory[tid].clear();
     if (compactionEnabled) {
         assert(tid == 0);
@@ -177,6 +182,11 @@ void
 Decode::resetStage()
 {
     _status = Inactive;
+    // Zicfilp: initial startup and CPU takeover have no in-flight redirects.
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        speculativeELP[tid] = cpu->getContext(tid)->readMiscRegNoEffect(
+            RiscvISA::MISCREG_ZICFILP_ELP);
+    }
     if (compactionEnabled) {
         compactionBuffer.clear();
         nextCompactionBundle = 0;
@@ -498,8 +508,24 @@ Decode::squash(ThreadID tid)
 {
     DPRINTF(Decode, "[tid:%i] Squashing.\n",tid);
 
+    // Zicfilp: as in XiangShan CtrlBlock, recover from the redirecting
+    // instruction. An older LPAD may still be waiting to retire.
+    const auto &info = fromCommit->commitInfo[tid];
+    if (info.mispredictInst) {
+        const auto raw = zicfilpInstBits(info.mispredictInst->staticInst);
+        speculativeELP[tid] = isZicfilpJalr(raw) &&
+                              isZicfilpEnabled(cpu->getContext(tid));
+    } else if (info.squashCause == SquashCause::SquashAfter ||
+               info.squashCause == SquashCause::ThreadContext) {
+        // A committed xRET has already restored the target's ELP.
+        speculativeELP[tid] = cpu->getContext(tid)->readMiscReg(
+            RiscvISA::MISCREG_ZICFILP_ELP) != 0;
+    } else {
+        // Traps and memory replays do not establish a new LP_EXPECTED.
+        speculativeELP[tid] = false;
+    }
+
     if (compactionEnabled) {
-        const auto &info = fromCommit->commitInfo[tid];
         const size_t queued = compactionBuffer.size();
         for (size_t i = 0; i < queued; ++i) {
             auto entry = compactionBuffer.front();
@@ -994,6 +1020,27 @@ Decode::recordCompactionDecode(const DynInstPtr &inst)
 #endif
 }
 
+// Zicfilp: as in SpecZicfilp, only accepted slots consume speculativeELP.
+// The next slot sees this slot's result, including within one bundle.
+void
+Decode::checkSpecZicfilp(const DynInstPtr &inst)
+{
+    const ThreadID tid = inst->threadNumber;
+    const bool enabled = isZicfilpEnabled(cpu->getContext(tid));
+    const uint32_t raw = zicfilpInstBits(inst->staticInst);
+    const bool expected = enabled && speculativeELP[tid];
+    const bool valid = expected && isZicfilpLPAD(raw, inst->pcState().instAddr());
+    if (isZicfilpEncoding(raw))
+        inst->setZicfilpLPAD(valid);
+    if (expected && !valid && canRaiseZicfilp(inst->getFault()))
+        inst->fault = std::make_shared<RiscvISA::ZicfilpSoftwareCheckFault>();
+    if (expected) {
+        DPRINTF(Decode, "SpecZicfilp [sn:%llu] PC %s LPADValid=%d\n",
+                inst->seqNum, inst->pcState(), valid);
+    }
+    speculativeELP[tid] = enabled && isZicfilpJalr(raw);
+}
+
 void
 Decode::decodeCompactedInsts(unsigned &raw, unsigned &discarded,
                             unsigned &fused, CompactionStop &stop)
@@ -1024,6 +1071,9 @@ Decode::decodeCompactedInsts(unsigned &raw, unsigned &discarded,
             return;
         }
 
+        // Zicfilp: a missing pad must prevent fusion. A fused pair has no
+        // control instruction, so its second slot cannot consume or set ELP.
+        checkSpecZicfilp(first.inst);
         StaticInstPtr prepared;
         CompactionEntry second;
         if (scanned + 1 < window && compactionBuffer.size() > 1) {
@@ -1252,6 +1302,8 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
 
             continue;
         }
+
+        checkSpecZicfilp(inst);
 
         // Also check if instructions have no source registers.  Mark
         // them as ready to issue at any time.  Not sure if this check

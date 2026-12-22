@@ -84,6 +84,8 @@ enum ExceptionCode : uint64_t
     LOAD_PAGE = 13,
     STORE_PAGE = 15,
     AMO_PAGE = 15,
+    // Zicfilp forward-edge landing-pad software check.
+    SOFTWARE_CHECK = 18,
     INST_G_PAGE = 20,
     LOAD_G_PAGE = 21,
     VIRTUAL_INST = 22,
@@ -270,6 +272,19 @@ class BreakpointFault : public RiscvFault
 
     RegVal trap_value() const override { return pcState.pc(); }
     void invokeSE(ThreadContext *tc, const StaticInstPtr &inst) override;
+};
+
+// Zicfilp software-check fault. The forward-edge landing-pad failure uses
+// xtval=2 as specified by the Zicfilp architecture.
+class ZicfilpSoftwareCheckFault : public RiscvFault
+{
+  public:
+    ZicfilpSoftwareCheckFault()
+        : RiscvFault("Zicfilp software-check", FaultType::OTHERS,
+                     SOFTWARE_CHECK)
+    {}
+
+    RegVal trap_value() const override { return 2; }
 };
 
 class SyscallFault : public RiscvFault

@@ -150,6 +150,8 @@ RiscvFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
         const ExceptionCode _delivered_code = isInterrupt() && trap_to_vs
             ? vsInterruptCause(_code) : _code;
 
+        // Zicfilp: snapshot archELP before switching to the handler bank.
+        const bool archELP = tc->readMiscRegNoEffect(MISCREG_ZICFILP_ELP);
         // Set fault registers and status
         MiscRegIndex cause, epc, tvec, tval;
         int v = status.mprv ? status.mpv : tc->readMiscReg(MISCREG_VIRMODE);
@@ -172,6 +174,7 @@ RiscvFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
                       vsstatus.spp = pp;
                       vsstatus.spie = vsstatus.sie;
                       vsstatus.sie = 0;
+                      vsstatus.spelp = archELP;
                   }
 
                   tc->setMiscReg(MISCREG_VIRMODE, 1);
@@ -190,6 +193,7 @@ RiscvFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
                   status.spp = pp;
                   status.spie = status.sie;
                   status.sie = 0;
+                  status.spelp = archELP;
                   hstatus.gva =
                       (!isInterrupt()) && (_code == INST_G_PAGE || _code == LOAD_G_PAGE || _code == STORE_G_PAGE ||
                                            ((v) && ((0 <= _code && _code <= 7 && _code != 2) || _code == INST_PAGE ||
@@ -217,6 +221,7 @@ RiscvFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
             status.mpp = pp;
             status.mpie = status.mie;
             status.mie = 0;
+            status.mpelp = archELP;
             status.gva =
                 (!isInterrupt()) && (_code == INST_G_PAGE || _code == LOAD_G_PAGE || _code == STORE_G_PAGE ||
                                      ((v) && ((0 <= _code && _code <= 7 && _code != 2) || _code == INST_PAGE ||
@@ -255,6 +260,8 @@ RiscvFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
         tc->setMiscReg(MISCREG_STATUS, status);
         tc->setMiscReg(MISCREG_HSTATUS, hstatus);
         tc->setMiscRegNoEffect(MISCREG_VSSTATUS, vsstatus);
+        // Zicfilp handler execution begins with ELP cleared after xPELP save.
+        tc->setMiscRegNoEffect(MISCREG_ZICFILP_ELP, 0);
         // Temporarily mask NMI while we're in NMI handler. Otherweise, the
         // checkNonMaskableInterrupt will always return true and we'll be
         // stucked in an infinite loop.

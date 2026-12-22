@@ -72,6 +72,9 @@ enum MiscRegIndex
     MISCREG_IMPID,
     MISCREG_HARTID,
     MISCREG_STATUS,
+    // Zicfilp hidden architectural expected-landing-pad state. This is not
+    // software-visible and is checkpointed with the architectural register file.
+    MISCREG_ZICFILP_ELP,
     MISCREG_IP,
     MISCREG_IE,
     MISCREG_CYCLE,
@@ -180,6 +183,8 @@ enum MiscRegIndex
     MISCREG_MTVEC,
     MISCREG_MCOUNTEREN,
     MISCREG_MENVCFG,
+    // Zicfilp machine security configuration, including MLPE.
+    MISCREG_MSECCFG,
     MISCREG_MSCRATCH,
     MISCREG_MEPC,
     MISCREG_MCAUSE,
@@ -392,6 +397,8 @@ enum CSRIndex
     CSR_MCOUNTEREN = 0x306,
     CSR_MVIP = 0x309,
     CSR_MENVCFG = 0x30A,
+    // Zicfilp machine security configuration CSR.
+    CSR_MSECCFG = 0x747,
     CSR_MSTATEEN0 = 0x30C,
     CSR_MSTATEEN1 = 0x30D,
     CSR_MSTATEEN2 = 0x30E,
@@ -685,6 +692,8 @@ const std::map<int, CSRMetadata> CSRData = {
     {CSR_MTVEC, {"mtvec", MISCREG_MTVEC}},
     {CSR_MCOUNTEREN, {"mcounteren", MISCREG_MCOUNTEREN}},
     {CSR_MENVCFG, {"menvcfg", MISCREG_MENVCFG}},
+    // Zicfilp MLPE is exposed through mseccfg.
+    {CSR_MSECCFG, {"mseccfg", MISCREG_MSECCFG}},
     {CSR_MSTATEEN0, {"mstateen0", MISCREG_MSTATEEN0}},
     {CSR_MSTATEEN1, {"mstateen1", MISCREG_MSTATEEN1}},
     {CSR_MSTATEEN2, {"mstateen2", MISCREG_MSTATEEN2}},
@@ -849,7 +858,10 @@ const std::map<int, CSRMetadata> CSRData = {
  */
 BitUnion64(STATUS)
     Bitfield<63> sd;
-    Bitfield<62,40> wpri;
+    Bitfield<62,42> wpri;
+    // Zicfilp MPELP is bit 41 of mstatus.
+    Bitfield<41> mpelp;
+    Bitfield<40> wpri1;
     Bitfield<39> mpv;
     Bitfield<38> gva;
     Bitfield<37> mbe;
@@ -857,6 +869,8 @@ BitUnion64(STATUS)
     Bitfield<35, 34> sxl;
     Bitfield<33, 32> uxl;
     Bitfield<26, 25> ms;
+    // Zicfilp SPELP is bit 23 of mstatus/sstatus.
+    Bitfield<23> spelp;
     Bitfield<22> tsr;
     Bitfield<21> tw;
     Bitfield<20> tvm;
@@ -896,7 +910,10 @@ BitUnion64(VSSTATUS)
     Bitfield<63> sd;
     Bitfield<62,34> pad6;
     Bitfield<33,32> uxl;
-    Bitfield<31,20> pad5;
+    Bitfield<31,24> pad5;
+    // Zicfilp SPELP is also banked in vsstatus while V=1.
+    Bitfield<23> spelp;
+    Bitfield<22,20> pad5a;
     Bitfield<19> mxr;
     Bitfield<18> sum;
     Bitfield<17> pad4;
@@ -915,7 +932,10 @@ EndBitUnion(VSSTATUS)
 
 BitUnion32(VSSTATUS32)
     Bitfield<31> sd;
-    Bitfield<30,20> pad5;
+    Bitfield<30,24> pad5;
+    // Zicfilp SPELP in the RV32 vsstatus view.
+    Bitfield<23> spelp;
+    Bitfield<22,20> pad5a;
     Bitfield<19> mxr;
     Bitfield<18> sum;
     Bitfield<17> pad4;
@@ -984,7 +1004,11 @@ const uint64_t NEMU_SATP_MODE_MASK = (uint64_t)9<<(NEMU_SATP_ASID_LEN+NEMU_SATP_
 const uint64_t NEMU_SATP_ASID_MASK =  ((((uint64_t)1 <<(NEMU_SATP_ASID_LEN))-1)<<NEMU_SATP_PADDR_MAX_LEN);
 const uint64_t NEMU_SATP_PADDR_MASK =  (((uint64_t)1<<NEMU_SATP_PADDR_LEN)-1);
 const uint64_t NEMU_SATP_MASK = NEMU_SATP_MODE_MASK |NEMU_SATP_ASID_MASK | NEMU_SATP_PADDR_MASK;
-const uint64_t NEMU_MSTATUS_WMASK_BASE = (0x7e19aaUL);
+// Zicfilp adds SPELP (bit 23) and MPELP (bit 41) to mstatus.
+const RegVal STATUS_SPELP_MASK = 1ULL << 23;
+const RegVal STATUS_MPELP_MASK = 1ULL << 41;
+const uint64_t NEMU_MSTATUS_WMASK_BASE =
+    0x7e19aaUL | STATUS_SPELP_MASK | STATUS_MPELP_MASK;
 const uint64_t NEMU_MSTATUS_WMASK_RVH = (3UL << 38);
 const uint64_t NEMU_MSTATUS_WMASK_FS = (0x3UL << 13);
 const uint64_t NEMU_MSTATUS_WMASK_RVV = (3UL << 9);
@@ -994,11 +1018,12 @@ const uint64_t NEMU_MSTATUS_WMASK_RV_AME = (3UL << 25);
 const uint64_t NEMU_MSTATUS_WMASK =
     (NEMU_MSTATUS_WMASK_BASE | NEMU_MSTATUS_WMASK_FS |
      NEMU_MSTATUS_WMASK_RVH | NEMU_MSTATUS_WMASK_RVV);
-const uint64_t NEMU_SSTATUS_WMASK = NEMU_MSTATUS_WMASK & (0x80000003000de762UL);
+// Zicfilp SPELP (bit 23) is visible through sstatus/vsstatus.
+const uint64_t NEMU_SSTATUS_RMASK = 0x80000003000de762UL | STATUS_SPELP_MASK;
+const uint64_t NEMU_SSTATUS_WMASK = NEMU_MSTATUS_WMASK & NEMU_SSTATUS_RMASK;
 // const uint64_t NEMU_COUNTER_MASK = 0xffffffffULL;
 // const uint64_t NEMU_SSTATUS_WMASK = ((1 << 19) | (1 << 18) | (0x3 << 13) | (1 << 8) | (1 << 5) | (1 << 1) |(0x3
 // <<9));
-const uint64_t NEMU_SSTATUS_RMASK = 0x80000003000de762UL;
 const uint64_t NEMU_COUNTER_MASK = 0xffffffffULL;
 //const uint64_t NEMU_COUNTER_MASK = 0;
 
@@ -1012,7 +1037,12 @@ const uint64_t NEMU_HIP_RMASK = NEMU_HS_MASK;
 const uint64_t NEMU_HVIP_MASK = ((1 << 10) | (1 << 6) | (1 << 2));
 const uint64_t NEMU_VSIP_WMASK = (1 << 2);
 const uint64_t NEMU_MIDELEG_FORCED_MASK = ((1 << 12) | (1 << 10) | (1 << 6) | (1 << 2));
-const uint64_t NEMU_SENVCFG_WMASK = 0xF0ULL; // CBZE+CBCFE+CBIE, matches NEMU with CONFIG_RV_CBO=y.
+// Zicfilp LPE is bit 2 in the environment configuration CSRs.
+const RegVal MENVCFG_LPE = 1ULL << 2;
+const RegVal HENVCFG_LPE = 1ULL << 2;
+const RegVal SENVCFG_LPE = 1ULL << 2;
+const RegVal MSECCFG_MLPE = 1ULL << 10;
+const uint64_t NEMU_SENVCFG_WMASK = 0xF0ULL | SENVCFG_LPE;
 const RegVal STATUS_SD_MASK = 1ULL << ((sizeof(uint64_t) * 8) - 1);
 const RegVal STATUS_SXL_MASK = 3ULL << SXL_OFFSET;
 const RegVal STATUS_UXL_MASK = 3ULL << UXL_OFFSET;
@@ -1034,7 +1064,9 @@ const RegVal STATUS_SIE_MASK = 1ULL << 1;
 const RegVal MSTATUS_WMASK_FS = 0x3UL << 13;
 const RegVal MSTATUS_WMASK_RVH = 3UL << 38;
 const RegVal MSTATUS_WMASK_RVV = 3UL << 9;
-const RegVal MSTATUS_MASK = (0x7e79aaUL) | MSTATUS_WMASK_FS |
+// Zicfilp previous-ELP bits are writable through mstatus/sstatus.
+const RegVal MSTATUS_MASK = 0x7e79aaUL | STATUS_SPELP_MASK | STATUS_MPELP_MASK |
+                            MSTATUS_WMASK_FS |
                             MSTATUS_WMASK_RVH | MSTATUS_WMASK_RVV;
 const RegVal HSTATUS_MASK = ((1 << 22) | (1 << 21) | (1 << 20) | (1 << 18) | (0x3f << 12) | (1 << 9) | (1 << 8) |
                              (1 << 7) | (1 << 6) | (1 << 5));
@@ -1043,7 +1075,7 @@ const RegVal SSTATUS_MASK = STATUS_SD_MASK | STATUS_UXL_MASK |
                             STATUS_XS_MASK | STATUS_FS_MASK |
                             STATUS_VS_MASK |
                             STATUS_SPP_MASK | STATUS_SPIE_MASK |
-                            STATUS_SIE_MASK;
+                            STATUS_SIE_MASK | STATUS_SPELP_MASK;
 
 const RegVal MEI_MASK = 1ULL << 11;
 const RegVal SEI_MASK = 1ULL << 9;

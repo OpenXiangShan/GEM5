@@ -53,6 +53,7 @@
 #include <string>
 #include <utility>
 
+#include "arch/riscv/zicfilp.hh"
 #include "base/refcnt.hh"
 #include "base/trace.hh"
 #include "base/types.hh"
@@ -278,6 +279,8 @@ class DynInst : public ExecContext, public RefCounted
         HtmFromTransaction,
         IsEmptyMov,
         IsConstantFolded,
+        ZicfilpLPADValid,
+        ZicfilpHint,
         MaxFlags
     };
 
@@ -1160,8 +1163,19 @@ class DynInst : public ExecContext, public RefCounted
         return staticInst->branchTarget(*pc);
     }
 
+    // Zicfilp: Decode decides whether this AUIPC x0 uses x7. The cached
+    // StaticInst and the operand storage allocated at Fetch stay unchanged.
+    void
+    setZicfilpLPAD(bool valid)
+    {
+        instFlags[ZicfilpLPADValid] = valid;
+        instFlags[ZicfilpHint] = !valid;
+    }
+
+    bool zicfilpLPADValid() const { return instFlags[ZicfilpLPADValid]; }
+
     /** Returns the number of source registers. */
-    size_t numSrcRegs() const { return numSrcs(); }
+    size_t numSrcRegs() const { return instFlags[ZicfilpHint] ? 0 : numSrcs(); }
 
     /** Returns the number of destination registers. */
     size_t numDestRegs() const { return numDests(); }
@@ -1798,8 +1812,8 @@ class DynInst : public ExecContext, public RefCounted
         setMiscReg(reg.index(), val);
     }
 
-    /** Called at the commit stage to update the misc. registers. */
-    void
+    /** Apply CSR writes at commit. Return true if Decode must restart. */
+    bool
     updateMiscRegs()
     {
         // @todo: Pretty convoluted way to avoid squashing from happening when
@@ -1809,11 +1823,23 @@ class DynInst : public ExecContext, public RefCounted
         bool no_squash_from_TC = thread->noSquashFromTC;
         thread->noSquashFromTC = true;
 
-        for (int i = 0; i < _destMiscRegIdx.size(); i++)
-            cpu->setMiscReg(
-                _destMiscRegIdx[i], _destMiscRegVal[i], threadNumber);
+        // Zicfilp: NewCSR flushes younger instructions only on an actual
+        // LPE change. Other fields of the same CSR do not affect Decode.
+        bool lpeChanged = false;
+        for (int i = 0; i < _destMiscRegIdx.size(); i++) {
+            const int reg = _destMiscRegIdx[i];
+            const RegVal mask = RiscvISA::zicfilpLPEMask(reg);
+            const RegVal old = mask ?
+                cpu->readMiscRegNoEffect(reg, threadNumber) : 0;
+            cpu->setMiscReg(reg, _destMiscRegVal[i], threadNumber);
+            if (mask) {
+                const RegVal value = cpu->readMiscRegNoEffect(reg, threadNumber);
+                lpeChanged |= ((old ^ value) & mask) != 0;
+            }
+        }
 
         thread->noSquashFromTC = no_squash_from_TC;
+        return lpeChanged;
     }
 
     void

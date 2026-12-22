@@ -50,6 +50,7 @@
 #include <queue>
 #include <tuple>
 
+#include "arch/riscv/faults.hh"
 #include "arch/riscv/pcstate.hh"
 #include "base/output.hh"
 #include "base/stats/info.hh"
@@ -63,6 +64,7 @@
 #include "cpu/o3/fu_pool.hh"
 #include "cpu/o3/issue_queue.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/zicfilp.hh"
 #include "cpu/op_class.hh"
 #include "cpu/timebuf.hh"
 #include "debug/Activity.hh"
@@ -81,6 +83,23 @@ namespace gem5
 
 namespace o3
 {
+
+// Zicfilp: a memory operation rejected at Decode must reach the ROB
+// with its fault intact. Issuing it could overwrite the fault during
+// address translation or let a split store wait for nonexistent data.
+static bool
+completeZicfilpMemFault(const DynInstPtr &inst)
+{
+    if (!inst->isMemRef() ||
+        !dynamic_cast<const RiscvISA::ZicfilpSoftwareCheckFault *>(
+            inst->getFault().get())) {
+        return false;
+    }
+    inst->setIssued();
+    inst->setExecuted();
+    inst->setCanCommit();
+    return true;
+}
 
 IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
     : dqSize(params.numDQEntries),
@@ -1896,7 +1915,9 @@ IEW::dispatchInstFromRename(ThreadID tid, unsigned max_insts,
             scheduler->addProducer(inst);
         }
 
-        if (inst->isAtomic()) {
+        if (completeZicfilpMemFault(inst)) {
+            add_to_iq = false;
+        } else if (inst->isAtomic()) {
             DPRINTF(IEW,
                     "[tid:%i] Dispatch: Memory instruction "
                     "encountered, adding to LSQ.\n",
@@ -2223,7 +2244,9 @@ IEW::dispatchInstFromDispQue()
 
             bool add_to_iq = false;
             // Otherwise issue the instruction just fine.
-            if (inst->isAtomic()) {
+            if (completeZicfilpMemFault(inst)) {
+                add_to_iq = false;
+            } else if (inst->isAtomic()) {
                 DPRINTF(IEW, "[tid:%i] Dispatch: Memory instruction "
                         "encountered, adding to LSQ.\n", tid);
 
@@ -2609,6 +2632,18 @@ IEW::executeInsts()
                     continue;
                 }
                 inst->execute();
+                // Zicfilp JumpUnit: compare the renamed x7 for this pad.
+                if (inst->zicfilpLPADValid() && inst->getFault() == NoFault) {
+                    const auto raw = zicfilpInstBits(inst->staticInst);
+                    const auto x7 = inst->getRegOperand(inst->staticInst.get(), 0);
+                    const bool match = zicfilpLabelMatches(raw, x7);
+                    DPRINTF(IEW, "Zicfilp [sn:%llu] label=%#x x7=%#x match=%d\n",
+                            inst->seqNum, raw >> 12, x7, match);
+                    if (!match) {
+                        inst->fault = std::make_shared<
+                            RiscvISA::ZicfilpSoftwareCheckFault>();
+                    }
+                }
                 if (!inst->readPredicate())
                     inst->forwardOldRegs();
             }

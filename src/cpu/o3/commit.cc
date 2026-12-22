@@ -50,6 +50,7 @@
 #include "arch/riscv/faults.hh"
 #include "arch/riscv/insts/static_inst.hh"
 #include "arch/riscv/pcstate.hh"
+#include "arch/riscv/regs/int.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "base/compiler.hh"
 #include "base/loader/symtab.hh"
@@ -65,6 +66,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/thread_state.hh"
+#include "cpu/o3/zicfilp.hh"
 #include "cpu/thread_context.hh"
 #include "cpu/timebuf.hh"
 #include "cpu/valuepred/es_metadata.hh"
@@ -1863,7 +1865,8 @@ Commit::commitInsts()
                         !head_inst->readPredicate());
 
                     // Updates misc. registers.
-                    head_inst->updateMiscRegs();
+                    // Zicfilp: restart Decode if NewCSR changed LPE.
+                    const bool lpeChanged = head_inst->updateMiscRegs();
                     if (head_inst->isFloating() && head_inst->isLoad()) {
                         RiscvISA::STATUS status = cpu->readMiscRegNoEffect(
                             RiscvISA::MiscRegIndex::MISCREG_STATUS, tid);
@@ -1962,7 +1965,7 @@ Commit::commitInsts()
 
                     // If this is an instruction that doesn't play nicely with
                     // others squash everything and restart fetch
-                    if (head_inst->isSquashAfter())
+                    if (head_inst->isSquashAfter() || lpeChanged)
                         squashAfter(tid, head_inst);
 
                     if (drainPending) {
@@ -2175,6 +2178,20 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
 
     // Check if the instruction caused a fault.  If so, trap.
     Fault inst_fault = head_inst->getFault();
+
+    // Zicfilp ArchZicfilp: check the ROB head independently of Decode.
+    // The hidden register still holds the incoming ELP, even for xRET.
+    auto *tc = cpu->getContext(tid);
+    const bool archELP = tc->readMiscRegNoEffect(RiscvISA::MISCREG_ZICFILP_ELP);
+    const bool enabled = isZicfilpEnabled(tc);
+    const uint32_t raw = zicfilpInstBits(head_inst->staticInst);
+    if (enabled && archELP && canRaiseZicfilp(inst_fault)) {
+        if (!isZicfilpLPAD(raw, head_inst->pcState().instAddr()) ||
+            !zicfilpLabelMatches(raw, tc->getReg(RiscvISA::int_reg::T2))) {
+            inst_fault = std::make_shared<RiscvISA::ZicfilpSoftwareCheckFault>();
+            head_inst->fault = inst_fault;
+        }
+    }
 
     // hardware transactional memory
     // if a fault occurred within a HTM transaction
@@ -2551,6 +2568,12 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
     // If this was a store, record it for this cycle.
     if (head_inst->isStore() || head_inst->isAtomic())
         committedStores[tid] = true;
+
+    // Zicfilp: only successful retirement advances archELP. A staged
+    // xRET write in updateMiscRegs() takes priority over this default.
+    const bool nextELP = enabled && isZicfilpJalr(raw);
+    if (nextELP != archELP)
+        cpu->setMiscRegNoEffect(RiscvISA::MISCREG_ZICFILP_ELP, nextELP, tid);
 
     // Return true to indicate that we have committed an instruction.
     return true;

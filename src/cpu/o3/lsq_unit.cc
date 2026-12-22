@@ -2318,10 +2318,9 @@ LSQUnit::commitStores(InstSeqNum &youngest_inst)
 bool
 LSQUnit::hasStoresToWBBefore(InstSeqNum seq_num) const
 {
-    if (storesToWB == 0) {
-        return false;
-    }
-
+    // Zicfilp FENCE.I: a preceding code store can have retired before
+    // commitStores receives its sequence number and sets canWB. Include
+    // that window when draining the SQ at the ROB head.
     for (auto it = storeQueue.begin(); it != storeQueue.end(); ++it) {
         if (!it->valid() || !it->instruction()) {
             continue;
@@ -2332,7 +2331,7 @@ LSQUnit::hasStoresToWBBefore(InstSeqNum seq_num) const
             break;
         }
 
-        if (it->canWB() && !it->completed()) {
+        if (!inst->isSquashed() && !it->completed()) {
             return true;
         }
     }

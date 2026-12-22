@@ -149,6 +149,9 @@ class Decode
 
   private:
 
+    // Zicfilp: consume one accepted instruction in either Decode path.
+    void checkSpecZicfilp(const DynInstPtr &inst);
+
     void checkAndFuseInsts(std::vector<DynInstPtr> &vec, DynInstPtr& cur);
 
     /** Common control checks, performed only after consuming the instruction. */
@@ -170,6 +173,10 @@ class Decode
     };
     boost::circular_buffer<CompactionEntry> compactionBuffer;
     uint64_t nextCompactionBundle = 0;
+
+    // Zicfilp: branch redirects recover from the redirecting instruction,
+    // while committed xRET restarts use the restored architectural ELP.
+    bool speculativeELP[MaxThreads] = {};
 
     enum class CompactionStop
     {

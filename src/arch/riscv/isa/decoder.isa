@@ -589,8 +589,11 @@ decode QUADRANT {
             format FenceOp {
                 0x0: fence({{
                 }}, uint64_t, IsReadBarrier, IsWriteBarrier, MemReadOp);
+                // Zicfilp: a rewritten LPAD must be visible on refetch.
+                // Drain older stores and discard instructions fetched before FENCE.I.
                 0x1: fence_i({{
-                }}, uint64_t, IsNonSpeculative, IsSerializeAfter, No_OpClass);
+                }}, uint64_t, IsNonSpeculative, IsSerializeAfter,
+                    IsWriteBarrier, IsSquashAfter, No_OpClass);
             }
             0x2: decode RD {
                 0x0: decode FUNCT12 {
@@ -756,9 +759,13 @@ decode QUADRANT {
             }
         }
 
-        0x05: LUIOp::auipc({{
-            Rd = PC + imm;
-        }}, IntJpOp);
+        0x05: decode RD {
+            // Zicfilp: LPAD is a hint unless SpecZicfilp expects a pad.
+            0x0: LpadOp::lpad({{ }}, IntJpOp, IsInteger);
+            default: LUIOp::auipc({{
+                Rd = PC + imm;
+            }}, IntJpOp);
+        }
 
         0x06: decode FUNCT3 {
             format IOp {
@@ -2501,64 +2508,52 @@ decode QUADRANT {
                     }
                     0x8: decode RS2 {
                         0x2: sret({{
-                            STATUS status = xc->readMiscReg(MISCREG_STATUS);
                             HSTATUS hstatus = xc->readMiscReg(MISCREG_HSTATUS);
-                            VSSTATUS vsstatus =  xc->readMiscReg(MISCREG_VSSTATUS);
-                            VSSTATUS32 vsstatus32 =  xc->readMiscReg(MISCREG_VSSTATUS);
-                            int v = xc->readMiscReg(MISCREG_VIRMODE);
-                            auto hstatus_spv = hstatus.spv;
-                            auto pm = (PrivilegeMode)xc->readMiscReg(
-                                MISCREG_PRV);
-                            bool write_sign = false;
-                            if(v ==0){
-                                hstatus.spv =0;
-                                xc->setMiscReg(MISCREG_HSTATUS, hstatus);
+                            const auto pm = xc->readMiscReg(MISCREG_PRV);
+                            // Zicfilp: select the saved SPELP by handler bank,
+                            // and targetLPE by the privilege after SRET.
+                            RegVal targetPrv;
+                            bool targetVirt;
+                            bool savedELP;
+                            if (xc->readMiscReg(MISCREG_VIRMODE)) {
+                                if ((pm == PRV_S && hstatus.vtsr) || pm < PRV_S)
+                                    return std::make_shared<HVFault>(machInst);
 
-                            }
-                            else{
-                                write_sign = true;
-                                if((pm == PRV_S && hstatus.vtsr) || pm < PRV_S){
-                                    panic("todo EX_VI");
-                                }
-                                if(hstatus.vsxl ){
-                                    auto vsstatus_spp = vsstatus32.spp;
-                                    xc->setMiscReg(MISCREG_PRV, vsstatus32.spp);
-                                    vsstatus32.spp = PRV_U;
-                                    vsstatus32.sie = vsstatus32.spie;
-                                    vsstatus32.spie =1;
-                                    xc->setMiscReg(MISCREG_VSSTATUS, vsstatus32);
-                                }
-                                else{
-                                    xc->setMiscReg(MISCREG_PRV, vsstatus.spp);
-                                    vsstatus.spp = PRV_U;
-                                    vsstatus.sie = vsstatus.spie;
-                                    vsstatus.spie =1;
-                                    xc->setMiscReg(MISCREG_VSSTATUS, vsstatus);
-                                }
+                                // These fields occupy the same bits for both VSXLs.
+                                VSSTATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
+                                targetPrv = vsstatus.spp;
+                                targetVirt = true;
+                                savedELP = vsstatus.spelp;
+                                vsstatus.spelp = 0;
+                                vsstatus.spp = PRV_U;
+                                vsstatus.sie = vsstatus.spie;
+                                vsstatus.spie = 1;
+                                xc->setMiscReg(MISCREG_VSSTATUS, vsstatus);
                                 NPC = xc->readMiscReg(MISCREG_VSEPC);
-                            }
-                            if(!write_sign){
-                                if (pm == PRV_U ||
-                                    (pm == PRV_S && status.tsr == 1)) {
+                            } else {
+                                STATUS status = xc->readMiscReg(MISCREG_STATUS);
+                                if (pm == PRV_U || (pm == PRV_S && status.tsr)) {
                                     return std::make_shared<IllegalInstFault>(
-                                                "sret in user mode or TSR enabled",
-                                                machInst);
-                                    NPC = NPC;
-                                } else {
-                                    xc->setMiscReg(MISCREG_PRV, status.spp);
-                                    status.sie = status.spie;
-                                    status.spie = 1;
-                                    if (status.spp != PRV_M) {
-                                        status.mprv = 0;
-                                    }
-                                    status.spp = PRV_U;
-                                    xc->setMiscReg(MISCREG_STATUS, status);
-                                    NPC = xc->readMiscReg(MISCREG_SEPC);
+                                        "sret in user mode or TSR enabled", machInst);
                                 }
-                                xc->setMiscReg(MISCREG_VIRMODE, hstatus_spv);
+                                targetPrv = status.spp;
+                                targetVirt = hstatus.spv;
+                                savedELP = status.spelp;
+                                status.spelp = 0;
+                                status.sie = status.spie;
+                                status.spie = 1;
+                                status.mprv = 0;
+                                status.spp = PRV_U;
+                                hstatus.spv = 0;
+                                xc->setMiscReg(MISCREG_HSTATUS, hstatus);
+                                xc->setMiscReg(MISCREG_STATUS, status);
+                                xc->setMiscReg(MISCREG_VIRMODE, targetVirt);
+                                NPC = xc->readMiscReg(MISCREG_SEPC);
                             }
-
-
+                            xc->setMiscReg(MISCREG_PRV, targetPrv);
+                            // Stage retELP with the other xRET writes until retirement.
+                            xc->setMiscReg(MISCREG_ZICFILP_ELP,
+                                savedELP && targetLPE(xc, targetPrv, targetVirt));
                         }}, IsSerializeAfter, IsNonSpeculative, IsReturn,
                             IsSquashAfter);
                         0x5: wfi({{
@@ -2700,13 +2695,16 @@ decode QUADRANT {
                             if (status.mpp != PRV_M) {
                                 status.mprv = 0;
                             }
+                            // Zicfilp: stage retELP using the original MPP/MPV.
+                            const bool targetVirt = status.mpp != PRV_M && status.mpv;
+                            xc->setMiscReg(MISCREG_ZICFILP_ELP,
+                                status.mpelp && targetLPE(xc, status.mpp, targetVirt));
+                            status.mpelp = 0;
                             status.mpp = PRV_U;
-                            auto status_mpv = status.mpv;
-
                             status.mpv = 0;
                             xc->setMiscReg(MISCREG_STATUS, status);
                             NPC = xc->readMiscReg(MISCREG_MEPC);
-                            xc->setMiscReg(MISCREG_VIRMODE,status_mpv);
+                            xc->setMiscReg(MISCREG_VIRMODE, targetVirt);
                         }
                     }}, IsSerializeAfter, IsNonSpeculative, IsReturn,
                         IsSquashAfter);

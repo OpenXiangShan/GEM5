@@ -686,6 +686,22 @@ def format LUIOp(code, *opt_flags) {{
     exec_output = ImmExecute.subst(iop)
 }};
 
+// Zicfilp: reserve the JumpUnit's implicit x7 source. O3 Decode suppresses
+// the dependency when this encoding is only a hint.
+def format LpadOp(code, *opt_flags) {{
+    imm_code = """
+        imm = IMM20;
+        setSrcRegIdx(_numSrcRegs++, int_reg::T2);
+    """
+    iop = InstObjParams(name, Name, 'ImmOp<int64_t>',
+        {'code': code, 'imm_code': imm_code, 'regs': ''}, opt_flags)
+    iop.padSrcRegIdx(1)
+    header_output = ImmDeclare.subst(iop)
+    decoder_output = ImmConstructor.subst(iop)
+    decode_block = BasicDecode.subst(iop)
+    exec_output = ImmExecute.subst(iop)
+}};
+
 def format JOp(code, *opt_flags) {{
     imm_code = """
                 imm = UJIMMBITS10TO1 << 1   |
