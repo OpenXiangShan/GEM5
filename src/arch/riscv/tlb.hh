@@ -77,6 +77,8 @@ class TLB : public BaseTLB
     bool isStage2;
     bool isTheSharedL2;
     bool enableL1DirectCompression;
+    unsigned gMidLookupCycles;
+    Tick nextMidGLookupTick = 0;
     size_t size;
     size_t sizeBack;
     size_t l2TlbL3Size;
@@ -286,7 +288,11 @@ class TLB : public BaseTLB
                       BaseMMU::Mode mode, PTESv39 pte);
     std::pair<bool, Fault> checkGPermissions(STATUS status, Addr vaddr, Addr gpaddr, BaseMMU::Mode mode, PTE pte,
                                              bool h_inst);
+    static bool checkGTableReadPerm(STATUS status, const PTE &pte);
     static bool pteNeedsADUpdate(const PTE &pte, BaseMMU::Mode mode);
+    TlbEntry *lookupGStageL2(Addr gpa, uint16_t vmid, uint8_t hgatp_mode);
+    Tick reserveMidGLookupTick(Tick now, Tick period);
+    unsigned getGMidLookupCycles() const { return gMidLookupCycles; }
     Fault createPagefault(Addr vaddr, Addr gPaddr,BaseMMU::Mode mode,bool G);
 
     PrivilegeMode getMemPriv(ThreadContext *tc, BaseMMU::Mode mode);

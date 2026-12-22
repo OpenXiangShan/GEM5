@@ -200,6 +200,7 @@ namespace RiscvISA
 
             Request::Flags tlbflags;
             bool waitingForPtwLevel;
+            bool midGStagePending = false;
             int reservedPtwLevel;
             int blockedPtwLevel;
             Addr blockedPtwRead;
@@ -266,6 +267,8 @@ namespace RiscvISA
             Fault startTwoStageWalk(Addr ppn, Addr vaddr);
             Fault startTwoStageWalkFromTLBNotInG(Addr ppn, Addr vaddr);
             Fault startTwoStageWalkFromTLBInG(Addr ppn, Addr vaddr);
+            bool queueMidGLookup();
+            Fault resumeMidGLookup();
 
             Fault twoStageStepWalk(PacketPtr &write);
             Fault twoStageWalk(PacketPtr &write);
@@ -435,6 +438,7 @@ namespace RiscvISA
 
         // Functions for dealing with packets.
         bool recvTimingResp(PacketPtr pkt);
+        void finishWalkerState(WalkerState *senderWalk, PacketPtr response);
         void recvReqRetry();
         bool sendTiming(WalkerState * sendingState, PacketPtr pkt);
         bool usePtwLevelLimitForStart(bool from_forward_pre_req,

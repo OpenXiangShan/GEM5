@@ -254,6 +254,7 @@ TLB::TLB(const Params &p) :
     BaseTLB(p), is_dtlb(p.is_dtlb),is_L1tlb(p.is_L1tlb),isStage2(p.is_stage2),
     isTheSharedL2(p.is_the_sharedL2),
     enableL1DirectCompression(p.enable_l1_direct_compression),
+    gMidLookupCycles(p.g_mid_lookup_cycles),
     size(p.size),sizeBack(32),
     l2TlbL3Size(p.l2tlb_l3_size),
     l2TlbL2Size(p.l2tlb_l2_size),l2TlbL1Size(p.l2tlb_l1_size),
@@ -907,21 +908,16 @@ TLB::L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose, unsigned pte_ind
     }
     if (newEntry) {
         newEntry->pte = entry.pte;
+        newEntry->paddr = entry.paddr;
+        newEntry->translateMode = translateMode;
         if (newEntry->vaddr != vpn) {
-            Addr newEntryAddr = ((buildKey(newEntry->vaddr, newEntry->asid, translateMode) >> 12) << 12);
-            Addr vpnAddr = ((buildKey(entry.vaddr, entry.asid, translateMode) >> 12) << 12);
-            Addr vpngpaddr = ((buildKey(entry.gpaddr, entry.vmid, translateMode) >> 12) << 12);
-            warn("vaddr newEntry vaddr %lx vpn %lx key newEntry vaddr %lx vpn %lx vpngpaddr %lx\n", newEntry->vaddr,
-                 vpn, newEntryAddr, vpnAddr, vpngpaddr);
-
-            DPRINTF(TLBVerbosel2, "newEntryAddr %#x vpnAddr %#x\n", newEntryAddr, vpnAddr);
-            DPRINTF(TLBVerbosel2, "l2tlb insert(vpn=%#x, vpn2 %#x asid=%#x): ppn=%#x pte=%#x size=%#x level %d\n", vpn,
-                    entry.vaddr, entry.asid, entry.paddr, entry.pte, entry.size(), choose);
-            DPRINTF(TLBVerbosel2, "newentry(vpn=%#x, vpn2 %#x asid=%#x): ppn=%#x pte=%#x size=%#x level %d\n", vpn,
-                    newEntry->vaddr, newEntry->asid, newEntry->paddr, newEntry->pte, newEntry->size(), choose);
-            DPRINTF(TLBVerbosel2, "newEntry->vaddr %#x vpn %#x choose %d\n", newEntry->vaddr, vpn, choose);
-            if ((newEntryAddr != vpnAddr) && (newEntryAddr != vpngpaddr))
-                panic("tlb match but key is wrong\n");
+            const uint16_t saved_id =
+                translateMode == gstage ? newEntry->vmid : newEntry->asid;
+            const Addr old_key = buildKey(newEntry->vaddr, saved_id, translateMode);
+            panic_if(old_key != key,
+                     "L2TLB refresh key mismatch: old=%#lx new=%#lx "
+                     "(newEntry->vaddr=%#lx vpn=%#lx mode=%u)\n",
+                     old_key, key, newEntry->vaddr, vpn, translateMode);
         }
         return newEntry;
     }
@@ -943,6 +939,7 @@ TLB::L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose, unsigned pte_ind
     newEntry = &slots[line * ptes_per_entry + pte];
     assert(!newEntry->trieHandle);
     *newEntry = entry;
+    newEntry->translateMode = translateMode;
     newEntry->vaddr = vpn;
     newEntry->trieHandle = bank_trie.insert(key, width, newEntry);
     if (pte == 0)
@@ -1311,6 +1308,14 @@ TLB::getEntryPaddr(const TlbEntry *entry, Addr vaddr) const
     return (ppn << PageShift) | (vaddr & mask(PageShift));
 }
 
+static inline Addr
+twoStageCanonVaddr(SATP vsatp, HGATP hgatp, Addr raw_vaddr)
+{
+    return (vsatp.mode == AddrXlateMode::BARE) ?
+        VADDR_SEXT(hgatp.mode, raw_vaddr) :
+        VADDR_SEXT(vsatp.mode, raw_vaddr);
+}
+
 bool
 TLB::refillHintMaySatisfy(const RequestPtr &req, ThreadContext *tc,
                           BaseMMU::Mode mode, const TlbEntry &entry,
@@ -1354,7 +1359,7 @@ TLB::refillHintMaySatisfy(const RequestPtr &req, ThreadContext *tc,
 
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = twoStageCanonVaddr(vsatp, hgatp, req->getVaddr());
 
     switch (translateMode) {
       case allstage:
@@ -2021,6 +2026,31 @@ lookupSingleStageL2(TLB *l2tlb, Addr addr, uint16_t id, BaseMMU::Mode mode,
     return best;
 }
 
+bool
+TLB::checkGTableReadPerm(STATUS status, const PTE &pte)
+{
+    // Implicit guest page-table reads check V, U, A, and read permission
+    // (R or MXR&&X), independent of the original Execute/Write/isHInst mode.
+    if (!pte.v || (!pte.r && pte.w) || !pte.u || !pte.a)
+        return false;
+    return pte.r || (status.mxr && pte.x);
+}
+
+TlbEntry *
+TLB::lookupGStageL2(Addr gpa, uint16_t vmid, uint8_t hgatp_mode)
+{
+    return lookupSingleStageL2(this, gpa, vmid, BaseMMU::Read, gstage,
+                               hgatp_mode);
+}
+
+Tick
+TLB::reserveMidGLookupTick(Tick now, Tick period)
+{
+    const Tick start = nextMidGLookupTick > now ? nextMidGLookupTick : now;
+    nextMidGLookupTick = start + period;
+    return start + period * gMidLookupCycles;
+}
+
 
 std::pair<int, Fault>
 TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
@@ -2028,7 +2058,7 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = twoStageCanonVaddr(vsatp, hgatp, req->getVaddr());
     STATUS status = tc->readMiscReg(MISCREG_STATUS);
     STATUS vstatus = tc->readMiscReg(MISCREG_VSSTATUS);
     Fault fault = NoFault;
@@ -2085,7 +2115,7 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = twoStageCanonVaddr(vsatp, hgatp, req->getVaddr());
     STATUS status = tc->readMiscReg(MISCREG_STATUS);
     STATUS vstatus = tc->readMiscReg(MISCREG_VSSTATUS);
     Fault fault = NoFault;
@@ -2106,11 +2136,51 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
         nullptr :
         lookupSingleStageL2(l2tlb, vaddr, vsatp.asid, mode, vsstage, vsatp.mode);
     if (!e_vs) {
-        // A G-only miss starts at the HGATP level, not the absent VS level.
-        req->setTwoPtwWalk(vsatp.mode == AddrXlateMode::BARE,
-                           PTW_TOP_LEVEL(vsatp.mode), PTW_TOP_LEVEL(hgatp.mode),
-                           0, false);
-        req->setgPaddr(0);
+        if (vsatp.mode == AddrXlateMode::BARE) {
+            // G-only mode starts from HGATP root.
+            req->setTwoPtwWalk(true, PTW_TOP_LEVEL(vsatp.mode),
+                               PTW_TOP_LEVEL(hgatp.mode), 0, false);
+            req->setgPaddr(0);
+            return std::make_pair(false, NoFault);
+        }
+
+        // Align with XiangShan RTL: on VS root miss, look up vsatp.ppn's GPA
+        // in the shared L2TLB G-stage cache before walking HGATP.
+        const int vs_top_level = PTW_TOP_LEVEL(vsatp.mode);
+        const Addr root_shift = PageShift + LEVEL_BITS * vs_top_level;
+        const Addr root_idx = (vaddr >> root_shift) & LEVEL_MASK;
+        const Addr root_pte_gpa = (vsatp.ppn << PageShift) + (root_idx * PTESIZE);
+        req->setgPaddr(root_pte_gpa);
+        if ((root_pte_gpa & ~H_VADDR_MASK(hgatp.mode)) != 0) {
+            return std::make_pair(false,
+                                  createPagefault(vaddr, root_pte_gpa, mode, true));
+        }
+        TlbEntry *e_g = lookupSingleStageL2(l2tlb, root_pte_gpa, hgatp.vmid,
+                                            BaseMMU::Read, gstage, hgatp.mode);
+        if (!e_g) {
+            req->setTwoPtwWalk(true, vs_top_level, PTW_TOP_LEVEL(hgatp.mode),
+                               0, false);
+            return std::make_pair(false, NoFault);
+        }
+        if (!e_g->pte.v || (!e_g->pte.r && e_g->pte.w)) {
+            return std::make_pair(false,
+                                  createPagefault(vaddr, root_pte_gpa, mode, true));
+        }
+        if (!(e_g->pte.r || e_g->pte.x || e_g->pte.w)) {
+            if (e_g->level == 0) {
+                return std::make_pair(false,
+                                      createPagefault(vaddr, root_pte_gpa, mode, true));
+            }
+            req->setTwoPtwWalk(true, vs_top_level, e_g->level - 1,
+                               e_g->pte.ppn, false);
+            return std::make_pair(false, NoFault);
+        }
+        if ((e_g->pte.ppn & mask(e_g->level * LEVEL_BITS)) != 0 ||
+            !checkGTableReadPerm(status, e_g->pte)) {
+            return std::make_pair(false,
+                                  createPagefault(vaddr, root_pte_gpa, mode, true));
+        }
+        req->setTwoPtwWalk(false, vs_top_level, e_g->level, e_g->pte.ppn, false);
         return std::make_pair(false, NoFault);
     }
 
@@ -2149,12 +2219,21 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
             return std::make_pair(false, fault);
         }
         if (continuePtw) {
+            if (e_g->level == 0) {
+                return std::make_pair(false,
+                                      createPagefault(vaddr, gpa, mode, true));
+            }
             req->setTwoPtwWalk(true, vs_leaf.level, e_g->level - 1, e_g->pte.ppn,
                                true);
             return std::make_pair(false, NoFault);
         }
 
         if ((e_g->pte.ppn & mask(e_g->level * LEVEL_BITS)) != 0) {
+            return std::make_pair(false,
+                                  createPagefault(vaddr, gpa, mode, true));
+        }
+
+        if (pteNeedsADUpdate(e_g->pte, mode)) {
             return std::make_pair(false,
                                   createPagefault(vaddr, gpa, mode, true));
         }
@@ -2190,20 +2269,22 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
 
     DPRINTF(TLB, "l2tlb hit in Gstage for pt-page gpa %#x: level %d, ppn %#x\n",
             pte_gpa, e_g->level, e_g->pte.ppn);
-    std::pair<bool, Fault> g_result =
-        checkGPermissions(status, vaddr, pte_gpa, mode, e_g->pte, req->get_h_inst());
-    continuePtw = g_result.first;
-    fault = g_result.second;
-    if (fault != NoFault) {
-        return std::make_pair(false, fault);
+    if (!e_g->pte.v || (!e_g->pte.r && e_g->pte.w)) {
+        return std::make_pair(false,
+                              createPagefault(vaddr, pte_gpa, mode, true));
     }
-    if (continuePtw) {
+    if (!(e_g->pte.r || e_g->pte.x || e_g->pte.w)) {
+        if (e_g->level == 0) {
+            return std::make_pair(false,
+                                  createPagefault(vaddr, pte_gpa, mode, true));
+        }
         req->setTwoPtwWalk(true, vs_next_level, e_g->level - 1, e_g->pte.ppn,
                            false);
         return std::make_pair(false, NoFault);
     }
 
-    if ((e_g->pte.ppn & mask(e_g->level * LEVEL_BITS)) != 0) {
+    if ((e_g->pte.ppn & mask(e_g->level * LEVEL_BITS)) != 0 ||
+        !checkGTableReadPerm(status, e_g->pte)) {
         return std::make_pair(false,
                               createPagefault(vaddr, pte_gpa, mode, true));
     }
@@ -2219,7 +2300,7 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = twoStageCanonVaddr(vsatp, hgatp, req->getVaddr());
     Fault fault = NoFault;
     int virt = 0;
     PrivilegeMode two_stage_pmode = PrivilegeMode::PRV_M;
@@ -2870,7 +2951,7 @@ TLB::configVmodeInTLB(const RequestPtr &req, ThreadContext *tc,
     if (v_mode != 0) {
         req->setVsatp0Mode(vsatp.mode == 0);
         req->setTwoStageState(true, v_mode, two_stage_pmode);
-        req->setTwoPtwWalk(false, PTW_TOP_LEVEL(vsatp.mode),
+        req->setTwoPtwWalk(true, PTW_TOP_LEVEL(vsatp.mode),
                            PTW_TOP_LEVEL(hgatp.mode), 0, false);
         req->setgPaddr(0);
     }

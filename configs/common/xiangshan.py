@@ -1051,6 +1051,12 @@ def xiangshan_system_init(*, smt=False):
         help="PTW MissQueue size",
     )
     parser.add_argument(
+        "--g-mid-lookup-cycles",
+        type=int,
+        default=3,
+        help="Mid-walk G-stage L2TLB lookup latency in cycles (0 disables)",
+    )
+    parser.add_argument(
         "--smt-rob-donor-entry",
         type=int,
         default=64,
@@ -1351,6 +1357,10 @@ def xiangshan_system_init(*, smt=False):
         if _val < 2 or (_val & (_val - 1)) != 0:
             parser.error(f"{_name} must be a power of two >= 2, "
                           f"got {_val}")
+
+    if args.g_mid_lookup_cycles < 0:
+        parser.error(f"--g-mid-lookup-cycles must be >= 0, got "
+                     f"{args.g_mid_lookup_cycles}")
 
     # Match the memories with the CPUs, based on the options for the test system
     TestMemClass = Simulation.setMemClass(args)
