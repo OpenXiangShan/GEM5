@@ -2115,10 +2115,9 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
         nullptr :
         lookupSingleStageL2(l2tlb, vaddr, vsatp.asid, mode, vsstage, vsatp.mode);
     if (!e_vs) {
-        // A G-only miss starts at the HGATP level, not the absent VS level.
-        req->setTwoPtwWalk(vsatp.mode == AddrXlateMode::BARE,
-                           PTW_TOP_LEVEL(vsatp.mode), PTW_TOP_LEVEL(hgatp.mode),
-                           0, false);
+        // Every full VS miss (or G-only miss) starts by walking HGATP in G-stage.
+        req->setTwoPtwWalk(true, PTW_TOP_LEVEL(vsatp.mode),
+                           PTW_TOP_LEVEL(hgatp.mode), 0, false);
         req->setgPaddr(0);
         return std::make_pair(false, NoFault);
     }
@@ -2304,10 +2303,13 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
             delayed = true;
             return fault;
         }
-        int walk_level = req->get_h_gstage() ?
+        const bool starts_in_gstage =
+            req->get_h_gstage() || req->get_vsatp_0_mode();
+        int walk_level = starts_in_gstage ?
             req->get_two_stage_level() : req->get_level();
         if (translation != nullptr &&
-            !walker->canStartPtwLevel(walk_level, false, false)) {
+            !walker->canStartPtwLevel(walk_level, false, false,
+                                      starts_in_gstage)) {
             walker->enqueuePtwMiss(*this, tc, translation, req, mode,
                                    from_miss_queue);
             delayed = true;
@@ -2893,7 +2895,7 @@ TLB::configVmodeInTLB(const RequestPtr &req, ThreadContext *tc,
     if (v_mode != 0) {
         req->setVsatp0Mode(vsatp.mode == 0);
         req->setTwoStageState(true, v_mode, two_stage_pmode);
-        req->setTwoPtwWalk(false, PTW_TOP_LEVEL(vsatp.mode),
+        req->setTwoPtwWalk(true, PTW_TOP_LEVEL(vsatp.mode),
                            PTW_TOP_LEVEL(hgatp.mode), 0, false);
         req->setgPaddr(0);
     }

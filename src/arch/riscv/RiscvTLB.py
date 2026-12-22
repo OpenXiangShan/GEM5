@@ -61,6 +61,8 @@ class RiscvPagetableWalker(ClockedObject):
     ptw_level3_limit = Param.Unsigned(1, "PTW level-3 parallelism limit")
     ptw_miss_queue_size = Param.Unsigned(40,
             "Number of pending one-stage direct PTW misses")
+    hptw_limit = Param.Unsigned(1,
+            "Max concurrent G-stage HPTW walks (0 disables; 1=KMHv3 RTL, 4=h-perf-opt)")
 
 class RiscvTLB(BaseTLB):
     type = 'RiscvTLB'

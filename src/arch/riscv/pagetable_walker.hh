@@ -205,6 +205,7 @@ namespace RiscvISA
 
             Request::Flags tlbflags;
             bool waitingForPtwLevel;
+            bool reservedHptw = false;
             int reservedPtwLevel;
             int blockedPtwLevel;
             Addr blockedPtwRead;
@@ -402,6 +403,8 @@ namespace RiscvISA
         bool enablePtwLevelLimit;
         std::array<unsigned, 4> ptwLevelLimit;
         std::array<unsigned, 4> ptwLevelActive;
+        unsigned hptwLimit;
+        unsigned hptwActive;
         unsigned ptwMissQueueSize;
         std::deque<MissQueueEntry> ptwMissQueue;
         std::deque<MissQueueEntry> ptwMissQueueWaiters;
@@ -450,7 +453,8 @@ namespace RiscvISA
         bool usePtwLevelLimitForStart(bool from_forward_pre_req,
                                       bool from_back_pre_req) const;
         bool canStartPtwLevel(int level, bool from_forward_pre_req,
-                              bool from_back_pre_req);
+                              bool from_back_pre_req,
+                              bool need_hptw = false);
         static void insertMissQueueWithDemandPrio(
             std::deque<MissQueueEntry> &q, const MissQueueEntry &entry,
             bool front);
@@ -496,6 +500,8 @@ namespace RiscvISA
                 params.ptw_level3_limit
             }}),
             ptwLevelActive({{0, 0, 0, 0}}),
+            hptwLimit(params.hptw_limit),
+            hptwActive(0),
             ptwMissQueueSize(params.ptw_miss_queue_size),
             retryingPtwMissQueue(false),
             processingPtwMissQueueHint(false),

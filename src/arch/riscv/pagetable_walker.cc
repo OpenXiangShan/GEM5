@@ -105,8 +105,15 @@ Walker::ptwLevelAvailable(WalkerState *state, int level) const
              "Invalid PTW level %d\n", level);
     panic_if(ptwLevelLimit[level] == 0,
              "PTW level %d limit must be positive when enabled\n", level);
-    return state->reservedPtwLevel == level ||
-           ptwLevelActive[level] < ptwLevelLimit[level];
+    const bool need_hptw =
+        (state->translateMode == twoStageMode && state->inGstage);
+    const bool level_ok =
+        (state->reservedPtwLevel == level ||
+         ptwLevelActive[level] < ptwLevelLimit[level]);
+    const bool hptw_ok =
+        (!need_hptw || hptwLimit == 0 ||
+         state->reservedHptw || hptwActive < hptwLimit);
+    return level_ok && hptw_ok;
 }
 
 bool
@@ -120,31 +127,52 @@ Walker::reservePtwLevel(WalkerState *state, int level)
     panic_if(ptwLevelLimit[level] == 0,
              "PTW level %d limit must be positive when enabled\n", level);
 
-    if (state->reservedPtwLevel == level)
+    const bool need_hptw =
+        (state->translateMode == twoStageMode && state->inGstage);
+    if (!need_hptw && state->reservedHptw) {
+        panic_if(hptwActive == 0, "HPTW active counter underflow\n");
+        hptwActive--;
+        state->reservedHptw = false;
+    }
+
+    if (state->reservedPtwLevel == level &&
+        (!need_hptw || hptwLimit == 0 || state->reservedHptw))
         return true;
 
     releasePtwLevel(state);
-    if (ptwLevelActive[level] >= ptwLevelLimit[level])
+    if (ptwLevelActive[level] >= ptwLevelLimit[level] ||
+        (need_hptw && hptwLimit > 0 && hptwActive >= hptwLimit))
         return false;
 
     ptwLevelActive[level]++;
     state->reservedPtwLevel = level;
+    if (need_hptw && hptwLimit > 0) {
+        hptwActive++;
+        state->reservedHptw = true;
+    }
     return true;
 }
 
 void
 Walker::releasePtwLevel(WalkerState *state)
 {
-    if (!enablePtwLevelLimit || state->reservedPtwLevel < 0)
+    if (!enablePtwLevelLimit)
         return;
 
-    const int level = state->reservedPtwLevel;
-    panic_if(level >= static_cast<int>(ptwLevelActive.size()),
-             "Invalid reserved PTW level %d\n", level);
-    panic_if(ptwLevelActive[level] == 0,
-             "PTW level %d active counter underflow\n", level);
-    ptwLevelActive[level]--;
-    state->reservedPtwLevel = -1;
+    if (state->reservedPtwLevel >= 0) {
+        const int level = state->reservedPtwLevel;
+        panic_if(level >= static_cast<int>(ptwLevelActive.size()),
+                 "Invalid reserved PTW level %d\n", level);
+        panic_if(ptwLevelActive[level] == 0,
+                 "PTW level %d active counter underflow\n", level);
+        ptwLevelActive[level]--;
+        state->reservedPtwLevel = -1;
+    }
+    if (state->reservedHptw) {
+        panic_if(hptwActive == 0, "HPTW active counter underflow\n");
+        hptwActive--;
+        state->reservedHptw = false;
+    }
 }
 
 void
@@ -154,8 +182,7 @@ Walker::retryPtwLevelBlockedStates()
         return;
 
     for (auto *walker_state : currStates) {
-        if (walker_state->retryBlockedPtwLevel())
-            break;
+        walker_state->retryBlockedPtwLevel();
     }
 }
 
@@ -187,7 +214,7 @@ Walker::shouldQueueBeforeStart(bool is_prefetch) const
 
 bool
 Walker::canStartPtwLevel(int level, bool from_forward_pre_req,
-                         bool from_back_pre_req)
+                         bool from_back_pre_req, bool need_hptw)
 {
     if (!usePtwLevelLimitForStart(from_forward_pre_req, from_back_pre_req))
         return true;
@@ -196,10 +223,12 @@ Walker::canStartPtwLevel(int level, bool from_forward_pre_req,
              "Invalid PTW level %d\n", level);
     panic_if(ptwLevelLimit[level] == 0,
              "PTW level %d limit must be positive when enabled\n", level);
-    if (ptwLevelActive[level] < ptwLevelLimit[level])
-        return true;
+    if (ptwLevelActive[level] >= ptwLevelLimit[level])
+        return false;
+    if (need_hptw && hptwLimit > 0 && hptwActive >= hptwLimit)
+        return false;
 
-    return false;
+    return true;
 }
 
 bool
@@ -224,21 +253,6 @@ Walker::notifyTlbRefillHint(const TLB &source, const TlbEntry &entry, uint8_t tr
     if (!enablePtwLevelLimit || retryingPtwMissQueue ||
         processingPtwMissQueueHint || ptwMissQueue.empty())
         return;
-
-    if (translateMode == allstage) {
-        MissQueueEntry mq_entry = ptwMissQueue.front();
-        if (mq_entry.source != &source ||
-            !ptwMissQueueHintMatch(mq_entry, entry, translateMode))
-            return;
-
-        ptwMissQueue.pop_front();
-
-        processingPtwMissQueueHint = true;
-        mq_entry.source->retryTimingPtwMiss(mq_entry.tc, mq_entry.translation,
-                                mq_entry.req, mq_entry.mode, true);
-        processingPtwMissQueueHint = false;
-        return;
-    }
 
     std::deque<MissQueueEntry> remaining;
     std::deque<MissQueueEntry> matched;
@@ -1031,6 +1045,10 @@ Walker::WalkerState::startWalk(Addr ppn, int f_level, bool from_l2tlb,
         }
     }
     if (timing) {
+        if (waitingForPtwLevel) {
+            mainFault = NoFault;
+            return fault;
+        }
         nextState = state;
         state = Waiting;
         mainFault = NoFault;
