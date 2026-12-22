@@ -2762,8 +2762,16 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
             actualValue != inst->vpResult.value) {
             DPRINTF(Schedule, "actual value: 0x%lx, predicted value: 0x%lx pc %lx\n", actualValue,
                     inst->vpResult.value, inst->pcState().instAddr());
-            inst->vpMisprediction = true;
-            inst->vpResult.speculative = false;
+            if (cpu->getValuePredictor()->getValuePredictorType() ==
+                ValuePredType::OracleLVP) {
+                // A speculative read can precede an older aliasing store.
+                // Keep consumers on the architectural value until LSQ
+                // recovery. Commit checks the independent actualValue above.
+                cpu->setReg(inst->renamedDestIdx(0), inst->vpResult.value);
+            } else {
+                inst->vpMisprediction = true;
+                inst->vpResult.speculative = false;
+            }
             iew->notifyValueMispredicted(inst);
         }
         DPRINTF(EgDiff,

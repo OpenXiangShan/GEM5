@@ -69,6 +69,8 @@ struct BaseO3CPUParams;
 namespace o3
 {
 
+class OracleLVP;
+
 /**
  * Rename handles both single threaded and SMT rename. Its
  * width is specified by the parameters; each cycle it tries to rename
@@ -570,6 +572,7 @@ class Rename
 
     /** Value predictor */
     valuepred::VPUnit *valuePred;
+    OracleLVP *const oracleLvp;
 
     /** Enable selective VP flush path */
     bool enableSelectiveVPFlush;

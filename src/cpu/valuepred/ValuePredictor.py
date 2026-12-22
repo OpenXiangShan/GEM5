@@ -8,7 +8,8 @@ class ValuePredType(ScopedEnum):
 
     # vals will contains value predictor type
     vals = ["EStride", "MemoryRenaming", "IdealConstantLVP",
-            "ExampleValuePredictor", "CompositeValuePredictor", "EgDiff"]
+            "ExampleValuePredictor", "CompositeValuePredictor", "EgDiff",
+            "OracleLVP"]
 
 class ValuePredictor(SimObject):
     type = "ValuePredictor"

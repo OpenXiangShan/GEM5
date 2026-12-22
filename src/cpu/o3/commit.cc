@@ -64,6 +64,7 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/oracle_lvp.hh"
 #include "cpu/o3/thread_state.hh"
 #include "cpu/thread_context.hh"
 #include "cpu/timebuf.hh"
@@ -2409,6 +2410,9 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
     cpu->commitMatrixResetToken(head_inst);
 #endif
     if (valuePred && head_inst->canLVP() && (inst_fault == NoFault)) {
+        if (valuePred->getValuePredictorType() == ValuePredType::OracleLVP)
+            static_cast<OracleLVP *>(valuePred)->checkCoverage(head_inst);
+
         // essential trainning info for all value predictors
         valuepred::VPUpdateInfo updateInfo;
         updateInfo.pc = head_inst->getPC();

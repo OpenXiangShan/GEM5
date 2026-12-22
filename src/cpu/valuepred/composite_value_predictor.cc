@@ -20,6 +20,8 @@ CompositeValuePredictor::CompositeValuePredictor(const Params &params)
     fatal_if(!arb,
             "CompositeValuePredictor requires a non-null arb policy");
     for (auto *predictor : predictors) {
+        fatal_if(predictor->getValuePredictorType() == ValuePredType::OracleLVP,
+                 "OracleLVP must be attached directly to the O3 CPU");
         fatal_if(predictor->getValuePredictorType() == ValuePredType::MemoryRenaming,
                 "CompositeValuePredictor now only supports direct value predictors");
     }

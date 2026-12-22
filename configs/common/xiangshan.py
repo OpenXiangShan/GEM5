@@ -990,7 +990,13 @@ def xiangshan_system_init(*, smt=False):
     parser.set_defaults(smt=smt)
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
-    parser.add_argument(
+    vp_group = parser.add_mutually_exclusive_group()
+    vp_group.add_argument(
+        "--oracle-lvp",
+        action="store_true",
+        help="Predict scalar load results at rename with a private NEMU in kmhv3",
+    )
+    vp_group.add_argument(
         "--enable-value-prediction",
         action="store_true",
         default=False,

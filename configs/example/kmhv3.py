@@ -118,7 +118,12 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         cpu.numRABEntries = 352
         cpu.robWalkPolicy = args.rob_walk_policy
 
-        if args.enable_value_prediction:
+        if getattr(args, "oracle_lvp", False):
+            if (args.num_cpus != 1 or args.smt or args.enable_spmt or
+                    args.enable_h_gcpt or not args.enable_difftest):
+                m5.util.fatal("--oracle-lvp requires normal single-hart NEMU DiffTest")
+            cpu.valuePred = OracleLVP()
+        elif args.enable_value_prediction:
             cpu.valuePred = CompositeValuePredictor(
                 predictors=[IdealConstantLVP()],
                 arb=CVPConfidenceArb(counterBits=6),

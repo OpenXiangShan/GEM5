@@ -47,6 +47,7 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/oracle_lvp.hh"
 #include "cpu/reg_class.hh"
 #include "debug/Activity.hh"
 #include "debug/O3PipeView.hh"
@@ -79,8 +80,11 @@ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
           params.smtPregBackendBackpressureDonorHoldCycles),
       stats(_cpu, this),
       valuePred(params.valuePred),
+      oracleLvp(dynamic_cast<OracleLVP *>(valuePred)),
       enableSelectiveVPFlush(params.enableSelectiveVPFlush)
 {
+    fatal_if(oracleLvp && params.enable_loadFusion,
+             "OracleLVP requires enable_loadFusion=false");
     panic_if(numPreDispatchThreads == 0 ||
              numPreDispatchThreads > numThreads ||
              numPreDispatchThreads > 2,
@@ -418,6 +422,11 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
         }
     }
 
+    if (oracleLvp) {
+        const auto cause = fromCommit->commitInfo[tid].squashCause;
+        oracleLvp->rewind(squash_seq_num, cause == SquashCause::Trap ||
+                          cause == SquashCause::ThreadContext);
+    }
     doSquash(squash_seq_num, tid);
 }
 
@@ -822,6 +831,10 @@ Rename::renameInsts(ThreadID tid, const RABGroup &group)
         assert(!insts_to_rename.empty());
 
         DynInstPtr inst = insts_to_rename.front();
+        if (oracleLvp && oracleLvp->waitingForCommit() && !inst->isSquashed()) {
+            breakRename = StallReason::SerializeStall;
+            break;
+        }
 
         insts_to_rename.pop_front();
         ++processed_insts;
@@ -847,6 +860,8 @@ Rename::renameInsts(ThreadID tid, const RABGroup &group)
 
         renameSrcRegs(inst, inst->threadNumber);
 
+        if (oracleLvp)
+            oracleLvp->observe(*cpu, inst);
         renameDestRegs(inst, inst->threadNumber);
 
         if (ratSnapshotActive) {
