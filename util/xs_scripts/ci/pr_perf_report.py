@@ -12,6 +12,7 @@ from .perf_analysis import (
     compare_summaries,
     metric_changes,
     read_legacy_scores,
+    workload_ipc,
 )
 
 
@@ -28,8 +29,12 @@ def analyze(evidence, key):
         return "AI analysis unavailable (DEEPSEEK_API_KEY is not configured)."
     try:
         choice = deepseek(PROMPT, evidence, key, max_tokens=800)["choices"][0]
-        content = choice["message"].get("content", "")
-        if choice.get("finish_reason") == "stop" and content.strip():
+        content = choice["message"].get("content")
+        if (
+            choice.get("finish_reason") == "stop"
+            and isinstance(content, str)
+            and content.strip()
+        ):
             return neutralize_mentions(content.strip())
     except (HTTPException, OSError, RuntimeError, ValueError, LookupError, TypeError):
         print("::warning::Performance analysis failed")
@@ -93,8 +98,8 @@ def comparison(base, candidate, key):
     rows = []
     evidence = []
     for name, before, after in pairs:
-        old_ipc = before.get("system.cpu.ipc", {}).get("value")
-        new_ipc = after.get("system.cpu.ipc", {}).get("value")
+        old_ipc = workload_ipc(before)
+        new_ipc = workload_ipc(after)
         if old_ipc is not None and new_ipc is not None and old_ipc > 0:
             delta = new_ipc / old_ipc - 1
             rows.append((abs(delta), name, old_ipc, new_ipc, delta))

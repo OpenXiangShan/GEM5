@@ -36,9 +36,18 @@ def read_stats(path):
     return metrics
 
 
+def workload_ipc(metrics):
+    """SMT exposes per-thread ipc entries and a single aggregate totalIpc."""
+    ipc = metrics.get("system.cpu.ipc", metrics.get("system.cpu.totalIpc", {}))
+    return ipc.get("value")
+
+
 def normalized_metrics(metrics):
     """Add per-million-instruction values for count metrics."""
-    insts = metrics.get("system.cpu.committedInsts", {}).get("value")
+    committed = metrics.get(
+        "system.cpu.committedInsts", metrics.get("system.cpu.committedInsts::total", {})
+    )
+    insts = committed.get("value")
     normalized = {}
     if not insts or insts <= 0:
         return normalized
