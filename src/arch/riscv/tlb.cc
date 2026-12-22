@@ -1855,6 +1855,15 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
             return std::make_pair(true, fault);
         }
     } else {
+        if (translation != nullptr) {
+            auto [coalesced, coal_fault] = walker->tryCoalesceIfActive(
+                *this, tc, translation, req, mode, true, e_l2tlb->asid,
+                false, false);
+            if (coalesced) {
+                delayed = true;
+                return std::make_pair(true, coal_fault);
+            }
+        }
         if (translation != nullptr && !from_miss_queue && !is_prefetch &&
             walker->hasPendingPtwMiss()) {
             walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
@@ -2281,6 +2290,14 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
                 return createPagefault(vaddr, gpaddr_check, mode, true);
             }
         }
+        if (translation != nullptr) {
+            auto [coalesced, coal_fault] = walker->tryCoalesceIfActive(
+                *this, tc, translation, req, mode, false, 0, false, false);
+            if (coalesced) {
+                delayed = true;
+                return coal_fault;
+            }
+        }
         if (translation != nullptr && !from_miss_queue && !is_prefetch &&
             walker->hasPendingPtwMiss()) {
             walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
@@ -2539,6 +2556,14 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
             if (traceFlag)
                 DPRINTF(TLBtrace, "tlb miss vaddr %#x pc %#x\n", vaddr_trace, req->getPC());
             int walk_level = satp.mode == AddrXlateMode::SV48 ? 3 : 2;
+            if (translation != nullptr) {
+                auto [coalesced, coal_fault] = walker->tryCoalesceIfActive(
+                    *this, tc, translation, req, mode, false, 0, false, false);
+                if (coalesced) {
+                    delayed = true;
+                    return coal_fault;
+                }
+            }
             if (translation != nullptr && !from_miss_queue && !is_prefetch &&
                 walker->hasPendingPtwMiss()) {
                 walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);

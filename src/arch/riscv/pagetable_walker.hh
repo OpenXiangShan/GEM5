@@ -101,6 +101,7 @@ namespace RiscvISA
 
             struct RequestorState
             {
+                TLB *source;
                 ThreadContext *tc;
                 RequestPtr req;
                 BaseMMU::Translation *translation;
@@ -111,6 +112,7 @@ namespace RiscvISA
 
                 RequestorState()
                 {
+                    source = nullptr;
                     tc = nullptr;
                     req = nullptr;
                     translation = nullptr;
@@ -119,8 +121,11 @@ namespace RiscvISA
                     fault = NoFault;
                     squashed = false;
                 }
-                RequestorState(ThreadContext *tc, RequestPtr req, BaseMMU::Translation *translation)
-                    : tc(tc),
+                RequestorState(ThreadContext *tc, RequestPtr req,
+                               BaseMMU::Translation *translation,
+                               TLB *src = nullptr)
+                    : source(src),
+                      tc(tc),
                       req(req),
                       translation(translation),
                       fromForwardPreReq(false),
@@ -235,7 +240,8 @@ namespace RiscvISA
                            bool _from_back_pre_req = false);
 
             std::pair<bool, Fault> tryCoalesce(
-                ThreadContext *_tc, BaseMMU::Translation *translation,
+                TLB &incoming_source, ThreadContext *_tc,
+                BaseMMU::Translation *translation,
                 const RequestPtr &req, BaseMMU::Mode mode, bool from_l2tlb,
                 Addr asid, bool from_forward_pre_req, bool from_back_pre_req);
 
@@ -369,6 +375,10 @@ namespace RiscvISA
                                            BaseMMU::Mode mode, bool from_l2tlb,
                                            Addr asid, bool from_forward_pre_req,
                                            bool from_back_pre_req);
+        std::pair<bool, Fault> tryCoalesceIfActive(
+            TLB &source, ThreadContext *_tc, BaseMMU::Translation *translation,
+            const RequestPtr &req, BaseMMU::Mode mode, bool from_l2tlb,
+            Addr asid, bool from_forward_pre_req, bool from_back_pre_req);
 
         // Fault perm_check ();
 
