@@ -76,10 +76,13 @@ enum class VPUStatus
     DIRTY = 3,
 };
 
+enum class DirtyState : uint8_t { FS, VS };
+
 class ISA : public BaseISA
 {
   protected:
     std::vector<RegVal> miscRegFile;
+    void writeStatus(int misc_reg, RegVal val);
     static void validateLegacyMatrixCheckpoint(CheckpointIn &cp);
 #if GEM5_ENABLE_MATRIX
     bool matrixEnabled = false;
@@ -115,6 +118,7 @@ class ISA : public BaseISA
     RegVal readMiscReg(int misc_reg);
     void setMiscRegNoEffect(int misc_reg, RegVal val);
     void setMiscReg(int misc_reg, RegVal val);
+    void markStatusDirty(DirtyState state);
 
     RegId flattenRegId(const RegId &regId) const { return regId; }
     int flattenIntIndex(int reg) const { return reg; }
