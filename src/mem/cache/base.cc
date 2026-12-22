@@ -1795,7 +1795,10 @@ BaseCache::getNextQueueEntry()
         return wq_entry;
     }
 
-    MSHR *miss_mshr = mshrQueue.getNext(partitioned_l1i);
+    // S3 allocates prefetch MSHRs before the downstream port is ready.
+    // Allow a bounded number of ready demands to pass queued prefetches.
+    const bool demand_first = partitioned_l1i || isL2Slice;
+    MSHR *miss_mshr = mshrQueue.getNext(demand_first);
     while (isL1I() && prefetcher && miss_mshr && !miss_mshr->inService &&
            miss_mshr->allocatedByInstPrefetch() &&
            !miss_mshr->hasDemandTargets() &&
@@ -1813,7 +1816,7 @@ BaseCache::getNextQueueEntry()
         if (partitioned_l1i) {
             admitPartitionedL1IPrefetch();
         }
-        miss_mshr = mshrQueue.getNext(partitioned_l1i);
+        miss_mshr = mshrQueue.getNext(demand_first);
     }
 
     if (miss_mshr) {

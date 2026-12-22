@@ -34,6 +34,7 @@ class L2CacheSlice : public CacheWrapper
 
     void setCacheAccessor(BaseCache* accessor) {
         cache_accessor = accessor;
+        cache_accessor->markAsL2Slice();
     }
 
     // L2CacheWrapper will call this to provide the implementation for getSetIdx.

@@ -1706,6 +1706,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     const bool forceHit;
     const bool simulateDcacheRefill;
+    bool isL2Slice = false;
     o3::LSQ *dcacheMainPipeLSQ = nullptr;
     bool usesDcachePrefetchMainPipe() const
     {
@@ -1723,6 +1724,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
                                   PrefetchIssuePath path);
 
 public:
+    void markAsL2Slice() { isL2Slice = true; }
+
     /** Slice intake checks are independent of downstream port availability. */
     bool canAcceptL2Prefetch(int pending) const;
     bool hasMatchingL2Miss(PacketPtr pkt) const;
