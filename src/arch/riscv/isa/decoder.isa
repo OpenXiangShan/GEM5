@@ -2596,7 +2596,16 @@ decode QUADRANT {
                                         "sfence in user mode or TVM enabled",
                                         machInst);
                         }
-                        xc->tcBase()->getMMUPtr()->demapPage(Rs1, Rs2);
+                        const bool all_va = (RS1 == 0);
+                        const bool all_asid = (RS2 == 0);
+                        const uint16_t cur_vmid =
+                            HGATP(xc->readMiscReg(MISCREG_HGATP)).vmid;
+                        const auto kind = v ? RiscvISA::TLB::FenceKind::SfenceVS
+                                            : RiscvISA::TLB::FenceKind::SfenceHS;
+                        static_cast<RiscvISA::MMU *>(
+                            xc->tcBase()->getMMUPtr())->demapFence(
+                                kind, Rs1, static_cast<uint16_t>(Rs2 & 0xFFFF),
+                                cur_vmid, all_va, all_asid);
                     }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                         IsReadBarrier, IsWriteBarrier, No_OpClass);
                     0xb: sinval_vma({{
@@ -2616,7 +2625,16 @@ decode QUADRANT {
                                 "sinval_vma in user mode or TVM enabled",
                                 machInst);
                         }
-                        xc->tcBase()->getMMUPtr()->demapPage(Rs1, Rs2);
+                        const bool all_va = (RS1 == 0);
+                        const bool all_asid = (RS2 == 0);
+                        const uint16_t cur_vmid =
+                            HGATP(xc->readMiscReg(MISCREG_HGATP)).vmid;
+                        const auto kind = v ? RiscvISA::TLB::FenceKind::SfenceVS
+                                            : RiscvISA::TLB::FenceKind::SfenceHS;
+                        static_cast<RiscvISA::MMU *>(
+                            xc->tcBase()->getMMUPtr())->demapFence(
+                                kind, Rs1, static_cast<uint16_t>(Rs2 & 0xFFFF),
+                                cur_vmid, all_va, all_asid);
                     }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                         IsReadBarrier, IsWriteBarrier, No_OpClass);
                     0xc: decode RS2 {
@@ -2660,9 +2678,15 @@ decode QUADRANT {
                                 return std::make_shared<IllegalInstFault>(
                                     "hfence_vvma requires M or HS", machInst);
                             }
-                            // Conservative implementation: ignore GVA, ASID, and current VMID.
-                            // RTL：ignore GVA in L1 TLB，but don't ignore ASID, and current VMID
-                            xc->tcBase()->getMMUPtr()->demapPage(Rs1, Rs2);
+                            const bool all_va = (RS1 == 0);
+                            const bool all_asid = (RS2 == 0);
+                            const uint16_t cur_vmid =
+                                HGATP(xc->readMiscReg(MISCREG_HGATP)).vmid;
+                            static_cast<RiscvISA::MMU *>(
+                                xc->tcBase()->getMMUPtr())->demapFence(
+                                    RiscvISA::TLB::FenceKind::HfenceVVMA, Rs1,
+                                    static_cast<uint16_t>(Rs2 & 0xFFFF),
+                                    cur_vmid, all_va, all_asid);
                         }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                             IsReadBarrier, IsWriteBarrier, No_OpClass);
                     }
@@ -2682,7 +2706,15 @@ decode QUADRANT {
                                     "hinval_vvma requires M or HS", machInst);
                             }
                             // Strong HINVAL: perform the corresponding complete HFENCE.
-                            xc->tcBase()->getMMUPtr()->demapPage(Rs1, Rs2);
+                            const bool all_va = (RS1 == 0);
+                            const bool all_asid = (RS2 == 0);
+                            const uint16_t cur_vmid =
+                                HGATP(xc->readMiscReg(MISCREG_HGATP)).vmid;
+                            static_cast<RiscvISA::MMU *>(
+                                xc->tcBase()->getMMUPtr())->demapFence(
+                                    RiscvISA::TLB::FenceKind::HfenceVVMA, Rs1,
+                                    static_cast<uint16_t>(Rs2 & 0xFFFF),
+                                    cur_vmid, all_va, all_asid);
                         }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                             IsReadBarrier, IsWriteBarrier, No_OpClass);
                     }
@@ -2728,7 +2760,14 @@ decode QUADRANT {
                             if(v) {
                                 return std::make_shared<HVFault>(machInst);
                             }
-                            xc->tcBase()->getMMUPtr()->demapPage( Rs1 << 2, Rs2 & VMID_MASK);
+                            const bool all_gpa = (RS1 == 0);
+                            const bool all_vmid = (RS2 == 0);
+                            static_cast<RiscvISA::MMU *>(
+                                xc->tcBase()->getMMUPtr())->demapFence(
+                                    RiscvISA::TLB::FenceKind::HfenceGVMA,
+                                    Rs1 << 2,
+                                    static_cast<uint16_t>(Rs2 & VMID_MASK),
+                                    0, all_gpa, all_vmid);
                         }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                             IsReadBarrier, IsWriteBarrier, No_OpClass);
                     }
@@ -2750,7 +2789,14 @@ decode QUADRANT {
                                     "hinval_gvma requires M or HS with TVM clear", machInst);
                             }
                             // Strong HINVAL: perform the corresponding complete HFENCE.
-                            xc->tcBase()->getMMUPtr()->demapPage( Rs1 << 2, Rs2 & VMID_MASK);
+                            const bool all_gpa = (RS1 == 0);
+                            const bool all_vmid = (RS2 == 0);
+                            static_cast<RiscvISA::MMU *>(
+                                xc->tcBase()->getMMUPtr())->demapFence(
+                                    RiscvISA::TLB::FenceKind::HfenceGVMA,
+                                    Rs1 << 2,
+                                    static_cast<uint16_t>(Rs2 & VMID_MASK),
+                                    0, all_gpa, all_vmid);
                         }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                             IsReadBarrier, IsWriteBarrier, No_OpClass);
                     }

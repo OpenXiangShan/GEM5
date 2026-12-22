@@ -274,11 +274,23 @@ class TLB : public BaseTLB
                           int choose, unsigned pte_index,
                           bool squashed_update, uint8_t translateMode);
 
+    enum class FenceKind : uint8_t
+    {
+        SfenceHS = 0,
+        SfenceVS = 1,
+        HfenceVVMA = 2,
+        HfenceGVMA = 3,
+    };
+
     void flushAll() override;
     void demapPage(Addr vaddr, uint64_t asn) override;
     void demapLocal(Addr vaddr, uint64_t asid);
     void flushLocal();
     void demapPageL2(Addr vaddr,uint64_t asn);
+    void demapFenceLocal(FenceKind kind, Addr addr, uint16_t id,
+                         uint16_t cur_vmid, bool all_addr, bool all_id);
+    void demapFenceL2(FenceKind kind, Addr addr, uint16_t id,
+                      uint16_t cur_vmid, bool all_addr, bool all_id);
 
     Fault checkPermissions(STATUS status, PrivilegeMode pmode, Addr vaddr, BaseMMU::Mode mode, PTE pte,
                            Addr gpaddr, bool G);
