@@ -57,6 +57,7 @@ jobs:
             exit 1
           fi
           echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
+          gh run download "$GITHUB_RUN_ID" -n "$ARTIFACT" -D "$RUNNER_TEMP/pr"
 
           # Try the merge base, then follow up to 10 first parents on xs-dev.
           baseline_sha=$merge_base
@@ -74,13 +75,17 @@ jobs:
 
             dir="$RUNNER_TEMP/base-$base_run"
             gh run download "$base_run" -n "$ARTIFACT" -D "$dir" || continue
-            jq -e --arg sha "$baseline_sha" '.commit == $sha' \
-              "$dir/checkpoint_metrics.json" >/dev/null || continue
+            if [[ -f "$RUNNER_TEMP/pr/checkpoint_metrics.json" && -f "$dir/checkpoint_metrics.json" ]]; then
+              jq -e --arg sha "$baseline_sha" '.commit == $sha' \
+                "$dir/checkpoint_metrics.json" >/dev/null || continue
+            else
+              # Older runs published scores without checkpoint metrics.
+              [[ -s "$dir/score.txt" ]] || continue
+            fi
 
             mv "$dir" "$RUNNER_TEMP/base"
             echo "base_run=$base_run" >> "$GITHUB_OUTPUT"
             echo "baseline_sha=$baseline_sha" >> "$GITHUB_OUTPUT"
-            gh run download "$GITHUB_RUN_ID" -n "$ARTIFACT" -D "$RUNNER_TEMP/pr"
             exit 0
           done
           echo "::warning::No baseline found for $merge_base or the previous 10 xs-dev commits."

@@ -7,7 +7,12 @@ from pathlib import Path
 
 from repo_status import GitHub, deepseek, neutralize_mentions
 
-from .perf_analysis import comparable_metrics, compare_summaries, metric_changes
+from .perf_analysis import (
+    comparable_metrics,
+    compare_summaries,
+    metric_changes,
+    read_legacy_scores,
+)
 
 
 PROMPT = """Review this gem5 performance comparison in English.
@@ -31,17 +36,34 @@ def analyze(evidence, key):
     return "AI analysis unavailable. See the measured workload metrics."
 
 
-def score_table(base, candidate):
-    old, new = base.get("scores", {}), candidate.get("scores", {})
-    if not old or old.keys() != new.keys() or base.get("score_inputs") != candidate.get("score_inputs"):
-        return ""
+def score_table(old, new):
     lines = ["| Score | Baseline | Candidate | Change |", "| --- | ---: | ---: | ---: |"]
-    for name in sorted(old):
+    for name in sorted(old.keys() & new.keys()):
         if old[name] <= 0:
             continue
         change = new[name] / old[name] - 1
         lines.append(f"| {name} | {old[name]:.4f} | {new[name]:.4f} | {change:+.2%} |")
     return "\n".join(lines) if len(lines) > 2 else ""
+
+
+def legacy_report(root):
+    try:
+        suite, old, old_avg = read_legacy_scores(root / "base/score.txt")
+        other, new, new_avg = read_legacy_scores(root / "pr/score.txt")
+    except (OSError, ValueError):
+        return "No usable score.txt comparison available."
+
+    if suite != other or old.keys().isdisjoint(new):
+        return "No matching benchmarks in score.txt."
+    # Averages across different sets of benchmarks are not comparable.
+    if old.keys() == new.keys():
+        old.update(old_avg)
+        new.update(new_avg)
+    return (
+        "#### Scores from score.txt\n\n"
+        "Checkpoint metrics unavailable. Only matching benchmarks are compared.\n\n"
+        + score_table(old, new)
+    )
 
 
 def render_changed_metrics(before, after):
@@ -61,7 +83,13 @@ def render_changed_metrics(before, after):
 
 def comparison(base, candidate, key):
     pairs = compare_summaries(base, candidate)
-    scores = score_table(base, candidate)
+    old, new = base.get("scores", {}), candidate.get("scores", {})
+    scores = ""
+    if (
+        old.keys() == new.keys()
+        and base.get("score_inputs") == candidate.get("score_inputs")
+    ):
+        scores = score_table(old, new)
     rows = []
     evidence = []
     for name, before, after in pairs:
@@ -126,9 +154,13 @@ def report(pr, env):
     if base_sha != merge_base:
         header += f"> Using an earlier xs-dev baseline. No usable metrics for `{merge_base[:12]}`.\n\n"
     root = Path(env["RUNNER_TEMP"])
+    base = root / "base/checkpoint_metrics.json"
+    candidate = root / "pr/checkpoint_metrics.json"
+    if not base.is_file() or not candidate.is_file():
+        return header + legacy_report(root)
     try:
-        before = json.loads((root / "base/checkpoint_metrics.json").read_text())
-        after = json.loads((root / "pr/checkpoint_metrics.json").read_text())
+        before = json.loads(base.read_text())
+        after = json.loads(candidate.read_text())
     except (OSError, ValueError):
         return header + "Checkpoint metric data is missing or invalid."
     if before.get("commit") != base_sha or after.get("commit") != head:

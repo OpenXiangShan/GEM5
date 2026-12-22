@@ -220,7 +220,8 @@ jobs:
           fi
           if [[ "$EXPORT_PERF_METRICS" == true && -z "$PARTIAL" ]]; then
             python3 "$GITHUB_WORKSPACE/.perf-workflow/util/xs_scripts/ci/perf_analysis.py" \
-              "$ARCHIVE" "$stats_path" "${score_args[@]}"
+              "$ARCHIVE" "$stats_path" "${score_args[@]}" \
+              || echo "::warning::Checkpoint metrics unavailable. Retaining score.txt."
           fi
           {
             echo "### ${PARTIAL:-Performance result}"

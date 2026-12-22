@@ -153,13 +153,14 @@ workflow 的并行 runner 传递。
 
 给目标分支为 `xs-dev` 的同仓库 PR 添加 **`perf`**、**`perf-align`** 或 **`perf-smt`**，
 分别对比 Ideal、Align 或 SMT 配置的 PR head 与分叉点（打标签时 PR 和 `xs-dev` 的最近共同祖先）
-的 SPEC06 0.3c 分数。若分叉点没有成功的对应主线 CI，或结果中缺少 `checkpoint_metrics.json`，
+的 SPEC06 0.3c 分数。若分叉点没有成功的对应主线 CI，或无法获取基线数据，
 则沿第一父提交向前最多查找 10 个提交。报告会标明回退所用的提交，仍找不到时提示基线缺失并跳过对比。
 提交更新后需重新加标签才能重跑。
 
-`gem5-perf-template.yml` 通过 `export_perf_metrics` 导出 checkpoint 指标，并在评分器提供
-CSV 时一并保存聚合分数。PR 和主线基线都需要开启。PR 评论和 Actions 摘要展示可比的分数、
-checkpoint IPC、变化较大的计数器以及 DeepSeek 分析。AI 不可用时仍展示数值。
+`gem5-perf-template.yml` 通过 `export_perf_metrics` 导出 checkpoint 指标和评分 CSV 中的分数。
+双方都有 `checkpoint_metrics.json` 时，报告使用 JSON 对比分数、IPC 和计数器，并提供 DeepSeek 分析。
+如果任一方缺少 JSON，则从双方的 `score.txt` 对比同一 SPEC 套件中同名子项的分数。
+子项集合一致时一并比较汇总分数。此时不核对切片和权重，也不进行 checkpoint 或 AI 分析。
 
 原有评论机器人 `actions_gem5.py` 继续独立运行。
 

@@ -74,6 +74,26 @@ def metric_changes(before, after):
             yield name, old, new, delta
 
 
+def read_legacy_scores(path):
+    """Read the final SPEC table and per-GHz averages from a legacy score.txt."""
+    parts = re.split(r"^=+ (SPEC\d+) =+$", path.read_text(), flags=re.M)
+    if len(parts) < 3:
+        raise ValueError("Missing SPEC report")
+    suite, report = parts[-2:]
+    scores = {}
+    averages = {}
+    for line in report.splitlines():
+        fields = line.split()
+        # Benchmark rows contain name, time, ref_time, score and coverage.
+        if len(fields) == 5 and re.fullmatch(r"[\w.-]+", fields[0]):
+            value = float(fields[3])
+            if math.isfinite(value) and value > 0:
+                scores[fields[0]] = value
+        elif match := re.fullmatch(r"Estimated (\w+) score per GHz:\s+(\S+)", line):
+            averages[match[1].lower() + "_avg"] = float(match[2])
+    return suite, scores, averages
+
+
 def score_summary(score_script, names):
     """Read aggregate scores from the same pass that writes score.txt."""
     (score_file,) = Path("results").glob("*-score.csv")
