@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "arch/riscv/regs/renameable_misc.hh"
+#include "config/gem5_enable_zicfiss.hh"
 #include "cpu/reg_class.hh"
 
 namespace gem5
@@ -75,6 +76,9 @@ enum : RegIndex
     NumArchRegs,
 
     _Ureg0Idx = NumArchRegs,
+#if GEM5_ENABLE_ZICFISS
+    _SspTmpIdx, _SspRaTmpIdx,
+#endif
 
     NumRegs
 };
@@ -122,7 +126,10 @@ const std::vector<std::string> RegNames = {
     "a6", "a7", "s2", "s3",
     "s4", "s5", "s6", "s7",
     "s8", "s9", "s10", "s11",
-    "t3", "t4", "t5", "t6"
+    "t3", "t4", "t5", "t6", "ureg0"
+#if GEM5_ENABLE_ZICFISS
+    , "ssp_tmp", "ssp_ra_tmp"
+#endif
 };
 
 } // namespace int_reg

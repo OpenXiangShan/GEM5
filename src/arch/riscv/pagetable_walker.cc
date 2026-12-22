@@ -58,6 +58,7 @@
 #include <numeric>
 
 #include "arch/riscv/faults.hh"
+#include "arch/riscv/insts/zicfiss.hh"
 #include "arch/riscv/page_size.hh"
 #include "arch/riscv/pagetable.hh"
 #include "arch/riscv/tlb.hh"
@@ -715,6 +716,12 @@ Walker::WalkerState::tryCoalesce(ThreadContext *_tc, BaseMMU::Translation *trans
                                  BaseMMU::Mode _mode, bool from_l2tlb, Addr asid, bool from_forward_pre_req,
                                  bool from_back_pre_req)
 {
+    // Sharing a translation result across a normal load, PUSH check
+    // and POP loses their distinct permission and dirty-bit requirements.
+    if (GEM5_ENABLE_ZICFISS && mainReq &&
+        (((mainReq->getFlags() ^ req->getFlags()) &
+          (SsMask | SsPageEnabled | Request::STORE_NO_DATA)) != 0))
+        return {false, NoFault};
     if (finishing || resultStale || requestors.empty() || mode != _mode ||
         !source->translationContextValid(walkContext, _tc, req, _mode)) {
         return std::make_pair(false, NoFault);
@@ -1140,6 +1147,9 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
         } else if (!pte.v || (!pte.r && pte.w)) {
             endWalk();
             return endGstageWalk();
+        } else if (isSsAccess(mainReq) &&
+                   !ssGuestLeafPermitted(mainReq, pte, finishGVA)) {
+            return endGstageWalk();
         } else if (!pte.u) {
             endWalk();
             return endGstageWalk();
@@ -1149,7 +1159,8 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
         } else if ((mode == BaseMMU::Read) && (!pte.r && !(status.mxr && pte.x))) {
             endWalk();
             return endGstageWalk();
-        } else if ((mode == BaseMMU::Write) && !(pte.r && pte.w)) {
+        } else if (mode == BaseMMU::Write && !(pte.r && pte.w) &&
+                   (!isSsAccess(mainReq) || finishGVA)) {
             endWalk();
             GstageFault = true;
             fault = pageFault(true, true);
@@ -1306,7 +1317,9 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
             panic("wrong in G ptw\n");
         }
     } else {
-        panic("wrong in G ptw\n");
+        endWalk();
+        fault = walker->pmp->createAddrfault(
+            entry.vaddr, isSsAccess(mainReq) ? BaseMMU::Write : mode);
     }
 
     return fault;
@@ -1355,20 +1368,18 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
             level, twoStageLevel, pte, pte.ppn, pte.v, pte.r, pte.w, pte.x, entry.vaddr);
 
     if (fault == NoFault) {
-        if (!pte.v || (!pte.r && pte.w)) {
+        if (!validStage1Pte(pte)) {
             doEndWalk = true;
             DPRINTF(PageTableWalker3, "PTE invalid, raising PF\n");
             GstageFault = false;
             fault = pageFault(pte.v, false);
             endWalk();
         } else {
-            if (pte.r || pte.x) {
+            if (stage1Leaf(pte)) {
                 doEndWalk = true;
-                if (virt) {
-                    fault = source->checkPermissions(vsstatus, pmode, entry.vaddr, mode, pte, 0, false);
-                } else {
-                    fault = source->checkPermissions(status, pmode, entry.vaddr, mode, pte, 0, false);
-                }
+                fault = source->checkPermissions(
+                    virt ? vsstatus : status, pmode, entry.vaddr, mode,
+                    pte, 0, false, mainReq, level);
 
                 if (fault == NoFault) {
                     if ((!pte.a) || ((!pte.d) && (mode == BaseMMU::Write))) {
@@ -1437,6 +1448,19 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
                             }
                         }
                         mainReq->setgPaddr(gPaddr);
+                        if (hgatp.mode == AddrXlateMode::BARE) {
+                            // A VS-only leaf has no G permission bits. Keep
+                            // the real VS PTE for permission checks on hits.
+                            const Addr offset = mask(entry.logBytes);
+                            entry.translateMode = allstage;
+                            entry.vaddr &= ~offset;
+                            entry.gpaddr = gPaddr & ~offset;
+                            entry.paddr = entry.gpaddr >> PageShift;
+                            entry.VSlevel = level;
+                            entry.pte = 0;
+                            endWalk();
+                            return NoFault;
+                        }
                         if ((gPaddr & ~H_VADDR_MASK(hgatp.mode)) != 0) {
                             GstageFault = true;
                             fault = pageFault(true, true);
@@ -1529,7 +1553,8 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
                     }
 
                     mainReq->setgPaddr(gPaddr);
-                    if ((gPaddr & ~H_VADDR_MASK(hgatp.mode)) != 0) {
+                    if (hgatp.mode != AddrXlateMode::BARE &&
+                        (gPaddr & ~H_VADDR_MASK(hgatp.mode)) != 0) {
                         GstageFault = true;
                         fault = pageFault(true, true);
                         endWalk();
@@ -1560,7 +1585,9 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
             }
         }
     } else {
-        panic("wrong in G ptw\n");
+        endWalk();
+        fault = walker->pmp->createAddrfault(
+            entry.vaddr, isSsAccess(mainReq) ? BaseMMU::Write : mode);
     }
 
     return fault;
@@ -1619,21 +1646,27 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
 
     if (fault != NoFault) {
         DPRINTF(PageTableWalker3, " may pmp fault vaddr %#x\n", entry.vaddr);
+        if (GEM5_ENABLE_ZICFISS && !nextline) {
+            endWalk();
+            return walker->pmp->createAddrfault(
+                entry.vaddr, isSsAccess(mainReq) ? BaseMMU::Write : mode);
+        }
     }
     //
     if ((fault == NoFault) && (!nextline)) {
         // step 3
-        if (!pte.v || (!pte.r && pte.w)) {
+        if (!validStage1Pte(pte)) {
             doEndWalk = true;
             DPRINTF(PageTableWalker3, "PTE invalid, raising PF\n");
             fault = pageFault(pte.v, false);
         }
         else {
             // step 4:
-            if (pte.r || pte.x) {
+            if (stage1Leaf(pte)) {
                 // step 5: leaf PTE
                 doEndWalk = true;
-                fault = source->checkPermissions(status, pmode, entry.vaddr, mode, pte, 0, false);
+                fault = source->checkPermissions(
+                    status, pmode, entry.vaddr, mode, pte, 0, false, mainReq, level);
                 // step 6
                 if (fault == NoFault) {
                     if (level >= 1 && pte.ppn0 != 0) {
@@ -1683,7 +1716,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                         // step 8
                         entry.logBytes = PageShift + (level * LEVEL_BITS);
                         entry.paddr = pte.ppn;
-                        entry.vaddr &= ~((1 << entry.logBytes) - 1);
+                        entry.vaddr &= ~mask(entry.logBytes);
                         entry.pte = pte;
                         entry.level = level;
                         // put it non-writable into the TLB to detect
@@ -2179,6 +2212,19 @@ Walker::WalkerState::startTwoStageWalkFromTLBInG(Addr ppn, Addr vaddr)
 Fault
 Walker::WalkerState::startTwoStageWalk(Addr ppn, Addr vaddr)
 {
+    if (hgatp.mode == AddrXlateMode::BARE) {
+        // The guest physical VS PTE address is already a host address.
+        inGstage = false;
+        vaddr_choose_flag = (gPaddr & 63) / sizeof(PTE);
+        const Addr line = gPaddr & ~Addr(63);
+        if (deferPtwLevelRead(level, line, 64, Request::PHYSICAL, nullptr))
+            return NoFault;
+        auto request = std::make_shared<Request>(
+            line, 64, Request::PHYSICAL, walker->requestorId);
+        read = new Packet(request, MemCmd::ReadReq);
+        read->allocate();
+        return NoFault;
+    }
     Addr shift = PageShift + LEVEL_BITS * twoStageLevel;
     Addr idx;
     inGstage = true;
@@ -2734,32 +2780,28 @@ Walker::WalkerState::retry()
 Fault
 Walker::WalkerState::pageFaultOnRequestor(RequestorState &r, bool G)
 {
+    // A fetch straddling two pages faults on the first byte in this page.
+    const Addr pageStart = entry.vaddr & ~Addr(PGMASK);
+    const Addr vaddr = r.req->isInstFetch() ?
+        std::max(r.req->getPC(), pageStart) : r.req->getVaddr();
+    const auto faultMode = isSsAccess(r.req) ? BaseMMU::Write : mode;
+
+    // Preserve page-type and page-table PMP access faults on coalescing.
+    if (GEM5_ENABLE_ZICFISS && mainFault &&
+        (mainFault->exception() == STORE_ACCESS ||
+         mainFault->exception() == LOAD_ACCESS ||
+         mainFault->exception() == INST_ACCESS)) {
+        const auto code = isSsAccess(r.req) ? STORE_ACCESS :
+            static_cast<ExceptionCode>(mainFault->exception());
+        return std::make_shared<AddressFault>(vaddr, 0, code);
+    }
+
+    // An implicit G fault reports the VS PTE address, not the data offset.
     Addr gpaddr = mainReq->getgPaddr();
-    Addr page_start = (entry.vaddr >> PageShift) << PageShift;
-    const bool target_gpa_fault = G && (finishGVA || isVsatp0Mode);
-    if (target_gpa_fault) {
-        Addr vaddr = r.req->getVaddr();
-        if (r.req->isInstFetch()) {
-            const Addr pc = r.req->getPC();
-            vaddr = pc < page_start ? page_start : pc;
-        }
-        const Addr page_offset_mask = mask(PageShift);
-        gpaddr = (gpaddr & ~page_offset_mask) |
-                 (vaddr & page_offset_mask);
-    }
-    if (r.req->isInstFetch()) {
-        if (r.req->getPC() < page_start) {
-            // expected: instruction crosses the page boundary
-            if (!r.req->getPC() + 4 >= entry.vaddr) {
-                warn("Unexepected fetch page fault: PC: %#x, Page: %#x\n", r.req->getPC(), entry.vaddr);
-            }
-            return source->createPagefault(page_start, gpaddr, mode, G);
-        } else {
-            return source->createPagefault(r.req->getPC(), gpaddr, mode, G);
-        }
-    } else {
-        return source->createPagefault(r.req->getVaddr(), gpaddr, mode, G);
-    }
+    const bool implicit = G && !finishGVA && !isVsatp0Mode;
+    if (G && !implicit)
+        gpaddr = (gpaddr & ~Addr(PGMASK)) | (vaddr & PGMASK);
+    return source->createPagefault(vaddr, gpaddr, faultMode, G, implicit);
 }
 
 Addr

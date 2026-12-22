@@ -282,7 +282,6 @@ class IssueQue : public SimObject
                           bool update_reg_cache = true);
     void selectInst();
     void scheduleInst();
-    void addIfReady(const DynInstPtr& inst);
     void cancel(const DynInstPtr& inst);
     void processVectorReadyQ();
     bool issueHasOlderInsts(const DynInstPtr& replay_inst) const;
@@ -308,6 +307,7 @@ class IssueQue : public SimObject
     void insert(const DynInstPtr& inst);
     void insertNonSpec(const DynInstPtr& inst);
 
+    void addIfReady(const DynInstPtr& inst);
     void markMemDepDone(const DynInstPtr& inst);
     /** move the mem inst to readyQ, and try it again. */
     void retryMem(const DynInstPtr& inst);

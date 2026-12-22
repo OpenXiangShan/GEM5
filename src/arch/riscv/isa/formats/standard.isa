@@ -344,6 +344,14 @@ def template CSRConstructor {{
             return;
         }
 
+#if GEM5_ENABLE_ZICFISS
+        // Fetch expands MOPs before serialization in IEW. Refetch younger
+        // instructions after writes that can change their expansion.
+        if ((csr == CSR_MENVCFG || csr == CSR_HENVCFG ||
+             csr == CSR_SENVCFG) &&
+            (bits(machInst, 13, 12) == 1 || machInst.rs1 != 0))
+            flags[IsSquashAfter] = true;
+#endif
         // Apply the CSR policy after the decoder initializes the flags.
         const auto policy = ordering();
         if (policy != Ordering::Serialized) {
@@ -381,6 +389,22 @@ def template CSRExecute {{
 
         auto* isa = dynamic_cast<RiscvISA::ISA*>(xc->tcBase()->getIsaPtr());
         switch (csr) {
+#if GEM5_ENABLE_ZICFISS
+          case CSR_SSP: {
+            const auto permit = isa->shadowStackPermit();
+            if (permit == ISA::SsPermit::Virtual)
+                return std::make_shared<HVFault>(machInst);
+            if (permit == ISA::SsPermit::Illegal)
+                return std::make_shared<IllegalInstFault>(
+                    "SSP access disabled", machInst);
+            break;
+          }
+          case CSR_TINFO:
+            if (bits(machInst, 13, 12) == 1 || machInst.rs1 != 0)
+                return std::make_shared<IllegalInstFault>(
+                    "TINFO is read-only", machInst);
+            break;
+#endif
           case CSR_FFLAGS:
           case CSR_FRM:
           case CSR_FCSR: {

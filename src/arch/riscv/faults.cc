@@ -35,6 +35,7 @@
 #include "arch/riscv/isa.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "arch/riscv/utility.hh"
+#include "config/gem5_enable_zicfiss.hh"
 #include "cpu/base.hh"
 #include "cpu/thread_context.hh"
 #include "debug/Faults.hh"
@@ -198,13 +199,6 @@ RiscvFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
                   if (v) {
                       hstatus.spvp = pp;
                   }
-                  if ((_code == INST_PAGE || _code == LOAD_PAGE || _code == STORE_PAGE ||
-                       _code == LOAD_ADDR_MISALIGNED || _code == STORE_ADDR_MISALIGNED || _code == INST_ACCESS ||
-                       _code == LOAD_ACCESS || _code == STORE_ACCESS) ||
-                      ((_code != INST_G_PAGE) && (_code != LOAD_G_PAGE) && (_code != STORE_G_PAGE))) {
-                      tc->setMiscReg(MISCREG_HTVAL, 0);
-                  }
-
                   tc->setMiscReg(MISCREG_VIRMODE, 0);
               }
             break;
@@ -243,13 +237,26 @@ RiscvFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
 
         // Preserve the faulting instruction encoding for illegal-instruction traps.
         tc->setMiscReg(tval, trap_value());
-        if (_code == INST_G_PAGE || _code == LOAD_G_PAGE || _code == STORE_G_PAGE) {
-            if (prv == PRV_S && (g_trap_value() != 0)) {
-                tc->setMiscReg(MISCREG_HTVAL, g_trap_value() >> 2);
-            } else if (g_trap_value() != 0) {
-                tc->setMiscReg(MISCREG_MTVAL2, g_trap_value() >> 2);
-            }
+        const bool guestPageFault = !isInterrupt() && !isNonMaskableInterrupt() &&
+            (_code == INST_G_PAGE || _code == LOAD_G_PAGE || _code == STORE_G_PAGE);
+        const RegVal guestAddr = guestPageFault ? g_trap_value() : 0;
+        // TrapEntryMEvent and TrapEntryHSEvent replace both registers on
+        // every trap to that mode. A VS trap leaves both host banks alone.
+#if GEM5_ENABLE_ZICFISS
+        if (!trap_to_vs) {
+            const bool machine = prv == PRV_M;
+            tc->setMiscReg(machine ? MISCREG_MTVAL2 : MISCREG_HTVAL,
+                           guestAddr >> 2);
+            tc->setMiscReg(machine ? MISCREG_MTINST : MISCREG_HTINST,
+                           guestPageFault ? trapInst() : 0);
         }
+#else
+        if (guestAddr != 0)
+            tc->setMiscReg(prv == PRV_M ? MISCREG_MTVAL2 : MISCREG_HTVAL,
+                           guestAddr >> 2);
+        else if (prv == PRV_S && !trap_to_vs && !guestPageFault)
+            tc->setMiscReg(MISCREG_HTVAL, 0);
+#endif
 
         tc->setMiscReg(MISCREG_PRV, prv);
         tc->setMiscReg(MISCREG_STATUS, status);

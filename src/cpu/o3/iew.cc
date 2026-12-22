@@ -148,7 +148,6 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
 
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         fetchRedirect[tid] = false;
-        serializeOnNextInst[tid] = false;
         lqBorrowingDonorCycles[tid] = 0;
         sqBorrowingDonorCycles[tid] = 0;
     }
@@ -502,6 +501,8 @@ IEW::startupStage()
 void
 IEW::clearStates(ThreadID tid)
 {
+    serializeAfter[tid].reset();
+
     std::vector<DynInstPtr> lateTargets;
     for (const auto &[key, inst] : latePredictionTargets) {
         if (key.tid == tid) {
@@ -903,6 +904,7 @@ IEW::takeOverFrom()
 
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         fetchRedirect[tid] = false;
+        serializeAfter[tid].reset();
         lqBorrowingDonorCycles[tid] = 0;
         sqBorrowingDonorCycles[tid] = 0;
     }
@@ -922,6 +924,9 @@ IEW::squash(ThreadID tid)
     DPRINTF(IEW, "[tid:%i] Squashing all instructions.\n", tid);
 
     const InstSeqNum squash_seq = fromCommit->commitInfo[tid].doneSeqNum;
+    if (serializeAfter[tid] && *serializeAfter[tid] > squash_seq) {
+        serializeAfter[tid].reset();
+    }
     std::vector<DynInstPtr> lateTargets;
     for (const auto &[key, inst] : latePredictionTargets) {
         if (key.tid == tid && key.seqNo > squash_seq) {
@@ -1446,21 +1451,23 @@ IEW::updateActivate()
 bool
 IEW::checkSerialize(const DynInstPtr& inst)
 {
-    ThreadID tid = inst->threadNumber;
-    bool skipserialize = fromCommit->commitInfo[tid].robheadSeqNum >= inst->seqNum;
+    const ThreadID tid = inst->threadNumber;
+    auto &owner = serializeAfter[tid];
 
-    if (serializeOnNextInst[tid]) {
+    // An admission retry must not consume its own SerializeAfter. In a
+    // split instruction that would make the last uop wait for its own ROB
+    // group to retire. Only the first younger instruction takes the barrier.
+    if (owner && inst->seqNum > *owner) {
         inst->setSerializeBefore();
-        serializeOnNextInst[tid] = false;
+        owner.reset();
     }
 
-    if (inst->isSerializeBefore() && !skipserialize) {
+    if (inst->isSerializeBefore() &&
+        fromCommit->commitInfo[tid].robheadSeqNum < inst->seqNum) {
         return true;
-    } else if (inst->isStoreConditional() || inst->isSerializeAfter()) {
-        serializeOnNextInst[tid] = true;
-        return false;
     }
-
+    if (inst->isStoreConditional() || inst->isSerializeAfter())
+        owner = inst->seqNum;
     return false;
 }
 

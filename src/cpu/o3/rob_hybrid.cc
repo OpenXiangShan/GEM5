@@ -44,6 +44,7 @@
 #include <initializer_list>
 
 #include "base/logging.hh"
+#include "config/gem5_enable_zicfiss.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/rob.hh"
 #include "cpu/static_inst.hh"
@@ -146,7 +147,18 @@ ROB::planHybridBatch(const std::vector<DynInstPtr> &insts) const
 
     for (const auto &inst : insts) {
         assert(inst && !inst->isSquashed() && inst->threadNumber == 0);
-        appendHybridClass(plan, classifyHybridInst(inst), instsPerGroup);
+        if (inst->staticInst->isShadowStack()) {
+            // The eight lanes belong to one architectural instruction.
+            // Keep it separate from all ordinary compression candidates.
+            if (inst->isFirstMicroop() || plan.empty()) {
+                plan.push_back({1, 0, HybridGroupType::NormalN,
+                                !inst->isFirstMicroop()});
+            } else {
+                ++plan.back().formerLength;
+            }
+        } else {
+            appendHybridClass(plan, classifyHybridInst(inst), instsPerGroup);
+        }
     }
     return plan;
 }
@@ -156,7 +168,7 @@ ROB::insertHybridBatch(const std::vector<DynInstPtr> &insts,
                       const HybridPlan &plan)
 {
     assert(isHybrid());
-    assert(canAllocate(0, plan.size()));
+    assert(canAllocate(0, hybridAllocations(plan)));
 #ifndef NDEBUG
     size_t planned_insts = 0;
     for (const auto &group : plan) {
@@ -175,10 +187,16 @@ ROB::insertHybridBatch(const std::vector<DynInstPtr> &insts,
           case HybridGroupType::SC: type = HybridEntryType::SC; break;
           default: break;
         }
-        assert(canAllocate(0, 1));
-        const uint64_t id = nextHybridEntryId++;
+        if (group.extendPrevious) {
+            assert(next_inst == 0 && !hybridEntries[0].empty());
+            assert(instList[0].back()->macroop == insts[0]->macroop);
+            assert(!instList[0].back()->isLastMicroop());
+        } else {
+            assert(canAllocate(0, 1));
+            hybridEntries[0].push_back({nextHybridEntryId++, type, 0, 0});
+        }
+        const uint64_t id = hybridEntries[0].back().id;
         assert(id != 0);
-        hybridEntries[0].push_back({id, type, 0, 0});
         DPRINTF(ROB, "Hybrid allocate id=%llu type=%u former=%u latter=%u\n",
                 id, static_cast<unsigned>(group.type),
                 group.formerLength, group.latterLength);
@@ -187,15 +205,19 @@ ROB::insertHybridBatch(const std::vector<DynInstPtr> &insts,
             assert(inst && !inst->isSquashed() && inst->threadNumber == 0);
             inst->hybridEntryId = id;
             inst->hybridSlotIsFormer = offset < group.formerLength;
-            insertInstWithGroup(inst, offset == 0);
+            insertInstWithGroup(inst, offset == 0 && !group.extendPrevious);
             DPRINTF(ROB, "Hybrid member id=%llu sn=%llu former=%u\n",
                     id, inst->seqNum, inst->hybridSlotIsFormer);
         }
-        stats.hybridGroupType[static_cast<unsigned>(group.type)]++;
-        stats.hybridGroupLength.sample(group.memberCount());
-        stats.instPergroup.sample(group.memberCount());
+        const auto &last = insts[next_inst - 1];
+        if (!last->staticInst->isShadowStack() || last->isLastMicroop()) {
+            const auto length = hybridEntries[0].back().memberCount();
+            stats.hybridGroupType[static_cast<unsigned>(group.type)]++;
+            stats.hybridGroupLength.sample(length);
+            stats.instPergroup.sample(length);
+        }
     }
-    stats.hybridAllocatedGroups += plan.size();
+    stats.hybridAllocatedGroups += hybridAllocations(plan);
     stats.hybridAllocatedInsts += insts.size();
     assertHybridInvariants(0);
 }
@@ -252,6 +274,8 @@ ROB::validateHybridConfig(const BaseO3CPUParams &params) const
              params.enableMovImmElimination,
              "Hybrid CROB requires enableConstantFolding = False and "
              "enableMovImmElimination = False");
+    fatal_if(GEM5_ENABLE_ZICFISS && instsPerGroup < 8,
+             "Zicfiss Hybrid ROB requires eight lanes per entry");
     fatal_if(instsPerGroup == 0,
              "Hybrid CROB requires CROB_instPerGroup > 0");
 }

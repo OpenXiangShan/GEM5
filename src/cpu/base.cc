@@ -916,6 +916,21 @@ BaseCPU::GlobalStats::GlobalStats(statistics::Group *parent)
     });
 }
 
+void
+BaseCPU::readDifftestCsrs(ThreadID tid)
+{
+    auto &regs = diffAllStates[tid]->gem5RegFile;
+#if GEM5_ENABLE_ZICFISS
+    regs.tselect = readMiscRegNoEffect(RiscvISA::MISCREG_TSELECT, tid);
+    regs.tdata1 = readMiscRegNoEffect(RiscvISA::MISCREG_TDATA1, tid);
+    regs.tinfo = readMiscRegNoEffect(RiscvISA::MISCREG_TINFO, tid);
+    regs.ssp = readMiscRegNoEffect(RiscvISA::MISCREG_SSP, tid);
+#endif
+    regs.fcsr =
+        (readMiscRegNoEffect(RiscvISA::MISCREG_FRM, tid) & 0x7) << 5 |
+        (readMiscRegNoEffect(RiscvISA::MISCREG_FFLAGS, tid) & 0x1f);
+}
+
 int
 BaseCPU::difftestHartId(ThreadID tid) const
 {
@@ -1460,6 +1475,21 @@ BaseCPU::diffWithNEMU(ThreadID tid, InstSeqNum seq)
                 diff_at = ValueDiff;
         }
     }
+
+#if GEM5_ENABLE_ZICFISS
+    // NEMU exports SSP at the end of the CFI regcpy layout.
+    if (diffAllStates->proxy->hasFcsr()) {
+        const auto ssp = readMiscRegNoEffect(RiscvISA::MISCREG_SSP, tid);
+        const auto ref_ssp = diffAllStates->referenceRegFile.ssp;
+        diffAllStates->gem5RegFile.ssp = ssp;
+        if (ssp != ref_ssp) {
+            diffMsg << csprintf("Diff at ssp: REF %#lx, GEM5 %#lx\n",
+                                ref_ssp, ssp);
+            if (!diff_at)
+                diff_at = ValueDiff;
+        }
+    }
+#endif
 
     // always check some CSR regs
     {

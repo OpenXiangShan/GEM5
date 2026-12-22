@@ -55,6 +55,7 @@
 #include "base/bitunion.hh"
 #include "base/types.hh"
 #include "config/gem5_enable_matrix.hh"
+#include "config/gem5_enable_zicfiss.hh"
 
 namespace gem5
 {
@@ -314,6 +315,10 @@ enum MiscRegIndex
     MISCREG_VSTIMECMP,
     // vstimecmph rv32 only
 
+#if GEM5_ENABLE_ZICFISS
+    MISCREG_SSP,
+    MISCREG_TINFO,
+#endif
     NUM_MISCREGS,
     MISCREG_FFLAGS_EXE = NUM_MISCREGS,
     NUM_MISC_AND_HELPER_REGS
@@ -324,6 +329,8 @@ enum CSRIndex
     CSR_FFLAGS = 0x001,
     CSR_FRM = 0x002,
     CSR_FCSR = 0x003,
+    CSR_SSP = 0x011,
+    CSR_TINFO = 0x7A4,
     CSR_CYCLE = 0xC00,
     CSR_TIME = 0xC01,
     CSR_INSTRET = 0xC02,
@@ -593,6 +600,10 @@ struct CSRMetadata
 const std::map<int, CSRMetadata> CSRData = {
     {CSR_FFLAGS, {"fflags", MISCREG_FFLAGS}},
     {CSR_FRM, {"frm", MISCREG_FRM}},
+#if GEM5_ENABLE_ZICFISS
+    {CSR_SSP, {"ssp", MISCREG_SSP}},
+    {CSR_TINFO, {"tinfo", MISCREG_TINFO}},
+#endif
     {CSR_FCSR, {"fcsr", MISCREG_FFLAGS}}, // Actually FRM << 5 | FFLAGS
     {CSR_CYCLE, {"cycle", MISCREG_CYCLE}},
     {CSR_TIME, {"time", MISCREG_TIME}},
@@ -1012,7 +1023,9 @@ const uint64_t NEMU_HIP_RMASK = NEMU_HS_MASK;
 const uint64_t NEMU_HVIP_MASK = ((1 << 10) | (1 << 6) | (1 << 2));
 const uint64_t NEMU_VSIP_WMASK = (1 << 2);
 const uint64_t NEMU_MIDELEG_FORCED_MASK = ((1 << 12) | (1 << 10) | (1 << 6) | (1 << 2));
-const uint64_t NEMU_SENVCFG_WMASK = 0xF0ULL; // CBZE+CBCFE+CBIE, matches NEMU with CONFIG_RV_CBO=y.
+constexpr RegVal ENVCFG_SSE = 1ULL << 3;
+constexpr RegVal NEMU_SENVCFG_WMASK =
+    0xF0ULL | (GEM5_ENABLE_ZICFISS ? ENVCFG_SSE : 0);
 const RegVal STATUS_SD_MASK = 1ULL << ((sizeof(uint64_t) * 8) - 1);
 const RegVal STATUS_SXL_MASK = 3ULL << SXL_OFFSET;
 const RegVal STATUS_UXL_MASK = 3ULL << UXL_OFFSET;

@@ -77,6 +77,8 @@ class OpClass(Enum):
             'VectorIntegerReduce', 'VectorFloatReduce',
             'VectorMisc', 'VectorIntegerExtension', 'VectorConfig'
             ]
+    if buildEnv['GEM5_ENABLE_ZICFISS']:
+        vals += ['SsCheck', 'SsCsr']
     if buildEnv['GEM5_ENABLE_MATRIX']:
         vals += ['MatrixInt', 'MatrixRelease', 'MatrixCsr',
             'MatrixMma', 'MatrixArith', 'MatrixSync', 'MatrixMem'

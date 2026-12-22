@@ -155,6 +155,8 @@ AddOption('--unit-test', action='store_true',
           help='Enable unit test build')
 AddOption('--debug-cycle', action='store_true',
           help='Enable print cycle in DPRINTF')
+AddOption('--enable-zicfiss', action='store_true', default=False,
+          help='Build the RV64 XiangShan shadow stack and CFI difftest ABI')
 AddOption('--enable-matrix', action='store_true', default=False,
           help='Build the RISC-V Matrix extension')
 
@@ -784,6 +786,9 @@ Build variables for {dir}:
 
     if GetOption('enable_matrix') and env['CONF']['TARGET_ISA'] != 'riscv':
         error('--enable-matrix requires TARGET_ISA=riscv')
+    env['CONF']['GEM5_ENABLE_ZICFISS'] = GetOption('enable_zicfiss')
+    if GetOption('enable_zicfiss') and env['CONF']['TARGET_ISA'] != 'riscv':
+        error('--enable-zicfiss requires TARGET_ISA=riscv')
     env['CONF']['GEM5_ENABLE_MATRIX'] = GetOption('enable_matrix')
 
     # Do this after we save setting back, or else we'll tack on an

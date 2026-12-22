@@ -30,13 +30,13 @@
 
 #include "arch/generic/tlb.hh"
 #include "arch/riscv/faults.hh"
+#include "arch/riscv/insts/zicfiss.hh"
 #include "arch/riscv/isa.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "base/addr_range.hh"
 #include "base/types.hh"
 #include "cpu/thread_context.hh"
 #include "debug/PMP.hh"
-#include "math.h"
 #include "mem/request.hh"
 #include "params/PMP.hh"
 #include "sim/sim_object.hh"
@@ -57,6 +57,13 @@ PMP::pmpCheck(const RequestPtr &req, BaseMMU::Mode mode,
               RiscvISA::PrivilegeMode pmode, ThreadContext *tc,
               Addr vaddr)
 {
+    const bool ss = RiscvISA::isSsAccess(req);
+    if (ss) {
+        // The XS platform configures the device window as uncacheable.
+        if (req->isUncacheable() && req->isStrictlyOrdered())
+            return createAddrfault(req->getVaddr(), BaseMMU::Write);
+        mode = BaseMMU::Write;
+    }
     // First determine if pmp table should be consulted
     if (!shouldCheckPMP(pmode, mode, tc))
         return NoFault;
@@ -76,54 +83,27 @@ PMP::pmpCheck(const RequestPtr &req, BaseMMU::Mode mode,
     if (numRules == 0 || (pmode == RiscvISA::PrivilegeMode::PRV_M))
         return NoFault;
 
-    // match_index will be used to identify the pmp entry
-    // which matched for the given address
-    int match_index = -1;
+    // AddrRange uses an exclusive end. A stack slot may end exactly
+    // at a PMP boundary. The first overlapping rule must cover all bytes.
+    const Addr first = req->getPaddr();
+    const Addr last = first + req->getSize() - 1;
+    uint8_t required = mode == BaseMMU::Read ? PMP_READ :
+        mode == BaseMMU::Write ? PMP_WRITE : PMP_EXEC;
+    if (ss && (req->getFlags() & RiscvISA::SsPopLoad))
+        required |= PMP_READ;
 
-    // all pmp entries need to be looked from the lowest to
-    // the highest number
-    for (int i = 0; i < pmpTable.size(); i++) {
-        AddrRange pmp_range = pmpTable[i].pmpAddr;
-        if (pmp_range.contains(req->getPaddr()) &&
-                pmp_range.contains(req->getPaddr() + req->getSize())) {
-            // according to specs address is only matched,
-            // when (addr) and (addr + request_size) are both
-            // within the pmp range
-            match_index = i;
-        }
-
-        if ((match_index > -1)
-            && (PMP_OFF != pmpGetAField(pmpTable[match_index].pmpCfg))) {
-            // check the RWX permissions from the pmp entry
-            uint8_t allowed_privs = PMP_READ | PMP_WRITE | PMP_EXEC;
-
-            // i is the index of pmp table which matched
-            allowed_privs &= pmpTable[match_index].pmpCfg;
-
-            if ((mode == BaseMMU::Mode::Read) &&
-                                        (PMP_READ & allowed_privs)) {
-                return NoFault;
-            } else if ((mode == BaseMMU::Mode::Write) &&
-                                        (PMP_WRITE & allowed_privs)) {
-                return NoFault;
-            } else if ((mode == BaseMMU::Mode::Execute) &&
-                                        (PMP_EXEC & allowed_privs)) {
-                return NoFault;
-            } else {
-                if (req->hasVaddr()) {
-                    return createAddrfault(req->getVaddr(), mode);
-                } else {
-                    return createAddrfault(vaddr, mode);
-                }
-            }
-        }
+    for (const auto &rule : pmpTable) {
+        const auto &range = rule.pmpAddr;
+        if (pmpGetAField(rule.pmpCfg) == PMP_OFF ||
+            range.start() >= range.end() ||
+            range.start() > last || range.end() <= first)
+            continue;
+        if (range.contains(first) && range.contains(last) &&
+            (rule.pmpCfg & required) == required)
+            return NoFault;
+        break;
     }
-    // if no entry matched and we are not in M mode return fault
-    if (req->hasVaddr()) {
-        return createAddrfault(req->getVaddr(), mode);
-    } else {
-        return createAddrfault(vaddr, mode);
-    }
+    return createAddrfault(req->hasVaddr() ? req->getVaddr() : vaddr, mode);
 }
 
 Fault
@@ -194,11 +174,11 @@ PMP::pmpUpdateRule(uint32_t pmp_index)
         break;
       case PMP_TOR:
         // top of range mode
-        this_range = AddrRange(prevAddr << 2, (this_addr << 2) - 1);
+        this_range = AddrRange(prevAddr << 2, this_addr << 2);
         break;
       case PMP_NA4:
         // naturally aligned four byte region
-        this_range = AddrRange(this_addr << 2, (this_addr + 4) - 1);
+        this_range = AddrRange(this_addr << 2, (this_addr << 2) + 4);
         break;
       case PMP_NAPOT:
         // naturally aligned power of two region, >= 8 bytes
@@ -290,7 +270,9 @@ PMP::pmpDecodeNapot(Addr pmpaddr)
         return this_range;
     } else {
         uint64_t t1 = ctz64(~pmpaddr);
-        uint64_t range = (std::pow(2,t1+3))-1;
+        if (t1 >= 61)
+            return AddrRange(0, MaxAddr);
+        uint64_t range = uint64_t(1) << (t1 + 3);
 
         // pmpaddr reg encodes bits 55-2 of a
         // 56 bit physical address for RV64

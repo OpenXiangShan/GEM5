@@ -148,6 +148,7 @@ class StaticInst : public RefCounted, public StaticInstFlags
     }
 
     bool isNop()          const { return flags[IsNop]; }
+    bool isShadowStack() const { return flags[IsShadowStack]; }
     bool isMov()          const { return flags[IsMov]; }
     bool isFusion()       const { return flags[IsFusion]; }
 

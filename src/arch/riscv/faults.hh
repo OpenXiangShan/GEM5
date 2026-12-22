@@ -84,6 +84,7 @@ enum ExceptionCode : uint64_t
     LOAD_PAGE = 13,
     STORE_PAGE = 15,
     AMO_PAGE = 15,
+    SOFTWARE_CHECK = 18,
     INST_G_PAGE = 20,
     LOAD_G_PAGE = 21,
     VIRTUAL_INST = 22,
@@ -136,6 +137,7 @@ class RiscvFault : public FaultBase
     uint64_t exception() const override{ return _code; }
     virtual RegVal trap_value() const { return 0; }
     virtual RegVal g_trap_value() const { return 0; }
+    virtual RegVal trapInst() const { return 0; }
 
     virtual void invokeSE(ThreadContext *tc, const StaticInstPtr &inst);
     void invoke(ThreadContext *tc, const StaticInstPtr &inst) override;
@@ -247,14 +249,38 @@ class AddressFault : public RiscvFault
   private:
     const Addr _addr;
     const Addr _gPaddr;
+    const bool implicitVsRead;
 
   public:
-    AddressFault(const Addr addr,const Addr gPaddr, ExceptionCode code)
-        : RiscvFault("Address", FaultType::OTHERS, code), _addr(addr),_gPaddr(gPaddr)
+    AddressFault(Addr addr, Addr gPaddr, ExceptionCode code,
+                 bool implicit = false)
+        : RiscvFault("Address", FaultType::OTHERS, code),
+          _addr(addr), _gPaddr(gPaddr), implicitVsRead(implicit)
     {}
 
     RegVal trap_value() const override { return _addr; }
+    // An SS load has read data flow but uses store/AMO trap numbers.
+    void classifyShadowStack()
+    {
+        if (_code == LOAD_PAGE)
+            _code = STORE_PAGE;
+        else if (_code == LOAD_ACCESS)
+            _code = STORE_ACCESS;
+        else if (_code == LOAD_G_PAGE)
+            _code = STORE_G_PAGE;
+    }
     RegVal g_trap_value() const override { return _gPaddr; }
+    // RV64 pseudo-instruction for an implicit read of a VS-stage PTE.
+    RegVal trapInst() const override { return implicitVsRead ? 0x3000 : 0; }
+};
+
+class ShadowStackFault : public RiscvFault
+{
+  public:
+    ShadowStackFault()
+        : RiscvFault("Shadow stack check", FaultType::OTHERS, SOFTWARE_CHECK)
+    {}
+    RegVal trap_value() const override { return 3; }
 };
 
 class BreakpointFault : public RiscvFault

@@ -73,6 +73,8 @@ struct Group
     unsigned formerLength;
     unsigned latterLength;
     GroupType type;
+    // A split shadow-stack instruction can span two rename batches.
+    bool extendPrevious = false;
 
     unsigned memberCount() const { return formerLength + latterLength; }
     bool hasLatter() const { return latterLength != 0; }

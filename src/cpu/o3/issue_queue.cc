@@ -17,6 +17,7 @@
 #include "base/trace.hh"
 #include "base/types.hh"
 #include "config/gem5_enable_matrix.hh"
+#include "config/gem5_enable_zicfiss.hh"
 #include "cpu/func_unit.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/cpu.hh"
@@ -1507,7 +1508,7 @@ IssueQue::insert(const DynInstPtr& inst)
         // insert and check memDep
         scheduler->memDepUnit[inst->threadNumber].insert(
             inst, cpu->getDecode()->getBranchHistory(inst->threadNumber));
-    } else {
+    } else if (!inst->isNonSpeculative() || inst->isAtCommit()) {
         addIfReady(inst);
     }
 }
@@ -1516,6 +1517,14 @@ void
 IssueQue::insertNonSpec(const DynInstPtr& inst)
 {
     DPRINTF(Schedule, "[sn:%llu] insertNonSpec into %s\n", inst->seqNum, iqname);
+#if GEM5_ENABLE_ZICFISS
+    if (inst->opClass() == enums::SsCsr) {
+        // Reserve ALU0's queue at dispatch. Commit grants issue permission.
+        assert(inst->numSrcRegs() == 0);
+        insert(inst);
+        return;
+    }
+#endif
     inst->issueQue = this;
     if (inst->isMemRef()) {
         scheduler->memDepUnit[inst->threadNumber].insertNonSpec(inst);

@@ -1519,7 +1519,13 @@ LSQUnit::loadDoSendRequest(const DynInstPtr &inst)
 
         DPRINTF(LoadPipeline, "Load [sn:%llu] not executed from %s\n",
                 inst->seqNum, (load_fault != NoFault ? "fault" : "readPredicate"));
-        if (!(inst->hasRequest() && inst->strictlyOrdered()) || inst->isAtCommit()) {
+        if (load_fault && inst->staticInst->isShadowStack()) {
+            // A terminal fault (including a rejected device access) never
+            // needs a second, strictly ordered issue. Do not wake consumers.
+            inst->setRegOperand(inst->staticInst.get(), 0, RegVal(0));
+            inst->setExecuted();
+        } else if (!(inst->hasRequest() && inst->strictlyOrdered()) ||
+                   inst->isAtCommit()) {
             inst->setExecuted();
         }
         inst->setSkipFollowingPipe();
@@ -1752,6 +1758,7 @@ LSQUnit::executeLoadPipeSx()
                         fault = loadDoSendRequest(inst);
                         auto *request = currentLoadRequest(inst);
                         if (fault == NoFault &&
+                            !inst->staticInst->isShadowStack() &&
                             !inst->replayOrSkipFollowingPipe() &&
                             inst->readPredicate() &&
                             inst->readMemAccPredicate() &&

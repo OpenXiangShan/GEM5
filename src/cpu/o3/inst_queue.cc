@@ -52,6 +52,7 @@
 #include "base/logging.hh"
 #include "base/trace.hh"
 #include "base/types.hh"
+#include "config/gem5_enable_zicfiss.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/fu_pool.hh"
@@ -905,7 +906,13 @@ InstructionQueue::scheduleNonSpec(const InstSeqNum &inst)
     (*inst_it).second->setAtCommit();
     (*inst_it).second->setCanIssue();
 
-    scheduler->addToFU((*inst_it).second);
+    const auto &authorized = inst_it->second;
+#if GEM5_ENABLE_ZICFISS
+    if (authorized->opClass() == enums::SsCsr)
+        authorized->issueQue->addIfReady(authorized);
+    else
+#endif
+        scheduler->addToFU(authorized);
 
     (*inst_it).second = NULL;
 
@@ -1372,6 +1379,15 @@ InstructionQueue::doSquash(ThreadID tid)
     for (auto it = nonSpecInsts.begin(); it != nonSpecInsts.end();) {
         if (it->first > squashedSeqNum[tid]  && (it->second->threadNumber == tid)) {
             auto& squashed_inst = it->second;
+#if GEM5_ENABLE_ZICFISS
+            // The IQ marks a waiting SSP read issued when reclaiming its
+            // slot. It still owns a pending commit-authorization record.
+            if (squashed_inst->opClass() == enums::SsCsr) {
+                it = nonSpecInsts.erase(it);
+                ++iqStats.squashedNonSpecRemoved;
+                continue;
+            }
+#endif
             if (!squashed_inst->isIssued() ||
                 (squashed_inst->isMemRef() &&
                 !squashed_inst->memOpDone())) {

@@ -693,6 +693,47 @@ ROB::isHeadGroupReady(ThreadID tid, DynInstPtr *blocker)
     return false;
 }
 
+// Called at the first micro-op only. A terminal exception may leave
+// consumers permanently asleep; never wait for them to write back.
+bool
+ROB::prepareShadowStackCommit(ThreadID tid)
+{
+    auto &members = instList[tid];
+    const auto &first = members.front();
+    assert(first->staticInst->isShadowStack() && first->isFirstMicroop());
+    if (!first->isExecuted())
+        return true; // Let commitHead authorize the non-speculative CSR read.
+
+    for (const auto &inst : members) {
+        assert(inst->macroop == first->macroop);
+        if (!inst->readyToCommit() || !inst->isExecuted())
+            return false;
+        if (inst->memDepInfo.violationPending) {
+            // Restart at microPC zero before retiring any part of the group.
+            first->getFault() = std::make_shared<ReExec>();
+            return true;
+        }
+        if (inst->faulted()) {
+            first->getFault() = inst->getFault();
+            return true;
+        }
+        if (inst->isLastMicroop())
+            return true;
+    }
+    return false; // The rest of the instruction has not entered the ROB.
+}
+
+DynInstPtr
+ROB::shadowStackHead(const DynInstPtr &member) const
+{
+    // Only used on redirects. A fresh macro object is allocated at fetch.
+    for (const auto &inst : instList[member->threadNumber]) {
+        if (inst->macroop == member->macroop && inst->isFirstMicroop())
+            return inst;
+    }
+    panic("Missing shadow stack group head for sn %llu", member->seqNum);
+}
+
 InstSeqNum
 ROB::getHeadGroupLastDoneSeq(ThreadID tid)
 {
@@ -701,7 +742,9 @@ ROB::getHeadGroupLastDoneSeq(ThreadID tid)
         InstSeqNum seqnum = 0;
         for (int i = 0; i < headGroupSize(tid); i++, it++) {
             auto& inst = *it;
-            if (!inst->readyToCommit() || !inst->isExecuted() || inst->faulted() ||
+            // Never release a PUSH through the ready-prefix bypass.
+            if (inst->staticInst->isShadowStack() ||
+                !inst->readyToCommit() || !inst->isExecuted() || inst->faulted() ||
                  // If this inst contains a raw violation that is only
                  // handled during a commit, do not bypass it.
                  inst->memDepInfo.violationPending ||

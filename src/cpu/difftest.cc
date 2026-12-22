@@ -96,14 +96,22 @@ NemuProxy::NemuProxy(int coreid, const char *ref_so, bool enable_sdcard_diff, bo
         assert(0);
     }
 
+#if GEM5_ENABLE_ZICFISS && !GEM5_ENABLE_MATRIX
+    static_assert(sizeof(riscv64_CPU_regfile) == 1408);
+    static_assert(offsetof(riscv64_CPU_regfile, tselect) == 1376);
+    static_assert(offsetof(riscv64_CPU_regfile, ssp) == 1400);
+#endif
     const auto *reg_size = static_cast<const unsigned *>(
         dlsym(handle, "DIFFTEST_REG_SIZE"));
     fatal_if(!reg_size,
              "NEMU REF %s does not export DIFFTEST_REG_SIZE", ref_so);
     fatal_if(*reg_size != sizeof(riscv64_CPU_regfile),
              "NEMU REF register size %u does not match GEM5 (%u). "
-             "Use a reference with the matching register layout, "
-             "including FCSR and any compiled Matrix CSR state",
+             "Use a reference with matching FCSR and Matrix settings"
+#if GEM5_ENABLE_ZICFISS
+             " and both SDTRIG and RV_CFI (SSP) enabled"
+#endif
+             ".",
              *reg_size, sizeof(riscv64_CPU_regfile));
     // The separate Spike backend does not implement this NEMU CSR layout.
     refHasFcsr = true;

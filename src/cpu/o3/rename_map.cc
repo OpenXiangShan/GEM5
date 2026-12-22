@@ -92,7 +92,9 @@ SimpleRenameMap::rename(const RegId &arch_reg, const VirtRegId& bypass_reg)
         // New mapping
         map[arch_reg.index()] = renamed_reg;
 
-        if (prev_reg.PhyReg() != bypass_reg.PhyReg()) {
+        // x0 is a permanent mapping and is never released by tryFreePReg.
+        if (prev_reg.PhyReg() != bypass_reg.PhyReg() &&
+            !bypass_reg.PhyReg()->is(InvalidRegClass)) {
             // A new archReg map to the same physReg
             renamed_reg.PhyReg()->incRef();
             DPRINTF(Rename, "Increment the refcnt of p%i to %i\n",

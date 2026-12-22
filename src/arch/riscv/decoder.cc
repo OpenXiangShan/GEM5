@@ -30,6 +30,7 @@
 #include "arch/riscv/decoder.hh"
 
 #include "arch/riscv/insts/unknown.hh"
+#include "arch/riscv/insts/zicfiss.hh"
 #include "arch/riscv/isa.hh"
 #include "arch/riscv/types.hh"
 #include "base/bitfield.hh"
@@ -46,7 +47,7 @@ GenericISA::BasicDecodeCache<Decoder, ExtMachInst, 1> Decoder::defaultCache;
 
 Decoder::Decoder(const RiscvDecoderParams &p)
     : InstDecoder(p, &machInst)
-#if GEM5_ENABLE_MATRIX
+#if GEM5_ENABLE_MATRIX || GEM5_ENABLE_ZICFISS
     , isa(static_cast<const ISA *>(p.isa))
 #endif
 {
@@ -120,6 +121,13 @@ Decoder::decode(ExtMachInst mach_inst, Addr addr)
     DPRINTF(Decode, "Decoding instruction 0x%08x at address %#x\n",
             mach_inst.instBits, addr);
 
+#if GEM5_ENABLE_ZICFISS
+    // Resolve the runtime SSE state outside the shared instruction cache.
+    if (isa && isShadowStackEncoding(mach_inst.instBits)) {
+        if (auto ss = decodeShadowStack(mach_inst, *isa))
+            return ss;
+    }
+#endif
     StaticInstPtr si = defaultCache.decode(this, mach_inst, addr);
 
     DPRINTF(Decode, "Decode: Decoded %s instruction: %#x\n",

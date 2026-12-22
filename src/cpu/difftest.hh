@@ -12,6 +12,7 @@
 #include "arch/riscv/types.hh"
 #include "base/logging.hh"
 #include "config/gem5_enable_matrix.hh"
+#include "config/gem5_enable_zicfiss.hh"
 #include "cpu/golden_global_mem.hh"
 
 enum
@@ -128,6 +129,12 @@ struct riscv64_CPU_regfile
     uint64_t tlenb, trlenb, alenb, mtilem, mtilen, mtilek, msync;
     uint64_t mcfg[8];
 #endif // GEM5_ENABLE_MATRIX
+
+#if GEM5_ENABLE_ZICFISS
+    // NEMU CONFIG_DIFFTEST_CHECK_SDTRIG followed by CONFIG_RV_CFI.
+    uint64_t tselect, tdata1, tinfo;
+    uint64_t ssp;
+#endif
 
     uint64_t& operator[](int x) {
         assert(x<64);

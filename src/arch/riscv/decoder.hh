@@ -37,6 +37,7 @@
 #include "base/logging.hh"
 #include "base/types.hh"
 #include "config/gem5_enable_matrix.hh"
+#include "config/gem5_enable_zicfiss.hh"
 #include "cpu/static_inst.hh"
 #include "debug/Decode.hh"
 #include "params/RiscvDecoder.hh"
@@ -55,7 +56,7 @@ class Decoder : public InstDecoder
     ExtMachInst emi;
     uint32_t machInst;
 
-#if GEM5_ENABLE_MATRIX
+#if GEM5_ENABLE_MATRIX || GEM5_ENABLE_ZICFISS
     const ISA *isa;
 #endif
     // Use the VTYPE CSR reset value (vill=1) until setVtype() is called.

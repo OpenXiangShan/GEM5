@@ -1298,9 +1298,14 @@ Commit::commit()
             // then use one older sequence number.
             InstSeqNum squashed_inst = fromIEW->squashedSeqNum[tid];
 
-            const auto redirect = rob->isHybrid() ?
-                rob->findInst(tid, squashed_inst) : nullptr;
-            if (redirect) {
+            auto redirect = rob->findInst(tid, squashed_inst);
+            if (redirect && redirect->staticInst->isShadowStack() &&
+                fromIEW->includeSquashInst[tid]) {
+                redirect = rob->shadowStackHead(redirect);
+                squashed_inst = redirect->seqNum;
+                set(fromIEW->pc[tid], redirect->pcState());
+            }
+            if (redirect && rob->isHybrid()) {
                 squashed_inst = rob->squashHybrid(
                     redirect, fromIEW->includeSquashInst[tid], tid);
             } else {
@@ -1669,6 +1674,11 @@ Commit::commitInsts()
             }
 
             ThreadID tid = head_inst->threadNumber;
+            if (!head_inst->isSquashed() && head_inst->isFirstMicroop() &&
+                head_inst->staticInst->isShadowStack() &&
+                !rob->prepareShadowStackCommit(tid)) {
+                break;
+            }
             checked_entry = head_inst->hybridEntryId;
             const bool finishes_entry = rob->isHybrid() &&
                 rob->headGroupSize(tid) == 1;
@@ -1900,7 +1910,10 @@ Commit::commitInsts()
 
                     }
 
-                    if (cpu->difftestEnabled()) {
+                    // Hide internal temporary registers and the check load.
+                    if (cpu->difftestEnabled() &&
+                        (!head_inst->staticInst->isShadowStack() ||
+                         head_inst->isLastMicroop())) {
                         diffInst(tid, head_inst);
                     }
 
@@ -2634,7 +2647,7 @@ Commit::moveInstsToBuffer()
         }
         hybrid_plan = rob->planHybridBatch(hybrid_insts);
         DPRINTF(Commit, "Hybrid window=%u valid=%u requiredGroups=%u\n",
-                hybrid_window, hybrid_insts.size(), hybrid_plan.size());
+                hybrid_window, hybrid_insts.size(), ROB::hybridAllocations(hybrid_plan));
     }
 
     // check threads stall & status
@@ -2649,7 +2662,7 @@ Commit::moveInstsToBuffer()
                         commitStatus[i] == TrapPending;
         const unsigned lanes = i == 0 ? window :
             std::min<unsigned>(fixedbuffer[i].size(), renameWidth);
-        const unsigned allocation = rob->isHybrid() ? hybrid_plan.size() : lanes;
+        const unsigned allocation = rob->isHybrid() ? ROB::hybridAllocations(hybrid_plan) : lanes;
         bool block = !rob->canAllocate(i, allocation) || robblock;
 #if GEM5_ENABLE_MATRIX
         if (!block && cpu->isMatrixBackendEnabled()) {
@@ -2726,7 +2739,7 @@ Commit::moveInstsToBuffer()
         const unsigned insts_to_process = tid == 0 ? window :
             std::min<unsigned>(fixedbuffer[tid].size(), renameWidth);
         const unsigned required_groups = rob->isHybrid() ?
-            hybrid_plan.size() : insts_to_process;
+            ROB::hybridAllocations(hybrid_plan) : insts_to_process;
         if (!rob->canAllocate(tid, required_groups)) {
             stallSig->blockIEW[tid] = true;
             stallSig->iewBlockReason[tid] = StallReason::ROBFull;

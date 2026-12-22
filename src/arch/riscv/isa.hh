@@ -42,6 +42,7 @@
 #include "arch/riscv/types.hh"
 #include "base/types.hh"
 #include "config/gem5_enable_matrix.hh"
+#include "config/gem5_enable_zicfiss.hh"
 
 namespace gem5
 {
@@ -80,6 +81,9 @@ class ISA : public BaseISA
 {
   protected:
     std::vector<RegVal> miscRegFile;
+#if GEM5_ENABLE_ZICFISS
+    bool supervisorSseVisible() const;
+#endif
     static void validateLegacyMatrixCheckpoint(CheckpointIn &cp);
 #if GEM5_ENABLE_MATRIX
     bool matrixEnabled = false;
@@ -113,6 +117,11 @@ class ISA : public BaseISA
     }
 
   public:
+#if GEM5_ENABLE_ZICFISS
+    enum class SsPermit { Allowed, Illegal, Virtual };
+    SsPermit shadowStackPermit() const;
+    bool shadowStackEnabled() const;
+#endif
     bool hpmCounterEnabled(int counter) const;
     RegVal readMiscRegNoEffect(int misc_reg) const;
     RegVal readMiscReg(int misc_reg);

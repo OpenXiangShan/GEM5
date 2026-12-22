@@ -1,6 +1,7 @@
 
 
 from m5.SimObject import SimObject
+from m5.defines import buildEnv
 from m5.params import *
 from m5.objects.FuncUnit import *
 from m5.objects.FuncUnitConfig import *
@@ -187,10 +188,16 @@ class KunminghuScheduler(Scheduler):
 
 def _kmhv3_scheduler_layout(*, extra_int=(), extra_load=(), extra_fp=()):
     """Build fresh queues and their wakeup channels for each scheduler."""
+    # SSCHECK and the internal SSP operations share ALU0's issue slot.
+    alu0 = IntALU()
+    if buildEnv['GEM5_ENABLE_ZICFISS']:
+        alu0 = IntALU(opList=[
+            OpDesc(opClass='IntAlu'), OpDesc(opClass='SsCheck'),
+            OpDesc(opClass='SsCsr')])
     # Increase IQ capacities to match the RTL.
     __intIQs = [
         IssueQue(name='intIQ0', inports=2, size=18, oports=[
-            IssuePort(fu=[IntALU()],
+            IssuePort(fu=[alu0],
                       rp=[IntRD(0, 0), IntRD(1, 0), IntWR(0, 0)]),
             IssuePort(fu=[IntBJU()],
                       rp=[IntRD(1, 1), IntRD(7, 2), IntWR(0, 1)])

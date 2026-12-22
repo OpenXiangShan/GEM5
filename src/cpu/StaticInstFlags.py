@@ -96,6 +96,7 @@ class StaticInstFlags(Enum):
 
         # Flags for microcode
         'IsMacroop',        # Is a macroop containing microops
+        'IsShadowStack',    # XiangShan shadow stack instruction or member
         'IsMicroop',        # Is a microop
         'IsDelayedCommit',  # This microop doesn't commit right away
         'IsLastMicroop',    # This microop ends a microop sequence

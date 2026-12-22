@@ -2024,7 +2024,8 @@ class DynInst : public ExecContext, public RefCounted
     bool vpSupported = false;
 
     bool canLVP() const {
-        if (!isLoad() || isVector() || isLoadReserved()) {
+        if (!isLoad() || isVector() || isLoadReserved() ||
+            staticInst->isShadowStack()) {
             return false;
         }
         // Native fusion retains the first load's predictor update. Trace

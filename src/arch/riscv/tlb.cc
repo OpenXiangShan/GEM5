@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "arch/riscv/faults.hh"
+#include "arch/riscv/insts/zicfiss.hh"
 #include "arch/riscv/mmu.hh"
 #include "arch/riscv/page_size.hh"
 #include "arch/riscv/pagetable.hh"
@@ -83,6 +84,13 @@ static constexpr size_t L2L0Ways = 4;
 //
 
 static Addr
+guestVirtualAddress(const SATP &vsatp, Addr addr)
+{
+    return vsatp.mode == AddrXlateMode::BARE ? addr :
+        VADDR_SEXT(vsatp.mode, addr);
+}
+
+static Addr
 buildKey(Addr vpn, uint16_t asid, uint8_t translateMode)
 {
     return (static_cast<Addr>(asid) << 48) | (static_cast<Addr>(translateMode & 0x3) << 46) |
@@ -112,7 +120,7 @@ l1CompressedBlockBase(Addr vaddr)
 static bool
 isCompressibleLeafPte(PTE pte)
 {
-    return pte.v && !(!pte.r && pte.w) && (pte.r || pte.x);
+    return stage1Leaf(pte);
 }
 
 static bool
@@ -1221,8 +1229,38 @@ TLB::l2TLBRemove(size_t idx, int choose)
 
 Fault
 TLB::checkPermissions(STATUS status, PrivilegeMode pmode, Addr vaddr,
-                      BaseMMU::Mode mode, PTE pte,Addr gpaddr,bool G)
+                      BaseMMU::Mode mode, PTE pte, Addr gpaddr, bool G,
+                      const RequestPtr &req, int level)
 {
+    // XiangShan TLB.perm_check: validate the leaf and U/SUM before
+    // classifying XWR. SS accesses report store faults even on the LDU.
+    if (GEM5_ENABLE_ZICFISS && req && (isSsPte(pte) || isSsAccess(req))) {
+        const bool ss = isSsAccess(req);
+        const auto faultMode = ss ? BaseMMU::Write : mode;
+        if (!pte.v || (pte.ppn & mask(level * LEVEL_BITS)) ||
+            (pmode == PRV_U && !pte.u) ||
+            (pmode == PRV_S && pte.u &&
+             (!status.sum || mode == BaseMMU::Execute))) {
+            return createPagefault(vaddr, gpaddr, faultMode, G);
+        }
+
+        if (isSsPte(pte)) {
+            if (!(req->getFlags() & SsPageEnabled))
+                return createPagefault(vaddr, gpaddr, faultMode, G);
+            if (mode == BaseMMU::Execute)
+                return std::make_shared<AddressFault>(vaddr, 0, INST_ACCESS);
+            if (!ss && (mode == BaseMMU::Write ||
+                        (req->getFlags() & Request::STORE_NO_DATA)))
+                return std::make_shared<AddressFault>(vaddr, 0, STORE_ACCESS);
+            if (!pte.a || (ssNeedsDirty(req) && !pte.d))
+                return createPagefault(vaddr, gpaddr, faultMode, G);
+            return NoFault;
+        }
+        if (pte.r && !pte.w && !pte.x)
+            return createPagefault(vaddr, gpaddr, faultMode, G);
+        return std::make_shared<AddressFault>(vaddr, 0, STORE_ACCESS);
+    }
+
     Fault fault = NoFault;
 
     if (mode == BaseMMU::Read && !pte.r) {
@@ -1245,22 +1283,25 @@ TLB::checkPermissions(STATUS status, PrivilegeMode pmode, Addr vaddr,
 }
 
 std::pair<bool, Fault>
-TLB::checkGPermissions(STATUS status,Addr vaddr,Addr gpaddr,BaseMMU::Mode mode, PTE pte,bool h_inst){
-    bool continuePtw = false;
-    if (pte.v && !pte.r && !pte.w && !pte.x) {
-        return std::make_pair(true,NoFault);
-    } else if (!pte.v || (!pte.r && pte.w)) {
-        return std::make_pair(continuePtw,createPagefault(vaddr, gpaddr, mode, true));
-    } else if (!pte.u) {
-        return std::make_pair(continuePtw,createPagefault(vaddr, gpaddr, mode, true));
-    } else if (((mode == BaseMMU::Execute) || (h_inst)) && (!pte.x)) {
-        return std::make_pair(continuePtw,createPagefault(vaddr, gpaddr, mode, true));
-    } else if ((mode == BaseMMU::Read) && (!pte.r && !(status.mxr && pte.x))) {
-        return std::make_pair(continuePtw,createPagefault(vaddr, gpaddr, mode, true));
-    } else if ((mode == BaseMMU::Write) && !(pte.r && pte.w)) {
-        return std::make_pair(continuePtw,createPagefault(vaddr, gpaddr, mode, true));
+TLB::checkGPermissions(STATUS status, Addr vaddr, Addr gpaddr,
+                       BaseMMU::Mode mode, PTE pte, const RequestPtr &req,
+                       bool finalAccess)
+{
+    if (pte.v && !pte.r && !pte.w && !pte.x)
+        return {true, NoFault};
+
+    if (isSsAccess(req)) {
+        if (!ssGuestLeafPermitted(req, pte, finalAccess))
+            return {false, createPagefault(vaddr, gpaddr, BaseMMU::Write,
+                                           true, !finalAccess)};
+    } else if (!pte.v || (!pte.r && pte.w) || !pte.u ||
+               ((mode == BaseMMU::Execute || req->get_h_inst()) && !pte.x) ||
+               (mode == BaseMMU::Read && !pte.r && !(status.mxr && pte.x)) ||
+               (mode == BaseMMU::Write && !(pte.r && pte.w))) {
+        return {false, createPagefault(vaddr, gpaddr, mode, true,
+                                       !finalAccess)};
     }
-    return std::make_pair(continuePtw,NoFault);
+    return {false, NoFault};
 }
 
 bool
@@ -1270,7 +1311,8 @@ TLB::pteNeedsADUpdate(const PTE &pte, BaseMMU::Mode mode)
 }
 
 Fault
-TLB::createPagefault(Addr vaddr, Addr gPaddr,BaseMMU::Mode mode,bool G)
+TLB::createPagefault(Addr vaddr, Addr gPaddr, BaseMMU::Mode mode, bool G,
+                     bool implicitVsRead)
 {
     ExceptionCode code;
     if (G) {
@@ -1292,7 +1334,7 @@ TLB::createPagefault(Addr vaddr, Addr gPaddr,BaseMMU::Mode mode,bool G)
     }
 
     DPRINTF(TLB, "Create page fault #%i on %#lx\n", code, vaddr);
-    return std::make_shared<AddressFault>(vaddr, gPaddr, code);
+    return std::make_shared<AddressFault>(vaddr, gPaddr, code, implicitVsRead);
 }
 
 Addr
@@ -1354,7 +1396,7 @@ TLB::refillHintMaySatisfy(const RequestPtr &req, ThreadContext *tc,
 
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = guestVirtualAddress(vsatp, req->getVaddr());
 
     switch (translateMode) {
       case allstage:
@@ -1734,14 +1776,14 @@ TLB::L2TLBCheck(PTE pte, int level, STATUS status, PrivilegeMode pmode, Addr vad
                 vaddr, pte);
     }
 
-    if (!pte.v || (!pte.r && pte.w)) {
+    if (!validStage1Pte(pte)) {
         hitInSp = true;
         fault = L2TLBPagefault(vaddr, mode, req, isPre, is_back_pre);
 
     } else {
-        if (pte.r || pte.x) {
+        if (stage1Leaf(pte)) {
             hitInSp = true;
-            fault = checkPermissions(status, pmode, vaddr, mode, pte, 0, false);
+            fault = checkPermissions(status, pmode, vaddr, mode, pte, 0, false, req, level);
             if (fault == NoFault) {
                 if (level >= L2L1CheckLevel && pte.ppn0 != 0) {
                     fault = L2TLBPagefault(vaddr, mode, req, isPre, is_back_pre);
@@ -1802,6 +1844,8 @@ TLB::sendPreHitOnHitRequest(TlbEntry *e_pre_1, TlbEntry *e_pre_2, const RequestP
                             bool forward, int check_level, STATUS status, PrivilegeMode pmode, BaseMMU::Mode mode,
                             ThreadContext *tc, BaseMMU::Translation *translation)
 {
+    if (isSsAccess(req))
+        return;
     TlbEntry pre_entry;
     TlbEntry *e_pre;
     double pre_precision = 0;
@@ -1847,13 +1891,14 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
     const bool is_prefetch = req->isPrefetch();
 
     if (hitInSp) {
-        if (fault == NoFault) {
-            paddr = e_l2tlb->paddr << PageShift | (vaddr & mask(e_l2tlb->logBytes));
-            walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, paddr, *e_l2tlb,
-                                       direct, captureTranslationContext(tc, req, mode), 1);
-            delayed = true;
+        if (fault != NoFault)
             return std::make_pair(true, fault);
-        }
+        paddr = e_l2tlb->paddr << PageShift | (vaddr & mask(e_l2tlb->logBytes));
+        walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, paddr,
+                                   *e_l2tlb, direct,
+                                   captureTranslationContext(tc, req, mode), 1);
+        delayed = true;
+        return std::make_pair(true, NoFault);
     } else {
         if (translation != nullptr && !from_miss_queue && !is_prefetch &&
             walker->hasPendingPtwMiss()) {
@@ -2028,7 +2073,7 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = guestVirtualAddress(vsatp, req->getVaddr());
     STATUS status = tc->readMiscReg(MISCREG_STATUS);
     STATUS vstatus = tc->readMiscReg(MISCREG_VSSTATUS);
     Fault fault = NoFault;
@@ -2042,7 +2087,8 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
     if (!g_only) {
         e = lookup(vaddr, vsatp.asid, mode, false, true, allstage, is_prefetch);
 
-        if (e && e->vmid != hgatp.vmid)
+        if (e && (e->vmid != hgatp.vmid ||
+                  bool(e->pte.v) != (hgatp.mode != AddrXlateMode::BARE)))
             e = nullptr;
     } else {
         e = lookup(vaddr, hgatp.vmid, mode, false, true, gstage, is_prefetch);
@@ -2055,18 +2101,24 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
     DPRINTF(TLB, "l1tlb hit in %s\n", !g_only ? "Allstage" : "Gstage");
     if (!g_only) {
         // VS-stage permissions from the VS leaf; a/d included.
-        if ((mode == BaseMMU::Write && !e->pteVS.d) || (!e->pteVS.a))
+        if (!isSsAccess(req) && !isSsPte(e->pteVS) &&
+            ((mode == BaseMMU::Write && !e->pteVS.d) || !e->pteVS.a))
             fault = createPagefault(vaddr, 0, mode, false);
         if (fault != NoFault)
             return std::make_pair(h_l1AllstageHit, fault);
-        fault = checkPermissions(vstatus, pmode, vaddr, mode, e->pteVS, 0, false);
+        fault = checkPermissions(vstatus, pmode, vaddr, mode, e->pteVS, 0, false, req);
         if (fault != NoFault)
             return std::make_pair(h_l1AllstageHit, fault);
     }
 
+    if (hgatp.mode == AddrXlateMode::BARE) {
+        req->setPaddr(e->paddr << PageShift | (vaddr & mask(e->logBytes)));
+        return std::make_pair(h_l1AllstageHit, NoFault);
+    }
+
     Addr fault_gpaddr = e->gpaddr | (vaddr & mask(e->logBytes));
     std::pair(continuePtw, fault) =
-        checkGPermissions(status, vaddr, fault_gpaddr, mode, e->pte, req->get_h_inst());
+        checkGPermissions(status, vaddr, fault_gpaddr, mode, e->pte, req);
     if (fault != NoFault)
         return std::make_pair(h_l1AllstageHit, fault);
 
@@ -2085,7 +2137,7 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = guestVirtualAddress(vsatp, req->getVaddr());
     STATUS status = tc->readMiscReg(MISCREG_STATUS);
     STATUS vstatus = tc->readMiscReg(MISCREG_VSSTATUS);
     Fault fault = NoFault;
@@ -2142,7 +2194,7 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
         DPRINTF(TLB, "l2tlb hit in Gstage for gpa %#x: level %d, ppn %#x\n",
                 gpa, e_g->level, e_g->pte.ppn);
         std::pair<bool, Fault> g_result =
-            checkGPermissions(status, vaddr, gpa, mode, e_g->pte, req->get_h_inst());
+            checkGPermissions(status, vaddr, gpa, mode, e_g->pte, req);
         continuePtw = g_result.first;
         fault = g_result.second;
         if (fault != NoFault) {
@@ -2177,7 +2229,8 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
     req->setgPaddr(pte_gpa);
     if ((pte_gpa & ~H_VADDR_MASK(hgatp.mode)) != 0) {
         return std::make_pair(false,
-                              createPagefault(vaddr, pte_gpa, mode, true));
+                              createPagefault(vaddr, pte_gpa, mode, true,
+                                              /*implicitVsRead=*/true));
     }
 
     TlbEntry *e_g = lookupSingleStageL2(l2tlb, pte_gpa, hgatp.vmid, mode, gstage,
@@ -2191,7 +2244,8 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
     DPRINTF(TLB, "l2tlb hit in Gstage for pt-page gpa %#x: level %d, ppn %#x\n",
             pte_gpa, e_g->level, e_g->pte.ppn);
     std::pair<bool, Fault> g_result =
-        checkGPermissions(status, vaddr, pte_gpa, mode, e_g->pte, req->get_h_inst());
+        checkGPermissions(status, vaddr, pte_gpa, mode, e_g->pte, req,
+                          /*finalAccess=*/false);
     continuePtw = g_result.first;
     fault = g_result.second;
     if (fault != NoFault) {
@@ -2205,7 +2259,8 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
 
     if ((e_g->pte.ppn & mask(e_g->level * LEVEL_BITS)) != 0) {
         return std::make_pair(false,
-                              createPagefault(vaddr, pte_gpa, mode, true));
+                              createPagefault(vaddr, pte_gpa, mode, true,
+                                              /*implicitVsRead=*/true));
     }
 
     req->setTwoPtwWalk(false, vs_next_level, e_g->level, e_g->pte.ppn, false);
@@ -2219,7 +2274,7 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = guestVirtualAddress(vsatp, req->getVaddr());
     Fault fault = NoFault;
     int virt = 0;
     PrivilegeMode two_stage_pmode = PrivilegeMode::PRV_M;
@@ -2256,17 +2311,17 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
             return result.second;
         }
 
-        std::pair<bool, Fault> l2_result =
-            prepareTwoStageL2(req, tc, translation, mode);
-        if (l2_result.second != NoFault) {
-            return l2_result.second;
-        }
-        if (l2_result.first) {
-            delayed = true;
-            return NoFault;
-        }
-
-        {
+        if (hgatp.mode == AddrXlateMode::BARE) {
+            // Keep VS translations in the guest namespace. No G PTE exists.
+            req->setTwoPtwWalk(false, PTW_TOP_LEVEL(vsatp.mode), 0, 0, false);
+        } else {
+            auto l2_result = prepareTwoStageL2(req, tc, translation, mode);
+            if (l2_result.second != NoFault)
+                return l2_result.second;
+            if (l2_result.first) {
+                delayed = true;
+                return NoFault;
+            }
             Addr shift = PageShift + LEVEL_BITS * req->get_level();
             Addr idx_f = (vaddr >> shift) & LEVEL_MASK;
             Addr gpaddr_check = (vsatp.ppn << PageShift) + (idx_f * sizeof(PTE));
@@ -2278,7 +2333,9 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
                 gpaddr_check = vaddr;
             }
             if ((gpaddr_check & ~H_VADDR_MASK(hgatp.mode)) != 0) {
-                return createPagefault(vaddr, gpaddr_check, mode, true);
+                const bool implicit = !req->get_finish_gva() &&
+                    !req->get_vsatp_0_mode();
+                return createPagefault(vaddr, gpaddr_check, mode, true, implicit);
             }
         }
         if (translation != nullptr && !from_miss_queue && !is_prefetch &&
@@ -2570,7 +2627,8 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
     assert(e[0] != nullptr);
 
     status = tc->readMiscReg(MISCREG_STATUS);
-    if (mode == BaseMMU::Write && !e[0]->pte.d) {
+    if (mode == BaseMMU::Write && !e[0]->pte.d &&
+        !isSsAccess(req) && !isSsPte(e[0]->pte)) {
         fault = createPagefault(vaddr, 0, mode, false);
     }
 
@@ -2578,7 +2636,7 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
         DPRINTF(TLB, "final checkpermission\n");
         DPRINTF(TLB, "translate(vpn=%#x, asid=%#x): %#x pc %#x mode %i pte.d %d\n", vaddr, satp.asid, paddr,
                 req->getPC(), mode, e[0]->pte.d);
-        fault = checkPermissions(status, pmode, vaddr, mode, e[0]->pte, 0, false);
+        fault = checkPermissions(status, pmode, vaddr, mode, e[0]->pte, 0, false, req);
     }
 
 
@@ -2688,27 +2746,21 @@ TLB::useNewPriv(ThreadContext *tc)
 bool
 TLB::hasTwoStageTranslation(ThreadContext *tc, const RequestPtr &req, BaseMMU::Mode mode)
 {
-    STATUS status = (STATUS)tc->readMiscReg(MISCREG_STATUS);
-    int v_mode = tc->readMiscReg(MISCREG_VIRMODE);
-    return (req->get_h_inst()) || (status.mprv && status.mpv) || v_mode;
+    int virt;
+    PrivilegeMode priv;
+    effectiveTwoStagePriv(tc, req, mode, virt, priv);
+    return virt && priv != PRV_M;
 }
 
 bool
 TLB::useTwoStageRoute(ThreadContext *tc, const RequestPtr &req,
                       BaseMMU::Mode mode)
 {
-    const auto pmode = getMemPriv(tc, mode);
-    const SATP satp = tc->readMiscReg(MISCREG_SATP);
-    const bool physical = (req->getFlags() & Request::PHYSICAL) ||
-        pmode == PrivilegeMode::PRV_M || satp.mode == AddrXlateMode::BARE;
-    if (!physical)
-        return hasTwoStageTranslation(tc, req, mode);
-
+    if (!hasTwoStageTranslation(tc, req, mode))
+        return false;
     const SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     const HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    return pmode < PrivilegeMode::PRV_M &&
-        (hgatp.mode == NEMU_SATP_SV39 || vsatp.mode == NEMU_SATP_SV39 ||
-         hgatp.mode == NEMU_SATP_SV48 || vsatp.mode == NEMU_SATP_SV48);
+    return hgatp.mode != AddrXlateMode::BARE || vsatp.mode != AddrXlateMode::BARE;
 }
 
 MMUMode
@@ -2750,11 +2802,28 @@ TLB::translate(const RequestPtr &req, ThreadContext *tc,
         SATP satp = tc->readMiscReg(MISCREG_SATP);
         SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
         HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-        int v_mode = tc->readMiscReg(MISCREG_VIRMODE);
-        bool two_stage_translation = false;
-        STATUS status = tc->readMiscReg(MISCREG_STATUS);
+        const bool guest = hasTwoStageTranslation(tc, req, mode);
+        const SATP stage1 = guest ? vsatp : satp;
+#if GEM5_ENABLE_ZICFISS
+        req->clearFlags(SsPageEnabled);
+        if ((tc->readMiscRegNoEffect(MISCREG_MENVCFG) & ENVCFG_SSE) &&
+            (!guest || (tc->readMiscRegNoEffect(MISCREG_HENVCFG) & ENVCFG_SSE)))
+            req->setFlags(SsPageEnabled);
 
-        if ((pmode == PrivilegeMode::PRV_M || satp.mode == AddrXlateMode::BARE))
+        if (isSsAccess(req)) {
+            const Addr va = req->getVaddr();
+            if (va & (req->getSize() - 1))
+                return std::make_shared<AddressFault>(va, 0,
+                    (req->getFlags() & SsSwap) ? STORE_ADDR_MISALIGNED : STORE_ACCESS);
+            if (pmode == PRV_M || stage1.mode == AddrXlateMode::BARE)
+                return std::make_shared<AddressFault>(va, 0, STORE_ACCESS);
+            if (VADDR_SEXT(stage1.mode, va) != va)
+                return createPagefault(va, 0, BaseMMU::Write, false);
+        }
+#endif
+        if ((!guest && pmode == PRV_M) ||
+            (stage1.mode == AddrXlateMode::BARE &&
+             (!guest || hgatp.mode == AddrXlateMode::BARE)))
             req->setFlags(Request::PHYSICAL);
 
         Fault fault;
@@ -2771,11 +2840,10 @@ TLB::translate(const RequestPtr &req, ThreadContext *tc,
             } else {
                 req->setPaddr(req->getVaddr());
                 fault = NoFault;
-                assert(!req->get_h_inst());
+                assert(!req->get_h_inst() || guest);
             }
         } else {
-            two_stage_translation = useTwoStageRoute(tc, req, mode);
-            if (two_stage_translation) {
+            if (useTwoStageRoute(tc, req, mode)) {
                 assert((vsatp.mode == NEMU_SATP_SV39) || (hgatp.mode == NEMU_SATP_SV39)
                        || (vsatp.mode == NEMU_SATP_SV48) || (hgatp.mode == NEMU_SATP_SV48));
                 fault = doTwoStageTranslate(req, tc, translation, mode, delayed,
@@ -2812,6 +2880,10 @@ TLB::translate(const RequestPtr &req, ThreadContext *tc,
             fault = pmp->pmpCheck(req, mode, pmode, tc);
         }
 
+        if (fault && isSsAccess(req)) {
+            if (auto *address = dynamic_cast<AddressFault *>(fault.get()))
+                address->classifyShadowStack();
+        }
         return fault;
     } else {
         // In the O3 CPU model, sometimes a memory access will be speculatively

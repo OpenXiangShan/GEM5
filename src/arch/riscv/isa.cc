@@ -316,6 +316,10 @@ namespace RiscvISA
 
     [MISCREG_STIMECMP]      = "STIMECMP",
     [MISCREG_VSTIMECMP]     = "VSTIMECMP",
+#if GEM5_ENABLE_ZICFISS
+    [MISCREG_SSP]           = "SSP",
+    [MISCREG_TINFO]         = "TINFO",
+#endif
     [MISCREG_FFLAGS_EXE]    = "FFLAGS_EXE",
 }};
 
@@ -338,6 +342,40 @@ ISA::ISA(const Params &p) : BaseISA(p)
     miscRegFile.resize(NUM_MISCREGS);
     clear();
 }
+
+#if GEM5_ENABLE_ZICFISS
+bool
+ISA::supervisorSseVisible() const
+{
+    return (miscRegFile[MISCREG_MENVCFG] & ENVCFG_SSE) &&
+        (!miscRegFile[MISCREG_VIRMODE] ||
+         (miscRegFile[MISCREG_HENVCFG] & ENVCFG_SSE));
+}
+
+ISA::SsPermit
+ISA::shadowStackPermit() const
+{
+    const auto priv = miscRegFile[MISCREG_PRV];
+    if (priv == PRV_M)
+        return SsPermit::Allowed;
+    if (!(miscRegFile[MISCREG_MENVCFG] & ENVCFG_SSE))
+        return SsPermit::Illegal;
+
+    const bool userOff = priv == PRV_U &&
+        !(miscRegFile[MISCREG_SENVCFG] & ENVCFG_SSE);
+    if (miscRegFile[MISCREG_VIRMODE] &&
+        (userOff || !(miscRegFile[MISCREG_HENVCFG] & ENVCFG_SSE)))
+        return SsPermit::Virtual;
+    return userOff ? SsPermit::Illegal : SsPermit::Allowed;
+}
+
+bool
+ISA::shadowStackEnabled() const
+{
+    return miscRegFile[MISCREG_PRV] != PRV_M &&
+           shadowStackPermit() == SsPermit::Allowed;
+}
+#endif
 
 bool ISA::inUserMode() const
 {
@@ -365,6 +403,12 @@ ISA::copyRegsFrom(ThreadContext *src)
     for (int i = 0; i < 8; ++i) {
         setMiscRegNoEffect(MISCREG_MCFG0 + i,
                            src->readMiscRegNoEffect(MISCREG_MCFG0 + i));
+    }
+#endif
+#if GEM5_ENABLE_ZICFISS
+    for (auto csr : {MISCREG_SSP, MISCREG_MENVCFG, MISCREG_HENVCFG,
+                     MISCREG_SENVCFG}) {
+        setMiscRegNoEffect(csr, src->readMiscRegNoEffect(csr));
     }
 #endif
     // Lastly copy PC/NPC
@@ -409,7 +453,13 @@ void ISA::clear()
     }
     // don't set it to zero; software may try to determine the supported
     // triggers, starting at zero. simply set a different value here.
+#if GEM5_ENABLE_ZICFISS
+    // Match the SDTRIG reset image of the CFI reference.
+    miscRegFile[MISCREG_TINFO] = 1ULL << 6;
+    miscRegFile[MISCREG_TDATA1] = 15ULL << 60;
+#else
     miscRegFile[MISCREG_TSELECT] = 1;
+#endif
     // NMI is always enabled.
     miscRegFile[MISCREG_NMIE] = 1;
     // sync with NEMU
@@ -607,9 +657,22 @@ ISA::readMiscReg(int misc_reg)
             else
                 return mbits(val, 63, 1);
         }
+#if GEM5_ENABLE_ZICFISS
+      case MISCREG_SENVCFG:
+        {
+            auto val = readMiscRegNoEffect(misc_reg);
+            if (!supervisorSseVisible())
+                val &= ~ENVCFG_SSE;
+            return val;
+        }
+#endif
       case MISCREG_HENVCFG:
         {
             RegVal val = readMiscRegNoEffect(MISCREG_HENVCFG);
+#if GEM5_ENABLE_ZICFISS
+            if (!(miscRegFile[MISCREG_MENVCFG] & ENVCFG_SSE))
+                val &= ~ENVCFG_SSE;
+#endif
             // menvcfg.STCE=0 => henvcfg.STCE reads as zero
             if (!(readMiscRegNoEffect(MISCREG_MENVCFG) & MENVCFG_STCE))
                 val &= ~HENVCFG_STCE;
@@ -668,6 +731,10 @@ ISA::setMiscRegNoEffect(int misc_reg, RegVal val)
     if (writeMatrixMiscReg(misc_reg, val)) {
         return;
     }
+#endif
+#if GEM5_ENABLE_ZICFISS
+    if (misc_reg == MISCREG_SSP)
+        val &= ~RegVal(7);
 #endif
     miscRegFile[misc_reg] = val;
 }
@@ -811,6 +878,12 @@ ISA::setMiscReg(int misc_reg, RegVal val)
             } break;
           case MISCREG_HENVCFG:
             {
+#if GEM5_ENABLE_ZICFISS
+                if (!(miscRegFile[MISCREG_MENVCFG] & ENVCFG_SSE)) {
+                    val = (val & ~ENVCFG_SSE) |
+                          (miscRegFile[misc_reg] & ENVCFG_SSE);
+                }
+#endif
                 if (!(readMiscRegNoEffect(MISCREG_MENVCFG) & MENVCFG_STCE)) {
                     RegVal oldHStce = readMiscRegNoEffect(MISCREG_HENVCFG) & HENVCFG_STCE;
                     val = (val & ~HENVCFG_STCE) | oldHStce;
@@ -1007,6 +1080,12 @@ ISA::setMiscReg(int misc_reg, RegVal val)
             }
             break;
           case MISCREG_SENVCFG:
+#if GEM5_ENABLE_ZICFISS
+            if (!supervisorSseVisible()) {
+                val = (val & ~ENVCFG_SSE) |
+                      (miscRegFile[misc_reg] & ENVCFG_SSE);
+            }
+#endif
             setMiscRegNoEffect(misc_reg, val & NEMU_SENVCFG_WMASK);
             break;
           case MISCREG_HSTATUS:

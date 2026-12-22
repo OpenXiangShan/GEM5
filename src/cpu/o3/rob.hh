@@ -186,9 +186,16 @@ class ROB
 
     bool isHybrid() const { return hybrid; }
 
-    /** Plan only the effective instructions in one fixedbuffer window.
-     *  The number of new physical entries required is the plan's size.
-     */
+    /** The first group can continue a macro-op in the previous window. */
+    static size_t
+    hybridAllocations(const HybridPlan &plan)
+    {
+        return plan.size() - (!plan.empty() && plan.front().extendPrevious);
+    }
+
+    bool prepareShadowStackCommit(ThreadID tid);
+    DynInstPtr shadowStackHead(const DynInstPtr &member) const;
+
     HybridPlan planHybridBatch(const std::vector<DynInstPtr> &insts) const;
 
     /** Consume the admitted plan without recomputing group boundaries. */

@@ -746,6 +746,7 @@ class BaseCPU : public ClockedObject
       diffCsrNum = 36,
     };
 
+    void readDifftestCsrs(ThreadID tid);
     virtual void readGem5Regs(ThreadID tid)
     {
         panic("difftest:readGem5Regs() is not implemented\n");

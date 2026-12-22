@@ -3422,6 +3422,8 @@ LSQ::isMisaligned(const DynInstPtr& inst, Addr vaddr, int size)
 
     auto code = inst->isLoad() ? RiscvISA::ExceptionCode::LOAD_ADDR_MISALIGNED
                                               : RiscvISA::ExceptionCode::STORE_ADDR_MISALIGNED;
+    if (inst->staticInst->isShadowStack())
+        code = RiscvISA::STORE_ACCESS;
     if (!inst->isVector() && size > 1 &&
         vaddr % size != 0) {
         if (inst->staticInst->isFusion()) {

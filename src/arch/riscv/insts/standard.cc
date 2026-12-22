@@ -119,6 +119,10 @@ CSROp::ordering() const
       case CSR_MSYNC:
         return Ordering::Serialized;
 #endif
+#if GEM5_ENABLE_ZICFISS
+      case CSR_SSP:
+        return Ordering::Serialized;
+#endif
       case CSR_MIREG: case CSR_SIREG: case CSR_VSIREG:
       case CSR_MTOPI: case CSR_STOPI: case CSR_VSTOPI:
       case CSR_MTOPEI: case CSR_STOPEI: case CSR_VSTOPEI:

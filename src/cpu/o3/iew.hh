@@ -46,6 +46,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <set>
 #include <tuple>
@@ -157,7 +158,8 @@ class IEW
     /** Writeback status. */
     StageStatus wbStatus;
 
-    bool serializeOnNextInst[MaxThreads];
+    // The pending barrier belongs to a dynamic instruction, even on retry.
+    std::array<std::optional<InstSeqNum>, MaxThreads> serializeAfter{};
 
     /** Probe points. */
     ProbePointArg<DynInstPtr> *ppMispredict;
