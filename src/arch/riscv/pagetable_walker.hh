@@ -448,17 +448,20 @@ namespace RiscvISA
         void recvReqRetry();
         bool sendTiming(WalkerState * sendingState, PacketPtr pkt);
         bool usePtwLevelLimitForStart(bool from_forward_pre_req,
-                                      bool from_back_pre_req,
-                                      bool is_prefetch) const;
+                                      bool from_back_pre_req) const;
         bool canStartPtwLevel(int level, bool from_forward_pre_req,
-                              bool from_back_pre_req,
-                              bool is_prefetch);
+                              bool from_back_pre_req);
+        static void insertMissQueueWithDemandPrio(
+            std::deque<MissQueueEntry> &q, const MissQueueEntry &entry,
+            bool front);
         bool enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *translation,
                             const RequestPtr &req, BaseMMU::Mode mode, bool front = false);
         bool hasPendingPtwMiss() const
         {
             return !ptwMissQueue.empty() || !ptwMissQueueWaiters.empty();
         }
+        bool hasPendingDemandPtwMiss() const;
+        bool shouldQueueBeforeStart(bool is_prefetch) const;
         void notifyTlbRefillHint(const TLB &source, const TlbEntry &entry, uint8_t translateMode);
         void retryPtwMissQueue();
         //bool pre_ptw;

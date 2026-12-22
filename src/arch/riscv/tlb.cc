@@ -1864,14 +1864,14 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
                 return std::make_pair(true, coal_fault);
             }
         }
-        if (translation != nullptr && !from_miss_queue && !is_prefetch &&
-            walker->hasPendingPtwMiss()) {
+        if (translation != nullptr && !from_miss_queue &&
+            walker->shouldQueueBeforeStart(is_prefetch)) {
             walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
             delayed = true;
             return std::make_pair(true, fault);
         }
         if (translation != nullptr &&
-            !walker->canStartPtwLevel(level, false, false, is_prefetch)) {
+            !walker->canStartPtwLevel(level, false, false)) {
             walker->enqueuePtwMiss(*this, tc, translation, req, mode, from_miss_queue);
             delayed = true;
             return std::make_pair(true, fault);
@@ -2298,8 +2298,8 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
                 return coal_fault;
             }
         }
-        if (translation != nullptr && !from_miss_queue && !is_prefetch &&
-            walker->hasPendingPtwMiss()) {
+        if (translation != nullptr && !from_miss_queue &&
+            walker->shouldQueueBeforeStart(is_prefetch)) {
             walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
             delayed = true;
             return fault;
@@ -2307,8 +2307,7 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
         int walk_level = req->get_h_gstage() ?
             req->get_two_stage_level() : req->get_level();
         if (translation != nullptr &&
-            !walker->canStartPtwLevel(walk_level, false, false,
-                                      is_prefetch)) {
+            !walker->canStartPtwLevel(walk_level, false, false)) {
             walker->enqueuePtwMiss(*this, tc, translation, req, mode,
                                    from_miss_queue);
             delayed = true;
@@ -2564,15 +2563,14 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
                     return coal_fault;
                 }
             }
-            if (translation != nullptr && !from_miss_queue && !is_prefetch &&
-                walker->hasPendingPtwMiss()) {
+            if (translation != nullptr && !from_miss_queue &&
+                walker->shouldQueueBeforeStart(is_prefetch)) {
                 walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
                 delayed = true;
                 return fault;
             }
             if (translation != nullptr &&
-                !walker->canStartPtwLevel(walk_level, false, false,
-                                          is_prefetch)) {
+                !walker->canStartPtwLevel(walk_level, false, false)) {
                 walker->enqueuePtwMiss(*this, tc, translation, req, mode, from_miss_queue);
                 delayed = true;
                 return fault;

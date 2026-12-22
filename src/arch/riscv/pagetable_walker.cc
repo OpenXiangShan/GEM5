@@ -161,19 +161,35 @@ Walker::retryPtwLevelBlockedStates()
 
 bool
 Walker::usePtwLevelLimitForStart(bool from_forward_pre_req,
-                                 bool from_back_pre_req,
-                                 bool is_prefetch) const
+                                 bool from_back_pre_req) const
 {
-    return enablePtwLevelLimit && !from_forward_pre_req &&
-           !from_back_pre_req && !is_prefetch;
+    return enablePtwLevelLimit && !from_forward_pre_req && !from_back_pre_req;
+}
+
+bool
+Walker::hasPendingDemandPtwMiss() const
+{
+    // Both queues maintain strict [demands..., prefetches...] ordering.
+    return (!ptwMissQueue.empty() && ptwMissQueue.front().req &&
+            !ptwMissQueue.front().req->isPrefetch()) ||
+           (!ptwMissQueueWaiters.empty() &&
+            ptwMissQueueWaiters.front().req &&
+            !ptwMissQueueWaiters.front().req->isPrefetch());
+}
+
+bool
+Walker::shouldQueueBeforeStart(bool is_prefetch) const
+{
+    if (!enablePtwLevelLimit)
+        return false;
+    return is_prefetch ? hasPendingPtwMiss() : hasPendingDemandPtwMiss();
 }
 
 bool
 Walker::canStartPtwLevel(int level, bool from_forward_pre_req,
-                         bool from_back_pre_req, bool is_prefetch)
+                         bool from_back_pre_req)
 {
-    if (!usePtwLevelLimitForStart(from_forward_pre_req, from_back_pre_req,
-                                  is_prefetch))
+    if (!usePtwLevelLimitForStart(from_forward_pre_req, from_back_pre_req))
         return true;
 
     panic_if(level < 0 || level >= static_cast<int>(ptwLevelLimit.size()),
@@ -251,6 +267,34 @@ Walker::notifyTlbRefillHint(const TLB &source, const TlbEntry &entry, uint8_t tr
     processingPtwMissQueueHint = false;
 }
 
+void
+Walker::insertMissQueueWithDemandPrio(std::deque<MissQueueEntry> &q,
+                                      const MissQueueEntry &entry, bool front)
+{
+    const bool is_prefetch = entry.req && entry.req->isPrefetch();
+    if (!is_prefetch) {
+        if (front) {
+            q.push_front(entry);
+            return;
+        }
+        auto it = std::find_if(q.begin(), q.end(),
+            [](const MissQueueEntry &m) {
+                return m.req && m.req->isPrefetch();
+            });
+        q.insert(it, entry);
+        return;
+    }
+    if (front) {
+        auto it = std::find_if(q.begin(), q.end(),
+            [](const MissQueueEntry &m) {
+                return m.req && m.req->isPrefetch();
+            });
+        q.insert(it, entry);
+        return;
+    }
+    q.push_back(entry);
+}
+
 bool
 Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *translation,
                        const RequestPtr &req, BaseMMU::Mode mode, bool front)
@@ -265,20 +309,28 @@ Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *tra
     entry.req = req;
     entry.mode = mode;
 
+    const bool entry_is_prefetch = req && req->isPrefetch();
+
     if (!front && ptwMissQueue.size() >= ptwMissQueueSize) {
-        ptwMissQueueWaiters.push_back(entry);
+        if (!entry_is_prefetch && !ptwMissQueue.empty() &&
+            ptwMissQueue.back().req && ptwMissQueue.back().req->isPrefetch()) {
+            // Keep demand misses ahead of queued prefetches across both queues.
+            insertMissQueueWithDemandPrio(ptwMissQueueWaiters,
+                                          ptwMissQueue.back(), true);
+            ptwMissQueue.pop_back();
+            insertMissQueueWithDemandPrio(ptwMissQueue, entry, false);
+        } else {
+            insertMissQueueWithDemandPrio(ptwMissQueueWaiters, entry, false);
+        }
         DPRINTF(PageTableWalker,
                 "PTW MissQueue full, hold vaddr %#lx waiter size %u\n",
                 req->getVaddr(), ptwMissQueueWaiters.size());
         return true;
     }
 
-    if (front) {
-        ptwMissQueue.push_front(entry);
+    insertMissQueueWithDemandPrio(ptwMissQueue, entry, front);
+    if (front && retryingPtwMissQueue)
         ptwMissQueueHeadRequeued = true;
-    } else {
-        ptwMissQueue.push_back(entry);
-    }
     DPRINTF(PageTableWalker,
             "Enqueue PTW miss vaddr %#lx queue size %u\n",
             req->getVaddr(), ptwMissQueue.size());
@@ -293,7 +345,8 @@ Walker::retryPtwMissQueue()
 
     while (!ptwMissQueueWaiters.empty() &&
            ptwMissQueue.size() < ptwMissQueueSize) {
-        ptwMissQueue.push_back(ptwMissQueueWaiters.front());
+        insertMissQueueWithDemandPrio(ptwMissQueue,
+                                      ptwMissQueueWaiters.front(), false);
         ptwMissQueueWaiters.pop_front();
     }
     if (ptwMissQueue.empty())
@@ -314,7 +367,8 @@ Walker::retryPtwMissQueue()
             break;
         while (!ptwMissQueueWaiters.empty() &&
                ptwMissQueue.size() < ptwMissQueueSize) {
-            ptwMissQueue.push_back(ptwMissQueueWaiters.front());
+            insertMissQueueWithDemandPrio(ptwMissQueue,
+                                          ptwMissQueueWaiters.front(), false);
             ptwMissQueueWaiters.pop_front();
         }
     }
@@ -2044,8 +2098,7 @@ Walker::WalkerState::usePtwLevelLimit() const
 {
     return timing && (translateMode == defaultmode ||
                       translateMode == twoStageMode) &&
-           !fromPre && !fromBackPre &&
-           mainReq && !mainReq->isPrefetch();
+           !fromPre && !fromBackPre && mainReq != nullptr;
 }
 
 int
