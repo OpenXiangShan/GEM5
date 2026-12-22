@@ -1,4 +1,4 @@
-name: SPEC06 Pull Request Comparison Report
+name: Pull Request Performance Comparison Report
 
 on:
   workflow_call:
@@ -41,8 +41,8 @@ jobs:
             util/xs_scripts/ci
             .github/scripts
           persist-credentials: false
-      - name: Download performance scores for the PR head and baseline
-        id: scores
+      - name: Download PR and baseline performance metrics
+        id: metrics
         if: inputs.perf_result == 'success'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -75,7 +75,7 @@ jobs:
             dir="$RUNNER_TEMP/base-$base_run"
             gh run download "$base_run" -n "$ARTIFACT" -D "$dir" || continue
             jq -e --arg sha "$baseline_sha" '.commit == $sha' \
-              "$dir/metrics_summary.json" >/dev/null || continue
+              "$dir/checkpoint_metrics.json" >/dev/null || continue
 
             mv "$dir" "$RUNNER_TEMP/base"
             echo "base_run=$base_run" >> "$GITHUB_OUTPUT"
@@ -89,10 +89,10 @@ jobs:
         env:
           PYTHONPATH: .github/scripts
           PERF_RESULT: ${{ inputs.perf_result }}
-          SCORES_RESULT: ${{ steps.scores.outcome }}
-          MERGE_BASE_SHA: ${{ steps.scores.outputs.merge_base }}
-          BASELINE_SHA: ${{ steps.scores.outputs.baseline_sha }}
-          BASE_RUN_ID: ${{ steps.scores.outputs.base_run }}
+          METRICS_RESULT: ${{ steps.metrics.outcome }}
+          MERGE_BASE_SHA: ${{ steps.metrics.outputs.merge_base }}
+          BASELINE_SHA: ${{ steps.metrics.outputs.baseline_sha }}
+          BASE_RUN_ID: ${{ steps.metrics.outputs.base_run }}
           REPORT_TITLE: ${{ inputs.report_title }}
           DEEPSEEK_API_KEY: ${{ secrets.deepseek_api_key }}
-        run: python3 -m util.xs_scripts.ci.pr_03spec_report
+        run: python3 -m util.xs_scripts.ci.pr_perf_report

@@ -4,8 +4,6 @@ on:
   # Run after every commit merged into the main development branch.
   push:
     branches: [ xs-dev ]
-  pull_request_target:
-    types: [labeled]
   workflow_dispatch:
 
 permissions:
@@ -14,34 +12,10 @@ permissions:
 
 jobs:
   perf_test:
-    if: |
-      github.event_name != 'pull_request_target' ||
-      (github.event.label.name == 'perf-smt' &&
-       github.event.pull_request.base.ref == 'xs-dev' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
     uses: ./.github/workflows/gem5-perf-template.yml
     with:
       config_path: configs/example/smt_idealkmhv3.py
       benchmark_type: "gcc12-spec06-smt-0.3c"
+      export_perf_metrics: ${{ github.event_name == 'push' && github.ref == 'refs/heads/xs-dev' }}
       distributed_servers: "default"
       distributed_jobs_per_server: 32
-      pr_sha: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
-      pr_03c_summary: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'push' && github.ref == 'refs/heads/xs-dev') }}
-
-  report:
-    needs: perf_test
-    if: >-
-      !cancelled() && github.event_name == 'pull_request_target' &&
-      needs.perf_test.result != 'skipped'
-    uses: ./.github/workflows/gem5-pr-spec06-report.yml
-    with:
-      perf_result: ${{ needs.perf_test.result }}
-      baseline_workflow: gem5-smt-spec06-0.3c.yml
-      artifact_name: score-smt-ideal-gcc12-spec06-smt-0.3c
-      report_title: SPEC06 GCC12 SMT 0.3c · Ideal (`smt_idealkmhv3.py`)
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: write
-    secrets:
-      deepseek_api_key: ${{ secrets.DEEPSEEK_API_KEY }}
