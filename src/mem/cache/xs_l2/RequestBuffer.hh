@@ -26,7 +26,7 @@ class RequestBuffer
     void push(PacketPtr pkt, TaskSource source);
     void pop();
     Entry front() const;
-    PacketPtr findL1DRequest(const Packet *probe) const;
+    PacketPtr findL1DRequest(const Packet *snoop) const;
 
   private:
     const unsigned _size;

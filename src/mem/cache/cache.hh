@@ -126,15 +126,15 @@ class Cache : public BaseCache
         Tick retryAt = 0;
     };
 
-    /** Try to finish a response or start the probe needed for its fill. */
+    /** Try to finish a response or start the snoop needed for its fill. */
     bool tryTimingResp(DeferredFill &fill);
     CacheBlk *selectRefillWay(PacketPtr pkt);
     bool handleBusyVictim(MSHR &mshr);
     void retryDeferredFills();
-    void recvVictimProbe(PacketPtr pkt);
+    void recvVictimSnoop(PacketPtr pkt);
     bool prepareTimingAccess(PacketPtr pkt) override;
-    void acceptProbeData(CacheBlk *blk, PacketPtr probe);
-    PacketPtr takeVictimWriteClean(const PacketPtr probe);
+    void acceptSnoopData(CacheBlk *blk, PacketPtr snoop);
+    PacketPtr takeVictimWriteClean(const PacketPtr snoop);
     void recvVictimWriteClean(PacketPtr pkt);
     bool trySatisfyFunctionalFill(PacketPtr pkt) override;
 
@@ -152,16 +152,16 @@ class Cache : public BaseCache
 
     std::deque<DeferredFill> deferredFills;
     std::deque<VictimReservation> victimReservations;
-    EventFunctionWrapper victimProbeEvent;
+    EventFunctionWrapper victimSnoopEvent;
     const unsigned sourceEntries;
     std::vector<unsigned> sourceOccupancy;
 
-    // Shared across all L2 banks that probe this L1D.
-    const unsigned probeEntries;
+    // Shared across all L2 banks that snoop this L1D.
+    const unsigned snoopEntries;
     const unsigned ackEntries;
-    std::deque<Tick> probeDepartures;
+    std::deque<Tick> snoopDepartures;
     std::multiset<Tick> ackDepartures;
-    Tick nextProbeIssue = 0;
+    Tick nextSnoopIssue = 0;
 
     void scheduleVictimEvent(Tick when);
     bool advanceVictimWrite(WriteQueueEntry *entry) override;
@@ -220,9 +220,9 @@ class Cache : public BaseCache
     bool isCachedAbove(PacketPtr pkt, bool is_timing = true);
 
   public:
-    bool supportsVictimProbes() const { return level() == 1 && !isReadOnly; }
+    bool supportsVictimSnoops() const { return level() == 1 && !isReadOnly; }
 
-    struct VictimProbeState : Packet::SenderState
+    struct VictimSnoopState : Packet::SenderState
     {
         PacketPtr bufferedRequest = nullptr;
         Cache *cleanReceiver = nullptr;

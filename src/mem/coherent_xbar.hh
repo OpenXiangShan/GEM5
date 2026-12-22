@@ -310,8 +310,8 @@ class CoherentXBar : public BaseXBar
     /** A snoop filter that tracks cache line residency and can restrict the
       * broadcast needed for probes.  NULL denotes an absent filter. */
     SnoopFilter *snoopFilter;
-    Cache *const victimProbeDcache;
-    ResponsePort *victimProbePort = nullptr;
+    Cache *const victimSnoopDcache;
+    ResponsePort *victimSnoopPort = nullptr;
 
     /** Cycles of snoop response latency.*/
     const Cycles snoopResponseLatency;

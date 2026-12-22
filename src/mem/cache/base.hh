@@ -507,7 +507,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     void markInService(WriteQueueEntry *entry)
     {
-        if (inclusiveVictimProbe && advanceVictimWrite(entry)) {
+        if (inclusiveVictimSnoop && advanceVictimWrite(entry)) {
             return;
         }
         bool wasFull = writeBuffer.isFull();
@@ -737,7 +737,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     /**
      * Return true if the line is reserved by an in-flight inclusive
-     * victim probe.
+     * victim snoop.
      */
     virtual bool isReservedVictimLine(Addr addr, bool secure) const
     {
@@ -1136,7 +1136,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     /** Do we forward snoops from mem side port through to cpu side port? */
     bool forwardSnoops;
 
-    const bool inclusiveVictimProbe;
+    const bool inclusiveVictimSnoop;
     // Set by the L1-to-L2 crossbar after validating its bound data cache.
     bool strictL1D = false;
 
@@ -1370,20 +1370,21 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
         /** Number of replacements of valid blocks. */
         statistics::Scalar replacements;
-        statistics::Scalar victimProbeAcks;
-        statistics::Scalar victimProbeDirtyAcks;
-        statistics::Scalar victimProbeRetries;
-        statistics::Scalar victimProbeTempFills;
-        statistics::Scalar victimProbeWaitTicks;
-        statistics::Scalar victimProbeReservations;
-        statistics::Scalar victimProbeReservedConflicts;
+
+        statistics::Scalar victimSnoopAcks;
+        statistics::Scalar victimSnoopDirtyAcks;
+        statistics::Scalar victimSnoopRetries;
+        statistics::Scalar victimSnoopTempFills;
+        statistics::Scalar victimSnoopWaitTicks;
+        statistics::Scalar victimSnoopReservations;
+        statistics::Scalar victimSnoopReservedConflicts;
         statistics::Scalar victimWayFallbacks;
         statistics::Scalar victimWayBackoffs;
-        statistics::Scalar victimProbeDeferred;
+        statistics::Scalar victimSnoopDeferred;
         statistics::Scalar victimSourceFull;
         statistics::Scalar victimQueueFull;
         statistics::Scalar victimAckFull;
-        statistics::Scalar victimProbeOverlaps;
+        statistics::Scalar victimSnoopOverlaps;
 
         /** Number of bytes received */
         statistics::Scalar bytesRecv;

@@ -80,21 +80,21 @@ SnoopFilter::lookupSnoop(Packet *cpkt)
 }
 
 std::pair<bool, Cycles>
-SnoopFilter::lookupVictimProbe(const Packet *pkt, const ResponsePort &port) const
+SnoopFilter::lookupVictimSnoop(const Packet *pkt, const ResponsePort &port) const
 {
     if (smallPorts) {
-        return lookupVictimProbe(smallState, pkt, port);
+        return lookupVictimSnoop(smallState, pkt, port);
     }
-    return lookupVictimProbe(largeState, pkt, port);
+    return lookupVictimSnoop(largeState, pkt, port);
 }
 
 void
-SnoopFilter::finishVictimProbe(const Packet *pkt, const ResponsePort &port)
+SnoopFilter::finishVictimSnoop(const Packet *pkt, const ResponsePort &port)
 {
     if (smallPorts) {
-        return finishVictimProbe(smallState, pkt, port);
+        return finishVictimSnoop(smallState, pkt, port);
     }
-    return finishVictimProbe(largeState, pkt, port);
+    return finishVictimSnoop(largeState, pkt, port);
 }
 
 void
@@ -342,7 +342,7 @@ SnoopFilter::lookupSnoop(SnoopState<Bits> &state, Packet *cpkt)
 
 template<size_t Bits>
 std::pair<bool, Cycles>
-SnoopFilter::lookupVictimProbe(const SnoopState<Bits> &state,
+SnoopFilter::lookupVictimSnoop(const SnoopState<Bits> &state,
                                const Packet *pkt,
                                const ResponsePort &port) const
 {
@@ -361,7 +361,7 @@ SnoopFilter::lookupVictimProbe(const SnoopState<Bits> &state,
 
 template<size_t Bits>
 void
-SnoopFilter::finishVictimProbe(SnoopState<Bits> &state,
+SnoopFilter::finishVictimSnoop(SnoopState<Bits> &state,
                                const Packet *pkt,
                                const ResponsePort &port)
 {
@@ -370,7 +370,7 @@ SnoopFilter::finishVictimProbe(SnoopState<Bits> &state,
     auto it = state.cachedLocations.find(addr);
     assert(it != state.cachedLocations.end());
     const auto mask = portToMask<Bits>(port);
-    // A probe selected by an in-flight request is acknowledged without
+    // A snoop selected by an in-flight request is acknowledged without
     // the port holding the line yet. Keep the requested bit for the
     // response that will install it, and only drop the holder bit.
     assert(((it->second.holder | it->second.requested) & mask).any());

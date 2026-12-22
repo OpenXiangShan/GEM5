@@ -264,8 +264,8 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
 void
 L2CacheSlice::innerCpuPortRecvTimingSnoopReq(PacketPtr pkt)
 {
-    if (pkt->isVictimProbe()) {
-        auto *state = pkt->findNextSenderState<Cache::VictimProbeState>();
+    if (pkt->isVictimSnoop()) {
+        auto *state = pkt->findNextSenderState<Cache::VictimSnoopState>();
         assert(state);
         if (!state->bufferedRequest) {
             state->bufferedRequest = requestBuffer.findL1DRequest(pkt);

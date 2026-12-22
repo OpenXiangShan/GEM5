@@ -167,11 +167,11 @@ class SnoopFilter : public SimObject
     std::pair<SnoopList, Cycles> lookupSnoop(Packet* cpkt);
 
     /** Look up the single DCache client of an inclusive replacement. */
-    std::pair<bool, Cycles> lookupVictimProbe(
+    std::pair<bool, Cycles> lookupVictimSnoop(
         const Packet *pkt, const ResponsePort &port) const;
 
-    /** Forget the DCache copy after the probe completes. */
-    void finishVictimProbe(const Packet *pkt, const ResponsePort &port);
+    /** Forget the DCache copy after the snoop completes. */
+    void finishVictimSnoop(const Packet *pkt, const ResponsePort &port);
 
     /**
      * Let the snoop filter see any snoop responses that turn into
@@ -339,11 +339,11 @@ class SnoopFilter : public SimObject
     template<size_t Bits>
     std::pair<SnoopList, Cycles> lookupSnoop(SnoopState<Bits> &state, Packet *cpkt);
     template<size_t Bits>
-    std::pair<bool, Cycles> lookupVictimProbe(const SnoopState<Bits> &state,
+    std::pair<bool, Cycles> lookupVictimSnoop(const SnoopState<Bits> &state,
                                               const Packet *pkt,
                                               const ResponsePort &port) const;
     template<size_t Bits>
-    void finishVictimProbe(SnoopState<Bits> &state, const Packet *pkt,
+    void finishVictimSnoop(SnoopState<Bits> &state, const Packet *pkt,
                            const ResponsePort &port);
     template<size_t Bits>
     void updateSnoopResponse(SnoopState<Bits> &state, const Packet *cpkt, const ResponsePort &rsp_port,

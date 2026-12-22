@@ -107,7 +107,7 @@ class BaseCache(ClockedObject):
         "downstream backpressure); misses still NAK+retry.")
     write_buffers = Param.Unsigned(8, "Number of write buffers")
     do_fast_writeline = Param.Bool(True, "Write whole line do not read")
-    inclusive_victim_probe = Param.Bool(False,
+    inclusive_victim_snoop = Param.Bool(False,
         "Invalidate L1D copies of valid L2 victims in timing mode")
 
     is_read_only = Param.Bool(False, "Is this cache read only (e.g. inst)")
@@ -208,8 +208,8 @@ class Cache(BaseCache):
     cxx_header = 'mem/cache/cache.hh'
     cxx_class = 'gem5::Cache'
 
-    victim_source_entries = Param.Unsigned(4, "Queued SourceB probes per L2 bank")
-    victim_probe_entries = Param.Unsigned(8, "Shared L1D probe queue entries")
+    victim_source_entries = Param.Unsigned(4, "Queued SourceB snoops per L2 bank")
+    victim_snoop_entries = Param.Unsigned(8, "Shared L1D snoop queue entries")
     victim_ack_entries = Param.Unsigned(18, "Shared L1D victim response slots")
 
 class NoncoherentCache(BaseCache):

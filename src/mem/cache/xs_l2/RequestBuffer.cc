@@ -50,11 +50,11 @@ RequestBuffer::front() const
 }
 
 PacketPtr
-RequestBuffer::findL1DRequest(const Packet *probe) const
+RequestBuffer::findL1DRequest(const Packet *snoop) const
 {
     for (const auto &entry : buffer) {
         if (entry.pkt->isFromStrictL1D() &&
-            entry.pkt->matchAddr(probe->getAddr(), probe->isSecure())) {
+            entry.pkt->matchAddr(snoop->getAddr(), snoop->isSecure())) {
             return entry.pkt;
         }
     }

@@ -176,7 +176,7 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
       sequentialAccess(p.sequential_access),
       numTarget(p.tgts_per_mshr),
       forwardSnoops(true),
-      inclusiveVictimProbe(p.inclusive_victim_probe),
+      inclusiveVictimSnoop(p.inclusive_victim_snoop),
       clusivity(p.clusivity),
       isReadOnly(p.is_read_only),
       replaceExpansions(p.replace_expansions),
@@ -753,7 +753,7 @@ BaseCache::probeRelease(const PacketPtr pkt) const
 MSHR *
 BaseCache::bufferWriteClean(PacketPtr pkt)
 {
-    if (!inclusiveVictimProbe || pkt->cmd != MemCmd::WriteClean) {
+    if (!inclusiveVictimSnoop || pkt->cmd != MemCmd::WriteClean) {
         return nullptr;
     }
     auto *mshr = mshrQueue.findMatch(pkt->getBlockAddr(blkSize),
@@ -1224,7 +1224,7 @@ BaseCache::recvTimingResp(PacketPtr pkt)
 bool
 BaseCache::shouldAllocateFill(const MSHR &mshr) const
 {
-    if (inclusiveVictimProbe && mshr.hasStrictL1DTarget()) {
+    if (inclusiveVictimSnoop && mshr.hasStrictL1DTarget()) {
         return true;
     }
     return (writeAllocator && mshr.wasWholeLineWrite) ?
@@ -1387,7 +1387,7 @@ BaseCache::completeTimingResp(PacketPtr pkt, CacheBlk *victim,
                     PrefetchSourceType::PF_NONE,
                 &dcache_refill_need_data_read, victim);
             assert(blk != nullptr);
-            panic_if(blk == tempBlock && inclusiveVictimProbe &&
+            panic_if(blk == tempBlock && inclusiveVictimSnoop &&
                      mshr->hasStrictL1DTarget(), "%s: L1D response without an "
                      "L2 way for %#llx", name(), pkt->getAddr());
             if (prefetcher) {
@@ -2123,7 +2123,7 @@ BaseCache::isL1DAlias(const PacketPtr pkt, const CacheBlk *blk) const
 bool
 BaseCache::isWholeLineWriteAcquire(const PacketPtr pkt) const
 {
-    return inclusiveVictimProbe && pkt->cmd == MemCmd::InvalidateReq &&
+    return inclusiveVictimSnoop && pkt->cmd == MemCmd::InvalidateReq &&
         pkt->isWriteLineAcquire() && system->isTimingMode();
 }
 
@@ -2837,8 +2837,8 @@ BaseCache::allocateBlock(
     CacheBlk *victim)
 {
     // Releases to a missing line pass through the inclusive L2. Only a
-    // refill can allocate a way, including while a victim probe is pending.
-    if (inclusiveVictimProbe && system->isTimingMode() && pkt->isRequest()) {
+    // refill can allocate a way, including while a victim snoop is pending.
+    if (inclusiveVictimSnoop && system->isTimingMode() && pkt->isRequest()) {
         assert(pkt->isWriteback() || pkt->cmd == MemCmd::WriteClean);
         return nullptr;
     }
@@ -2879,9 +2879,9 @@ BaseCache::allocateBlock(
     if (!victim)
         return nullptr;
 
-    if (inclusiveVictimProbe && isReservedVictimWay(victim)) {
-        ++stats.victimProbeReservedConflicts;
-        DPRINTF(CacheRepl, "Victim %s is reserved by a pending probe\n",
+    if (inclusiveVictimSnoop && isReservedVictimWay(victim)) {
+        ++stats.victimSnoopReservedConflicts;
+        DPRINTF(CacheRepl, "Victim %s is reserved by a pending snoop\n",
                 victim->print());
         return nullptr;
     }
@@ -3620,33 +3620,33 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "average bandwidth receiving data from lower cache."),
     ADD_STAT(replacements, statistics::units::Count::get(),
              "number of replacements"),
-    ADD_STAT(victimProbeAcks, statistics::units::Count::get(),
-             "L2 replacement probes acknowledged by L1D"),
-    ADD_STAT(victimProbeDirtyAcks, statistics::units::Count::get(),
-             "L2 replacement probes that returned dirty L1D data"),
-    ADD_STAT(victimProbeRetries, statistics::units::Count::get(),
+    ADD_STAT(victimSnoopAcks, statistics::units::Count::get(),
+             "L2 replacement snoops acknowledged by L1D"),
+    ADD_STAT(victimSnoopDirtyAcks, statistics::units::Count::get(),
+             "L2 replacement snoops that returned dirty L1D data"),
+    ADD_STAT(victimSnoopRetries, statistics::units::Count::get(),
              "L2 replacements deferred due to a transient victim"),
-    ADD_STAT(victimProbeTempFills, statistics::units::Count::get(),
-             "L2 fills using a temporary block to avoid a victim probe stall"),
-    ADD_STAT(victimProbeWaitTicks, statistics::units::Tick::get(),
-             "ticks spent waiting for L2 replacement probe acknowledgements"),
-    ADD_STAT(victimProbeReservations, statistics::units::Count::get(),
-             "ways reserved for L2 victim release"),
-    ADD_STAT(victimProbeReservedConflicts, statistics::units::Count::get(),
+    ADD_STAT(victimSnoopTempFills, statistics::units::Count::get(),
+             "L2 fills using a temporary block to avoid a victim snoop stall"),
+    ADD_STAT(victimSnoopWaitTicks, statistics::units::Tick::get(),
+             "ticks spent waiting for L2 replacement snoop acknowledgements"),
+    ADD_STAT(victimSnoopReservations, statistics::units::Count::get(),
+             "ways reserved after an L2 victim snoop"),
+    ADD_STAT(victimSnoopReservedConflicts, statistics::units::Count::get(),
              "victim selections that hit a reserved way"),
     ADD_STAT(victimWayFallbacks, statistics::units::Count::get(),
              "L2 refills choosing a lower-priority free way"),
     ADD_STAT(victimWayBackoffs, statistics::units::Count::get(),
              "L2 refill backoffs after repeated occupied-way retries"),
-    ADD_STAT(victimProbeDeferred, statistics::units::Count::get(),
-             "fills deferred by an in-flight victim probe"),
+    ADD_STAT(victimSnoopDeferred, statistics::units::Count::get(),
+             "fills deferred by an in-flight victim snoop"),
     ADD_STAT(victimSourceFull, statistics::units::Count::get(),
-             "victim probe attempts blocked by a full SourceB bank"),
+             "victim snoop attempts blocked by a full SourceB bank"),
     ADD_STAT(victimQueueFull, statistics::units::Count::get(),
-             "victim probe attempts blocked by a full L1D probe queue"),
+             "victim snoop attempts blocked by a full L1D snoop queue"),
     ADD_STAT(victimAckFull, statistics::units::Count::get(),
-             "victim probe attempts blocked by full L1D response slots"),
-    ADD_STAT(victimProbeOverlaps, statistics::units::Count::get(),
+             "victim snoop attempts blocked by full L1D response slots"),
+    ADD_STAT(victimSnoopOverlaps, statistics::units::Count::get(),
              "L2 replacements accepted while another victim is reserved"),
     ADD_STAT(bytesRecv, statistics::units::Count::get(),
              "number of bytes received from lower cache."),
@@ -4027,7 +4027,7 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
             cache.incHitUnderBlockServed();
             return true;
         }
-        if (cache.inclusiveVictimProbe && cache.probeRelease(pkt)) {
+        if (cache.inclusiveVictimSnoop && cache.probeRelease(pkt)) {
             auto *mshr = cache.mshrQueue.findMatch(
                 pkt->getBlockAddr(cache.blkSize), pkt->isSecure());
             const bool companion = mshr && mshr->inService &&
@@ -4058,13 +4058,13 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
             return false;
         }
     }
-    if (cache.inclusiveVictimProbe &&
+    if (cache.inclusiveVictimSnoop &&
         cache.isReservedVictimLine(pkt->getAddr(), pkt->isSecure())) {
         mustSendRetry = true;
         cache.reschedule(sendRetryEvent, cache.nextCycle(), true);
         return false;
     }
-    if (cache.inclusiveVictimProbe &&
+    if (cache.inclusiveVictimSnoop &&
         (pkt->cmd == MemCmd::WritebackDirty || pkt->cmd == MemCmd::WriteClean)) {
         auto *mshr = cache.mshrQueue.findMatch(
             pkt->getBlockAddr(cache.blkSize), pkt->isSecure());
@@ -4100,7 +4100,7 @@ BaseCache::CpuSidePort::recvTimingReq(PacketPtr pkt)
         assert(success);
         return true;
     } else if (tryTiming(pkt)) {
-        if (cache.inclusiveVictimProbe && !cache.prepareTimingAccess(pkt)) {
+        if (cache.inclusiveVictimSnoop && !cache.prepareTimingAccess(pkt)) {
             scheduleRetryNextCycle();
             return false;
         }

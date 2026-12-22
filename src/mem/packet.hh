@@ -392,8 +392,8 @@ class Packet : public Printable
         // prefetch fill that was never installed into the cache.
         PREFETCH_DISCARD_EVICT = 0x02000000,
 
-        L2_VICTIM_PROBE        = 0x20000000,
-        L2_VICTIM_PROBE_RETRY  = 0x04000000,
+        L2_VICTIM_SNOOP        = 0x20000000,
+        L2_VICTIM_SNOOP_RETRY  = 0x04000000,
 
         // Permission request issued for a whole-line write.
         WRITE_LINE_ACQUIRE    = 0x08000000,
@@ -769,12 +769,12 @@ class Packet : public Printable
     void setExpressSnoop()      { flags.set(EXPRESS_SNOOP); }
     bool isExpressSnoop() const { return flags.isSet(EXPRESS_SNOOP); }
 
-    void setVictimProbe() { flags.set(L2_VICTIM_PROBE); }
-    bool isVictimProbe() const { return flags.isSet(L2_VICTIM_PROBE); }
-    void setVictimProbeRetry() { flags.set(L2_VICTIM_PROBE_RETRY); }
-    bool needsVictimProbeRetry() const
+    void setVictimSnoop() { flags.set(L2_VICTIM_SNOOP); }
+    bool isVictimSnoop() const { return flags.isSet(L2_VICTIM_SNOOP); }
+    void setVictimSnoopRetry() { flags.set(L2_VICTIM_SNOOP_RETRY); }
+    bool needsVictimSnoopRetry() const
     {
-        return flags.isSet(L2_VICTIM_PROBE_RETRY);
+        return flags.isSet(L2_VICTIM_SNOOP_RETRY);
     }
 
     void setWriteLineAcquire() { flags.set(WRITE_LINE_ACQUIRE); }

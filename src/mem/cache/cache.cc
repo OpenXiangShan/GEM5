@@ -74,19 +74,19 @@ namespace gem5
 
 Cache::Cache(const CacheParams &p)
     : BaseCache(p, p.system->cacheLineSize()),
-      victimProbeEvent([this] { retryDeferredFills(); }, name()),
+      victimSnoopEvent([this] { retryDeferredFills(); }, name()),
       sourceEntries(p.victim_source_entries),
       sourceOccupancy(getActualSliceNum(), 0),
-      probeEntries(p.victim_probe_entries), ackEntries(p.victim_ack_entries)
+      snoopEntries(p.victim_snoop_entries), ackEntries(p.victim_ack_entries)
 {
-    fatal_if(!sourceEntries || !probeEntries || !ackEntries,
+    fatal_if(!sourceEntries || !snoopEntries || !ackEntries,
              "%s: victim queue capacities must be positive", name());
     assert(p.tags);
     assert(p.replacement_policy);
-    fatal_if(inclusiveVictimProbe &&
+    fatal_if(inclusiveVictimSnoop &&
              (level() != 2 || !dynamic_cast<BaseSetAssoc *>(tags) || compressor ||
               p.hit_under_block || p.clusivity != enums::mostly_incl),
-             "%s: victim probes require a mostly_incl L2 with set-associative "
+             "%s: victim snoops require a mostly_incl L2 with set-associative "
              "uncompressed tags and hit_under_block disabled", name());
 }
 
@@ -295,15 +295,15 @@ Cache::doWritebacksAtomic(PacketList& writebacks)
 
 
 void
-Cache::acceptProbeData(CacheBlk *blk, PacketPtr probe)
+Cache::acceptSnoopData(CacheBlk *blk, PacketPtr snoop)
 {
     panic_if(blk->isSet(CacheBlk::DataAbsentBit) &&
-             (!probe->isResponse() || !probe->hasData()),
-             "%s: missing dirty owner for %#lx", name(), probe->getAddr());
-    if (probe->isResponse() && probe->hasData()) {
-        updateBlockData(blk, probe, true);
+             (!snoop->isResponse() || !snoop->hasData()),
+             "%s: missing dirty owner for %#lx", name(), snoop->getAddr());
+    if (snoop->isResponse() && snoop->hasData()) {
+        updateBlockData(blk, snoop, true);
         blk->setCoherenceBits(CacheBlk::DirtyBit);
-        if (probe->responderHadWritable()) {
+        if (snoop->responderHadWritable()) {
             blk->setCoherenceBits(CacheBlk::WritableBit);
         }
     }
@@ -347,22 +347,22 @@ Cache::prepareTimingAccess(PacketPtr pkt)
     auto req = std::make_shared<Request>(
         addr, blkSize, secure ? Request::SECURE : Request::Flags{},
         Request::wbRequestorId);
-    Packet probe(req, MemCmd::ReadExReq, blkSize);
-    VictimProbeState state;
+    Packet snoop(req, MemCmd::ReadExReq, blkSize);
+    VictimSnoopState state;
     state.queued = true;
     state.bufferedRequest = owner ? pkt : nullptr;
-    probe.pushSenderState(&state);
-    probe.allocate();
-    probe.setExpressSnoop();
-    probe.setVictimProbe();
-    cpuSidePort.sendTimingSnoopReq(&probe);
-    if (state.waitForIssue || probe.needsVictimProbeRetry()) {
+    snoop.pushSenderState(&state);
+    snoop.allocate();
+    snoop.setExpressSnoop();
+    snoop.setVictimSnoop();
+    cpuSidePort.sendTimingSnoopReq(&snoop);
+    if (state.waitForIssue || snoop.needsVictimSnoopRetry()) {
         return false;
     }
-    acceptProbeData(blk, &probe);
-    pkt->headerDelay += probe.headerDelay + probe.payloadDelay;
-    DPRINTF(Cache, "L2 owner probe for %s alias %d dirty %d delay %u\n",
-            pkt->print(), alias, probe.isResponse() && probe.hasData(),
+    acceptSnoopData(blk, &snoop);
+    pkt->headerDelay += snoop.headerDelay + snoop.payloadDelay;
+    DPRINTF(Cache, "L2 owner snoop for %s alias %d dirty %d delay %u\n",
+            pkt->print(), alias, snoop.isResponse() && snoop.hasData(),
             pkt->headerDelay);
     return true;
 }
@@ -370,7 +370,7 @@ Cache::prepareTimingAccess(PacketPtr pkt)
 void
 Cache::recvTimingResp(PacketPtr pkt)
 {
-    if (!inclusiveVictimProbe || pkt->req->isUncacheable()) {
+    if (!inclusiveVictimSnoop || pkt->req->isUncacheable()) {
         BaseCache::recvTimingResp(pkt);
         return;
     }
@@ -389,7 +389,7 @@ Cache::selectRefillWay(PacketPtr pkt)
 {
     const auto occupied = [this](CacheBlk *blk) {
         if (isReservedVictimWay(blk)) {
-            ++stats.victimProbeReservedConflicts;
+            ++stats.victimSnoopReservedConflicts;
             return true;
         }
         if (!blk->isValid()) {
@@ -452,7 +452,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
     if (isReservedVictimLine(pkt->getAddr(), pkt->isSecure())) {
         // The target line is being replaced; wait for the eviction so
         // the reserved way's data stays consistent.
-        ++stats.victimProbeDeferred;
+        ++stats.victimSnoopDeferred;
         return false;
     }
 
@@ -488,17 +488,17 @@ Cache::tryTimingResp(DeferredFill &deferred)
         if (secure) {
             req->setFlags(Request::SECURE);
         }
-        Packet probe(req, MemCmd::ReadExReq, blkSize);
-        VictimProbeState state;
+        Packet snoop(req, MemCmd::ReadExReq, blkSize);
+        VictimSnoopState state;
         state.queued = was_queued;
         if (isBlocked() && !writeBuffer.isFull()) {
             state.cleanReceiver = this;
         }
-        probe.pushSenderState(&state);
-        probe.allocate();
-        probe.setExpressSnoop();
-        probe.setVictimProbe();
-        cpuSidePort.sendTimingSnoopReq(&probe);
+        snoop.pushSenderState(&state);
+        snoop.allocate();
+        snoop.setExpressSnoop();
+        snoop.setVictimSnoop();
+        cpuSidePort.sendTimingSnoopReq(&snoop);
 
         if (state.waitForIssue) {
             if (queued < sourceEntries) {
@@ -509,10 +509,10 @@ Cache::tryTimingResp(DeferredFill &deferred)
             } else {
                 ++stats.victimSourceFull;
             }
-            ++stats.victimProbeDeferred;
+            ++stats.victimSnoopDeferred;
             return false;
         }
-        if (probe.needsVictimProbeRetry()) {
+        if (snoop.needsVictimSnoopRetry()) {
             const bool completed = handleBusyVictim(*mshr);
             if (!completed && was_queued) {
                 // A grant conflict prevents issue, retaining the SourceB slot.
@@ -522,24 +522,24 @@ Cache::tryTimingResp(DeferredFill &deferred)
             return completed;
         }
 
-        acceptProbeData(victim, &probe);
-        Tick done = curTick() + probe.headerDelay + probe.payloadDelay;
-        if (probe.isResponse()) {
-            ++stats.victimProbeAcks;
-            if (probe.hasData()) {
-                ++stats.victimProbeDirtyAcks;
+        acceptSnoopData(victim, &snoop);
+        Tick done = curTick() + snoop.headerDelay + snoop.payloadDelay;
+        if (snoop.isResponse()) {
+            ++stats.victimSnoopAcks;
+            if (snoop.hasData()) {
+                ++stats.victimSnoopDirtyAcks;
             }
 
             done = std::max(clockEdge(Cycles(1)), done);
-            stats.victimProbeWaitTicks += done - curTick();
-            DPRINTF(CacheRepl, "Victim probe ack for %#lx (dirty %d), "
+            stats.victimSnoopWaitTicks += done - curTick();
+            DPRINTF(CacheRepl, "Victim snoop ack for %#lx (dirty %d), "
                     "replacement with %#lx at tick %llu\n", addr,
-                    probe.hasData(), pkt->getAddr(), done);
+                    snoop.hasData(), pkt->getAddr(), done);
         }
         assert(victim->isValid());
         assert(addr == regenerateBlkAddr(victim));
         if (!victimReservations.empty()) {
-            ++stats.victimProbeOverlaps;
+            ++stats.victimSnoopOverlaps;
         }
         mshr->victimPending = true;
         completeTimingResp(mshr->refillBuffer.release(), victim, true, done);
@@ -547,7 +547,7 @@ Cache::tryTimingResp(DeferredFill &deferred)
         const Tick ready = done + 2 * clockPeriod();
         victimReservations.push_back({mshr, victim, addr, secure, write,
                                       ready, {}, nullptr});
-        ++stats.victimProbeReservations;
+        ++stats.victimSnoopReservations;
         DPRINTF(CacheRepl, "Granted refill in set %u way %u, victim %#lx "
                 "release eligible at %llu\n", victim->getSet(),
                 victim->getWay(), addr, done);
@@ -565,11 +565,11 @@ bool
 Cache::handleBusyVictim(MSHR &mshr)
 {
     if (!isBlocked() || mshr.hasStrictL1DTarget()) {
-        ++stats.victimProbeRetries;
+        ++stats.victimSnoopRetries;
         return false;
     }
 
-    ++stats.victimProbeTempFills;
+    ++stats.victimSnoopTempFills;
     completeTimingResp(mshr.refillBuffer.release(), nullptr, false);
     return true;
 }
@@ -594,8 +594,8 @@ Cache::isReservedVictimLine(Addr addr, bool secure) const
 void
 Cache::scheduleVictimEvent(Tick when)
 {
-    if (!victimProbeEvent.scheduled() || when < victimProbeEvent.when()) {
-        reschedule(victimProbeEvent, when, true);
+    if (!victimSnoopEvent.scheduled() || when < victimSnoopEvent.when()) {
+        reschedule(victimSnoopEvent, when, true);
     }
 }
 
@@ -699,10 +699,10 @@ Cache::retryDeferredFills()
 }
 
 PacketPtr
-Cache::takeVictimWriteClean(const PacketPtr probe)
+Cache::takeVictimWriteClean(const PacketPtr snoop)
 {
-    auto *entry = writeBuffer.findMatch(probe->getAddr(), probe->isSecure());
-    if (!entry || memSidePort.hasPendingSnoopResponse(probe)) {
+    auto *entry = writeBuffer.findMatch(snoop->getAddr(), snoop->isSecure());
+    if (!entry || memSidePort.hasPendingSnoopResponse(snoop)) {
         return nullptr;
     }
 
@@ -721,7 +721,7 @@ Cache::takeVictimWriteClean(const PacketPtr probe)
 void
 Cache::recvVictimWriteClean(PacketPtr pkt)
 {
-    assert(inclusiveVictimProbe && isBlocked() && !writeBuffer.isFull());
+    assert(inclusiveVictimSnoop && isBlocked() && !writeBuffer.isFull());
     assert(pkt->cmd == MemCmd::WriteClean && pkt->req->getDest());
 
     const Tick forward_time = clockEdge(forwardLatency) + pkt->headerDelay;
@@ -742,44 +742,44 @@ Cache::recvVictimWriteClean(PacketPtr pkt)
 }
 
 void
-Cache::recvVictimProbe(PacketPtr pkt)
+Cache::recvVictimSnoop(PacketPtr pkt)
 {
-    assert(supportsVictimProbes() && pkt->cmd == MemCmd::ReadExReq);
+    assert(supportsVictimSnoops() && pkt->cmd == MemCmd::ReadExReq);
     const Addr addr = pkt->getAddr();
     const bool secure = pkt->isSecure();
 
     MSHR *mshr = mshrQueue.findMatch(addr, secure);
     WriteQueueEntry *wb_entry = writeBuffer.findMatch(addr, secure);
     PacketPtr wb = wb_entry ? wb_entry->getTarget()->pkt : nullptr;
-    auto *probe_state = pkt->findNextSenderState<VictimProbeState>();
-    assert(probe_state);
-    while (!probeDepartures.empty() && probeDepartures.front() <= curTick()) {
-        probeDepartures.pop_front();
+    auto *snoop_state = pkt->findNextSenderState<VictimSnoopState>();
+    assert(snoop_state);
+    while (!snoopDepartures.empty() && snoopDepartures.front() <= curTick()) {
+        snoopDepartures.pop_front();
     }
     while (!ackDepartures.empty() && *ackDepartures.begin() <= curTick()) {
         ackDepartures.erase(ackDepartures.begin());
     }
-    if (probeDepartures.size() >= probeEntries) {
+    if (snoopDepartures.size() >= snoopEntries) {
         ++stats.victimQueueFull;
-        probe_state->waitForIssue = true;
+        snoop_state->waitForIssue = true;
         return;
     }
     if (ackDepartures.size() >= ackEntries) {
         ++stats.victimAckFull;
-        probe_state->waitForIssue = true;
+        snoop_state->waitForIssue = true;
         return;
     }
-    if (curTick() < nextProbeIssue) {
-        probe_state->waitForIssue = true;
+    if (curTick() < nextSnoopIssue) {
+        snoop_state->waitForIssue = true;
         return;
     }
-    PacketPtr buffered = probe_state->bufferedRequest;
+    PacketPtr buffered = snoop_state->bufferedRequest;
     const bool buffered_downstream = mshr && buffered &&
         buffered->findNextSenderState<MSHR>() == mshr;
     if ((mshr && mshr->inService && !buffered_downstream) ||
         memSidePort.hasPendingSnoopResponse(pkt) ||
         (wb && wb->cmd == MemCmd::WriteClean)) {
-        pkt->setVictimProbeRetry();
+        pkt->setVictimSnoopRetry();
         return;
     }
 
@@ -819,13 +819,13 @@ Cache::recvVictimProbe(PacketPtr pkt)
     }
     pkt->makeResponse();
     if (!pkt->cacheResponding()) {
-        // An absent line also acknowledges a probe selected by the filter.
+        // An absent line also acknowledges a snoop selected by the filter.
         pkt->cmd = MemCmd::InvalidateResp;
     }
     // Approximate MainPipe admission at the end of the L1D lookup.
     // Reserve response capacity up front for this synchronous snoop.
-    nextProbeIssue = clockEdge(Cycles(1));
-    probeDepartures.push_back(curTick() + pkt->headerDelay +
+    nextSnoopIssue = clockEdge(Cycles(1));
+    snoopDepartures.push_back(curTick() + pkt->headerDelay +
                               lookupLatency * clockPeriod());
     pkt->snoopDelay = (lookupLatency + forwardLatency) * clockPeriod();
     if (blk) {
@@ -951,7 +951,7 @@ Cache::handleTimingReqMiss(PacketPtr pkt, CacheBlk *blk, Tick forward_time,
         return;
     }
 
-    if (inclusiveVictimProbe &&
+    if (inclusiveVictimSnoop &&
         (pkt->isWriteback() || pkt->cmd == MemCmd::WriteClean)) {
         allocateWriteBuffer(pkt, forward_time);
         return;
@@ -2068,8 +2068,8 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
 {
     DPRINTF(CacheVerbose, "%s: for %s\n", __func__, pkt->print());
 
-    if (pkt->isVictimProbe()) {
-        recvVictimProbe(pkt);
+    if (pkt->isVictimSnoop()) {
+        recvVictimSnoop(pkt);
         return;
     }
 
@@ -2126,16 +2126,16 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
         // There should only be a single request responsible for generating
         // Writebacks/CleanEvicts.
         assert(wb_entry->getNumTargets() == 1);
-        if (inclusiveVictimProbe && (pkt->isClean() || pkt->isInvalidate())) {
+        if (inclusiveVictimSnoop && (pkt->isClean() || pkt->isInvalidate())) {
             snoopVictimWrite(wb_entry, pkt);
         }
         PacketPtr wb_pkt = wb_entry->getTarget()->pkt;
         assert(wb_pkt->isEviction() || wb_pkt->cmd == MemCmd::WriteClean);
-        if (inclusiveVictimProbe && wb_pkt->cmd == MemCmd::WriteClean &&
+        if (inclusiveVictimSnoop && wb_pkt->cmd == MemCmd::WriteClean &&
             isReservedVictimLine(blk_addr, is_secure)) {
             write_clean = wb_pkt;
         }
-        if (inclusiveVictimProbe && mshr && mshr->matchesWriteClean(wb_pkt)) {
+        if (inclusiveVictimSnoop && mshr && mshr->matchesWriteClean(wb_pkt)) {
             write_clean = wb_pkt;
         }
 
