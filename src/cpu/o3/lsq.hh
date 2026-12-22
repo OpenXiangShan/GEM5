@@ -1523,6 +1523,7 @@ class LSQ
     DcacheMainPipeBufferedPipe dcacheMainPipe = {};
     DcacheMainPipeSlot dcacheMainPipeSkid;
     bool dcacheMainPipeInputOpen = false;
+    bool dcacheMainPipeInputUsedByRefill = false;
     bool dcacheMainPipeS0TagWrite = false;
     // StoreBuffer offers its request after advanceDcacheMainPipe().
     std::array<std::optional<uint64_t>, 3> dcacheMainPipeS0BusySets;
@@ -1680,6 +1681,7 @@ class LSQ
         statistics::Scalar dcacheMainPipeStoreBlockedByTagWrite;
         statistics::Scalar dcacheMainPipeRefillBlocked;
         statistics::Scalar dcacheMainPipeRefillBlockedByPipeResource;
+        statistics::Scalar dcacheMainPipeRefillBlockedBySkid;
         statistics::Scalar dcacheMainPipeBlockedByDataConflict;
         statistics::Scalar dcacheMainPipeStoreS2IssueBlocked;
         statistics::Scalar dcacheMainPipeStoreS2MissExit;

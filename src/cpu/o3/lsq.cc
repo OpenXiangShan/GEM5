@@ -471,7 +471,7 @@ LSQ::LSQStats::LSQStats(statistics::Group *parent, unsigned num_threads)
                "Number of store buffer requests accepted by fake dcache mainpipe"),
       ADD_STAT(dcacheMainPipeStoreBlockedByRefill,
                statistics::units::Count::get(),
-               "Number of store buffer requests blocked by pending refill priority"),
+               "Number of store buffer offers blocked by a refill using the input"),
       ADD_STAT(dcacheMainPipeStoreBlockedBySet,
                statistics::units::Count::get(),
                "Number of store buffer requests blocked by fake dcache mainpipe set conflict"),
@@ -489,10 +489,13 @@ LSQ::LSQStats::LSQStats(statistics::Group *parent, unsigned num_threads)
                "Number of store buffer requests blocked by fake dcache mainpipe tag write"),
       ADD_STAT(dcacheMainPipeRefillBlocked,
                statistics::units::Count::get(),
-               "Number of pending refill requests blocked before fake dcache mainpipe entry"),
+               "Number of failed MainPipe S0 admission attempts by a refill in the skid"),
       ADD_STAT(dcacheMainPipeRefillBlockedByPipeResource,
                statistics::units::Count::get(),
-               "Number of pending refill requests blocked by fake dcache mainpipe resources"),
+               "Number of refill attempts from the skid blocked by MainPipe S0 resources"),
+      ADD_STAT(dcacheMainPipeRefillBlockedBySkid,
+               statistics::units::Cycle::get(),
+               "Cycles with a queued refill waiting for an occupied input skid"),
       ADD_STAT(dcacheMainPipeBlockedByDataConflict,
                statistics::units::Count::get(),
                "Number of fake dcache mainpipe S1 data reads blocked by S4 data writes"),
@@ -1089,7 +1092,10 @@ LSQ::advanceDcacheMainPipe()
 
     auto &skid = dcacheMainPipeSkid;
     // RTL in.ready is low for the whole cycle if the skid starts full.
-    if (!skid.valid) {
+    if (skid.valid) {
+        if (!dcacheMainPipeRefillQ.empty())
+            ++stats.dcacheMainPipeRefillBlockedBySkid;
+    } else {
         if (!dcacheMainPipeRefillQ.empty()) {
             skid = {true, std::move(dcacheMainPipeRefillQ.front())};
             dcacheMainPipeRefillQ.pop();
@@ -1102,6 +1108,8 @@ LSQ::advanceDcacheMainPipe()
     // StoreBuffer is the last source to offer. Draining does not reopen
     // the input, and a bypass has already used it for this cycle.
     dcacheMainPipeInputOpen = !skid.valid;
+    // Keep the source for later StoreBuffer offers even if the skid drains.
+    dcacheMainPipeInputUsedByRefill = skid.valid && skid.req.isRefill();
     if (skid.valid)
         tryIssueDcacheMainPipeSkid(next_pipe);
 
@@ -1970,8 +1978,7 @@ LSQ::sbufferEnterDcacheMainPipe(PacketPtr data_pkt)
     assert(!request->sbuffer_entry->inDcacheMainPipe);
 
     if (!dcacheMainPipeInputOpen) {
-        if (!dcacheMainPipeRefillQ.empty() ||
-            (dcacheMainPipeSkid.valid && dcacheMainPipeSkid.req.isRefill()))
+        if (dcacheMainPipeInputUsedByRefill)
             ++stats.dcacheMainPipeStoreBlockedByRefill;
         lastSbufferSendBlockedByMainPipe = true;
         ++stats.sbufferDcacheReqBlocked[request->sbuffer_entry->tid];
