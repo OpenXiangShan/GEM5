@@ -212,6 +212,13 @@ class Queued : public Base
 
     /** Optional single probe port when PFQ filtering is disabled. */
     const bool earlySnoop;
+    const bool residualCrossPage;
+    Tick nextResidualTrain = 0;
+    Tick nextResidualIssue = 0;
+    void observeResidual(const PacketPtr &pkt, bool miss) override;
+    void residualFallback(const PacketPtr &pkt, bool miss) override;
+    PrefetchSourceType queuedLateSource(const PacketPtr &pkt) const override;
+    void insertResidual(const PacketPtr &pkt, const PrefetchInfo &pfi);
     Tick nextProbe = 0;
     bool snoopRedundant(Addr addr, bool secure);
 

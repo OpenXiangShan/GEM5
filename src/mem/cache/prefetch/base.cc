@@ -51,7 +51,9 @@
 #include "base/intmath.hh"
 #include "debug/HWPrefetch.hh"
 #include "mem/cache/base.hh"
+#include "mem/cache/prefetch/residual/gate.hh"
 #include "params/BasePrefetcher.hh"
+#include "sim/sim_exit.hh"
 #include "sim/system.hh"
 
 namespace gem5
@@ -221,6 +223,7 @@ Base::PrefetchListener::notify(const PacketPtr &pkt)
 
 Base::Base(const BasePrefetcherParams &p)
     : ClockedObject(p),
+      residualMask(p.residual_mask),
       listeners(),
       trainingBufferSize(p.training_buffer_size),
       cycleEvent([this]{ processCycle(); }, name()),  // TrainFilter cycle event
@@ -237,6 +240,102 @@ Base::Base(const BasePrefetcherParams &p)
       prefetchStats(this), issuedPrefetches(0),
       usefulPrefetches(0), streamlatenum(0),tlb(nullptr)
 {
+    fatal_if(residualMask > 15, "Residual mask must fit four engines");
+    fatal_if(residualMask >= (1U << prefetch_agent::Engines::Count),
+             "Residual mask selects an uncompiled engine");
+    if (residualMask)
+        residualGate = std::make_unique<prefetch_agent::Gate>();
+    if (!p.residual_trace.empty()) {
+        residualTrace = std::make_unique<ResidualTrace>();
+        residualTrace->stream.open(p.residual_trace);
+        fatal_if(!residualTrace->stream, "Cannot open residual trace");
+        residualTrace->start = p.residual_trace_start;
+        residualTrace->end = p.residual_trace_end;
+        residualTrace->remaining = p.residual_trace_limit;
+        residualTrace->stream <<
+            "tick,event,pc,vaddr,paddr,miss,late,source,secure,merged\n";
+        registerExitCallback([this]() { residualTrace->stream.flush(); });
+    }
+}
+
+Base::~Base() = default;
+
+void
+Base::recordIssuedPrefetchStats(PrefetchSourceType source)
+{
+    if (residualGate) {
+        const int slot = prefetch_agent::Gate::slot(
+            unsigned(source), unsigned(PrefetchSourceType::Residual0));
+        if (slot >= 0)
+            residualGate->issued(slot);
+    }
+    const int source_idx = int(source);
+    if (source_idx < 0 || source_idx >= NUM_PF_SOURCES) {
+        source = PrefetchSourceType::PF_NONE;
+    }
+    prefetchStats.pfIssued++;
+    prefetchStats.pfIssued_srcs[source]++;
+}
+
+void
+Base::prefetchUnused(PrefetchSourceType pfSource)
+{
+    if (residualGate) {
+        const int slot = prefetch_agent::Gate::slot(
+            unsigned(pfSource), unsigned(PrefetchSourceType::Residual0));
+        if (slot >= 0)
+            residualGate->unused(slot);
+    }
+    prefetchStats.pfUnused++;
+    prefetchStats.pfUnused_srcs[pfSource]++;
+}
+
+void
+Base::traceResidual(const PacketPtr &pkt, bool miss)
+{
+    auto &t = *residualTrace;
+    if (curTick() < t.start || curTick() > t.end || !t.remaining ||
+        !pkt->isRead() || !pkt->req->hasPC() || !pkt->req->hasVaddr() ||
+        pkt->req->isInstFetch() || pkt->req->isUncacheable()) {
+        return;
+    }
+    auto source = miss ? pkt->getPFSource() :
+        cache->getHitBlkXsMetadata(pkt).prefetchSource;
+    bool late = pkt->missOnLatePf;
+    if (miss && !late) {
+        const auto queued = queuedLateSource(pkt);
+        if (queued != PrefetchSourceType::PF_NONE) {
+            source = queued;
+            late = true;
+        }
+    }
+    t.stream << curTick() << ",demand," << pkt->req->getPC() << ','
+        << pkt->req->getVaddr() << ',' << pkt->req->getPaddr() << ','
+        << miss << ',' << late << ',' << int(source) << ','
+        << pkt->isSecure() << ',' << pkt->coalescingMSHR << '\n';
+    if (!--t.remaining)
+        t.stream.flush();
+}
+
+void
+Base::prefetchUnused(Addr paddr, PrefetchSourceType source)
+{
+    prefetchUnused(source);
+    traceUnused(paddr, source);
+}
+
+void
+Base::traceUnused(Addr paddr, PrefetchSourceType source)
+{
+    if (residualTrace) {
+        auto &t = *residualTrace;
+        if (curTick() >= t.start && curTick() <= t.end && t.remaining) {
+            t.stream << curTick() << ",unused,0,0," << paddr
+                << ",0,0," << int(source) << ",0,0\n";
+            if (!--t.remaining)
+                t.stream.flush();
+        }
+    }
 }
 
 void
@@ -291,6 +390,9 @@ Base::StatGroup::StatGroup(statistics::Group *parent)
         "number of prefetches hit in the Write Buffer"),
     ADD_STAT(late_srcs, statistics::units::Count::get(),
         "number of prefetches late"),
+    ADD_STAT(pfDemandLate_srcs, statistics::units::Count::get(),
+        "demand accesses arriving before a prefetch fill or queue issue; "
+        "observed while residual engines are enabled"),
     ADD_STAT(pfUsefulButMiss, statistics::units::Count::get(),
         "number of hit on prefetch but cache block is not in an usable "
         "state"),
@@ -346,6 +448,9 @@ Base::StatGroup::StatGroup(statistics::Group *parent)
     late_srcs
         .init(NUM_PF_SOURCES)
         .flags(total | nozero);
+    pfDemandLate_srcs
+        .init(NUM_PF_SOURCES)
+        .flags(total | nozero);
 
     for (unsigned source = 0; source < NUM_PF_SOURCES; ++source) {
         const auto source_name = prefetchSourceTypeName(source);
@@ -358,6 +463,7 @@ Base::StatGroup::StatGroup(statistics::Group *parent)
         pfHitInMSHR_srcs.subname(source, source_name);
         pfHitInWB_srcs.subname(source, source_name);
         late_srcs.subname(source, source_name);
+        pfDemandLate_srcs.subname(source, source_name);
     }
 
 
@@ -502,6 +608,10 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
     DPRINTF(HWPrefetch, "Reach condition checked\n");
 
     if (pkt->isDemand()) {
+        if (residualTrace)
+            traceResidual(pkt, miss);
+        if (residualGate)
+            observeResidual(pkt, miss);
         notifyDemandAccess(pkt->getAddr(), pkt->isSecure(), miss);
     }
 
@@ -510,6 +620,12 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
         prefetchStats.pfUseful++;
         PrefetchSourceType pf_source = cache->getHitBlkXsMetadata(pkt).prefetchSource;
         prefetchStats.pfUseful_srcs[pf_source]++;
+        if (residualGate) {
+            const int slot = prefetch_agent::Gate::slot(
+                unsigned(pf_source), unsigned(PrefetchSourceType::Residual0));
+            if (slot >= 0)
+                residualGate->useful(slot);
+        }
         notifyPrefetchUseful(pf_source);
         if (miss)
             // This case happens when a demand hits on a prefetched line
@@ -556,6 +672,7 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
                         everPrefetched, pfFirstHit, pfHit, currentSquashMark,
                         seqNum, blockAddr, isLoad
                     );
+                    currentCycleLoads.back().residual = currentResidual;
                     DPRINTF(HWPrefetch, "TrainFilter: Collected Load [seq=%lu, blk=%#x]\n",
                             seqNum, blockAddr);
                 } else {
@@ -564,6 +681,7 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
                         everPrefetched, pfFirstHit, pfHit, currentSquashMark,
                         seqNum, blockAddr, isLoad
                     );
+                    currentCycleStores.back().residual = currentResidual;
                     DPRINTF(HWPrefetch, "TrainFilter: Collected Store [seq=%lu, blk=%#x]\n",
                             seqNum, blockAddr);
                 }
@@ -575,6 +693,7 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
             } else {
                 // When not using buffer, create PrefetchInfo immediately and train
                 PrefetchInfo pfi(pkt, addr, miss, xsMetadata);
+                pfi.residual = currentResidual;
                 pfi.setReqAfterSquash(currentSquashMark);
                 pfi.setEverPrefetched(everPrefetched);
                 pfi.setPfFirstHit(pfFirstHit);
@@ -586,6 +705,8 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
                     pkt->req->hasVaddr() ? pkt->req->getVaddr() : pkt->req->getPaddr(), pkt->req->hasVaddr());
         }
     } else {
+        if (residualGate)
+            residualFallback(pkt, miss);
         DPRINTF(HWPrefetch, "Skip req addr %x, miss: %x for prefetcher\n",
                 pkt->req->hasVaddr() ? pkt->req->getVaddr() : pkt->req->getPaddr(), miss);
     }
@@ -748,6 +869,7 @@ Base::processTraining()
     }
 
     PrefetchInfo pfi(temp_pkt, req.addr, req.miss, req.xsMetadata);
+    pfi.residual = req.residual;
     pfi.setReqAfterSquash(req.squashMark);
     pfi.setEverPrefetched(req.everPrefetched);
     pfi.setPfFirstHit(req.pfFirstHit);

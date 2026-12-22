@@ -88,6 +88,11 @@ class BasePrefetcher(ClockedObject):
             "Size of pages for virtual addresses")
 
     is_sub_prefetcher = Param.Bool(False, "Is this a sub-prefetcher")
+    residual_trace = Param.String("", "Demand/unused CSV path; empty disables")
+    residual_trace_start = Param.Tick(0, "First tick included in residual trace")
+    residual_trace_end = Param.Tick(18446744073709551615, "Last tick included in residual trace")
+    residual_trace_limit = Param.Unsigned(1000000, "Maximum residual trace rows")
+    residual_mask = Param.Unsigned(0, "Enabled generated residual engines (4 bits)")
 
     training_buffer_size = Param.Unsigned(8,
         "Maximum number of training requests buffered per cycle")
@@ -174,6 +179,8 @@ class QueuedPrefetcher(BasePrefetcher):
     queue_squash = Param.Bool(True, "Squash queued prefetch on demand access")
     early_snoop = Param.Bool(
         False, "Probe cache and MSHRs once per cycle without PFQ filtering")
+    residual_cross_page = Param.Bool(
+        False, "Allow residual requests through the existing timing PTB queue")
     queue_filter = Param.Bool(True, "Don't queue redundant prefetches")
     cache_snoop = Param.Bool(True, "Snoop cache to eliminate redundant request")
 

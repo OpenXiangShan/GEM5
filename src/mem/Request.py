@@ -46,4 +46,8 @@ class PrefetchSourceType(Enum):
         "DespacitoStream",
         "LLDP",
         "FDIP",
+        "Residual0",
+        "Residual1",
+        "Residual2",
+        "Residual3",
     ]

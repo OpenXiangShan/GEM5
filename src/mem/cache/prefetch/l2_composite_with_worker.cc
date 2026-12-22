@@ -48,6 +48,7 @@ void
 L2CompositeWithWorkerPrefetcher::prefetchUnused(Addr paddr, PrefetchSourceType pfSource)
 {
     Base::prefetchUnused(pfSource);
+    traceUnused(paddr, pfSource);
     if (pfSource == PrefetchSourceType::CDP) {
         cdp->recordUnusedPrefetch(paddr);
     }

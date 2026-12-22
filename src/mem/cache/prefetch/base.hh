@@ -48,7 +48,9 @@
 
 #include <cstdint>
 #include <deque>
+#include <fstream>
 #include <functional>
+#include <memory>
 #include <unordered_set>
 #include <vector>
 
@@ -64,6 +66,8 @@
 #include "sim/byteswap.hh"
 #include "sim/clocked_object.hh"
 #include "sim/probe/probe.hh"
+
+namespace prefetch_agent { class Gate; }
 
 namespace gem5
 {
@@ -82,6 +86,39 @@ struct CustomPfInfo
 
 class Base : public ClockedObject
 {
+    struct ResidualTrace
+    {
+        std::ofstream stream;
+        Tick start;
+        Tick end;
+        unsigned remaining;
+    };
+    std::unique_ptr<ResidualTrace> residualTrace;
+
+  public:
+    struct ResidualPrediction
+    {
+        uint64_t line = 0;
+        unsigned slot = 0;
+        bool valid = false;
+    };
+
+  protected:
+    ResidualPrediction currentResidual;
+    const unsigned residualMask;
+    std::unique_ptr<prefetch_agent::Gate> residualGate;
+    void traceUnused(Addr paddr, PrefetchSourceType source);
+    virtual void observeResidual(const PacketPtr &pkt, bool miss) {}
+    virtual void residualFallback(const PacketPtr &pkt, bool miss) {}
+    virtual PrefetchSourceType queuedLateSource(const PacketPtr &pkt) const
+    {
+        return PrefetchSourceType::PF_NONE;
+    }
+
+  private:
+
+    void traceResidual(const PacketPtr &pkt, bool miss);
+
     public:
     struct PFtriggerInfo;
     class PrefetchInfo;
@@ -203,6 +240,8 @@ class Base : public ClockedObject
         uint64_t *data_ptr;
 
       public:
+        ResidualPrediction residual;
+
         uint64_t * getDataPtr()const{
             return data_ptr;
         }
@@ -700,6 +739,7 @@ class Base : public ClockedObject
      */
     struct TrainingRequest
     {
+        ResidualPrediction residual;
         RequestPtr req;
         MemCmd cmd;
         PacketDataPtr dataCopy;         // Deep copy of packet data
@@ -758,7 +798,7 @@ class Base : public ClockedObject
 
         // Move constructor: Transfer ownership of dataCopy
         TrainingRequest(TrainingRequest&& other) noexcept
-            : req(std::move(other.req)),
+            : residual(other.residual), req(std::move(other.req)),
               cmd(other.cmd),
               dataCopy(other.dataCopy),
               dataSize(other.dataSize),
@@ -784,6 +824,7 @@ class Base : public ClockedObject
                 if (dataCopy) delete[] dataCopy;
 
                 // Transfer everything from other
+                residual = other.residual;
                 req = std::move(other.req);
                 cmd = other.cmd;
                 dataCopy = other.dataCopy;
@@ -985,6 +1026,7 @@ class Base : public ClockedObject
         statistics::Vector pfHitInMSHR_srcs;
         statistics::Vector pfHitInWB_srcs;
         statistics::Vector late_srcs;
+        statistics::Vector pfDemandLate_srcs;
         /** The number of times there is a hit on prefetch but cache block
          * is not in an usable state */
         statistics::Scalar pfUsefulButMiss;
@@ -1034,7 +1076,7 @@ class Base : public ClockedObject
 
   public:
     Base(const BasePrefetcherParams &p);
-    virtual ~Base() = default;
+    virtual ~Base();
 
     virtual void setParentInfo(System *sys, ProbeManager *pm, CacheAccessor* _cache, unsigned blk_size);
 
@@ -1135,15 +1177,7 @@ class Base : public ClockedObject
         recordPrefetchDequeued(source);
     }
 
-    virtual void recordIssuedPrefetchStats(PrefetchSourceType source)
-    {
-        const int source_idx = int(source);
-        if (source_idx < 0 || source_idx >= NUM_PF_SOURCES) {
-            source = PrefetchSourceType::PF_NONE;
-        }
-        prefetchStats.pfIssued++;
-        prefetchStats.pfIssued_srcs[source]++;
-    }
+    virtual void recordIssuedPrefetchStats(PrefetchSourceType source);
 
     virtual void recordIssuedPrefetchStats(const PacketPtr &pkt)
     {
@@ -1170,14 +1204,9 @@ class Base : public ClockedObject
         recordIssuedPrefetchStats(pkt);
     }
 
-    virtual void
-    prefetchUnused(PrefetchSourceType pfSource)
-    {
-        prefetchStats.pfUnused++;
-        prefetchStats.pfUnused_srcs[pfSource]++;
-    }
+    virtual void prefetchUnused(PrefetchSourceType pfSource);
 
-    virtual void prefetchUnused(Addr paddr, PrefetchSourceType pfSource) { prefetchUnused(pfSource); }
+    virtual void prefetchUnused(Addr paddr, PrefetchSourceType pfSource);
 
     virtual void recordPfBadHit(PrefetchSourceType source)
     {

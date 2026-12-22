@@ -50,6 +50,7 @@
 #include "debug/HWPrefetchOther.hh"
 #include "debug/HWPrefetchQueue.hh"
 #include "mem/cache/base.hh"
+#include "mem/cache/prefetch/residual/gate.hh"
 #include "mem/request.hh"
 #include "params/QueuedPrefetcher.hh"
 
@@ -197,6 +198,7 @@ Queued::Queued(const QueuedPrefetcherParams &p)
       latency(p.latency), queueSquash(p.queue_squash),
       queueFilter(p.queue_filter), cacheSnoop(p.cache_snoop),
       earlySnoop(p.early_snoop),
+      residualCrossPage(p.residual_cross_page),
       tagPrefetch(p.tag_prefetch),
       throttleControlPct(p.throttle_control_percentage),
       pfControl(p.pf_control),
@@ -960,6 +962,99 @@ Queued::calculatePrefetch(const PrefetchInfo &pfi,
 }
 
 void
+Queued::observeResidual(const PacketPtr &pkt, bool miss)
+{
+    currentResidual = {};
+    if (!pkt->isRead() ||
+        pkt->req->isInstFetch() || pkt->req->isUncacheable() ||
+        !pkt->req->hasPC() || !pkt->req->hasVaddr() || !useVirtualAddresses) {
+        return;
+    }
+    auto late_source = pkt->missOnLatePf ? pkt->getPFSource() :
+        miss ? queuedLateSource(pkt) : PrefetchSourceType::PF_NONE;
+    const bool late = miss && late_source != PrefetchSourceType::PF_NONE;
+    if (late)
+        ++prefetchStats.pfDemandLate_srcs[late_source];
+    if (curTick() < nextResidualTrain)
+        return;
+    nextResidualTrain = nextCycle();
+    const Addr va = pkt->req->getVaddr();
+    prefetch_agent::Prediction prediction{};
+    unsigned slot = 0;
+    const bool predicted = residualGate->access(residualMask,
+        {curTick() / clockPeriod(), pkt->req->getPC(), va >> 6,
+         miss, late}, prediction, slot);
+    if (!predicted || prediction.line >= (uint64_t(1) << 42)) {
+        return;
+    }
+    currentResidual = {prediction.line, slot, true};
+}
+
+void
+Queued::residualFallback(const PacketPtr &pkt, bool miss)
+{
+    // The baseline ignored this access, hence generated no request for it.
+    if (!currentResidual.valid || hasPFRequestsInBuffer())
+        return;
+    PrefetchInfo pfi(pkt, pkt->req->getVaddr(), miss);
+    pfi.residual = currentResidual;
+    insertResidual(pkt, pfi);
+}
+
+PrefetchSourceType
+Queued::queuedLateSource(const PacketPtr &pkt) const
+{
+    PrefetchInfo demand(pkt, blockAddress(useVirtualAddresses ?
+        pkt->req->getVaddr() : pkt->req->getPaddr()), true);
+    for (const auto *queue : {&pfq, &pfqMissingTranslation}) {
+        for (const auto &entry : *queue) {
+            if (entry.pfInfo.sameAddr(demand))
+                return entry.pfInfo.getXsMetadata().prefetchSource;
+        }
+    }
+    return PrefetchSourceType::PF_NONE;
+}
+
+void
+Queued::insertResidual(const PacketPtr &pkt, const PrefetchInfo &pfi)
+{
+    const auto &prediction = pfi.residual;
+    if (!prediction.valid || curTick() < nextResidualIssue ||
+        pfq.size() >= queueSize / 2)
+        return;
+    const Addr va = pfi.getAddr();
+    const Addr target = prediction.line << 6;
+    if (blockAddress(va) == target)
+        return;
+    // Cross-page requests share the existing finite timing PTB path; residual
+    // insertion never evicts a full translation queue or uses functional TLBs.
+    if (!samePage(va, target) && (!residualCrossPage || !prefetchTlb ||
+        functionalTLB || pfqMissingTranslation.size() >=
+        missingTranslationQueueSize / 2)) {
+        return;
+    }
+    // Cache/MSHR duplicates are handled by the normal issue pipeline. Do not
+    // assume a free extra tag or MSHR probe port for residual candidates.
+    PrefetchInfo candidate(pfi, target);
+    // A finite PFQ lookup deduplicates all engines, without changing their
+    // filters or training state. Residual insertions never evict a full PFQ.
+    for (const auto &entry : pfq) {
+        if (entry.pfInfo.sameAddr(candidate))
+            return;
+    }
+    for (const auto &entry : pfqMissingTranslation) {
+        if (entry.pfInfo.sameAddr(candidate))
+            return;
+    }
+    const auto source = PrefetchSourceType(
+        unsigned(PrefetchSourceType::Residual0) + prediction.slot);
+    candidate.setXsMetadata(Request::XsMetadata(source, 0));
+    AddrPriority request(target, -1, source);
+    nextResidualIssue = nextCycle();
+    insert(pkt, candidate, request);
+}
+
+void
 Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
 {
     Addr blk_addr = blockAddress(pfi.getAddr());
@@ -1004,13 +1099,18 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
     pfi.setTriggerInfo(pkt);
     calculatePrefetch(pfi, addresses, pfi.isCacheMiss() && (late_in_mshr || late_in_pfq), pf_source,
                       pkt->coalescingMSHR);
+    // Buffered baseline engines retain priority, including work from earlier
+    // accesses. Predictions travel with ROB-ordered training requests.
+    if (residualGate && addresses.empty() && !hasPFRequestsInBuffer()) {
+        insertResidual(pkt, pfi);
+    }
     // }
     if (usePFBuffer) {
         //PFs supposed to be stored in buffer,just trigger PF send event
         if (!PFReqSendEvent.scheduled()) {
             //even if this cycle has trained,we assume it take 1 cycle to generate PFs
-            schedule(PFReqSendEvent, nextCycle()); 
-        } 
+            schedule(PFReqSendEvent, nextCycle());
+        }
         return;
     }
     // Get the maximu number of prefetches that we are allowed to generate
@@ -1070,10 +1170,10 @@ Queued::PFSendEventWrapper()
     // Queue up generated prefetches
     size_t num_pfs = 0;
     for (AddrPriority& addr_prio : addresses) {
-            
+
         PacketPtr pkt = addr_prio.pf_trigger_info.pkt;
         PrefetchInfo pfi = PrefetchInfo(*addr_prio.pf_trigger_info.pfi_old);
-        //override address's prio to 1 
+        //override address's prio to 1
         addr_prio.priority = 1;
         // Block align prefetch address
         addr_prio.addr = blockAddress(addr_prio.addr);
@@ -1111,7 +1211,7 @@ Queued::PFSendEventWrapper()
     }
     if (hasPFRequestsInBuffer() && !PFReqSendEvent.scheduled()) {
         schedule(PFReqSendEvent, nextCycle()); // schedule next PF send event
-    } 
+    }
 }
 bool
 Queued::hasPendingPacket()
@@ -1328,6 +1428,10 @@ Queued::QueuedStats::QueuedStats(statistics::Group *parent)
 bool
 Queued::usePrefetchTlb(PrefetchSourceType source) const
 {
+    if (residualCrossPage && prefetch_agent::Gate::slot(
+        unsigned(source), unsigned(PrefetchSourceType::Residual0)) >= 0) {
+        return true;
+    }
     return source == SPht || source == Berti || source == CDP ||
            source == DespacitoStream;
 }
@@ -1336,9 +1440,32 @@ void
 Queued::processMissingTranslations(unsigned max)
 {
     unsigned count = 0;
+    bool baseline_waiting = false;
+    bool residual_started = false;
+    Tick deferred = MaxTick;
+    if (residualGate && residualCrossPage) {
+        for (const auto &entry : pfqMissingTranslation) {
+            if (!entry.ongoingTranslation && prefetch_agent::Gate::slot(
+                unsigned(entry.translationRequest->getPFSource()),
+                unsigned(PrefetchSourceType::Residual0)) < 0) {
+                baseline_waiting = true;
+            }
+        }
+    }
     iterator it = pfqMissingTranslation.begin();
     while (it != pfqMissingTranslation.end() && count < max) {
         DeferredPacket &dp = *it;
+        const bool residual = residualGate && prefetch_agent::Gate::slot(
+            unsigned(dp.translationRequest->getPFSource()),
+            unsigned(PrefetchSourceType::Residual0)) >= 0;
+        if (residual && !dp.ongoingTranslation) {
+            if (baseline_waiting || residual_started || curTick() < dp.tick) {
+                deferred = std::min(deferred, std::max(nextCycle(), dp.tick));
+                ++it;
+                continue;
+            }
+            residual_started = true;
+        }
         // Increase the iterator first because dp.startTranslation can end up
         // calling finishTranslation, which will erase "it"
         it++;
@@ -1350,6 +1477,8 @@ Queued::processMissingTranslations(unsigned max)
         dp.startTranslation(target);
         count += 1;
     }
+    if (deferred != MaxTick && !tlbReqEvent.scheduled())
+        schedule(tlbReqEvent, deferred);
 }
 
 bool
@@ -1486,7 +1615,8 @@ Queued::alreadyInQueue(std::list<DeferredPacket> &queue,
 
 
 RequestPtr
-Queued::createPrefetchRequest(Addr addr, PrefetchInfo const &pfi, PacketPtr pkt, PrefetchSourceType pf_src, int pf_depth)
+Queued::createPrefetchRequest(Addr addr, PrefetchInfo const &pfi,
+    PacketPtr pkt, PrefetchSourceType pf_src, int pf_depth)
 {
     assert(pfi.hasContextId());
     RequestPtr translation_req = std::make_shared<Request>(
@@ -1560,7 +1690,8 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
         }
         if (useVirtualAddresses) {
             has_target_pa = false;
-            translation_req = createPrefetchRequest(new_pfi.getAddr(), new_pfi, pkt, addr_prio.pfSource, addr_prio.depth);
+            translation_req = createPrefetchRequest(new_pfi.getAddr(),
+                new_pfi, pkt, addr_prio.pfSource, addr_prio.depth);
         } else if (pkt->req->hasVaddr()) {
             has_target_pa = false;
             // Compute the target VA using req->getVaddr + stride
@@ -1586,7 +1717,15 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
     }
 
     /* Create the packet and find the spot to insert it */
-    DeferredPacket dpp(this, new_pfi, 0, priority);
+    Tick residual_ready = 0;
+    if (residualGate) {
+        const int slot = prefetch_agent::Gate::slot(
+            unsigned(addr_prio.pfSource), unsigned(PrefetchSourceType::Residual0));
+        if (slot >= 0)
+            residual_ready = curTick() + clockPeriod() *
+                prefetch_agent::Engines::latency(slot);
+    }
+    DeferredPacket dpp(this, new_pfi, residual_ready, priority);
     dpp.pfahead = addr_prio.pfahead;
     dpp.pfahead_host = addr_prio.pfahead_host;
     if (dpp.pfahead) {
@@ -1594,6 +1733,9 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
     }
     if (has_target_pa) {
         Tick pf_time = curTick() + clockPeriod() * latency;
+        // The predictor read precedes a registered finite PFQ CAM admission.
+        if (residual_ready)
+            pf_time = std::max(pf_time, residual_ready + clockPeriod());
         dpp.createPkt(target_paddr, blkSize, requestorId, tagPrefetch,
                       pf_time, addr_prio.pfSource, addr_prio.depth);
         DPRINTF(HWPrefetch, "Prefetch queued. "
