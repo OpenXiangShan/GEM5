@@ -172,6 +172,9 @@ class BaseCache(ClockedObject):
     tag_load_read_ports = Param.Unsigned(3, "Total tag read ports for load/prefetcher(in L1 Cache)")
 
     num_slices = Param.Int(-1, "slice number (-1 is disable)")
+    slice_accept_interval = Param.Cycles(
+        0, "Minimum cycles between requests to the same slice "
+           "(0 derives the busy time from access latency)")
 
     pipe_latency = Param.Cycles(0, "pipeline latency")
 

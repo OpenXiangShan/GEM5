@@ -405,6 +405,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     const unsigned icacheDataBankBytes;
 
     const int sliceNum;
+    const Cycles sliceAcceptInterval;
 
     /** Available Tag read ports for L1 Load/pretche */
     unsigned freeTagLoadReadPorts;
@@ -569,7 +570,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     void calculateSliceBusy(PacketPtr pkt, bool isOnlyTag = true);
 
-    bool checkSLiceBusy(PacketPtr pkt, uint32_t sliceidx);
+    bool isSliceBusy(uint32_t sliceIdx) const;
 
     /**
      * Does all the processing necessary to perform the provided request.
