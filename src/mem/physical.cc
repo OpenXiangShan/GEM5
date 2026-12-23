@@ -45,9 +45,11 @@
 #include <zlib.h>
 #include <zstd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -771,9 +773,8 @@ PhysicalMemory::unserializeFromZstd(std::string filepath, unsigned store_id, lon
     // Stream compressed input to avoid large allocations and large single read() calls.
     ZSTD_inBuffer input = {compress_file_buffer, 0, 0};
 
-    // alloc decompress buffer
-    const uint32_t decompress_file_buffer_size = 16384;
-    uint64_t* decompress_file_buffer = (uint64_t*)calloc(decompress_file_buffer_size, sizeof(long));
+    constexpr size_t bufferBytes = 128 * 1024;
+    auto *decompress_file_buffer = static_cast<uint8_t *>(malloc(bufferBytes));
     if (!decompress_file_buffer) {
         free(compress_file_buffer);
         close(fd);
@@ -799,10 +800,42 @@ PhysicalMemory::unserializeFromZstd(std::string filepath, unsigned store_id, lon
         fatal("Cannot init dstream object: %s\n", ZSTD_getErrorName(init_result));
     }
 
-    // Decompress with the standard outer-read / inner-consume loop.
-    uint64_t* pmem_current;
+    // A decoder call can stop in the middle of a word. Keep appending
+    // across calls and frames so only the end of the image needs a tail.
+    ZSTD_outBuffer output = {decompress_file_buffer, bufferBytes, 0};
     uint64_t total_write_size = 0;
-    uint64_t non_zero_dword = 0;
+    uint64_t nonZeroBytes = 0;
+    auto flushOutput = [&]() {
+        static constexpr uint8_t zeros[4096] = {};
+        for (size_t off = 0; off < output.pos; off += sizeof(zeros)) {
+            const size_t len = std::min(sizeof(zeros), output.pos - off);
+            const auto *src = decompress_file_buffer + off;
+            if (std::memcmp(src, zeros, len) == 0)
+                continue;
+
+            // Mixed blocks keep the original sparse, word-sized writes.
+            auto *dst = pmem + total_write_size + off;
+            const size_t whole = len - len % sizeof(uint64_t);
+            size_t written = 0;
+            for (size_t i = 0; i < whole; i += sizeof(uint64_t)) {
+                uint64_t word;
+                std::memcpy(&word, src + i, sizeof(word));
+                if (word != 0) {
+                    std::memcpy(dst + i, &word, sizeof(word));
+                    written += sizeof(word);
+                }
+            }
+            nonZeroBytes += written;
+            const size_t tail = len - whole;
+            if (tail && std::memcmp(src + whole, zeros, tail) != 0) {
+                std::memcpy(dst + whole, src + whole, tail);
+                nonZeroBytes += tail;
+            }
+        }
+        total_write_size += output.pos;
+        output.pos = 0;
+    };
+
     size_t last_result = 1;
 
     while (true) {
@@ -827,12 +860,8 @@ PhysicalMemory::unserializeFromZstd(std::string filepath, unsigned store_id, lon
         input.size = static_cast<size_t>(bytes_read);
         input.pos = 0;
 
-        while (input.pos < input.size) {
-            ZSTD_outBuffer output = {
-                decompress_file_buffer,
-                decompress_file_buffer_size * sizeof(long),
-                0
-            };
+        bool full;
+        do {
             last_result = ZSTD_decompressStream(dstream, &output, &input);
             if (ZSTD_isError(last_result)) {
                 ZSTD_freeDStream(dstream);
@@ -842,7 +871,7 @@ PhysicalMemory::unserializeFromZstd(std::string filepath, unsigned store_id, lon
                 fatal("Decompress failed: %s\n", ZSTD_getErrorName(last_result));
             }
 
-            if (total_write_size + output.pos > range.size()) {
+            if (output.pos > range.size() - total_write_size) {
                 ZSTD_freeDStream(dstream);
                 free(compress_file_buffer);
                 free(decompress_file_buffer);
@@ -850,18 +879,13 @@ PhysicalMemory::unserializeFromZstd(std::string filepath, unsigned store_id, lon
                 fatal("Decompress failed: No error detected. Binary size is larger than memory!\n");
             }
 
-            for (uint64_t x = 0; x < output.pos; x += sizeof(long)) {
-                uint64_t read_data = *(decompress_file_buffer + x / sizeof(long));
-                if (read_data != 0) {
-                    pmem_current = (uint64_t*)(pmem + total_write_size + x);
-                    *pmem_current = read_data;
-                    non_zero_dword++;
-                }
-            }
-            total_write_size += output.pos;
-        }
+            // A full buffer can leave decoded bytes inside the stream
+            // even after all the input has been consumed.
+            full = output.pos == output.size;
+            if (full)
+                flushOutput();
+        } while (input.pos < input.size || (full && last_result != 0));
     }
-    warn("Total write non-zero bytes: %lu\n", non_zero_dword * 8);
 
     if (last_result != 0) {
         ZSTD_freeDStream(dstream);
@@ -870,6 +894,9 @@ PhysicalMemory::unserializeFromZstd(std::string filepath, unsigned store_id, lon
         close(fd);
         fatal("Decompress failed: unexpected end of compressed input\n");
     }
+
+    flushOutput();
+    warn("Total write non-zero bytes: %lu\n", nonZeroBytes);
 
     ZSTD_freeDStream(dstream);
     free(compress_file_buffer);
