@@ -191,7 +191,6 @@ class IssueQue : public SimObject
     struct FpDividerReservation
     {
         DynInstPtr owner;
-        uint64_t attempt = 0;
         Tick writebackTick = 0;
     };
     std::vector<FpDividerReservation> fpDividers;

@@ -101,22 +101,6 @@ constexpr FdivFormat FdivF32 = {32, 8, 23, 127, -126, 7};
 constexpr FdivFormat FdivF16 = {16, 5, 10, 15, -14, 5};
 constexpr uint32_t FdivFastLatency = 4;
 
-// Scalar SQRT bypass timing from the RTL start/finish handshake.
-uint32_t
-scalarSqrtLatency(uint64_t raw, unsigned width)
-{
-    const unsigned fractionBits = width == 64 ? 52 : 23;
-    const unsigned exponentMask = width == 64 ? 0x7ff : 0xff;
-    const auto exponent = (raw >> fractionBits) & exponentMask;
-    const auto fraction = raw & ((uint64_t{1} << fractionBits) - 1);
-    const bool negative = (raw >> (width - 1)) & 1;
-    const bool unboxed = width == 32 && (raw >> 32) != 0xffffffff;
-    // The RTL also bypasses iteration for a zero fraction (powers of two).
-    if (negative || unboxed || exponent == exponentMask || fraction == 0)
-        return 2;
-    return (width == 64 ? 13 : 6) + (exponent == 0);
-}
-
 const FdivFormat*
 fdivFormat(unsigned width)
 {
@@ -146,6 +130,21 @@ isNanBoxed(uint64_t value, const FdivFormat& format)
     }
     const uint64_t upperMask = ~lowBitsMask(format.width);
     return (value & upperMask) == upperMask;
+}
+
+// Scalar SQRT bypass timing from the RTL start/finish handshake.
+uint32_t
+scalarSqrtLatency(uint64_t raw, const FdivFormat& format)
+{
+    const auto exponent =
+        (raw >> format.fractionBits) & lowBitsMask(format.exponentBits);
+    const auto fraction = raw & lowBitsMask(format.fractionBits);
+    const bool negative = (raw >> (format.width - 1)) & 1;
+    // The RTL also bypasses iteration for a zero fraction (powers of two).
+    if (negative || !isNanBoxed(raw, format) ||
+        exponent == lowBitsMask(format.exponentBits) || fraction == 0)
+        return 2;
+    return (format.width == 64 ? 13 : 6) + (exponent == 0);
 }
 
 struct NormalizedFdivOperand
@@ -1262,8 +1261,7 @@ IssueQue::reapFpDivider(unsigned port)
     // Selective wakeup cancellation can requeue an unissued owner without
     // going through IssueQue::cancel.
     if (!owner->isIssued() &&
-        (owner->canceled() || !owner->isScheduled() ||
-         owner->fpWakeAttempt != divider.attempt)) {
+        (owner->canceled() || !owner->isScheduled())) {
         clearBusy(owner);
     }
 }
@@ -1518,7 +1516,7 @@ IssueQue::scheduleInst()
                        (fpDividers[pi].writebackTick &&
                         fpDividers[pi].writebackTick <
                             cpu->clockEdge(Cycles(scheduleToExecDelay))));
-                fpDividers[pi] = {inst, inst->fpWakeAttempt, 0};
+                fpDividers[pi] = {inst, 0};
                 DPRINTF(Schedule, "FP divider reserve seq=%llu port=%u op=%s\n",
                         inst->seqNum, pi, enums::OpClassStrings[inst->opClass()]);
             } else if (!opPipelined[inst->opClass()]) {
@@ -1553,8 +1551,6 @@ IssueQue::tick()
     for (auto& t : portBusy) {
         t = t >> 1;
     }
-    for (unsigned port = 0; port < fpDividers.size(); ++port)
-        reapFpDivider(port);
 }
 
 bool
@@ -2976,14 +2972,15 @@ Scheduler::getOpLatency(const DynInstPtr& inst)
             return latency.cycles;
         }
     } else if (inst->opClass() == FloatSqrtOp) [[unlikely]] {
-        const auto width = inst->staticInst->operWid();
+        const auto* format = fdivFormat(inst->staticInst->operWid());
         if (inst->issueQue && inst->issueQue->usesSeparateFpDivider(inst) &&
-            (width == 32 || width == 64) && inst->numSrcRegs() > 0) {
+            format && (format->width == 32 || format->width == 64) &&
+            inst->numSrcRegs() > 0) {
             const auto src = inst->renamedSrcIdx(0);
             if (src->isFixedMapping() || bypassScoreboard[src->flatIndex()])
-                return scalarSqrtLatency(cpu->peekReg(src), width);
+                return scalarSqrtLatency(cpu->peekReg(src), *format);
         }
-        if (width == 32) {
+        if (inst->staticInst->operWid() == 32) {
             return 13;
         }
     }
