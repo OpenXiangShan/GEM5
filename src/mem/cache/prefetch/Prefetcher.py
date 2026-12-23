@@ -845,6 +845,8 @@ class BOPPrefetcher(QueuedPrefetcher):
                               150, 160, 162, 180, 192, 200, 216, 225, 240, 243, 250, 256], "Predefined offsets")
 
     crossPage = Param.Bool(True, "Cross page prefetching")
+    use_physical_addresses = Param.Bool(
+        False, "Train and generate candidates in the physical address domain")
     enable_adaptoffset = Param.Bool(True, "enable adapt offset")
     victimOffsetsListSize = Param.Int(10, "The size of victimOffsetsList")
     restoreCycle = Param.Int(250000, "Cycles which Restore one offset from victimOffsetsList")
@@ -895,6 +897,7 @@ class XSPhysicalSmallBOP(BOPPrefetcher):
     delay_queue_size = 16
     delay_queue_cycles = 300
     crossPage = False
+    use_physical_addresses = True
     enable_student_cover = True
     student_teacher_top_n = 1
     student_pool_size = 8
@@ -1340,6 +1343,8 @@ class XSCompositePrefetcher(QueuedPrefetcher):
         "num of pattern history table entries"
     )
     pht_assoc = Param.Int(4, "Associativity of the pattern history table")
+    pht_counter_bits = Param.Unsigned(
+        3, "Bits in each SMS pattern-history confidence counter")
     pht_indexing_policy = Param.BaseIndexingPolicy(
         SetAssociative(
             entry_size=1,
@@ -1414,6 +1419,8 @@ class XSCompositePrefetcher(QueuedPrefetcher):
 
     enable_activepage = Param.Bool(False,"Enable activepage stream prefetcher")
     enable_xsstream = Param.Bool(False,"Enable xs_stream component")
+    enable_rtl_l1_monitor = Param.Bool(
+        False, "Enable the RTL Stream/Stride L1 feedback pause monitor")
     enable_sstride = Param.Bool(False,"Enable sms stride component")
     sstride_require_first_issue_tlb_hit = Param.Bool(
         False, "Require a first-issue scalar load TLB hit for SStride training; "

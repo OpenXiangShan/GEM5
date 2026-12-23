@@ -128,7 +128,8 @@ class Base : public ClockedObject
             if (this != &other) {
                 delete pkt;
                 pkt = other.pkt ? new Packet(other.pkt, false, false) : nullptr;
-                pfi_old = std::make_unique<PrefetchInfo_old>(*(other.pfi_old));
+                pfi_old = other.pfi_old ?
+                    std::make_unique<PrefetchInfo_old>(*other.pfi_old) : nullptr;
                 pfSourceType = other.pfSourceType;
             }
             return *this;
@@ -1065,11 +1066,13 @@ class Base : public ClockedObject
         packetReady = std::move(callback);
     }
 
+
     virtual PacketPtr getPacket() = 0;
 
     virtual bool hasPendingPacket() = 0;
 
     virtual Tick nextPrefetchReadyTime() const = 0;
+
 
     virtual void recvPrefetchFromCache(const PacketPtr &pkt) {}
 

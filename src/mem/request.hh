@@ -1378,7 +1378,11 @@ class Request
     }
     int getPFDepth() const { return pfDepth; }
 
-    bool isFromBOP() const { return pfSource == PrefetchSourceType::HWP_BOP; }
+    bool isFromBOP() const
+    {
+        return pfSource == PrefetchSourceType::HWP_BOP ||
+               pfSource == PrefetchSourceType::HWP_PBOP;
+    }
 
     bool isFirstReqAfterSquash() { return firstReqAfterSquash; }
     void setFirstReqAfterSquash() { firstReqAfterSquash = true; }

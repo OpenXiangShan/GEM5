@@ -123,7 +123,6 @@ class BertiPrefetcher : public Queued
     AssociativeSet<HistoryTableEntry> historyTable;
 
 
-    Cycles hitSearchLatency;
     const bool aggressivePF;
     const bool useByteAddr;
     const bool triggerPht;

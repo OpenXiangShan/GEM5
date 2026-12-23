@@ -147,7 +147,7 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             cpu.SbufferEvictThreshold = 3
         else:
             cpu.SbufferEvictThreshold = 8
-        cpu.store_prefetch_train = False
+        cpu.store_prefetch_train = True
 
         # branch predictor
         if args.bp_type == 'DecoupledBPUWithBTB':
@@ -189,6 +189,10 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             cpu.dcache.size = '64kB'
             cpu.dcache.tag_load_read_ports = 100
             cpu.dcache.mshrs = 16
+            # MSHRQueue reserves one entry plus this demand reserve for
+            # prefetch admission. A reserve of one matches RTL's 14/16 PF
+            # quota while retaining two entries for demand requests.
+            cpu.dcache.demand_mshr_reserve = 1
             # Let the cache distinguish read hits from blocked read misses.
             cpu.EnableLdHitUnderCacheBlock = True
             cpu.dcache.hit_under_block = True
@@ -251,6 +255,14 @@ def main(set_params=setKmhV3Params):
     FutureClass = None
 
     args = xiangshan_system_init()
+
+    # The RTL-aligned KMHv3 profile enables FTQ-driven L1I prefetch by
+    # default. Keep an explicit opt-out for cache-disabled and comparison runs.
+    if args.enable_fdip is None:
+        args.enable_fdip = (
+            args.l1i_hwp_type == 'FDIPPrefetcher' or
+            (args.l1i_hwp_type is None and not args.ruby and not args.no_pf)
+        )
 
     assert not args.external_memory_system
 

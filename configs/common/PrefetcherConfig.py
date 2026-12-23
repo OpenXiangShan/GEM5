@@ -27,6 +27,7 @@ PF_SOURCE_NAMES = [
     "DespacitoStream",
     "LLDP",
     "FDIP",
+    "HWP_PBOP",
 ]
 
 
@@ -40,6 +41,7 @@ PF_SOURCE_BY_NAME = {
 }
 PF_SOURCE_BY_NAME.update({
     "bop": PF_SOURCE_BY_NAME["hwpbop"],
+    "pbop": PF_SOURCE_BY_NAME["hwppbop"],
     "stream": PF_SOURCE_BY_NAME["sstream"],
     "stride": PF_SOURCE_BY_NAME["sstride"],
     "pht": PF_SOURCE_BY_NAME["spht"],
@@ -288,7 +290,10 @@ def _parse_source_pct_table(spec, path):
             raw_source, raw_pct = pair.split('=', 1)
             items.append((raw_source.strip(), raw_pct.strip()))
     elif isinstance(spec, (list, tuple)):
-        if len(spec) in (len(PF_SOURCE_NAMES), len(PF_SOURCE_NAMES) - 1):
+        # Keep legacy vectors valid after appending PBOP. Missing trailing
+        # sources inherit the global admission setting.
+        if len(spec) in (len(PF_SOURCE_NAMES), len(PF_SOURCE_NAMES) - 1,
+                         len(PF_SOURCE_NAMES) - 2):
             for idx, pct in enumerate(spec):
                 table[idx] = _validate_source_pct(pct, f"{path}.{idx}")
             return table
@@ -521,12 +526,33 @@ def _configure_xs_composite_kmh_align(prefetcher):
     prefetcher.enable_sstride = True
     prefetcher.sstride_require_first_issue_tlb_hit = True
     prefetcher.enable_xsstream = True
+    prefetcher.enable_rtl_l1_monitor = True
+    prefetcher.sstride.stride_entries = "16"
+    prefetcher.berti.history_table_entries = "16"
+    prefetcher.berti.history_table_assoc = 16
+    prefetcher.berti.use_byte_addr = False
     prefetcher.enable_opt = False
     prefetcher.pht_pf_level = 2
     prefetcher.enable_sms_dynamic_prefetch_level = False
+    prefetcher.act_entries = "16"
+    prefetcher.act_replacement_policy = TreePLRURP(num_leaves=16)
+    prefetcher.pht_assoc = 2
+    prefetcher.pht_replacement_policy = TreePLRURP(num_leaves=2)
+    prefetcher.pht_counter_bits = 2
+    prefetcher.sms_pht_high_conf_threshold = 3
+    prefetcher.sms_pht_medium_conf_threshold = 2
+    prefetcher.sms_pht_low_conf_threshold = 1
 
 def _configure_xs_composite(prefetcher, options, pf_buffer_enabled):
     _configure_xs_composite_common(prefetcher, options)
+
+    if options.kmh_align:
+        # RTL's L1 Stream sees first-issued demand hits in addition to misses
+        # and first prefetch hits. Let the composite observe hits and keep the
+        # per-engine gates in XSCompositePrefetcher authoritative.
+        prefetcher.prefetch_on_access = True
+        prefetcher.prefetch_on_pf_hit = False
+        prefetcher.on_write = True
 
     # Start from the selected XSComposite profile, then apply explicit overrides.
     if options.kmh_align:

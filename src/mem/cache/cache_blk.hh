@@ -188,6 +188,7 @@ class CacheBlk : public TaggedEntry
         setCoherenceBits(other.coherence);
         setTaskId(other.getTaskId());
         setXsMetadata(other.getXsMetadata());
+        setRefillLatency(other.getRefillLatency());
         setWhenReady(curTick());
         setRefCount(other.getRefCount());
         setDemandHits(other.getDemandHits());
@@ -213,6 +214,7 @@ class CacheBlk : public TaggedEntry
 
         setTaskId(context_switch_task_id::Unknown);
         this->_xsMeta.invalidate();
+        setRefillLatency(0);
         setWhenReady(MaxTick);
         setRefCount(0);
         setDemandHits(0);
@@ -322,6 +324,9 @@ class CacheBlk : public TaggedEntry
 
     /** get the XS metadata associated to this block. */
     Request::XsMetadata getXsMetadata() const { return _xsMeta; }
+
+    Tick getRefillLatency() const { return _refillLatency; }
+    void setRefillLatency(Tick latency) { _refillLatency = latency; }
 
     /** Get the requestor id associated to this block. */
     uint32_t getSrcRequestorId() const { return _srcRequestorId; }
@@ -525,6 +530,9 @@ class CacheBlk : public TaggedEntry
     uint8_t coherence = 0;
 
   private:
+    /** Request-to-fill time for Berti's subsequent prefetch-hit search. */
+    Tick _refillLatency = 0;
+
     /** Whether this block is an unaccessed hardware prefetch. */
     bool _prefetched = false;
 

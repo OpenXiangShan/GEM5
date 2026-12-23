@@ -73,12 +73,14 @@ buildPfControlSourceAdmitPct(const std::vector<int> &values)
         return table;
     }
 
-    // Accept legacy 16-entry tables (pre-FDIP) by leaving trailing FDIP at -1.
+    // Appended sources inherit the default for legacy pre-FDIP/PBOP tables.
     panic_if(values.size() != NUM_PF_SOURCES &&
-             values.size() != NUM_PF_SOURCES - 1,
+             values.size() != NUM_PF_SOURCES - 1 &&
+             values.size() != NUM_PF_SOURCES - 2,
              "pf_control_source_admit_pcts must be empty or have "
-             "%u (or legacy %u) entries, got %zu",
+             "%u (or legacy %u/%u) entries, got %zu",
              unsigned(NUM_PF_SOURCES), unsigned(NUM_PF_SOURCES - 1),
+             unsigned(NUM_PF_SOURCES - 2),
              values.size());
 
     for (size_t idx = 0; idx < values.size(); ++idx) {
@@ -1511,7 +1513,13 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
      *     translate the resulting address
      */
 
-    Addr orig_addr = useVirtualAddresses ?
+    // L2's virtual and physical BOP share one parent queue. Keep the address
+    // domain attached to each candidate instead of inheriting the parent's
+    // single useVirtualAddresses setting.
+    const bool request_uses_virtual_addresses =
+        useVirtualAddresses &&
+        addr_prio.pfSource != PrefetchSourceType::HWP_PBOP;
+    Addr orig_addr = request_uses_virtual_addresses ?
         pkt->req->getVaddr() : pkt->req->getPaddr();
     bool positive_stride = new_pfi.getAddr() >= orig_addr;
     Addr stride = positive_stride ?
@@ -1526,7 +1534,7 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
         translation_req = createPrefetchRequest(new_pfi.getAddr(), new_pfi,
             pkt, addr_prio.pfSource, addr_prio.depth);
     } else if (samePage(orig_addr, new_pfi.getAddr())) {
-        if (useVirtualAddresses) {
+        if (request_uses_virtual_addresses) {
             // if we trained with virtual addresses,
             // compute the target PA using the original PA and adding the
             // prefetch stride (difference between target VA and original VA)
@@ -1543,7 +1551,7 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
         if (!pkt->req->hasContextId()) {
             return;
         }
-        if (useVirtualAddresses) {
+        if (request_uses_virtual_addresses) {
             has_target_pa = false;
             translation_req = createPrefetchRequest(new_pfi.getAddr(), new_pfi, pkt, addr_prio.pfSource, addr_prio.depth);
         } else if (pkt->req->hasVaddr()) {

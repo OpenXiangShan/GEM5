@@ -94,6 +94,7 @@ BOP::BOP(const BOPPrefetcherParams &p)
       delayQueueSize(p.delay_queue_size),
       delayTicks(cyclesToTicks(p.delay_queue_cycles)),
       crossPage(p.crossPage),
+      usePhysicalAddresses(p.use_physical_addresses),
       enableAdaptOffset(p.enable_adaptoffset),
       victimListSize(p.victimOffsetsListSize),
       restoreCycle(p.restoreCycle),
@@ -1022,7 +1023,8 @@ BOP::bestOffsetLearning(Addr x, bool late, const PrefetchInfo &pfi)
     auto [exist, rr_entry] = testRR(lookup_addr);
     if (exist) {
         if (archDBer) {
-            archDBer->bopTrainTraceWrite(curTick(), rr_entry.fullAddr, pfi.getAddr(), offset,
+            archDBer->bopTrainTraceWrite(curTick(), rr_entry.fullAddr,
+                                        trainingAddress(pfi), offset,
                                         offsetsListIterator->score + 1, pfi.isCacheMiss());
         }
 
@@ -1114,7 +1116,7 @@ void
 BOP::calculatePrefetch(const PrefetchInfo &pfi,
         std::vector<AddrPriority> &addresses, bool late)
 {
-    Addr addr = blockAddress(pfi.getAddr());
+    Addr addr = blockAddress(trainingAddress(pfi));
     Addr tag_x = tag(addr);
     const bool issue_gate = issueGateAllowsIssue();
 
@@ -1144,7 +1146,9 @@ BOP::calculatePrefetch(const PrefetchInfo &pfi,
 
     if (do_issue) {
         stats.issuedOffsetDist.sample(issue_offset);
-        sendPFWithFilter(pfi, prefetch_addr, addresses, 32, PrefetchSourceType::HWP_BOP);
+        const auto source = usePhysicalAddresses ?
+            PrefetchSourceType::HWP_PBOP : PrefetchSourceType::HWP_BOP;
+        sendPFWithFilter(pfi, prefetch_addr, addresses, 32, source);
         DPRINTF(BOPPrefetcher,
                 "Generated prefetch %#lx offset: %ld student %d "
                 "teacher_issue %d gate %d conf %u\n",
@@ -1175,13 +1179,14 @@ BOP::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriori
     // Count generated prefetch
     prefetchStats.pfGenerated++;
 
-    if (!samePage(pfi.getAddr(), addr) && !crossPage) {
+    const Addr training_addr = trainingAddress(pfi);
+    if (!samePage(training_addr, addr) && !crossPage) {
         // Count filtered prefetch (cross-page)
         prefetchStats.pfFiltered++;
         return false;
     }
     if (archDBer && cache->level() == 1) {
-        archDBer->l1PFTraceWrite(curTick(), pfi.getPC(), pfi.getAddr(), addr, src);
+        archDBer->l1PFTraceWrite(curTick(), pfi.getPC(), training_addr, addr, src);
     }
     InsertPFRequestToBuffer(AddrPriority(addr, prio, src, pfi.trigger_info));
     Addr filter_key = sharedBlockFilterKey(pfi, addr);

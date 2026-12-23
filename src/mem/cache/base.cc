@@ -2693,6 +2693,8 @@ BaseCache::handleFill(
         blk_meta.prefetchDepth = 0;
     }
     blk->setXsMetadata(blk_meta);
+    blk->setRefillLatency(curTick() >= pkt->req->time() ?
+                          curTick() - pkt->req->time() : 0);
     DPRINTF(Cache, "%s: Mark blk prefetch source %i depth %i from req %p\n",
             __func__, blk_meta.prefetchSource, blk_meta.prefetchDepth,
             pkt->req);

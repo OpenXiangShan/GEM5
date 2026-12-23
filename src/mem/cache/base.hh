@@ -1775,6 +1775,13 @@ public:
         return block->getXsMetadata();
     }
 
+    Tick getHitBlkRefillLatency(PacketPtr pkt) override
+    {
+        const CacheBlk *block = tags->findBlock(pkt->getAddr(),
+                                                pkt->isSecure());
+        return block ? block->getRefillLatency() : 0;
+    }
+
     bool inMissQueue(Addr addr, bool is_secure) const override {
         return mshrQueue.findMatch(addr, is_secure);
     }

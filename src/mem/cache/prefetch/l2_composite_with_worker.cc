@@ -79,8 +79,11 @@ L2CompositeWithWorkerPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std:
         cdp->calculatePrefetch(pfi, addresses);
     }
     if (enableBOP) {
-        largeBOP->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::HWP_BOP);
-        smallBOP->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::HWP_BOP);
+        largeBOP->calculatePrefetch(
+            pfi, addresses, late && pf_source == PrefetchSourceType::HWP_BOP);
+        smallBOP->calculatePrefetch(
+            pfi, addresses, late &&
+                pf_source == PrefetchSourceType::HWP_PBOP);
     }
     if (enableDespacitoStream) {
         despacitoStream->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::DespacitoStream);

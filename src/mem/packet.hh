@@ -1710,7 +1710,11 @@ class Packet : public Printable
 
     bool tagReadFail = false;
 
-    bool fromBOP() const { return pfSource == PrefetchSourceType::HWP_BOP; }
+    bool fromBOP() const
+    {
+        return pfSource == PrefetchSourceType::HWP_BOP ||
+               pfSource == PrefetchSourceType::HWP_PBOP;
+    }
     
     PrefetchSourceType getPFSource() const { return static_cast<PrefetchSourceType>(pfSource); }
     int getPFDepth() const { return pfDepth; }
