@@ -48,6 +48,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -59,6 +60,7 @@
 #include "mem/abstract_mem.hh"
 #include "mem/mem_util.hh"
 #include "mem/packet.hh"
+#include "sim/byteswap.hh"
 #include "sim/serialize.hh"
 #include "sim/sim_exit.hh"
 
@@ -618,13 +620,23 @@ PhysicalMemory::unserializeStoreFrom(std::string filepath,
             m->setBackingStore(backingStore[store_id].pmem);
         }
         return;
-    } else if (is_gz) {
+    }
+
+    // Validate and read any external GCPT override before touching guest RAM.
+    const auto gcpt_restorer = loadGCptRestorer(store_id);
+
+    if (is_gz) {
         unserializeFromGz(filepath, store_id, range_size);
     } else {  // is zstd
         unserializeFromZstd(filepath, store_id, range_size);
     }
 
-    overrideGCptRestorer(store_id);
+    if (!gcpt_restorer.empty()) {
+        std::memcpy(backingStore[store_id].pmem,
+                    gcpt_restorer.data(), gcpt_restorer.size());
+        warn("gcpt restore size: %u\n",
+             static_cast<uint32_t>(gcpt_restorer.size()));
+    }
 
     if (enableDedup) {
         // After restore and overriding, map pmem to one of a branch memory, whose update is not visable to other
@@ -697,16 +709,31 @@ PhysicalMemory::unserializeFromGz(std::string filepath, unsigned store_id, long 
               filepath.c_str());
 }
 
-void
-PhysicalMemory::overrideGCptRestorer(unsigned store_id)
+static bool
+hasGCptSizeHeader(uint32_t entry_inst)
 {
-    uint8_t* pmem = backingStore[store_id].pmem;
+    // Headered GCPT binaries begin with `j <entry>` (jal x0, imm) jumping
+    // past the 4-byte restore length stored at offset 4.
+    if ((entry_inst & 0xfff) != 0x06f) {
+        return false;
+    }
+    const int32_t imm =
+        (static_cast<int32_t>(entry_inst & 0x80000000U) >> 11) |
+        static_cast<int32_t>(entry_inst & 0x000ff000U) |
+        static_cast<int32_t>((entry_inst >> 9) & 0x00000800U) |
+        static_cast<int32_t>((entry_inst >> 20) & 0x000007feU);
+    return imm >= 8;
+}
+
+std::vector<uint8_t>
+PhysicalMemory::loadGCptRestorer(unsigned store_id)
+{
     if (enableHGcpt)
-        return;
+        return {};
     if (restoreFromXiangshanCpt && !gCptRestorerPath.empty()) {
         if (gCptRestorerPath == "None") {
             warn("gcpt restore is None\n");
-            return;
+            return {};
         }
         warn("Overriding Gcpt restorer\n");
         warn("gCptRestorerPath: %s\n", gCptRestorerPath.c_str());
@@ -717,25 +744,43 @@ PhysicalMemory::overrideGCptRestorer(unsigned store_id)
         if (!fp) {
             panic("Can not open '%s'", gCptRestorerPath);
         }
-        uint32_t file_len=0;
-
-        fseek(fp, 0, SEEK_END);
-        file_len = ftell(fp);
-        if (file_len <= gcptRestorerSizeLimit) {
+        if (fseek(fp, 0, SEEK_END) != 0) {
+            fatal("Cannot seek in '%s'", gCptRestorerPath);
+        }
+        const long file_len = ftell(fp);
+        uint32_t header[2];
+        if (file_len < 8 || fseek(fp, 0, SEEK_SET) != 0 ||
+            fread(header, sizeof(uint32_t), 2, fp) != 2) {
+            fatal("Cannot read GCPT header from '%s'", gCptRestorerPath);
+        }
+        if (hasGCptSizeHeader(letoh(header[0]))) {
+            // Only the prefix specified in the GCPT header may replace guest RAM.
+            restorer_size = letoh(header[1]);
+            if (restorer_size < 8 || restorer_size > file_len ||
+                restorer_size > gcptRestorerSizeLimit) {
+                fatal("Invalid GCPT restore size %u in '%s'", restorer_size,
+                      gCptRestorerPath);
+            }
+        } else if (file_len <= gcptRestorerSizeLimit) {
             restorer_size = file_len;
         } else {
-            warn("Gcpt restorer file size %u is larger than limit %u, is partially loaded\n", file_len,
-                 gcptRestorerSizeLimit);
+            warn("Gcpt restorer file size %ld is larger than limit %u, is partially loaded\n",
+                 file_len, gcptRestorerSizeLimit);
             restorer_size = gcptRestorerSizeLimit;
         }
-
-        fseek(fp, 0, SEEK_SET);
-        file_len = fread(pmem, 1, restorer_size, fp);
-        if (file_len > 0) {
-            warn("gcpt restore size: %u\n", restorer_size);
+        if (restorer_size > backingStore[store_id].range.size()) {
+            fatal("Invalid GCPT restore size %u in '%s'", restorer_size,
+                  gCptRestorerPath);
+        }
+        std::vector<uint8_t> restorer(restorer_size);
+        if (fseek(fp, 0, SEEK_SET) != 0 ||
+            fread(restorer.data(), 1, restorer_size, fp) != restorer_size) {
+            fatal("Short read of GCPT prefix from '%s'", gCptRestorerPath);
         }
         fclose(fp);
+        return restorer;
     }
+    return {};
 }
 
 void
