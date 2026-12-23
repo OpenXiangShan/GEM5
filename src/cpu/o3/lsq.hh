@@ -386,6 +386,9 @@ class LSQ
         uint32_t numTranslatedFragments;
         uint32_t numInTranslationFragments;
 
+        std::vector<RequestPtr> translationRetries;
+        std::vector<RequestPtr> translationHints;
+
 
         void markDelayed() override { flags.set(Flag::Delayed); }
         bool isDelayed() { return flags.isSet(Flag::Delayed); }
@@ -641,6 +644,9 @@ class LSQ
         }
 
         void sendFragmentToTranslation(int i);
+        void timingHint(const RequestPtr &req) override;
+        bool timingRetry(const RequestPtr &req) override;
+        void retryTranslations();
         Fault checkMisalignedDeviceAccess(const RequestPtr &req) const;
         bool
         isComplete()

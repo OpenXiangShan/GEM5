@@ -598,6 +598,8 @@ class Request
 
     bool _isHInst = false;
 
+    // Physical CPU address-generation port, preserved on Request copies.
+    int _translationPort = -1;
 
   public:
 
@@ -608,6 +610,8 @@ class Request
      */
     Request() {}
 
+    int translationPort() const { return _translationPort; }
+    void translationPort(int port) { _translationPort = port; }
 
     /**
      * Constructor for physical (e.g. device) requests.  Initializes
@@ -649,6 +653,7 @@ class Request
           _pc(other._pc), _reqInstSeqNum(other._reqInstSeqNum),
           _xsMetadata(other._xsMetadata),
           _localAccessor(other._localAccessor),
+          _translationPort(other._translationPort),
           translateDelta(other.translateDelta),
           accessDelta(other.accessDelta), depth(other.depth)
     {
@@ -739,6 +744,7 @@ class Request
         privateFlags.clear(~STICKY_PRIVATE_FLAGS);
         privateFlags.set(VALID_VADDR|VALID_SIZE|VALID_PC);
         depth = 0;
+        _translationPort = -1;
         accessDelta = 0;
         translateDelta = 0;
         atomicOpFunctor = std::move(amo_op);

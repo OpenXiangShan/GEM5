@@ -141,6 +141,7 @@ class Fetch
         FetchTranslation(Fetch *_fetch) : fetch(_fetch) {}
 
         void markDelayed() override { delayed = true; }
+        bool timingRetry(const RequestPtr &req) override;
 
         void
         finish(const Fault &fault, const RequestPtr &req,

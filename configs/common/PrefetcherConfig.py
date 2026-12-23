@@ -742,6 +742,15 @@ def create_prefetcher(cpu, cache_level, options):
     if cache_level == 'l2_wrapper':
         _configure_l2_wrapper_prefetcher(prefetcher, prefetcher_name, options,
                                          pf_buffer_enabled)
+        if options.kmh_align and not options.classic_l2 and cpu != NULL:
+            # CDP/BOP translations share the finite hardware walker resources.
+            cpu.mmu.dtb.walker.limit_prefetch_ptw = True
+            ptb = getattr(cpu.mmu, 'ptb', NULL)
+            if ptb != NULL:
+                # The production pftlb/filter/L2TLB/refill path takes seven
+                # idle cycles and returns matching pages of the full sector.
+                ptb.l2_sector_refill = True
+                ptb.l2_refill_latency = 7
 
     if cache_level == 'l3':
         _configure_l3_prefetcher(prefetcher, options)

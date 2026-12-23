@@ -886,6 +886,7 @@ Fetch::translateCacheRequests(ThreadID tid, size_t first)
     setThreadStatus(tid, WaitingCache);
     setAllFetchStalls(tid, StallReason::ITlbStall);
 
+    cpu->mmu->beginInstructionGroup();
     for (size_t i = first; i < group.lines.size(); ++i) {
         // A synchronous fault may shrink the group. Keep the Request alive
         // across the callback and read the group size again afterwards.
@@ -894,6 +895,7 @@ Fetch::translateCacheRequests(ThreadID tid, size_t first)
                                   new FetchTranslation(this),
                                   BaseMMU::Execute);
     }
+    cpu->mmu->endInstructionGroup();
 }
 
 void
@@ -1291,6 +1293,24 @@ Fetch::deliverFetchFault(ThreadID tid, const Fault &fault)
     setThreadStatus(tid, TrapPending);
     DPRINTF(FetchFault, "[tid:%i] Fault (%s) at PC %s\n",
             tid, fault->name(), pc);
+}
+
+bool
+Fetch::FetchTranslation::timingRetry(const RequestPtr &req)
+{
+    auto *owner = fetch;
+    const ThreadID tid = owner->cpu->contextToThread(req->contextId());
+    auto *event = new EventFunctionWrapper([owner, tid, req] {
+        auto *line = owner->threads[tid].cacheReq.find(req);
+        if (!line || line->status != TlbWait || owner->cpu->switchedOut())
+            return;
+        owner->cpu->mmu->translateTiming(req,
+            owner->cpu->thread[tid]->getTC(), new FetchTranslation(owner),
+            BaseMMU::Execute);
+    }, owner->cpu->name() + ".itlbRetry", true);
+    owner->cpu->schedule(*event, owner->cpu->clockEdge(Cycles(1)));
+    delete this;
+    return true;
 }
 
 void

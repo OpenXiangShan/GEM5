@@ -55,6 +55,8 @@ class RiscvPagetableWalker(ClockedObject):
     open_nextline = Param.Bool(True, "open nextline pre")
     enable_ptw_level_limit = Param.Bool(True,
             "Enable one-stage direct PTW parallelism limits by walk level")
+    limit_prefetch_ptw = Param.Bool(False,
+            "Apply PTW limits and miss-queue ordering to data prefetches")
     ptw_level0_limit = Param.Unsigned(6, "PTW level-0 parallelism limit")
     ptw_level1_limit = Param.Unsigned(1, "PTW level-1 parallelism limit")
     ptw_level2_limit = Param.Unsigned(1, "PTW level-2 parallelism limit")
@@ -102,6 +104,12 @@ class RiscvTLB(BaseTLB):
 
     enable_l1_direct_compression = Param.Bool(
         False, "enable L1 direct one-stage TLB compression")
+    l2_sector_refill = Param.Bool(
+        False, "Refill all matching sector pages on a direct L2 leaf hit")
+    l2_refill_latency = Param.Unsigned(
+        1, "Direct L2 hit to L1 refill latency in walker clock cycles")
+    rtl_prefetch_filter = Param.Bool(
+        False, "Enable the single-stage three-port prefetch PTW Filter")
     regulation_num = Param.Int(70000, "train nextline num")
     arch_db = Param.ArchDBer(Parent.any, "Arch DB")
     walker = Param.RiscvPagetableWalker(\

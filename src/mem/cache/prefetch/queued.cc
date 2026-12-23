@@ -1353,6 +1353,11 @@ Queued::processMissingTranslations(unsigned max)
         BaseTLB *target = prefetchTlb &&
             usePrefetchTlb(dp.translationRequest->getPFSource()) ?
             prefetchTlb : tlb;
+        if (!functionalTLB &&
+            !target->timingRequestReady(dp.translationRequest)) {
+            port_blocked = true;
+            continue;
+        }
         if (!grantQueuedTranslation()) {
             port_blocked = true;
             break;

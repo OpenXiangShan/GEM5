@@ -57,6 +57,7 @@
 #include <memory>
 #include <numeric>
 
+#include "arch/riscv/data_ptw.hh"
 #include "arch/riscv/faults.hh"
 #include "arch/riscv/page_size.hh"
 #include "arch/riscv/pagetable.hh"
@@ -91,8 +92,467 @@ Walker::WalkerStats::WalkerStats(statistics::Group *parent)
                    statistics::units::Cycle,
                    statistics::units::Count>::get(),
                "Average PTW memory latency",
-               ptwMemCycle / ptwMemCount)
+               ptwMemCycle / ptwMemCount),
+      ADD_STAT(prefetchPtwQueued, statistics::units::Count::get(),
+               "Data prefetch miss-queue enqueues, including retries"),
+      ADD_STAT(prefetchPtwLevelBlocked, statistics::units::Count::get(),
+               "Data prefetch walk-level reservation attempts blocked"),
+      ADD_STAT(ptwLevelPeak, statistics::units::Count::get(),
+               "Peak active reservations at each PTW level")
 {
+    ptwLevelPeak.init(4);
+}
+
+Walker::DataServiceStats::DataServiceStats(statistics::Group *parent)
+    : statistics::Group(parent, "rtlService"),
+      ADD_STAT(externalRequests, statistics::units::Count::get(),
+               "External data-source L2 queries accepted"),
+      ADD_STAT(cacheQueries, statistics::units::Count::get(),
+               "Page-cache queries including MQ retries"),
+      ADD_STAT(cacheHits, statistics::units::Count::get(),
+               "Leaf cache responses"),
+      ADD_STAT(cacheMisses, statistics::units::Count::get(),
+               "Non-leaf or missing cache responses"),
+      ADD_STAT(cacheFaults, statistics::units::Count::get(),
+               "Fault replies entering the cache response pipeline"),
+      ADD_STAT(mqEnqueued, statistics::units::Count::get(),
+               "Physical miss-queue admissions"),
+      ADD_STAT(mqQueries, statistics::units::Count::get(),
+               "Miss-queue cache-query grants"),
+      ADD_STAT(lowerQueries, statistics::units::Count::get(),
+               "Upper PTW handoffs through the page-cache query port"),
+      ADD_STAT(lowerBlockedCycles, statistics::units::Cycle::get(),
+               "Upper PTW handoff waiting for the page-cache query port"),
+      ADD_STAT(internalDropped, statistics::units::Count::get(),
+               "Internal PTE misses without an available LL destination"),
+      ADD_STAT(slotAllocations, statistics::units::Count::get(),
+               "Indexed LL allocations by slot"),
+      ADD_STAT(sourceReads, statistics::units::Count::get(),
+               "Physical reads by memory source ID, with upper PTW ID six"),
+      ADD_STAT(memoryArbBlockedCycles, statistics::units::Cycle::get(),
+               "Ready walk reads not selected by the shared memory port"),
+      ADD_STAT(sourceMaskedCycles, statistics::units::Cycle::get(),
+               "Ready walk reads masked by a pending source-ID response"),
+      ADD_STAT(responseHolds, statistics::units::Count::get(),
+               "Walk reservations transferred to pending raw responses"),
+      ADD_STAT(responseHoldCycles, statistics::units::Cycle::get(),
+               "Sum of walk reservations awaiting raw-response selection"),
+      ADD_STAT(maxHeldResponses, statistics::units::Count::get(),
+               "Peak walk reservations held by pending raw responses"),
+      ADD_STAT(mqBlockedCycles, statistics::units::Cycle::get(),
+               "MQ head waiting for its target walk resource"),
+      ADD_STAT(arbBlockedCycles, statistics::units::Cycle::get(),
+               "External data valid without a downstream query grant"),
+      ADD_STAT(pipelineBlockedCycles, statistics::units::Cycle::get(),
+               "External data valid while the query pipeline is full"),
+      ADD_STAT(refillBlockedCycles, statistics::units::Cycle::get(),
+               "External data valid during a single-port refill"),
+      ADD_STAT(fullCycles, statistics::units::Cycle::get(),
+               "Cycles at the 40-request external outstanding limit"),
+      ADD_STAT(outstandingCycles, statistics::units::Cycle::get(),
+               "Sum of external requests awaiting a raw response"),
+      ADD_STAT(refills, statistics::units::Count::get(),
+               "Serialized L2 refill writes"),
+      ADD_STAT(staleQueries, statistics::units::Count::get(),
+               "Canceled cache or miss-queue callbacks"),
+      ADD_STAT(maxQueue, statistics::units::Count::get(),
+               "Peak physical miss-queue occupancy"),
+      ADD_STAT(maxPipeline, statistics::units::Count::get(),
+               "Peak cache-query pipeline occupancy"),
+      ADD_STAT(upperPeak, statistics::units::Count::get(),
+               "Peak combined upper-level PTW occupancy"),
+      ADD_STAT(llPeak, statistics::units::Count::get(),
+               "Peak last-level PTW occupancy")
+{
+    slotAllocations.init(6);
+    sourceReads.init(7);
+}
+
+void
+Walker::attachDataService(DataPTW &service)
+{
+    fatal_if(dataService || !enablePtwLevelLimit || !limitPrefetchPtw ||
+                 ptwLevelLimit[0] != 6 || ptwMissQueueSize != 40,
+             "L2 PTW service requires six LLPTW slots and a 40-entry MQ");
+    dataService = &service;
+    dataServiceStats = std::make_unique<DataServiceStats>(this);
+}
+
+void
+Walker::recordDataRequest()
+{
+    ++dataServiceStats->externalRequests;
+}
+
+void
+Walker::recordDataServiceCycle(unsigned outstanding, bool valid,
+                               bool refill_busy)
+{
+    auto &stats = *dataServiceStats;
+    const unsigned upper = ptwLevelActive[1] + ptwLevelActive[2] +
+        ptwLevelActive[3];
+    assert(upper <= 1 && ptwLevelActive[0] <= 6);
+    stats.upperPeak = std::max<double>(stats.upperPeak.value(), upper);
+    stats.llPeak = std::max<double>(stats.llPeak.value(), ptwLevelActive[0]);
+    const bool mq = !ptwMissQueue.empty() &&
+        ptwMissQueue.front().serviceLevel >= 0;
+    stats.mqBlockedCycles += mq && !dataReplayReady();
+    stats.pipelineBlockedCycles += valid && !dataQuerySpace();
+    stats.refillBlockedCycles += valid && refill_busy;
+    stats.lowerBlockedCycles += dataHandoffReady() &&
+        (refill_busy || !dataQuerySpace());
+    stats.fullCycles += outstanding == 40;
+    stats.outstandingCycles += outstanding;
+    stats.responseHoldCycles += heldDataResponses;
+    stats.arbBlockedCycles += valid &&
+        (refill_busy || !dataQuerySpace() || dataHandoffReady() ||
+         dataReplayReady() ||
+         outstanding == 40);
+}
+
+bool
+Walker::ownsDataService(BaseMMU::Translation *translation) const
+{
+    return dataService && dataService->owns(translation);
+}
+
+bool
+Walker::internalDataService(BaseMMU::Translation *translation) const
+{
+    return dataService && dataService->internal(translation);
+}
+
+bool
+Walker::dataLevelReady(int level) const
+{
+    if (indexedDataSlots()) {
+        if (level == 0)
+            return freeDataSlot() >= 0;
+        if (upperReleasedAt == curTick())
+            return false;
+    }
+    if (level == 0)
+        return ptwLevelActive[0] < ptwLevelLimit[0];
+    // Levels 1-3 share one upper PTW, rather than one walker per level.
+    return ptwLevelActive[1] + ptwLevelActive[2] + ptwLevelActive[3] == 0;
+}
+
+bool
+Walker::indexedDataSlots() const
+{
+    return dataService && dataService->modelsIndexedSlots();
+}
+
+int
+Walker::freeDataSlot() const
+{
+    for (unsigned i = 0; i < llSlots.size(); ++i) {
+        if (!llSlots[i] && llReleasedAt[i] != curTick())
+            return i;
+    }
+    return -1;
+}
+
+void
+Walker::releaseDataSlot(int slot)
+{
+    if (slot < 0)
+        return;
+    assert(indexedDataSlots() && slot < llSlots.size() && llSlots[slot]);
+    llSlots[slot] = false;
+    llReleasedAt[slot] = curTick();
+}
+
+void
+Walker::flushDataSlots()
+{
+    assert(indexedDataSlots());
+    // Logical entries flush immediately; pending physical source IDs remain
+    // masked until their old memory responses arrive.
+    for (auto *state : currStates) {
+        if (state->dataServiceWalk)
+            releasePtwLevel(state);
+    }
+}
+
+void
+Walker::issueDataMemory()
+{
+    assert(indexedDataSlots() && !memoryGrant);
+    std::array<WalkerState *, 7> candidates{};
+    for (auto *state : currStates) {
+        if (!state->dataServiceWalk || !state->read || state->inflight ||
+            state->waitingForPtwLevel || state->serviceSendReady > curTick())
+            continue;
+        const int id = state->reservedPtwLevel > 0 ? 6 : state->serviceSlot;
+        assert(id >= 0 && id < candidates.size());
+        if (memorySources[id] || memoryReleasedAt[id] == curTick()) {
+            ++dataServiceStats->sourceMaskedCycles;
+            continue;
+        }
+        candidates[id] = state;
+    }
+    // L2TLB mem_arb gives upper PTW priority over the LL round robin.
+    memoryGrant = candidates[6];
+    if (!memoryGrant) {
+        for (unsigned offset = 1; offset <= 6; ++offset) {
+            const unsigned id = (lastLlMemoryGrant + offset) % 6;
+            if (candidates[id]) {
+                memoryGrant = candidates[id];
+                break;
+            }
+        }
+    }
+    for (const auto *candidate : candidates)
+        dataServiceStats->memoryArbBlockedCycles +=
+            candidate && candidate != memoryGrant;
+    if (memoryGrant) {
+        memoryGrant->retrying = false;
+        memoryGrant->sendPackets();
+    }
+    memoryGrant = nullptr;
+}
+
+void
+Walker::deferDataMiss(TLB &source, ThreadContext *tc,
+    BaseMMU::Translation *translation, const RequestPtr &req,
+    BaseMMU::Mode mode, Addr ppn, int level, bool from_l2, bool replay)
+{
+    assert(ownsDataService(translation) && dataQuerySpace());
+    DataPtwQuery query{};
+    query.kind = DataPtwQuery::Miss;
+    query.ready = clockEdge(Cycles(3));
+    query.request = MissQueueEntry{&source, tc, translation, req, mode};
+    query.context = source.captureTranslationContext(tc, req, mode);
+    query.ppn = ppn;
+    query.level = level;
+    query.fromL2 = from_l2;
+    query.replay = replay;
+    dataQueries.push_back(std::move(query));
+    ++dataServiceStats->cacheQueries;
+    dataServiceStats->maxPipeline = std::max<double>(
+        dataServiceStats->maxPipeline.value(), dataQueries.size());
+    dataService->wakeService();
+}
+
+void
+Walker::deferDataFault(TLB &source, ThreadContext *tc,
+    BaseMMU::Translation *translation, const RequestPtr &req,
+    BaseMMU::Mode mode, const Fault &fault, bool replay)
+{
+    assert(ownsDataService(translation) && dataQuerySpace());
+    DataPtwQuery query{};
+    query.kind = DataPtwQuery::FaultReply;
+    query.ready = clockEdge(Cycles(3));
+    query.request = MissQueueEntry{&source, tc, translation, req, mode};
+    query.context = source.captureTranslationContext(tc, req, mode);
+    query.fault = fault;
+    query.replay = replay;
+    dataQueries.push_back(std::move(query));
+    ++dataServiceStats->cacheQueries;
+    dataServiceStats->maxPipeline = std::max<double>(
+        dataServiceStats->maxPipeline.value(), dataQueries.size());
+    dataService->wakeService();
+}
+
+void
+Walker::enqueueDataReplay(const DataPtwQuery &query)
+{
+    assert(ptwMissQueue.size() < ptwMissQueueSize);
+    auto entry = query.request;
+    entry.serviceLevel = query.level;
+    // Queue admission cannot supply a same-cycle dequeue credit.
+    entry.serviceReady = clockEdge(Cycles(1));
+    ptwMissQueue.push_back(std::move(entry));
+    ++dataServiceStats->mqEnqueued;
+    dataServiceStats->maxQueue = std::max<double>(
+        dataServiceStats->maxQueue.value(), ptwMissQueue.size());
+    if (query.request.req->isPrefetch())
+        ++stats.prefetchPtwQueued;
+}
+
+void
+Walker::advanceDataService()
+{
+    assert(dataService);
+    for (auto it = ptwMissQueue.begin(); it != ptwMissQueue.end();) {
+        if (it->serviceLevel >= 0 && it->translation->squashed()) {
+            ++dataServiceStats->staleQueries;
+            const auto entry = *it;
+            it = ptwMissQueue.erase(it);
+            entry.translation->finish(NoFault, entry.req, entry.tc,
+                                       entry.mode);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = currStates.begin(); it != currStates.end();) {
+        auto *state = *it;
+        if (state->dataServiceWalk && !state->inflight &&
+            state->serviceEpoch != dataService->currentEpoch()) {
+            it = currStates.erase(it);
+            for (auto &r : state->requestors) {
+                if (r.translation)
+                    r.translation->finish(NoFault, r.req, r.tc, state->mode);
+            }
+            releasePtwLevel(state);
+            delete state->read;
+            for (auto *write : state->writes)
+                delete write;
+            delete state;
+            continue;
+        }
+        if (!indexedDataSlots() && state->dataServiceWalk &&
+            state->serviceSendReady <= curTick() &&
+            state->read && state->inflight == 0 &&
+            !state->waitingForPtwLevel)
+            state->sendPackets();
+        ++it;
+    }
+    if (indexedDataSlots())
+        issueDataMemory();
+    if (dataQueries.empty() || dataQueries.front().ready > curTick())
+        return;
+    const auto &front = dataQueries.front();
+    const auto &request = front.request;
+    const bool valid = request.source->translationContextValid(
+        front.context, request.tc, request.req, request.mode) &&
+        !request.translation->squashed();
+    const bool internal = internalDataService(request.translation);
+    const bool duplicate = internal && indexedDataSlots() &&
+        (dataService->hasLlResponse(request.req->getVaddr() >> PageShift) ||
+         std::any_of(currStates.begin(), currStates.end(),
+            [&](const auto *state) {
+                return state->dataServiceWalk && state->serviceSlot >= 0 &&
+                    state->inflight &&
+                    (state->mainReq->getVaddr() >> (PageShift + 3)) ==
+                        (request.req->getVaddr() >> (PageShift + 3));
+            }));
+    const bool dropped = internal && front.kind == DataPtwQuery::Miss &&
+        (front.bypassed || front.level != 0 || !dataLevelReady(0) || duplicate);
+    const bool replay = !internal && front.kind == DataPtwQuery::Miss &&
+        (front.bypassed || (!front.replay && front.level > 0) ||
+         !dataLevelReady(front.level));
+    if (valid && replay && ptwMissQueue.size() == ptwMissQueueSize)
+        return;
+    if (valid && front.kind != DataPtwQuery::Miss &&
+        !dataService->cacheResponseReady(request.translation))
+        return;
+    auto query = std::move(dataQueries.front());
+    dataQueries.pop_front();
+    const auto &r = query.request;
+    if (valid && !internal && !query.replay &&
+        (query.kind == DataPtwQuery::Miss ||
+         (query.leaf && query.leaf->isPre))) {
+        dataService->observePteQuery(*r.source, r.req, r.tc, r.mode);
+    }
+    if (!valid) {
+        ++dataServiceStats->staleQueries;
+        r.translation->finish(NoFault, r.req, r.tc, r.mode);
+    } else if (dropped) {
+        ++dataServiceStats->cacheMisses;
+        ++dataServiceStats->internalDropped;
+        dataService->markCacheReply(r.translation);
+        r.translation->finish(NoFault, r.req, r.tc, r.mode);
+    } else if (replay) {
+        ++dataServiceStats->cacheMisses;
+        enqueueDataReplay(query);
+    } else if (query.kind == DataPtwQuery::Miss) {
+        ++dataServiceStats->cacheMisses;
+        const auto fault = start(*r.source, query.ppn, r.tc, r.translation,
+            r.req, r.mode, false, false, query.level, query.fromL2,
+            query.context.satp.asid);
+        if (fault != NoFault)
+            r.translation->finish(fault, r.req, r.tc, r.mode);
+    } else {
+        // Permission failures still return through the leaf-cache port.
+        ++dataServiceStats->cacheHits;
+        if (query.kind == DataPtwQuery::FaultReply)
+            ++dataServiceStats->cacheFaults;
+        if (query.leaf) {
+            r.source->captureFilteredRefill(r.translation, *query.leaf);
+            r.req->setPaddr(r.source->getEntryPaddr(&*query.leaf,
+                                                   r.req->getVaddr()));
+        }
+        dataService->markCacheReply(r.translation);
+        r.translation->finish(query.fault, r.req, r.tc, r.mode);
+    }
+}
+
+void
+Walker::notifyDataFill(const TlbEntry &entry)
+{
+    ++dataServiceStats->refills;
+    const unsigned shift = PageShift + entry.level * LEVEL_BITS + 3;
+    for (auto &query : dataQueries) {
+        if (query.kind == DataPtwQuery::Miss && entry.level <= query.level &&
+            (query.request.req->getVaddr() >> shift) ==
+                (entry.vaddr >> shift))
+            query.bypassed = true;
+    }
+}
+
+bool
+Walker::dataReplayReady() const
+{
+    return !ptwMissQueue.empty() &&
+        ptwMissQueue.front().serviceLevel >= 0 &&
+        ptwMissQueue.front().serviceReady <= curTick() &&
+        dataLevelReady(ptwMissQueue.front().serviceLevel);
+}
+
+void
+Walker::issueDataReplay()
+{
+    assert(dataQuerySpace() && dataReplayReady());
+    const auto entry = ptwMissQueue.front();
+    ptwMissQueue.pop_front();
+    ++dataServiceStats->mqQueries;
+    entry.source->retryTimingPtwMiss(entry.tc, entry.translation, entry.req,
+                                    entry.mode, true);
+}
+
+bool
+Walker::dataHandoffReady() const
+{
+    return std::any_of(currStates.begin(), currStates.end(),
+        [](const auto *state) {
+            return state->dataServiceWalk &&
+                state->serviceHandoffReady <= curTick();
+        });
+}
+
+void
+Walker::issueDataHandoff()
+{
+    assert(dataQuerySpace() && dataHandoffReady());
+    const auto it = std::find_if(currStates.begin(), currStates.end(),
+        [](const auto *state) {
+            return state->dataServiceWalk &&
+                state->serviceHandoffReady <= curTick();
+        });
+    auto *state = *it;
+    assert(state->inflight == 0 && !state->read && state->writes.empty());
+    assert(state->level == 0 && state->requestors.size() == 1);
+    const auto request = state->requestors.front();
+    TLB &source = *state->source;
+    const auto mode = state->mode;
+    currStates.erase(it);
+    releasePtwLevel(state);
+    delete state;
+    ++dataServiceStats->lowerQueries;
+    // A PTW handoff is a first cache query, unlike an MQ requery. It can hit
+    // a concurrent leaf refill or rejoin the MQ if its snapshot is bypassed.
+    source.retryTimingPtwMiss(request.tc, request.translation, request.req,
+                               mode, false);
+}
+
+bool
+Walker::dataServicePending() const
+{
+    return !dataQueries.empty() || !ptwMissQueue.empty() ||
+        std::any_of(currStates.begin(), currStates.end(),
+            [](const auto *state) { return state->dataServiceWalk; });
 }
 
 bool
@@ -106,7 +566,10 @@ Walker::ptwLevelAvailable(WalkerState *state, int level) const
     panic_if(ptwLevelLimit[level] == 0,
              "PTW level %d limit must be positive when enabled\n", level);
     return state->reservedPtwLevel == level ||
-           ptwLevelActive[level] < ptwLevelLimit[level];
+        (state->dataServiceWalk ?
+            (level > 0 && state->reservedPtwLevel > 0) ||
+                dataLevelReady(level) :
+            ptwLevelActive[level] < ptwLevelLimit[level]);
 }
 
 bool
@@ -123,12 +586,34 @@ Walker::reservePtwLevel(WalkerState *state, int level)
     if (state->reservedPtwLevel == level)
         return true;
 
+    if (state->dataServiceWalk && indexedDataSlots() &&
+        level > 0 && state->reservedPtwLevel > 0) {
+        // Advancing within the upper FSM does not release its single slot.
+        --ptwLevelActive[state->reservedPtwLevel];
+        ++ptwLevelActive[level];
+        state->reservedPtwLevel = level;
+        return true;
+    }
+
     releasePtwLevel(state);
-    if (ptwLevelActive[level] >= ptwLevelLimit[level])
+    if (state->dataServiceWalk ? !dataLevelReady(level) :
+        ptwLevelActive[level] >= ptwLevelLimit[level]) {
+        if (state->mainReq && state->mainReq->isPrefetch())
+            ++stats.prefetchPtwLevelBlocked;
         return false;
+    }
 
     ptwLevelActive[level]++;
+    stats.ptwLevelPeak[level] = std::max<double>(
+        stats.ptwLevelPeak[level].value(), ptwLevelActive[level]);
     state->reservedPtwLevel = level;
+    if (state->dataServiceWalk && indexedDataSlots() && level == 0) {
+        const int slot = freeDataSlot();
+        assert(slot >= 0 && state->serviceSlot == -1);
+        llSlots[slot] = true;
+        state->serviceSlot = slot;
+        ++dataServiceStats->slotAllocations[slot];
+    }
     return true;
 }
 
@@ -144,7 +629,48 @@ Walker::releasePtwLevel(WalkerState *state)
     panic_if(ptwLevelActive[level] == 0,
              "PTW level %d active counter underflow\n", level);
     ptwLevelActive[level]--;
+    if (state->dataServiceWalk && indexedDataSlots()) {
+        releaseDataSlot(state->serviceSlot);
+        state->serviceSlot = -1;
+        if (level > 0)
+            upperReleasedAt = curTick();
+    }
     state->reservedPtwLevel = -1;
+}
+
+bool
+Walker::holdDataResponse(WalkerState *state)
+{
+    if (!state->dataServiceWalk || state->reservedPtwLevel < 0)
+        return false;
+    assert(state->requestors.size() == 1);
+    // The legacy nextline tail can outlive the demand callback. Its lifetime
+    // remains separate until the RTL internal PTE prefetch path replaces it.
+    if (!dataService->holdWalkResponse(
+            state->requestors.front().translation, state->reservedPtwLevel,
+            state->serviceSlot))
+        return false;
+    state->reservedPtwLevel = -1;
+    state->serviceSlot = -1;
+    ++heldDataResponses;
+    ++dataServiceStats->responseHolds;
+    dataServiceStats->maxHeldResponses = std::max<double>(
+        dataServiceStats->maxHeldResponses.value(), heldDataResponses);
+    return true;
+}
+
+void
+Walker::releaseDataResponse(int level, int slot)
+{
+    assert(dataService && level >= 0 && level < 4);
+    assert(heldDataResponses && ptwLevelActive[level]);
+    --heldDataResponses;
+    --ptwLevelActive[level];
+    if (indexedDataSlots()) {
+        releaseDataSlot(slot);
+        if (level > 0)
+            upperReleasedAt = curTick();
+    }
 }
 
 void
@@ -165,7 +691,7 @@ Walker::usePtwLevelLimitForStart(bool from_forward_pre_req,
                                  bool is_prefetch) const
 {
     return enablePtwLevelLimit && !from_forward_pre_req &&
-           !from_back_pre_req && !is_prefetch;
+           !from_back_pre_req && (!is_prefetch || limitPrefetchPtw);
 }
 
 bool
@@ -183,6 +709,8 @@ Walker::canStartPtwLevel(int level, bool from_forward_pre_req,
     if (ptwLevelActive[level] < ptwLevelLimit[level])
         return true;
 
+    if (is_prefetch)
+        ++stats.prefetchPtwLevelBlocked;
     return false;
 }
 
@@ -200,6 +728,10 @@ Walker::ptwMissQueueHintMatch(const MissQueueEntry &entry,
 void
 Walker::notifyTlbRefillHint(const TLB &source, const TlbEntry &entry, uint8_t translateMode)
 {
+    if (dataService) {
+        dataService->wakeService();
+        return;
+    }
     if (translateMode != direct && translateMode != allstage)
         return;
     if (translateMode == allstage && !entry.pte.r && !entry.pte.x)
@@ -258,6 +790,8 @@ Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *tra
     if (!enablePtwLevelLimit)
         return false;
 
+    if (req->isPrefetch())
+        ++stats.prefetchPtwQueued;
     MissQueueEntry entry;
     entry.source = &source;
     entry.tc = tc;
@@ -288,6 +822,11 @@ Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *tra
 void
 Walker::retryPtwMissQueue()
 {
+    if (dataService && !ptwMissQueue.empty() &&
+        ptwMissQueue.front().serviceLevel >= 0) {
+        dataService->wakeService();
+        return;
+    }
     if (!enablePtwLevelLimit || retryingPtwMissQueue)
         return;
 
@@ -301,6 +840,10 @@ Walker::retryPtwMissQueue()
 
     retryingPtwMissQueue = true;
     while (!ptwMissQueue.empty()) {
+        if (dataService && ptwMissQueue.front().serviceLevel >= 0) {
+            dataService->wakeService();
+            break;
+        }
         const size_t size_before = ptwMissQueue.size();
         ptwMissQueueHeadRequeued = false;
         MissQueueEntry entry = ptwMissQueue.front();
@@ -384,7 +927,8 @@ Walker::start(TLB &source, Addr ppn, ThreadContext *_tc, BaseMMU::Translation *_
         if (!regulate)
             autoOpenNextLine = false;
     }
-    if (currStates.size()) {
+    // LLPTW requests occupy separate slots even when their memory reads merge.
+    if (currStates.size() && !ownsDataService(_translation)) {
         auto [coalesced, fault] =
             tryCoalesce(source, _tc, _translation, _req, _mode, from_l2tlb,
                          asid, from_forward_pre_req, from_back_pre_req);
@@ -393,6 +937,11 @@ Walker::start(TLB &source, Addr ppn, ThreadContext *_tc, BaseMMU::Translation *_
             WalkerState *newState = new WalkerState(this, _translation, _req);
             newState->initState(source, _tc, _req, _mode, sys->isTimingMode(),
                                 from_forward_pre_req, from_back_pre_req);
+            newState->dataServiceWalk = ownsDataService(_translation);
+            if (newState->dataServiceWalk) {
+                newState->serviceSendReady = clockEdge(Cycles(2));
+                newState->serviceEpoch = dataService->currentEpoch();
+            }
             assert(newState->isTiming());
             // TODO: add to requestors
             DPRINTF(PageTableWalker,
@@ -416,6 +965,11 @@ Walker::start(TLB &source, Addr ppn, ThreadContext *_tc, BaseMMU::Translation *_
     } else {
         WalkerState *newState = new WalkerState(this, _translation, _req);
         newState->initState(source, _tc, _req, _mode, sys->isTimingMode(), from_forward_pre_req, from_back_pre_req);
+        newState->dataServiceWalk = ownsDataService(_translation);
+        if (newState->dataServiceWalk) {
+            newState->serviceSendReady = clockEdge(Cycles(2));
+            newState->serviceEpoch = dataService->currentEpoch();
+        }
         currStates.push_back(newState);
         Fault fault = newState->startWalk(ppn, f_level, from_l2tlb, openNextLine, autoOpenNextLine,
                                           from_forward_pre_req, from_back_pre_req);
@@ -431,7 +985,7 @@ void
 Walker::doL2TLBHitSchedule(TLB &source, const RequestPtr &req, ThreadContext *tc, BaseMMU::Translation *translation,
                            BaseMMU::Mode mode, Addr paddr, const TlbEntry &entry,
                            uint8_t translateMode, const TLB::TranslationContext &context,
-                           int delaytick)
+                           int delaytick, bool replay)
 {
     DPRINTF(PageTableWalker2, "schedule %d\n", curCycle());
     L2TlbState l2state;
@@ -445,7 +999,25 @@ Walker::doL2TLBHitSchedule(TLB &source, const RequestPtr &req, ThreadContext *tc
     l2state.paddr = paddr;
     l2state.entry = entry;
     l2state.entry.translateMode = translateMode;
+    l2state.sectorRefill = source.snapshotL2SectorRefill(
+        req->getVaddr(), entry, translateMode, l2state.entry);
     l2state.context = context;
+    if (ownsDataService(translation)) {
+        assert(dataQuerySpace());
+        DataPtwQuery query{};
+        query.kind = DataPtwQuery::Hit;
+        query.ready = ready;
+        query.request = MissQueueEntry{&source, tc, translation, req, mode};
+        query.context = context;
+        query.replay = replay;
+        query.leaf = l2state.entry;
+        dataQueries.push_back(std::move(query));
+        ++dataServiceStats->cacheQueries;
+        dataServiceStats->maxPipeline = std::max<double>(
+            dataServiceStats->maxPipeline.value(), dataQueries.size());
+        dataService->wakeService();
+        return;
+    }
     // Ordered by readiness, FIFO among requests due on the same tick.
     auto pos = std::find_if(L2TLBrequestors.begin(), L2TLBrequestors.end(),
         [&](const L2TlbState &pending) {
@@ -488,6 +1060,11 @@ Walker::recvTimingResp(PacketPtr pkt)
         updatePtwMemCycleStats();
         assert(outstandingPtwMemReqs > 0);
         outstandingPtwMemReqs--;
+        if (senderState->serviceMemoryId >= 0) {
+            assert(memorySources[senderState->serviceMemoryId]);
+            memorySources[senderState->serviceMemoryId] = false;
+            memoryReleasedAt[senderState->serviceMemoryId] = curTick();
+        }
     }
 
     std::vector<PacketPtr> waiterResponses;
@@ -600,6 +1177,13 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
         return false;
 
     WalkerSenderState* walker_state = new WalkerSenderState(sendingState);
+    if (sendingState->dataServiceWalk && indexedDataSlots()) {
+        assert(sendingState == memoryGrant);
+        const int id = sendingState->reservedPtwLevel > 0 ?
+            6 : sendingState->serviceSlot;
+        assert(id >= 0 && !memorySources[id]);
+        walker_state->serviceMemoryId = id;
+    }
     if (l0Read) {
         walker_state->readAddr = pkt->getAddr();
         walker_state->readSize = pkt->getSize();
@@ -612,6 +1196,13 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
             updatePtwMemCycleStats();
             outstandingPtwMemReqs++;
             stats.ptwMemCount++;
+            if (walker_state->serviceMemoryId >= 0) {
+                const int id = walker_state->serviceMemoryId;
+                memorySources[id] = true;
+                ++dataServiceStats->sourceReads[id];
+                if (id < 6)
+                    lastLlMemoryGrant = id;
+            }
         }
         if (l0Read)
             l0ReadGroups.push_back(walker_state);
@@ -878,6 +1469,15 @@ Walker::dol2TLBHit()
         l2tlbFault =
             pmp->pmpCheck(dol2TLBHitrequestors.req, dol2TLBHitrequestors.mode,
                           pmodel2, dol2TLBHitrequestors.tc);//pmpcheck
+        if (tlb->captureFilteredRefill(dol2TLBHitrequestors.translation,
+                                       dol2TLBHitrequestors.entry)) {
+            // This is the raw L2 response, not the L1 refill edge. The
+            // Filter consumes the captured value after its response register.
+            dol2TLBHitrequestors.translation->finish(
+                l2tlbFault, dol2TLBHitrequestors.req,
+                dol2TLBHitrequestors.tc, dol2TLBHitrequestors.mode);
+            continue;
+        }
         //assert(l2tlbFault == NoFault);
         if (l2tlbFault == NoFault && enableL1L2replace) {
             // Refill L1 from the value copy taken when the event was queued.
@@ -886,7 +1486,11 @@ Walker::dol2TLBHit()
                             dol2TLBHitrequestors.entry, false, allstage);
             } else {
                 TlbEntry l1_entry;
-                if (tlb->isL1DirectCompressionEnabled() &&
+                if (dol2TLBHitrequestors.sectorRefill) {
+                    tlb->insert(dol2TLBHitrequestors.entry.vaddr,
+                                dol2TLBHitrequestors.entry, false, direct);
+                    tlb->recordL1CompressedEntry(dol2TLBHitrequestors.entry);
+                } else if (tlb->isL1DirectCompressionEnabled() &&
                     tlb->buildSingleL1CompressedEntry(dol2TLBHitrequestors.req->getVaddr(),
                                                       dol2TLBHitrequestors.entry, direct, l1_entry)) {
                     tlb->insert(l1_entry.vaddr, l1_entry, false, direct);
@@ -920,7 +1524,8 @@ Walker::WalkerState::anyRequestorSquashed() const
     bool any_squashed =
         std::accumulate(requestors.begin(), requestors.end(), false,
                         [](bool acc, const RequestorState &r) {
-                            return acc || r.translation->squashed();
+                            return acc || (r.translation &&
+                                           r.translation->squashed());
                         });
     return any_squashed;
 }
@@ -931,7 +1536,8 @@ Walker::WalkerState::allRequestorSquashed() const
     bool all_squashed =
         std::accumulate(requestors.begin(), requestors.end(), true,
                         [](bool acc, const RequestorState &r) {
-                            return acc && r.translation->squashed();
+                            return acc && (!r.translation ||
+                                           r.translation->squashed());
                         });
     return all_squashed;
 }
@@ -1567,6 +2173,22 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
 }
 
 
+bool
+Walker::WalkerState::deferFilteredRefill(const TlbEntry &refill)
+{
+    if (requestors.empty() ||
+        !source->ownsFilteredPtw(requestors.front().translation))
+        return false;
+    deferredFilteredRefill = refill;
+    deferredFilteredRefill->trieHandle = nullptr;
+    for (auto &requestor : requestors) {
+        const bool captured = source->captureFilteredRefill(
+            requestor.translation, *deferredFilteredRefill);
+        assert(captured);
+    }
+    return true;
+}
+
 Fault
 Walker::WalkerState::stepWalk(PacketPtr &write)
 {
@@ -1633,6 +2255,27 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
             if (pte.r || pte.x) {
                 // step 5: leaf PTE
                 doEndWalk = true;
+                // The data Filter broadcasts the physical PTE response even
+                // when the originating access mode lacks permission. Keep
+                // that value for independent load/store permission checks.
+                if (source->ownsDataPtw(requestors.front().translation)) {
+                    TlbEntry leaf = entry;
+                    leaf.logBytes = PageShift + level * LEVEL_BITS;
+                    leaf.vaddr &= ~mask(leaf.logBytes);
+                    leaf.paddr = pte.ppn;
+                    leaf.pte = pte;
+                    leaf.level = level;
+                    std::array<PTE, l2tlbLineSize> ptes;
+                    for (unsigned i = 0; i < ptes.size(); ++i)
+                        ptes[i] = read->getLE_l2tlb<uint64_t>(i);
+                    TlbEntry compressed;
+                    if (source->buildL1CompressedEntry(entry.vaddr, leaf,
+                            ptes, direct, level, compressed))
+                        leaf = compressed;
+                    for (auto &requestor : requestors)
+                        source->captureFilteredRefill(requestor.translation,
+                                                       leaf);
+                }
                 fault = source->checkPermissions(status, pmode, entry.vaddr, mode, pte, 0, false);
                 // step 6
                 if (fault == NoFault) {
@@ -1735,14 +2378,14 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                         if (l2pte.v) has_valid_pte = true;
 
                         if (satp.mode == AddrXlateMode::SV48 && l2_level == 3) {
-                            walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L3, l2_i, false,
+                            walker->l2tlb->refillL2TLB(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L3, l2_i, false,
                                                      direct);
                         } else if (l2_level == 2) {
-                            walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L2, l2_i, false,
+                            walker->l2tlb->refillL2TLB(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L2, l2_i, false,
                                                      direct);
                         }
                         if (l2_level == 1) {
-                            walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L1, l2_i, false,
+                            walker->l2tlb->refillL2TLB(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L1, l2_i, false,
                                                      direct);
                         }
 
@@ -1814,18 +2457,23 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                         TlbEntry compressed_entry;
                         if (source->buildL1CompressedEntry(entry.vaddr, entry, l1_compress_ptes, direct, level,
                                                                  compressed_entry)) {
-                            source->insert(compressed_entry.vaddr, compressed_entry, false, direct);
-                            TlbEntry *l1_entry = source->lookup(entry.vaddr, entry.asid, BaseMMU::Read, true,
-                                                                     false, direct);
-                            if (l1_entry && l1_entry->isCompressed)
-                                source->recordL1CompressedEntry(compressed_entry);
+                            if (!deferFilteredRefill(compressed_entry)) {
+                                source->insert(compressed_entry.vaddr, compressed_entry, false, direct);
+                                TlbEntry *l1_entry = source->lookup(entry.vaddr, entry.asid, BaseMMU::Read, true,
+                                                                         false, direct);
+                                if (l1_entry && l1_entry->isCompressed)
+                                    source->recordL1CompressedEntry(compressed_entry);
+                            }
                         } else if (source->buildSingleL1CompressedEntry(entry.vaddr, entry, direct,
                                                                               compressed_entry)) {
-                            source->insert(compressed_entry.vaddr, compressed_entry, false, direct);
-                            source->recordL1CompressedEntry(compressed_entry);
+                            if (!deferFilteredRefill(compressed_entry)) {
+                                source->insert(compressed_entry.vaddr, compressed_entry, false, direct);
+                                source->recordL1CompressedEntry(compressed_entry);
+                            }
                         }
                     } else {
-                        source->insert(entry.vaddr, entry, false, direct);
+                        if (!deferFilteredRefill(entry))
+                            source->insert(entry.vaddr, entry, false, direct);
                     }
                 }
                 finishDefaultTranslate = true;
@@ -1853,19 +2501,19 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                     inl2Entry.paddr = l2pte.ppn;
                     inl2Entry.pte = l2pte;
                     if (l2_level == 0) {
-                        walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L0, l2_i, false, direct);
+                        walker->l2tlb->refillL2TLB(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L0, l2_i, false, direct);
                     }
 
                     else if (l2_level == 1)  {
-                        walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp1, l2_i, false, direct);
+                        walker->l2tlb->refillL2TLB(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp1, l2_i, false, direct);
                     }// hit level =1
 
                     else if (l2_level == 2)  {
-                        walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp2, l2_i, false, direct);
+                        walker->l2tlb->refillL2TLB(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp2, l2_i, false, direct);
                     }
 
                     else if (satp.mode == AddrXlateMode::SV48 && l2_level == 3)  {
-                        walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp3, l2_i, false, direct);
+                        walker->l2tlb->refillL2TLB(inl2Entry.vaddr, inl2Entry, l2_level, L_L2sp3, l2_i, false, direct);
                     }
                 }
                 if (!doWrite) {
@@ -1892,7 +2540,11 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                     const bool can_prefetch =
                         read_num_pre == read_num && nextlineLevel == 0 &&
                         timing && openNextline && autoNextlineSign &&
-                        !entry.fromForwardPreReq && !entry.fromBackPreReq;
+                        !(dataServiceWalk &&
+                          walker->dataService->modelsPtePrefetch()) &&
+                        !entry.fromForwardPreReq && !entry.fromBackPreReq &&
+                        (!deferredFilteredRefill || source->ownsDataPtw(
+                            requestors.front().translation));
                     const Addr nextline_base =
                         nextlineVaddr & ~mask(PageShift + L2TLB_BLK_OFFSET);
 
@@ -1949,7 +2601,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                 nextlineEntry.paddr = l2pte.ppn;
                 nextlineEntry.pte = l2pte;
                 if (nextlineEntry.level == 0) {
-                    walker->l2tlb->L2TLBInsert(nextlineEntry.vaddr, nextlineEntry,
+                    walker->l2tlb->refillL2TLB(nextlineEntry.vaddr, nextlineEntry,
                                                 nextlineLevel, L_L2L0, n_l2_i, false, direct);
                 } else if (nextlineEntry.level == 1) {
                     panic("nextline level can't be 1\n");
@@ -1969,6 +2621,15 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
         endWalk();
     } else {
         //If we didn't return, we're setting up another read.
+        if (dataServiceWalk && level == 0) {
+            // Keep the upper resource until its high-priority cache request
+            // is accepted. LLPTW allocation belongs to that query's response.
+            serviceHandoffReady = walker->clockEdge(Cycles(1));
+            delete oldRead;
+            read = nullptr;
+            walker->dataService->wakeService();
+            return fault;
+        }
         if (!walker->reservePtwLevel(this, level)) {
             if (waitForPtwLevel(level, nextRead, oldRead->getSize(), flags)) {
                 delete oldRead;
@@ -2005,7 +2666,8 @@ Walker::WalkerState::endWalk()
     nextState = Ready;
     delete read;
     read = NULL;
-    walker->releasePtwLevel(this);
+    if (!walker->holdDataResponse(this))
+        walker->releasePtwLevel(this);
 }
 
 bool
@@ -2014,7 +2676,7 @@ Walker::WalkerState::usePtwLevelLimit() const
     return timing && (translateMode == defaultmode ||
                       translateMode == twoStageMode) &&
            !fromPre && !fromBackPre &&
-           mainReq && !mainReq->isPrefetch();
+           mainReq && (!mainReq->isPrefetch() || walker->limitPrefetchPtw);
 }
 
 int
@@ -2382,6 +3044,10 @@ Walker::WalkerState::setupWalk(Addr ppn, Addr vaddr, int f_level, bool from_l2tl
         inl2Entry.fromBackPreReq = from_back_pre_req;
         inl2Entry.preSign = false;
         finishDefaultTranslate = false;
+        if (walker->internalDataService(requestors.front().translation)) {
+            entry.isPre = true;
+            inl2Entry.isPre = true;
+        }
         Request::Flags flags = Request::PHYSICAL;
         RequestPtr request = std::make_shared<Request>(topAddr, 64, flags, walker->requestorId);
         if (topAddr == 0)
@@ -2414,7 +3080,9 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                 mainReq->getVaddr(), mainReq->getPC(), inflight);
         return (inflight == 0);
     }
-    if (resultStale || !source->translationContextValid(
+    if (resultStale || (dataServiceWalk && serviceEpoch !=
+            walker->dataService->currentEpoch()) ||
+        !source->translationContextValid(
             walkContext, requestors.front().tc, mainReq, mode)) {
         DPRINTF(PageTableWalker2, "Discard stale walk for %s vaddr %#x\n",
                 source->name(), mainReq->getVaddr());
@@ -2454,6 +3122,8 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
         if (write) {
             writes.push_back(write);
         }
+        if (dataServiceWalk && read)
+            serviceSendReady = walker->clockEdge(Cycles(2));
         sendPackets();
     } else {
         if (pkt->isError() && mainFault == NoFault)
@@ -2471,7 +3141,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
 
         sendPackets();
     }
-    if (waitingForPtwLevel)
+    if (waitingForPtwLevel || serviceHandoffReady != MaxTick)
         return false;
 
     if ((inflight == 0 && read == NULL && writes.size() == 0) && (translateMode == twoStageMode)) {
@@ -2545,7 +3215,9 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                         squashed_num++;
                     }
                     request_num++;
-                    Addr paddr = source->translateWithTLB(vaddr, satp.asid, mode, direct);
+                    Addr paddr = deferredFilteredRefill ?
+                        source->getEntryPaddr(&*deferredFilteredRefill, vaddr) :
+                        source->translateWithTLB(vaddr, satp.asid, mode, direct);
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
@@ -2604,7 +3276,11 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
             nextState = Waiting;
             return true;
         } else {
+            if (deferredFilteredRefill)
+                finishing = true;
             for (auto &r : requestors) {
+                if (!r.translation)
+                    continue;
                 if (r.fromForwardPreReq != r.req->get_forward_pre_tlb()) {
                     panic( "wrong pref vaddr %lx prevaddr %lx\n", r.req->getVaddr(),r.req->getForwardPreVaddr());
                 }
@@ -2622,7 +3298,9 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                         squashed_num++;
                     }
                     request_num++;
-                    Addr paddr = source->translateWithTLB(vaddr, satp.asid, mode, direct);
+                    Addr paddr = deferredFilteredRefill ?
+                        source->getEntryPaddr(&*deferredFilteredRefill, vaddr) :
+                        source->translateWithTLB(vaddr, satp.asid, mode, direct);
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
@@ -2638,7 +3316,10 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                             r.req->getVaddr(), r.req->getPC(), requestors.size(), this);
 
                     if (r.translation != nullptr) {
-                        r.translation->finish(requestFault, r.req, r.tc, mode);
+                        auto *translation = r.translation;
+                        if (deferredFilteredRefill)
+                            r.translation = nullptr;
+                        translation->finish(requestFault, r.req, r.tc, mode);
                     }
                 } else {
                     // There was a fault during the walk. Let the CPU know.
@@ -2648,7 +3329,10 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
 
                     // recreate the fault to ensure that the faulting address matches
                     r.fault = pageFaultOnRequestor(r, false);
-                    r.translation->finish(r.fault, r.req, r.tc, mode);
+                    auto *translation = r.translation;
+                    if (deferredFilteredRefill)
+                        r.translation = nullptr;
+                    translation->finish(r.fault, r.req, r.tc, mode);
                 }
             }
         }
@@ -2659,6 +3343,11 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
 void
 Walker::WalkerState::sendPackets()
 {
+    if (dataServiceWalk && walker->indexedDataSlots() &&
+        walker->memoryGrant != this)
+        return;
+    if (dataServiceWalk && serviceSendReady > curTick())
+        return;
     if (waitingForPtwLevel)
         return;
 

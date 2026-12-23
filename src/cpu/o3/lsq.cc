@@ -3480,6 +3480,7 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
     if (inst->translationStarted()) {
         request = inst->savedRequest;
         assert(request);
+        request->retryTranslations();
     } else {
         if (htm_cmd || tlbi_cmd) {
             assert(addr == 0x0lu);
@@ -3613,6 +3614,7 @@ LSQ::SingleDataRequest::finish(const Fault &translation_fault,
 
         LSQRequest::_inst->fault = fault;
         LSQRequest::_inst->translationCompleted(true);
+        LSQRequest::_inst->translationReplayReady(false);
         DPRINTF(LSQ, "Translation of inst %llu notified as %s\n",
                 LSQRequest::_inst->seqNum, fault == NoFault ? "successful" : "faulty");
     }
@@ -3657,8 +3659,17 @@ LSQ::SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
     numInTranslationFragments--;
     numTranslatedFragments++;
 
+    translationHints.erase(std::remove(translationHints.begin(),
+        translationHints.end(), req), translationHints.end());
     if (fault == NoFault)
         _mainReq->setFlags(req->getFlags());
+    if (numInTranslationFragments == 0 && !translationRetries.empty()) {
+        if (_inst->isSquashed() || isReleased())
+            squashTranslation();
+        else
+            _inst->translationReplayReady(true);
+        return;
+    }
 
     if (numTranslatedFragments == _reqs.size()) {
         _inst->translatedTick = curTick();
@@ -3668,6 +3679,7 @@ LSQ::SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
             _inst->strictlyOrdered(_mainReq->isStrictlyOrdered());
             flags.set(Flag::TranslationFinished);
             _inst->translationCompleted(true);
+            _inst->translationReplayReady(false);
 
             for (i = 0; i < _fault.size() && _fault[i] == NoFault; i++);
             // Only vectors can access the prefix before a faulting fragment.
@@ -4012,11 +4024,73 @@ void
 LSQ::LSQRequest::sendFragmentToTranslation(int i)
 {
     numInTranslationFragments++;
+    _inst->translationReplayReady(false);
+    if (_inst->issueQue) {
+        const int port = isAtomic() || req(i)->isLLSC() ? 0 : isLoad() ?
+            _inst->issueQue->getLoadPipeId() :
+            _inst->issueQue->getStorePipeId();
+        req(i)->translationPort(port);
+    }
     if (_inst->isHInst()){
         req(i)->setHInst(_inst->isHInst());
     }
     _port.getMMUPtr()->translateTiming(req(i), _inst->thread->getTC(),
             this, isLoad() ? BaseMMU::Read : BaseMMU::Write);
+}
+
+void
+LSQ::LSQRequest::timingHint(const RequestPtr &request)
+{
+    if (_inst->isSquashed() || isReleased())
+        return;
+    if (std::find(translationHints.begin(), translationHints.end(), request) ==
+        translationHints.end())
+        translationHints.push_back(request);
+    if (translationRetries.empty() &&
+        translationHints.size() + numTranslatedFragments == _reqs.size()) {
+        assert(!_inst->translationCompleted());
+        _inst->translationReplayReady(true);
+    }
+}
+
+bool
+LSQ::LSQRequest::timingRetry(const RequestPtr &request)
+{
+    assert(numInTranslationFragments > 0);
+    --numInTranslationFragments;
+    _inst->translationReplayReady(false);
+    translationRetries.push_back(request);
+    if (numInTranslationFragments == 0) {
+        if (_inst->isSquashed() || isReleased()) {
+            squashTranslation();
+        } else {
+            // This flag wakes the deferred IQ entry. The request remains in
+            // Translation state, so it cannot send a cache packet yet.
+            _inst->translationReplayReady(true);
+        }
+    }
+    return true;
+}
+
+void
+LSQ::LSQRequest::retryTranslations()
+{
+    _inst->translationReplayReady(false);
+    if (translationRetries.empty() || numInTranslationFragments)
+        return;
+    auto retries = std::move(translationRetries);
+    translationRetries.clear();
+    translationHints.clear();
+    _inst->translationCompleted(false);
+    flags.clear(Flag::TranslationFinished);
+    // Reserve all fragment callbacks before issuing any synchronous hit.
+    numInTranslationFragments = retries.size();
+    for (const auto &request : retries) {
+        --numInTranslationFragments;
+        auto pos = std::find(_reqs.begin(), _reqs.end(), request);
+        assert(pos != _reqs.end());
+        sendFragmentToTranslation(std::distance(_reqs.begin(), pos));
+    }
 }
 
 void
