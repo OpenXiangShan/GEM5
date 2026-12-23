@@ -730,20 +730,31 @@ BaseCache::tryAccessTag(PacketPtr pkt)
 }
 
 bool
-BaseCache::probeRelease(const PacketPtr pkt) const
+BaseCache::CpuSidePort::probeRelease(PacketPtr pkt)
 {
     if (!pkt->isEviction() && pkt->cmd != MemCmd::WriteClean) {
         return false;
     }
 
-    CacheBlk *blk = tags->findBlock(pkt->getAddr(), pkt->isSecure());
+    CacheBlk *blk = cache.tags->findBlock(pkt->getAddr(), pkt->isSecure());
     if (!blk || !blk->isValid()) {
         return false;
     }
 
-    // A write clean needs a writable copy to be served without an MSHR.
-    if (pkt->cmd == MemCmd::WriteClean &&
-        !blk->isSet(CacheBlk::WritableBit)) {
+    auto *mshr = cache.mshrQueue.findMatch(
+        pkt->getBlockAddr(cache.blkSize), pkt->isSecure());
+    if (!mshr) {
+        return pkt->cmd != MemCmd::WriteClean ||
+            blk->isSet(CacheBlk::WritableBit);
+    }
+
+    // The clean can hold the last MSHR while waiting for its companion.
+    // WriteClean can update a resident line without write permission.
+    if (!mshr->matchesWriteClean(pkt)) {
+        return false;
+    }
+    if (!mshr->inService) {
+        scheduleRetryNextCycle();
         return false;
     }
 
@@ -4027,18 +4038,12 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
             cache.incHitUnderBlockServed();
             return true;
         }
-        if (cache.inclusiveVictimSnoop && cache.probeRelease(pkt)) {
-            auto *mshr = cache.mshrQueue.findMatch(
-                pkt->getBlockAddr(cache.blkSize), pkt->isSecure());
-            const bool companion = mshr && mshr->inService &&
-                mshr->matchesWriteClean(pkt);
-            if (!mshr || companion) {
-                if (pkt->cmd == MemCmd::WriteClean && pkt->writeThrough() &&
-                    cache.writeBuffer.isFull()) {
-                    waitingForWriteBuffer = true;
-                } else if (cache.tryAccessTag(pkt)) {
-                    return tryAccessSlice(pkt);
-                }
+        if (cache.inclusiveVictimSnoop && probeRelease(pkt)) {
+            if (pkt->cmd == MemCmd::WriteClean && pkt->writeThrough() &&
+                cache.writeBuffer.isFull()) {
+                waitingForWriteBuffer = true;
+            } else if (cache.tryAccessTag(pkt)) {
+                return tryAccessSlice(pkt);
             }
         }
         mustSendRetry = true;

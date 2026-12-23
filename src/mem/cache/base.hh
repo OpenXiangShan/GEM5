@@ -350,6 +350,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
         virtual bool recvTimingSnoopResp(PacketPtr pkt) override;
 
         bool tryAccessSlice(PacketPtr pkt);
+        bool probeRelease(PacketPtr pkt);
 
         virtual bool tryTiming(PacketPtr pkt) override;
 
@@ -1786,11 +1787,6 @@ public:
     bool icacheDataConflict(const std::array<std::vector<icache_banks::ReadRange>, 2> &ranges) const;
     bool supportsICacheBanks() const { return cacheLevel == 1 && isReadOnly && blkSize == 64; }
 
-    /**
-     * Probe whether a release can be served from a resident line while
-     * the cache is blocked, without an MSHR or a new write buffer entry.
-     */
-    bool probeRelease(const PacketPtr pkt) const;
     MSHR *bufferWriteClean(PacketPtr pkt);
     bool canDrainWriteClean(const MSHR &mshr);
     void drainWriteClean(MSHR &mshr);
