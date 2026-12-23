@@ -78,6 +78,11 @@ class RiscvTLB(BaseTLB):
     l2tlb_l0_size = Param.Int(256, "l2TLB_l0 size")
     l2tlb_sp_size = Param.Int(16, "l2TLB_sp size")
 
+    dtlb_l2_hit_cycles = Param.Unsigned(7, "DTLB L2 hit latency in cycles")
+    itlb_l2_hit_cycles = Param.Unsigned(11, "ITLB L2 hit latency in cycles")
+    dtlb_two_stage_l2_hit_cycles = Param.Unsigned(16, "DTLB two-stage L2 hit latency in cycles")
+    itlb_two_stage_l2_hit_cycles = Param.Unsigned(20, "ITLB two-stage L2 hit latency in cycles")
+
     replacement_policy = Param.BaseReplacementPolicy(
         TlbTreePLRURP(num_leaves=Parent.size),
         "L1 TLB replacement policy")

@@ -77,11 +77,6 @@ using namespace RiscvISA;
 static constexpr size_t L2L1Ways = 2;
 static constexpr size_t L2L0Ways = 4;
 
-static constexpr int DtlbL2HitCycles = 7;
-static constexpr int ItlbL2HitCycles = 11;
-static constexpr int DtlbTwoStageL2HitCycles = 16;
-static constexpr int ItlbTwoStageL2HitCycles = 20;
-
 ///////////////////////////////////////////////////////////////////////
 //
 //  RISC-V TLB
@@ -263,6 +258,10 @@ TLB::TLB(const Params &p) :
     l2TlbL3Size(p.l2tlb_l3_size),
     l2TlbL2Size(p.l2tlb_l2_size),l2TlbL1Size(p.l2tlb_l1_size),
     l2TlbL0Size(p.l2tlb_l0_size),l2TlbSpSize(p.l2tlb_sp_size),
+    dtlbL2HitCycles(p.dtlb_l2_hit_cycles),
+    itlbL2HitCycles(p.itlb_l2_hit_cycles),
+    dtlbTwoStageL2HitCycles(p.dtlb_two_stage_l2_hit_cycles),
+    itlbTwoStageL2HitCycles(p.itlb_two_stage_l2_hit_cycles),
     regulationNum(p.regulation_num),
     tlb(size),lruSeq(0),hitInSp(false),
     hitPreEntry(0),hitPreNum(0),
@@ -1854,7 +1853,7 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
     if (hitInSp) {
         if (fault == NoFault) {
             paddr = e_l2tlb->paddr << PageShift | (vaddr & mask(e_l2tlb->logBytes));
-            const int delay = is_dtlb ? DtlbL2HitCycles : ItlbL2HitCycles;
+            const int delay = is_dtlb ? dtlbL2HitCycles : itlbL2HitCycles;
             walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, paddr, *e_l2tlb,
                                        direct, captureTranslationContext(tc, req, mode), delay);
             delayed = true;
@@ -2170,7 +2169,7 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
         TlbEntry final_entry =
             buildAllStageEntry(vaddr, gpa, hpa, vs_leaf, g_leaf, vsatp.asid,
                                hgatp.vmid);
-        const int delay = is_dtlb ? DtlbTwoStageL2HitCycles : ItlbTwoStageL2HitCycles;
+        const int delay = is_dtlb ? dtlbTwoStageL2HitCycles : itlbTwoStageL2HitCycles;
         walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, hpa, final_entry,
                                    allstage, captureTranslationContext(tc, req, mode), delay);
         return std::make_pair(true, NoFault);
@@ -2436,7 +2435,7 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
                 if (fault == NoFault) {
                     paddr = e[0]->paddr << PageShift | (vaddr & mask(e[0]->logBytes));
                     DPRINTF(TLBVerbosel2, "vaddr %#x,paddr %#x,pc %#x\n", vaddr, paddr, req->getPC());
-                    const int delay = is_dtlb ? DtlbL2HitCycles : ItlbL2HitCycles;
+                    const int delay = is_dtlb ? dtlbL2HitCycles : itlbL2HitCycles;
                     walker->doL2TLBHitSchedule(
                         *this, req, tc, translation, mode, paddr, *e[L_L2L0],
                         direct, captureTranslationContext(tc, req, mode), delay);

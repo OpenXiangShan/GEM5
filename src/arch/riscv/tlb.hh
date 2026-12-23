@@ -84,6 +84,10 @@ class TLB : public BaseTLB
     size_t l2TlbL1Size;
     size_t l2TlbL0Size;
     size_t l2TlbSpSize;
+    int dtlbL2HitCycles;
+    int itlbL2HitCycles;
+    int dtlbTwoStageL2HitCycles;
+    int itlbTwoStageL2HitCycles;
 
     uint64_t regulationNum;
     std::vector<TlbEntry> tlb;  // our TLB
