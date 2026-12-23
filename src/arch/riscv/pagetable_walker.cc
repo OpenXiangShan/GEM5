@@ -325,17 +325,40 @@ Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *tra
 
     const bool entry_is_prefetch = req && req->isPrefetch();
 
-    if (!front && ptwMissQueue.size() >= ptwMissQueueSize) {
-        if (!entry_is_prefetch && !ptwMissQueue.empty() &&
+    if (!front &&
+        (ptwMissQueue.size() >= ptwMissQueueSize ||
+         (entry_is_prefetch && !ptwMissQueueWaiters.empty()))) {
+        if (entry_is_prefetch) {
+            // Speculative hardware prefetches must never spill into the
+            // unbounded waiter queue, where demand saturation would starve
+            // them and grow prefetcher squash lists without bound.
+            DPRINTF(PageTableWalker,
+                    "PTW MissQueue full, drop prefetch vaddr %#lx "
+                    "(queue=%u waiters=%u)\n",
+                    req->getVaddr(), ptwMissQueue.size(),
+                    ptwMissQueueWaiters.size());
+            return false;
+        }
+        if (!ptwMissQueue.empty() &&
             ptwMissQueue.back().req && ptwMissQueue.back().req->isPrefetch()) {
-            // Keep demand misses ahead of queued prefetches across both queues.
-            insertMissQueueWithDemandPrio(ptwMissQueueWaiters,
-                                          ptwMissQueue.back(), true);
+            // Keep demand misses ahead of queued prefetches; drop the evicted
+            // speculative prefetch immediately instead of spilling it to
+            // ptwMissQueueWaiters.
+            MissQueueEntry evicted = ptwMissQueue.back();
             ptwMissQueue.pop_back();
             insertMissQueueWithDemandPrio(ptwMissQueue, entry, false);
-        } else {
-            insertMissQueueWithDemandPrio(ptwMissQueueWaiters, entry, false);
+            DPRINTF(PageTableWalker,
+                    "PTW MissQueue full, evict prefetch vaddr %#lx for demand %#lx\n",
+                    evicted.req->getVaddr(), req->getVaddr());
+            if (evicted.translation) {
+                evicted.translation->finish(
+                    std::make_shared<GenericPageTableFault>(
+                        evicted.req->getVaddr()),
+                    evicted.req, evicted.tc, evicted.mode);
+            }
+            return true;
         }
+        ptwMissQueueWaiters.push_back(entry);
         DPRINTF(PageTableWalker,
                 "PTW MissQueue full, hold vaddr %#lx waiter size %u\n",
                 req->getVaddr(), ptwMissQueueWaiters.size());
