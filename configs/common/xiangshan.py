@@ -1054,7 +1054,8 @@ def xiangshan_system_init(*, smt=False):
         "--g-mid-lookup-cycles",
         type=int,
         default=3,
-        help="Mid-walk G-stage L2TLB lookup latency in cycles (0 disables)",
+        help="Mid-walk G-stage L2TLB lookup latency in cycles "
+             "(0 for zero-cycle lookup)",
     )
     parser.add_argument(
         "--smt-rob-donor-entry",

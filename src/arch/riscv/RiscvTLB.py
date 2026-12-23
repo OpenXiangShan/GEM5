@@ -103,7 +103,8 @@ class RiscvTLB(BaseTLB):
     enable_l1_direct_compression = Param.Bool(
         False, "enable L1 direct one-stage TLB compression")
     g_mid_lookup_cycles = Param.Unsigned(
-        3, "Mid-walk G-stage L2TLB lookup latency in cycles (0 disables)")
+        3, "Mid-walk G-stage L2TLB lookup latency in cycles "
+           "(0 for zero-cycle lookup)")
     regulation_num = Param.Int(70000, "train nextline num")
     arch_db = Param.ArchDBer(Parent.any, "Arch DB")
     walker = Param.RiscvPagetableWalker(\

@@ -292,7 +292,6 @@ class TLB : public BaseTLB
     static bool pteNeedsADUpdate(const PTE &pte, BaseMMU::Mode mode);
     TlbEntry *lookupGStageL2(Addr gpa, uint16_t vmid, uint8_t hgatp_mode);
     Tick reserveMidGLookupTick(Tick now, Tick period);
-    unsigned getGMidLookupCycles() const { return gMidLookupCycles; }
     Fault createPagefault(Addr vaddr, Addr gPaddr,BaseMMU::Mode mode,bool G);
 
     PrivilegeMode getMemPriv(ThreadContext *tc, BaseMMU::Mode mode);

@@ -2131,7 +2131,7 @@ bool
 Walker::WalkerState::queueMidGLookup()
 {
     auto *l2 = walker->l2tlb;
-    if (!timing || !l2 || l2->getGMidLookupCycles() == 0)
+    if (!timing || !l2)
         return false;
     assert(!midGStagePending && !inflight && read && read->isResponse());
     delete read;

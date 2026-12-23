@@ -2046,6 +2046,8 @@ TLB::lookupGStageL2(Addr gpa, uint16_t vmid, uint8_t hgatp_mode)
 Tick
 TLB::reserveMidGLookupTick(Tick now, Tick period)
 {
+    if (gMidLookupCycles == 0)
+        return now;
     const Tick start = nextMidGLookupTick > now ? nextMidGLookupTick : now;
     nextMidGLookupTick = start + period;
     return start + period * gMidLookupCycles;
