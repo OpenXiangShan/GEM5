@@ -810,16 +810,31 @@ ISA::setMiscReg(int misc_reg, RegVal val)
                 ic->setIP(writeVal);
             } break;
           case MISCREG_HENVCFG:
+          case MISCREG_MENVCFG:
             {
-                if (!(readMiscRegNoEffect(MISCREG_MENVCFG) & MENVCFG_STCE)) {
-                    RegVal oldHStce = readMiscRegNoEffect(MISCREG_HENVCFG) & HENVCFG_STCE;
+                const bool oldMStce =
+                    (readMiscRegNoEffect(MISCREG_MENVCFG) & MENVCFG_STCE) != 0;
+                const RegVal oldHStce =
+                    readMiscRegNoEffect(MISCREG_HENVCFG) & HENVCFG_STCE;
+                if (misc_reg == MISCREG_HENVCFG && !oldMStce) {
                     val = (val & ~HENVCFG_STCE) | oldHStce;
                 }
                 setMiscRegNoEffect(misc_reg, val);
+                const bool newMStce =
+                    (readMiscRegNoEffect(MISCREG_MENVCFG) & MENVCFG_STCE) != 0;
+                const bool newHStce =
+                    (readMiscRegNoEffect(MISCREG_HENVCFG) & HENVCFG_STCE) != 0;
+                auto cpu = tc->getCpuPtr();
+                if (oldMStce && !newMStce) {
+                    cpu->clearInterrupt(tc->threadId(), INT_TIMER_SUPER, 0);
+                }
+                if (oldMStce && oldHStce && !(newMStce && newHStce)) {
+                    cpu->clearInterrupt(
+                        tc->threadId(), INT_TIMER_VIRTUALSUPER, 0);
+                }
                 evaluateSstcTimers();
             }
             break;
-          case MISCREG_MENVCFG:
           case MISCREG_HTIMEDELTA:
           case MISCREG_STIMECMP:
           case MISCREG_VSTIMECMP:
@@ -1220,14 +1235,14 @@ ISA::evaluateSstcTimers()
     // S timer: gated by menvcfg.STCE
     if (mStce && (time >= stimecmp)) {
         cpu->postInterrupt(tc->threadId(), INT_TIMER_SUPER, 0);
-    } else {
+    } else if (mStce) {
         cpu->clearInterrupt(tc->threadId(), INT_TIMER_SUPER, 0);
     }
 
     // VS timer: gated by henvcfg.STCE && menvcfg.STCE, spec: time + htimedelta >= vstimecmp
     if (mStce && hStce && (uint64_t(time + htimedelta) >= vstimecmp)) {
         cpu->postInterrupt(tc->threadId(), INT_TIMER_VIRTUALSUPER, 0);
-    } else {
+    } else if (mStce && hStce) {
         cpu->clearInterrupt(tc->threadId(), INT_TIMER_VIRTUALSUPER, 0);
     }
 }
