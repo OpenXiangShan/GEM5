@@ -86,13 +86,35 @@ Walker::WalkerStats::WalkerStats(statistics::Group *parent)
                "Number of PTW memory requests sent"),
       ADD_STAT(ptwMemCycle, statistics::units::Cycle::get(),
                "Cycles with at least one PTW memory request in flight"),
+      ADD_STAT(ptwMemLatencyCycles, statistics::units::Cycle::get(),
+               "Total PTW memory request round-trip latency"),
       ADD_STAT(ptwAvgMemLatency,
                statistics::units::Rate<
                    statistics::units::Cycle,
                    statistics::units::Count>::get(),
-               "Average PTW memory latency",
-               ptwMemCycle / ptwMemCount)
+               "Average PTW memory request round-trip latency",
+               ptwMemLatencyCycles / ptwMemCount),
+      ADD_STAT(ptwMemLatency,
+               "Distribution of PTW memory request round-trip latency"),
+      ADD_STAT(walkLatency, "Distribution of page-table walk latency"),
+      ADD_STAT(l2TlbHitLatency,
+               "Distribution of scheduled L2 TLB hit completion latency"),
+      ADD_STAT(itlbL2HitLatency,
+               "Distribution of single-stage ITLB L2 hit latency"),
+      ADD_STAT(dtlbL2HitLatency,
+               "Distribution of single-stage DTLB L2 hit latency"),
+      ADD_STAT(itlbTwoStageL2HitLatency,
+               "Distribution of two-stage ITLB L2 hit latency"),
+      ADD_STAT(dtlbTwoStageL2HitLatency,
+               "Distribution of two-stage DTLB L2 hit latency")
 {
+    ptwMemLatency.init(0, 1000, 10).flags(statistics::nozero);
+    walkLatency.init(0, 2000, 10).flags(statistics::nozero);
+    l2TlbHitLatency.init(0, 1000, 10).flags(statistics::nozero);
+    itlbL2HitLatency.init(0, 1000, 10).flags(statistics::nozero);
+    dtlbL2HitLatency.init(0, 1000, 10).flags(statistics::nozero);
+    itlbTwoStageL2HitLatency.init(0, 1000, 10).flags(statistics::nozero);
+    dtlbTwoStageL2HitLatency.init(0, 1000, 10).flags(statistics::nozero);
 }
 
 bool
@@ -436,7 +458,11 @@ Walker::doL2TLBHitSchedule(TLB &source, const RequestPtr &req, ThreadContext *tc
     DPRINTF(PageTableWalker2, "schedule %d\n", curCycle());
     L2TlbState l2state;
     l2state.source = &source;
-    const Tick ready = curTick() + cyclesToTicks(Cycles(delaytick));
+    l2state.isDataTlb = source.isDataTlb();
+    l2state.twoStage = context.twoStage;
+    l2state.enqueueTick = curTick();
+    const Tick ready = l2state.enqueueTick +
+                       cyclesToTicks(Cycles(delaytick));
     l2state.readyTick = ready;
     l2state.req = req;
     l2state.tc = tc;
@@ -488,6 +514,9 @@ Walker::recvTimingResp(PacketPtr pkt)
         updatePtwMemCycleStats();
         assert(outstandingPtwMemReqs > 0);
         outstandingPtwMemReqs--;
+        const auto latency = ticksToCycles(curTick() - senderState->sendTick);
+        stats.ptwMemLatencyCycles += latency;
+        stats.ptwMemLatency.sample(latency);
     }
 
     std::vector<PacketPtr> waiterResponses;
@@ -530,6 +559,10 @@ Walker::recvTimingResp(PacketPtr pkt)
             }
         }
         releasePtwLevel(senderWalk);
+        if (senderWalk->isTiming()) {
+            stats.walkLatency.sample(
+                ticksToCycles(curTick() - senderWalk->walkStartTick));
+        }
         delete senderWalk;
         for (auto &requestor : staleRequestors) {
             if (!requestor.fromForwardPreReq && !requestor.fromBackPreReq) {
@@ -600,6 +633,7 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
         return false;
 
     WalkerSenderState* walker_state = new WalkerSenderState(sendingState);
+    walker_state->sendTick = curTick();
     if (l0Read) {
         walker_state->readAddr = pkt->getAddr();
         walker_state->readSize = pkt->getSize();
@@ -640,6 +674,7 @@ Walker::WalkerState::initState(TLB &origin, ThreadContext *_tc, const RequestPtr
 {
     assert(functional || _req != nullptr);
     source = &origin;
+    walkStartTick = curTick();
     if (_req)
         walkContext = source->captureTranslationContext(_tc, _req, _mode);
     if (_req && _req->get_two_stage_state()) {
@@ -843,6 +878,19 @@ Walker::dol2TLBHit()
     for (auto &dol2TLBHitrequestors : due) {
         TLB *const tlb = dol2TLBHitrequestors.source;
         assert(dol2TLBHitrequestors.readyTick <= curTick());
+        const auto latency = ticksToCycles(
+            curTick() - dol2TLBHitrequestors.enqueueTick);
+        stats.l2TlbHitLatency.sample(latency);
+        if (dol2TLBHitrequestors.twoStage) {
+            if (dol2TLBHitrequestors.isDataTlb)
+                stats.dtlbTwoStageL2HitLatency.sample(latency);
+            else
+                stats.itlbTwoStageL2HitLatency.sample(latency);
+        } else if (dol2TLBHitrequestors.isDataTlb) {
+            stats.dtlbL2HitLatency.sample(latency);
+        } else {
+            stats.itlbL2HitLatency.sample(latency);
+        }
         DPRINTF(PageTableWalker2, "L2 hit due for %s vaddr %#x ready %llu\n",
                 tlb->name(), dol2TLBHitrequestors.req->getVaddr(),
                 dol2TLBHitrequestors.readyTick);

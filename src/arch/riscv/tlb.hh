@@ -329,6 +329,7 @@ class TLB : public BaseTLB
                                       uint8_t translateMode,
                                       TlbEntry &compressed_entry) const;
     bool isL1DirectCompressionEnabled() const { return enableL1DirectCompression; }
+    bool isDataTlb() const { return is_dtlb; }
     Addr translateWithTLB(Addr vaddr, uint16_t asid, BaseMMU::Mode mode, uint8_t translateMode);
     void recordL1CompressionPotential(Addr vaddr, PTE base_pte,
                                       const std::array<PTE, l2tlbLineSize> &ptes,
