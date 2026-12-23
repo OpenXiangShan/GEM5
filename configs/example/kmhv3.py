@@ -106,6 +106,10 @@ def setKmhV3Params(args, system):
             cpu.branchPred.tage.resolvedUpdate = True
             cpu.branchPred.ittage.resolvedUpdate = True
 
+            # TAGE capacity experiment: P1.
+            cpu.branchPred.tage.tableSizes = [512, 256, 128, 128, 128, 128, 128, 128]
+            cpu.branchPred.tage.numWays = [2, 5, 6, 6, 6, 2, 3, 2]
+
             cpu.branchPred.ubtb.enabled = True
             cpu.branchPred.abtb.enabled = True
             cpu.branchPred.microtage.enabled = True
