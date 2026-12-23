@@ -4,6 +4,35 @@
 
 using namespace gem5::lldp;
 
+TEST(LldpScan, ExtraWholeFieldsOnlyOnTheFirstRefillHint)
+{
+    Hint hint;
+    hint.valueReplayable = true;
+    hint.size = 4;
+    hint.offset = 16;
+    EXPECT_EQ(hint.forwardFields(64, 4), 0u);
+    hint.scanRefill = true;
+    EXPECT_EQ(hint.forwardFields(64, 4), 4u);
+    EXPECT_EQ(hint.forwardFields(64, 0), 0u);
+    EXPECT_EQ(hint.forwardFields(64, 16), 11u);
+    for (unsigned size : {1u, 2u, 4u, 8u}) {
+        hint.size = size;
+        for (unsigned offset = 0; offset < 64; ++offset) {
+            hint.offset = offset;
+            unsigned expected = 0;
+            for (unsigned step = 1; step <= 4; ++step)
+                expected += offset + (step + 1) * size <= 64;
+            EXPECT_EQ(hint.forwardFields(64, 4), expected);
+        }
+    }
+    hint.offset = 0;
+    hint.cooperativeReplay = true;
+    EXPECT_EQ(hint.forwardFields(64, 4), 0u);
+    hint.cooperativeReplay = false;
+    hint.floating = true;
+    EXPECT_EQ(hint.forwardFields(64, 4), 0u);
+}
+
 TEST(LldpLoad, CompressedIntegerWidthsAndSignedness)
 {
     for (const auto *name : {"lhu", "c_lhu"}) {

@@ -770,6 +770,7 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
     }
 
     MSHR::TargetList targets = mshr->extractServiceableTargets(pkt);
+    bool scanAvailable = true;
     for (auto &target: targets) {
         Packet *tgt_pkt = target.pkt;
         switch (target.source) {
@@ -785,6 +786,8 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
                     line = pkt->getConstPtr<uint8_t>();
                     bytes = pkt->getSize();
                 }
+                target.lldpHint.scanRefill = scanAvailable && line;
+                scanAvailable &= !target.lldpHint.scanRefill;
                 prefetcher->hintData(target.lldpHint, tgt_pkt,
                     mshr->blkAddr | mshr->blkOffset, line, bytes);
                 target.lldpHint.valid = false;
@@ -983,6 +986,8 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
                     line = pkt->getConstPtr<uint8_t>();
                     bytes = pkt->getSize();
                 }
+                target.lldpHint.scanRefill = scanAvailable && line;
+                scanAvailable &= !target.lldpHint.scanRefill;
                 prefetcher->hintData(
                     target.lldpHint, tgt_pkt,
                     mshr->blkAddr | mshr->blkOffset, line, bytes);

@@ -58,6 +58,17 @@ Multi::Multi(const MultiPrefetcherParams &p)
 }
 
 void
+Multi::addHintDownStream(Base *downstream)
+{
+    Base::addHintDownStream(downstream);
+    for (auto *pf : prefetchers) {
+        if (dynamic_cast<LLDPrefetcher *>(pf) ||
+            dynamic_cast<XSCompositePrefetcher *>(pf))
+            pf->addHintDownStream(downstream);
+    }
+}
+
+void
 Multi::setParentInfo(System *sys, ProbeManager *pm, CacheAccessor* _cache, unsigned blk_size)
 {
     Base::setParentInfo(sys, pm, _cache, blk_size);

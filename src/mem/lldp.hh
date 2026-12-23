@@ -483,9 +483,20 @@ struct Hint
     bool chained{false};
     unsigned chainDepth{0};
     bool cooperativeReplay{false};
+    // Only the first hinted target of a full refill can start a scan.
+    bool scanRefill{false};
     uint8_t cooperativeLane{0};
     uint8_t cooperativeRow{0};
     uint8_t cooperativeRef{0};
+
+    unsigned forwardFields(unsigned bytes, unsigned degree) const
+    {
+        if (!scanRefill || cooperativeReplay || !valueReplayable || floating ||
+            !size || size > 8 || offset >= bytes)
+            return 0;
+        const unsigned fields = (bytes - offset) / size;
+        return fields > degree ? degree : (fields ? fields - 1 : 0);
+    }
 };
 
 // A small binary tree PLRU, also used by the 4-way consumer subtable.

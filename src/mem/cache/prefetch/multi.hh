@@ -55,6 +55,7 @@ class Multi : public Base
 {
   public: // SimObject
     Multi(const MultiPrefetcherParams &p);
+    void addHintDownStream(Base *downstream) override;
 
   public:
     void setParentInfo(System *sys, ProbeManager *pm, CacheAccessor* _cache, unsigned blk_size) override;

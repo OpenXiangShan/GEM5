@@ -636,8 +636,12 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
                             false, 0);
                     }
                 }
+                const bool in_flight_pf = prefetcher && pkt->isDemand() &&
+                    mshr->inService && mshr->hasFromPref() && !mshr->hasFromCPU();
                 mshr->allocateTarget(pkt, forward_time, order++,
                                      allocOnFill(pkt->cmd));
+                if (in_flight_pf && mshr->hasFromCPU())
+                    prefetcher->notifyPrefetchDemandMerge(mshr->getPFSource(), pkt);
                 if (pfMatrix)
                     pfMatrix->demand(pkt, blk, mshr, false);
                 if (mshr->getNumTargets() >= numTarget) {

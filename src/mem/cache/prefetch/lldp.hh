@@ -125,6 +125,29 @@ class LLDPrefetcher : public Queued
     std::optional<LookupTraining> s0;
     std::optional<Update> s1;
     EventFunctionWrapper learningEvent;
+    // Refill data and the trigger packet are borrowed for hintData() only.
+    struct ScanBatch
+    {
+        RequestPtr request;
+        lldp::Hint hint;
+        unsigned row;
+        uint64_t aliasGeneration;
+        lldp::ReplayDescriptor chain;
+        lldp::ScaledBase base;
+        int16_t loadImm;
+        std::vector<uint8_t> bytes;
+        std::vector<Addr> seen;
+        unsigned cursor{0};
+    };
+    std::deque<ScanBatch> scans;
+    EventFunctionWrapper scanEvent;
+    const unsigned scanDegree;
+    const unsigned scanQueueSize;
+    Tick lastReplay = MaxTick;
+    void startScan(const PacketPtr &pkt, const lldp::Hint &hint,
+                   const uint8_t *data, unsigned row, Addr primary);
+    void scanTick();
+    void queueScan(const ScanBatch &batch, Addr address);
     const unsigned dependenceQueueSize;
     const uint8_t maxConf;
     const uint8_t initialConf;
@@ -179,6 +202,9 @@ class LLDPrefetcher : public Queued
         statistics::Scalar hints, hitHintsDiscarded, hitHintsRetained,
             returnedHints, staleHints;
         statistics::Scalar candidates, filtered, duplicates, unsupported;
+        statistics::Scalar scanBatches, scanFull, scanStale, scanBusy,
+            scanFields, scanDuplicates, scanFiltered, scanQueued,
+            scanDropped, scanToL2;
         statistics::Scalar candidateGenerated, candidateQueued, candidateIssued,
             candidateDropped, candidateMerged, candidateUseful, candidateUnused,
             candidateLate;

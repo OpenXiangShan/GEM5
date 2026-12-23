@@ -29,6 +29,7 @@ PF_SOURCE_NAMES = [
     "LLDPS",
     "LLDPC",
     "TP",
+    "LLDPScan",
 ]
 
 
@@ -489,6 +490,7 @@ def _configure_xs_composite(prefetcher, options, pf_buffer_enabled):
         prefetcher.enable_lldp = options.l1d_enable_lldp
         if options.l1d_enable_lldp and hasattr(prefetcher, 'lldp'):
             prefetcher.lldp.training_cpu = options._lldp_training_cpu
+            prefetcher.lldp.scan_degree = getattr(options, 'l1d_lldp_scan_degree', 4)
 
     _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
 
@@ -646,10 +648,13 @@ def create_prefetcher(cpu, cache_level, options):
         prefetcher.use_pf_buffer = False
         if cache_level == 'l1d':
             prefetcher.training_cpu = cpu
+            prefetcher.scan_degree = getattr(options, 'l1d_lldp_scan_degree', 4)
         return _add_l1_temporal(prefetcher, cpu, cache_level, options)
 
     if prefetcher_name == 'MultiPrefetcher':
         for child in prefetcher.prefetchers:
+            if cache_level == 'l1d' and isinstance(child, LLDPrefetcher):
+                child.scan_degree = getattr(options, 'l1d_lldp_scan_degree', 4)
             if hasattr(child, 'training_cpu'):
                 child.training_cpu = cpu if cache_level == 'l1d' else NULL
             if hasattr(child, 'enable_lldp'):

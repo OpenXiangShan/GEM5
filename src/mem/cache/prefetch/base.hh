@@ -1175,6 +1175,10 @@ class Base : public ClockedObject
                                       uint64_t candidate_id)
     { notifyPrefetchUseful(source); }
     virtual void notifyPrefetchMerged(uint64_t candidate_id) {}
+    // First demand accepted by an in-service prefetch MSHR, including
+    // sources without a candidate ID. Excludes retries and deferred targets.
+    virtual void notifyPrefetchDemandMerge(PrefetchSourceType source,
+                                           const PacketPtr &demand) {}
     virtual void notifyPrefetchSent(const PacketPtr &pkt) {}
     virtual void notifyPrefetchRead(uint64_t id, bool hit, bool ready) {}
     virtual void notifyPrefetchResidencyEnd(uint64_t id) {}

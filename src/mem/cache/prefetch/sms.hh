@@ -188,6 +188,12 @@ class XSCompositePrefetcher : public Queued
     // all ordinary candidates continue through this composite's queue.
     LldpTpCooperation *lldpTpCooperation() override
     { return cooperation.get(); }
+    void addHintDownStream(Base *downstream) override
+    {
+        Base::addHintDownStream(downstream);
+        if (enableLLDP)
+            lldp->addHintDownStream(downstream);
+    }
     lldp::Hint loadTrain(const PacketPtr &pkt, bool miss) override;
     void hintData(const lldp::Hint &hint, const PacketPtr &demand,
                   Addr addr_p, const uint8_t *data, unsigned size) override;

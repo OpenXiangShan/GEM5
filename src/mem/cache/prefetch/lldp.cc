@@ -55,6 +55,17 @@ LLDPrefetcher::LLDPStats::LLDPStats(statistics::Group *parent)
       ADD_STAT(filtered, statistics::units::Count::get(), "Candidates filtered by recent TLB-line history"),
       ADD_STAT(duplicates, statistics::units::Count::get(), "Duplicate candidate cache lines"),
       ADD_STAT(unsupported, statistics::units::Count::get(), "Chains or data unsafe to replay"),
+      ADD_STAT(scanBatches, statistics::units::Count::get(), "Accepted forward scans"),
+      ADD_STAT(scanFull, statistics::units::Count::get(), "Scans lost to full scan FIFO"),
+      ADD_STAT(scanStale, statistics::units::Count::get(), "Flushed or stale scan batches"),
+      ADD_STAT(scanBusy, statistics::units::Count::get(), "Scan cycles lost to native replay or translation pressure"),
+      ADD_STAT(scanFields, statistics::units::Count::get(), "Extra fields replayed"),
+      ADD_STAT(scanDuplicates, statistics::units::Count::get(),
+               "Duplicate target lines within a scan, including the primary"),
+      ADD_STAT(scanFiltered, statistics::units::Count::get(), "Scan targets filtered before translation"),
+      ADD_STAT(scanQueued, statistics::units::Count::get(), "Scan targets queued for translation"),
+      ADD_STAT(scanDropped, statistics::units::Count::get(), "Queued scan targets dropped before L2 handoff"),
+      ADD_STAT(scanToL2, statistics::units::Count::get(), "Translated LLDP scan targets sent to L2"),
       ADD_STAT(candidateGenerated, statistics::units::Count::get(), "Candidate lifecycles generated"),
       ADD_STAT(candidateQueued, statistics::units::Count::get(), "Candidate lifecycles queued"),
       ADD_STAT(candidateIssued, statistics::units::Count::get(), "Candidate lifecycles issued"),
@@ -176,6 +187,10 @@ LLDPrefetcher::LLDPStats::LLDPStats(statistics::Group *parent)
 
 LLDPrefetcher::LLDPrefetcher(const LLDPrefetcherParams &p)
     : Queued(p), learningEvent([this] { learningTick(); }, name() + ".learning"),
+      // Arbitrate after normal cache responses and CPU accesses this tick.
+      scanEvent([this] { scanTick(); }, name() + ".scan", false,
+                Event::CPU_Tick_Pri + 1),
+      scanDegree(p.scan_degree), scanQueueSize(p.scan_queue_size),
       dependenceQueueSize(std::max(1U, p.training_queue_size / 4)),
       maxConf((1U << std::min(p.confidence_bits, 8U)) - 1),
       initialConf(p.initial_confidence), producerInitialConf(p.producer_initial_confidence),
@@ -191,6 +206,8 @@ LLDPrefetcher::LLDPrefetcher(const LLDPrefetcherParams &p)
         producerThreshold > maxConf || consumerThreshold > maxConf ||
         immediateThreshold > maxConf, "Invalid LLDP confidence/FIFO parameters");
     fatal_if(!useVirtualAddresses, "LLDP replay generates virtual addresses");
+    fatal_if(scanDegree >= blkSize, "LLDP scan degree exceeds line capacity");
+    fatal_if(scanDegree && !scanQueueSize, "LLDP scans need a non-empty FIFO");
 }
 
 void
@@ -300,6 +317,8 @@ void
 LLDPrefetcher::prefetchDropped(const DeferredPacket &dpp)
 {
     const auto metadata = dpp.pfInfo.getXsMetadata();
+    if (metadata.prefetchSource == PrefetchSourceType::LLDPScan)
+        ++stats.scanDropped;
     if (metadata.prefetchCandidateId) {
         if (cooperation)
             cooperation->onDrop(metadata.prefetchCandidateId);
@@ -321,6 +340,14 @@ LLDPrefetcher::cancelScaled(uint64_t oldGeneration)
 void
 LLDPrefetcher::translationFlush(ContextID context)
 {
+    auto retire = std::remove_if(scans.begin(), scans.end(),
+        [=](const ScanBatch &b) { return b.request->contextId() == context; });
+    stats.scanStale += std::distance(retire, scans.end());
+    scans.erase(retire, scans.end());
+    cancelPending([=](const DeferredPacket &dpp) {
+        return dpp.pfInfo.getXsMetadata().prefetchSource ==
+            PrefetchSourceType::LLDPScan && dpp.pfInfo.contextId() == context;
+    });
     // Flush pending training as well, so it cannot reinstall a virtual base.
     input.erase(std::remove_if(input.begin(), input.end(),
         [=](const Training &t) { return t.context == context; }), input.end());
@@ -626,6 +653,15 @@ LLDPrefetcher::commitUpdate(const Update &update)
             committed.generation = ++generation;
         if (old.valid && before.chain.needsBase())
             cancelScaled(old.generation);
+        if (scanDegree && old.valid && !pfqMissingTranslation.empty() &&
+            (committed.generation != old.generation ||
+             before.aliasGeneration != after.aliasGeneration)) {
+            cancelPending([&](const DeferredPacket &dpp) {
+                const auto &meta = dpp.pfInfo.getXsMetadata();
+                return meta.prefetchSource == PrefetchSourceType::LLDPScan &&
+                    meta.prefetchGeneration == old.generation;
+            });
+        }
         if (cooperation && old.valid && old.context == 0)
             cooperation->invalidate(update.row);
     }
@@ -823,6 +859,13 @@ LLDPrefetcher::queueCandidate(const PacketPtr &demand,
     command.forceTranslation = true;
     statsQueued.pfIdentified++;
 
+    // A speculative L2 translation must not suppress a later L1 request.
+    if (scanDegree && !pfqMissingTranslation.empty()) {
+        cancelPending([&](const DeferredPacket &dpp) {
+            return dpp.pfInfo.getXsMetadata().prefetchSource ==
+                PrefetchSourceType::LLDPScan && dpp.pfInfo.sameAddr(candidate);
+        });
+    }
     ++entry.candidateCount;
     ++sub.candidateCount;
     if (hint.cooperativeReplay &&
@@ -902,16 +945,115 @@ LLDPrefetcher::hintData(const lldp::Hint &hint, const PacketPtr &demand,
             hint.spatial ? PrefetchSourceType::LLDPS :
             PrefetchSourceType::LLDP;
         queueCandidate(demand, hint, address, source, row, col);
+        lastReplay = curTick();
+        if (size == blkSize && scanDegree && hint.scanRefill &&
+            cache->level() == 1 && hasHintDownStream())
+            startScan(demand, hint, data, row, blockAddress(address));
         DPRINTF(LLDPrefetcher, "prefetch PCp=%#x PCc=%#x value=%#x va=%#x offset=%u\n",
                 hint.producerPC, sub.consumerPC, value, address, hint.offset);
     }
 }
 
 void
+LLDPrefetcher::startScan(const PacketPtr &pkt, const lldp::Hint &hint,
+                         const uint8_t *data, unsigned row, Addr primary)
+{
+    const unsigned count = hint.forwardFields(blkSize, scanDegree);
+    if (!count)
+        return;
+    if (scans.size() >= scanQueueSize) {
+        ++stats.scanFull;
+        return;
+    }
+    const uint8_t *first = data + hint.offset + hint.size;
+    // Keep the exact rule used for the primary across interleaved training.
+    const auto &sub = table[row].consumers[0];
+    scans.push_back({std::make_shared<Request>(*pkt->req), hint, row,
+                     sub.aliasGeneration, sub.chain, sub.base, sub.loadImm,
+                     {first, first + count * hint.size}, {primary}});
+    ++stats.scanBatches;
+    if (!scanEvent.scheduled())
+        schedule(scanEvent, nextCycle());
+}
+
+void
+LLDPrefetcher::scanTick()
+{
+    if (scans.empty())
+        return;
+    auto &batch = scans.front();
+    const auto &entry = table[batch.row];
+    const auto &sub = entry.consumers[0];
+    const auto &hint = batch.hint;
+    if (!entry.valid || entry.generation != hint.generation ||
+        sub.aliasGeneration != batch.aliasGeneration) {
+        ++stats.scanStale;
+        scans.pop_front();
+    } else if (lastReplay == curTick() ||
+               pfqMissingTranslation.size() >= missingTranslationQueueSize) {
+        ++stats.scanBusy;
+    } else {
+        const auto value = lldp::loadValue(batch.bytes.data() + batch.cursor,
+                                           hint.size, hint.signExtend);
+        uint64_t address = value;
+        const bool valid = batch.base.replay(batch.chain, baseThreshold, address);
+        assert(valid);
+        address += uint64_t(batch.loadImm);
+        batch.cursor += hint.size;
+        ++stats.scanFields;
+        const Addr line = blockAddress(address);
+        const bool duplicate = std::find(batch.seen.begin(), batch.seen.end(),
+                                         line) != batch.seen.end();
+        DPRINTF(LLDPrefetcher, "scan PCp=%#x PCc=%#x offset=%u step=%u "
+                "size=%u value=%#x va=%#x duplicate=%d\n", hint.producerPC,
+                sub.consumerPC, hint.offset, batch.cursor / hint.size,
+                hint.size, value, address, duplicate);
+        if (duplicate) {
+            ++stats.scanDuplicates;
+        } else {
+            batch.seen.push_back(line);
+            queueScan(batch, line);
+        }
+        if (batch.cursor == batch.bytes.size())
+            scans.pop_front();
+    }
+    if (!scans.empty())
+        schedule(scanEvent, nextCycle());
+}
+
+void
+LLDPrefetcher::queueScan(const ScanBatch &batch, Addr line)
+{
+    // Terminal L2 hints own no L1 candidate ID, TP binding or chain trigger.
+    // Keep the primary's recent-translation filter free of speculative lines.
+    constexpr auto source = PrefetchSourceType::LLDPScan;
+    Packet trigger(batch.request, MemCmd::ReadReq);
+    PrefetchInfo candidate(&trigger, line, true,
+        Request::XsMetadata(source, 0, batch.hint.producerPC,
+                            batch.hint.generation, 0));
+    AddrPriority command(line, -1, source);
+    command.forceTranslation = true;
+    command.pfahead = true;
+    command.pfahead_host = 2;
+    ++statsQueued.pfIdentified;
+    if (tlbFilterSet.count(line) || !insert(&trigger, candidate, command))
+        ++stats.scanFiltered;
+    else
+        ++stats.scanQueued;
+}
+
+void
 LLDPrefetcher::addToQueue(std::list<DeferredPacket> &queue, DeferredPacket &dpp)
 {
+    const bool scan = &queue == &pfq &&
+        dpp.pfInfo.getXsMetadata().prefetchSource == PrefetchSourceType::LLDPScan;
+    if (scan) {
+        assert(hasHintDownStream() && cache->level() == 1 &&
+               dpp.pfahead && dpp.pfahead_host == 2);
+        ++stats.scanToL2;
+    }
     Queued::addToQueue(queue, dpp);
-    if (&queue == &pfq && !pfq.empty() && packetReady)
+    if (!scan && &queue == &pfq && !pfq.empty() && packetReady)
         packetReady(pfq.front().tick);
 }
 
