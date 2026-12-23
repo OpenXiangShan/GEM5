@@ -592,6 +592,11 @@ class CDP(QueuedPrefetcher):
     type = 'CDP'
     cxx_class = 'gem5::prefetch::CDP'
     cxx_header = "mem/cache/prefetch/cdp.hh"
+    rtl_align = Param.Bool(False, "Use the bounded XSCache CDP pipeline")
+    rtl_banks = Param.Unsigned(4, "L2 banks feeding RTL CDP detect queues")
+    rtl_read_only = Param.Bool(
+        False, "Issue RTL CDP packets with read permission (needT=0)")
+    degree = Param.Unsigned(3, "Number of CDP lines per detected pointer")
     use_virtual_addresses = True
     prefetch_on_access = False
     prefetch_on_pf_hit = True
@@ -1457,7 +1462,10 @@ class L2CompositeWithWorkerPrefetcher(CompositeWithWorkerPrefetcher):
     cxx_class = 'gem5::prefetch::L2CompositeWithWorkerPrefetcher'
     cxx_header = "mem/cache/prefetch/l2_composite_with_worker.hh"
 
-    cdp = Param.CDP(CDP(is_sub_prefetcher=True), "")
+    cdp = Param.CDP(CDP(is_sub_prefetcher=True,
+                        prefetch_tlb=Parent.prefetch_tlb), "")
+    rtl_tlb_port = Param.Bool(False,
+        "Share one L2 prefetch TLB port, with virtual BOP before RTL CDP")
     cmc = Param.CMCPrefetcher(CMCPrefetcher(is_sub_prefetcher=True), "")
     bop_large = Param.BOPPrefetcher(BOPPrefetcher(is_sub_prefetcher=True),
                                      "Large BOP used in composite prefetcher ")

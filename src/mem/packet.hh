@@ -657,10 +657,19 @@ class Packet : public Printable
         // look at the hasSharers flag (if not set, the response is to
         // be considered writable)
         assert(isRequest());
+        // Preserve hardware-prefetch identity while allowing a read hint.
+        if (cmd.isHWPrefetch() && req && req->isReadOnlyPrefetch())
+            return false;
         return cmd.needsWritable();
     }
     bool needsResponse() const       { return cmd.needsResponse(); }
-    bool isInvalidate() const        { return cmd.isInvalidate(); }
+    bool
+    isInvalidate() const
+    {
+        // A read-only hardware hint must not invalidate other copies.
+        return cmd.isInvalidate() &&
+            !(cmd.isHWPrefetch() && req && req->isReadOnlyPrefetch());
+    }
     bool isEviction() const          { return cmd.isEviction(); }
     bool isClean() const             { return cmd.isClean(); }
     bool fromCache() const           { return cmd.fromCache(); }
@@ -1715,7 +1724,7 @@ class Packet : public Printable
         return pfSource == PrefetchSourceType::HWP_BOP ||
                pfSource == PrefetchSourceType::HWP_PBOP;
     }
-    
+
     PrefetchSourceType getPFSource() const { return static_cast<PrefetchSourceType>(pfSource); }
     int getPFDepth() const { return pfDepth; }
 };

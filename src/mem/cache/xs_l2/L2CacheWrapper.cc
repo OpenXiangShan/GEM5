@@ -43,10 +43,14 @@ L2CacheWrapper::L2CacheWrapper(const L2CacheWrapperParams &p)
     }
     pending_prefetch_by_slice.resize(p.num_slices);
     prefetch_blocked_by_slice.assign(p.num_slices, false);
+    prefetch_granted_by_slice.assign(p.num_slices, false);
     if (prefetcher) {
         prefetcher->setParentInfo(system, getProbeManager(), &sliced_cache_accessor, 1 << block_bits);
         prefetcher->setPacketReadyCallback(
             [this](Tick ready) { scheduleSendPrefetch(ready); });
+        prefetcher->setPacketAdmissionCallback([this](Addr addr) {
+            return !prefetch_granted_by_slice[getSliceId(addr)];
+        });
     }
 }
 
@@ -96,6 +100,14 @@ L2CacheWrapper::scheduleSendPrefetch(Tick ready)
     if (ready != MaxTick)
         nextReady = std::min(nextReady, ready);
     Tick sendTick = std::max(nextCycleLastTick(), nextReady);
+    if (prefetcher) {
+        const Tick deadline = prefetcher->nextPrefetchDeadline();
+        // Sample clocked prefetch outputs in their current cycle. Repeated
+        // readiness notifications must not postpone this sampling forever.
+        // A losing CDP pulse expires; a BOP request can remain pending.
+        if (deadline > curTick())
+            sendTick = std::min(sendTick, deadline);
+    }
 
     if (!sendPrefetchEvent.scheduled())
         schedule(sendPrefetchEvent, sendTick);
@@ -106,6 +118,8 @@ L2CacheWrapper::scheduleSendPrefetch(Tick ready)
 void
 L2CacheWrapper::processSendPrefetchEvent()
 {
+    std::fill(prefetch_granted_by_slice.begin(),
+              prefetch_granted_by_slice.end(), false);
     // Drain all candidates ready this cycle into bank-local overwrite queues.
     // A full queue replaces its oldest candidate, matching the RTL cover queue.
     const size_t max_drain = pending_prefetch_by_slice.size() *
@@ -126,6 +140,9 @@ L2CacheWrapper::processSendPrefetchEvent()
             stats.prefetchQueueOverwrites++;
         }
         queue.push_back(pkt);
+        // Receiver/BOP outputs have priority over a simultaneous CDP pulse
+        // targeting this bank, even though the cover queue can overwrite.
+        prefetch_granted_by_slice[slice_id] = true;
         stats.prefetchQueueEnqueues++;
         ++drained;
     }

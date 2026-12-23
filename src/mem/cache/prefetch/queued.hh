@@ -414,6 +414,7 @@ class Queued : public Base
      * @param max maximum number of translations to perform
      */
     void processMissingTranslations(unsigned max);
+    virtual bool grantQueuedTranslation() { return true; }
 
     virtual bool usePrefetchTlb(PrefetchSourceType source) const;
 

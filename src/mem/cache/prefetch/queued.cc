@@ -1337,20 +1337,34 @@ void
 Queued::processMissingTranslations(unsigned max)
 {
     unsigned count = 0;
+    bool port_blocked = false;
     iterator it = pfqMissingTranslation.begin();
     while (it != pfqMissingTranslation.end() && count < max) {
         DeferredPacket &dp = *it;
         // Increase the iterator first because dp.startTranslation can end up
         // calling finishTranslation, which will erase "it"
         it++;
+        if (dp.ongoingTranslation) {
+            count += 1;
+            continue;
+        }
         // Use the producer on the actual VA candidate, not the target cache.
         // A PA hint never enters this missing-translation queue.
         BaseTLB *target = prefetchTlb &&
             usePrefetchTlb(dp.translationRequest->getPFSource()) ?
             prefetchTlb : tlb;
+        if (!grantQueuedTranslation()) {
+            port_blocked = true;
+            break;
+        }
         dp.startTranslation(target);
         count += 1;
     }
+    const bool waiting = std::any_of(pfqMissingTranslation.begin(),
+        pfqMissingTranslation.end(),
+        [](const auto &dp) { return !dp.ongoingTranslation; });
+    if (port_blocked && waiting && !tlbReqEvent.scheduled())
+        schedule(tlbReqEvent, nextCycle());
 }
 
 void

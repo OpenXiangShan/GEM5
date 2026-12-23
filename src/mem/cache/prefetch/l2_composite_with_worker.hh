@@ -1,10 +1,12 @@
 #ifndef __MEM_CACHE_PREFETCH_COMPOITE_WITH_WORKER_L2_HH__
 #define __MEM_CACHE_PREFETCH_COMPOITE_WITH_WORKER_L2_HH__
 
+#include <functional>
 #include <vector>
 
 #include "mem/cache/prefetch/bop.hh"
 #include "mem/cache/prefetch/cdp.hh"
+#include "mem/cache/prefetch/cdp_tables.hh"
 #include "mem/cache/prefetch/cmc.hh"
 #include "mem/cache/prefetch/composite_with_worker.hh"
 #include "mem/cache/prefetch/despacito_stream.hh"
@@ -20,6 +22,7 @@ namespace prefetch
 
 class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
 {
+
   public:
     L2CompositeWithWorkerPrefetcher(const L2CompositeWithWorkerPrefetcherParams &p);
 
@@ -46,14 +49,18 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     void addTLB(BaseTLB *tlb, bool functional) override;
     void regProbeListeners() override;
     void setPacketReadyCallback(std::function<void(Tick)> callback) override;
+    void setPacketAdmissionCallback(
+        std::function<bool(Addr)> callback) override;
     bool hasPendingPacket() override;
     PacketPtr getPacket() override;
     Tick nextPrefetchReadyTime() const override;
+    Tick nextPrefetchDeadline() const override;
     lldp::Hint loadTrain(const PacketPtr &pkt, bool miss) override;
     void hintData(const lldp::Hint &hint, const PacketPtr &demand,
                   const uint8_t *data, unsigned size) override;
 
     void notify(const PacketPtr &pkt, const PrefetchInfo &pfi) override;
+    void probeNotify(const PacketPtr &pkt, bool miss) override;
 
     void recvCustomInfoFrmUpStream(CustomPfInfo& info) override;
 
@@ -61,6 +68,8 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     void notifyIns(int ins_num) override { cdp->notifyIns(ins_num); }
 
   protected:
+    bool grantQueuedTranslation() override;
+    bool grantCdpTranslation();
     bool usePrefetchTlb(PrefetchSourceType source) const override
     {
         return source == HWP_BOP || source == CMC ||
@@ -83,6 +92,16 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     bool preferLLDP{false};
 
     const bool offloadLowAccuracy;
+    const bool rtlTlbPort;
+    cdp_rtl::TranslationPort translationPort;
+    struct TlbPortStats : public statistics::Group
+    {
+        explicit TlbPortStats(statistics::Group *parent);
+        statistics::Scalar queuedGrants;
+        statistics::Scalar cdpGrants;
+        statistics::Scalar queuedStalls;
+        statistics::Scalar cdpStalls;
+    } tlbPortStats;
     protected:
     void InsertPFRequestToBuffer(const AddrPriority &addr_prio) override{
       panic("SMS:InsertPFRequestToBuffer not implemented");

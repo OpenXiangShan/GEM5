@@ -299,6 +299,8 @@ class Request
         STORE_PF_TRAIN              = 0x0001000000000000,
         /** A Ruby controller is propagating data already written coherently. */
         RUBY_CACHE_WRITEBACK        = 0x0002000000000000,
+        /** A hardware prefetch requests read permission only. */
+        PREFETCH_READ_ONLY          = 0x0004000000000000,
         /**
          * These flags are *not* cleared when a Request object is
          * reused (assigned a new address).
@@ -596,6 +598,7 @@ class Request
 
     bool _isHInst = false;
 
+
   public:
 
     /**
@@ -604,6 +607,7 @@ class Request
      *  constructor.)
      */
     Request() {}
+
 
     /**
      * Constructor for physical (e.g. device) requests.  Initializes
@@ -1261,6 +1265,11 @@ class Request
         return (_flags.isSet(PREFETCH | PF_EXCLUSIVE));
     }
     bool isPrefetchEx() const { return _flags.isSet(PF_EXCLUSIVE); }
+    bool
+    isReadOnlyPrefetch() const
+    {
+        return _flags.isSet(PREFETCH_READ_ONLY) && !isPrefetchEx();
+    }
     bool isLLSC() const { return _flags.isSet(LLSC); }
     bool isPriv() const { return _flags.isSet(PRIVILEGED); }
     bool isLockedRMW() const { return _flags.isSet(LOCKED_RMW); }

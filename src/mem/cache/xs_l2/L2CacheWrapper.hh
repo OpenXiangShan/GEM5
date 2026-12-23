@@ -63,6 +63,7 @@ class L2CacheWrapper : public ClockedObject
     static constexpr size_t PrefetchQueueCapacity = 32;
     std::vector<std::deque<PacketPtr>> pending_prefetch_by_slice;
     std::vector<bool> prefetch_blocked_by_slice;
+    std::vector<bool> prefetch_granted_by_slice;
 
     struct L2CacheWrapperStats : public statistics::Group
     {

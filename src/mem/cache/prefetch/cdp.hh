@@ -41,6 +41,7 @@
 #define BITS(x, hi, lo) (((x) >> (lo)) & BITMASK((hi) - (lo) + 1))
 #include <list>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -69,8 +70,15 @@ struct CDPParams;
 GEM5_DEPRECATED_NAMESPACE(Prefetcher, prefetch);
 namespace prefetch
 {
+class CDPRtl;
+
 class CDP : public Queued
 {
+    friend class CDPRtl;
+
+    std::unique_ptr<CDPRtl> rtl;
+    std::function<bool()> rtlTlbGrant;
+    std::unique_ptr<boost::compute::detail::lru_cache<Addr, Addr>> ownedFilter;
 
     std::vector<bool> enable_prf_filter;
     std::vector<bool> enable_prf_filter2;
@@ -430,11 +438,17 @@ class CDP : public Queued
 
     CDP(const CDPParams &p);
 
-    ~CDP()
+    ~CDP() override;
+
+    bool rtlEnabled() const { return bool(rtl); }
+    void observeRtlAccess(const PacketPtr &pkt, bool miss);
+    PacketPtr getRtlPacket();
+    void setPacketAdmissionCallback(
+        std::function<bool(Addr)> callback) override;
+    Tick rtlReadyTime() const;
+    void setRtlTlbArbiter(std::function<bool()> grant)
     {
-        // Delete the pfLRUFilter pointer to release memory
-        Queued::~Queued();
-        delete pfLRUFilter;
+        rtlTlbGrant = std::move(grant);
     }
 
     ByteOrder byteOrder;

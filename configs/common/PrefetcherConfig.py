@@ -601,6 +601,11 @@ def _configure_cdp(prefetcher, options):
         return
 
     cdp = prefetcher.cdp
+    if options.kmh_align:
+        # The clocked CDP output is connected through the sliced L2 wrapper.
+        cdp.rtl_align = not options.classic_l2
+        cdp.rtl_banks = options.l2_slices
+        prefetcher.rtl_tlb_port = not options.classic_l2
     if hasattr(options, 'cdp_use_dynamic_degree'):
         cdp.use_dynamic_degree = options.cdp_use_dynamic_degree
     if hasattr(options, 'cdp_accuracy_threshold'):
