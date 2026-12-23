@@ -2108,6 +2108,13 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         return false;
     }
 
+    // These instructions demap the MMU directly, without a CSR write.
+    if (head_inst->isNonSpeculative() && head_inst->isSerializeAfter()) {
+        const auto name = head_inst->staticInst->getName();
+        if (name == "sfence_vma" || name == "sinval_vma" || name == "priv")
+            cpu->flushLldpTranslation(tid);
+    }
+
     // if (IsSerializeAfter, IsNonSpeculative, IsReturn)
     if (head_inst->isSerializeAfter() && head_inst->isNonSpeculative() &&
         head_inst->isReturn()) {

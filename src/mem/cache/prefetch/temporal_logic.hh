@@ -254,6 +254,12 @@ class Engine
     static constexpr unsigned ROLE_WAYS = 1;
     static constexpr unsigned CONF_SETS = 64;
     static constexpr unsigned CONF_WAYS = 4;
+    // hashPC already folds the low PC bits into bits 13 and above.
+    // XORing those back cancels the variation within a fetch block.
+    static constexpr unsigned confidenceSet(uint64_t hash)
+    {
+        return (hash ^ (hash >> 7)) & (CONF_SETS - 1);
+    }
     static constexpr unsigned META_WAYS = 16;
     static constexpr unsigned META_SETS = 1536;
     static constexpr unsigned META_ENTRIES = META_SETS * META_WAYS;
@@ -297,7 +303,7 @@ class Engine
     {
         bool hit;
         const auto tag = indexTag<CONF_SETS>(pc);
-        auto &c = confidence.access(placementPC(pc) & (CONF_SETS - 1),
+        auto &c = confidence.access(confidenceSet(pc),
             [=](const auto &e) {
                 return e.pcTag == tag && e.context == context;
             }, hit);
@@ -584,7 +590,7 @@ class Engine
     std::optional<Confidence> confidenceForHash(uint64_t pc, int context,
                                                bool countAccess = true)
     {
-        const auto set = placementPC(pc) & (CONF_SETS - 1);
+        const auto set = confidenceSet(pc);
         if (countAccess)
             ++confidence.setAccesses[set];
         for (const auto &entry : confidence.data[set])

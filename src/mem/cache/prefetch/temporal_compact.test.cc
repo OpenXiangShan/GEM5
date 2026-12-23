@@ -1,0 +1,1269 @@
+#include <gtest/gtest.h>
+
+#include <memory>
+#include <type_traits>
+
+#include "mem/cache/prefetch/temporal_logic.hh"
+
+using namespace gem5::prefetch::temporal;
+
+namespace
+{
+constexpr uint64_t TestPC = 0x1002;
+
+uint64_t
+restoreConfidenceTag(uint64_t tag, unsigned set)
+{
+    const auto high = restoreIndexTag<Engine::CONF_SETS>(tag, 0);
+    return high | (set ^ Engine::confidenceSet(high));
+}
+
+Replay
+learnRecord(Engine &engine)
+{
+    for (unsigned i = 0; i < 1024; ++i) {
+        auto record = engine.observe(TestPC, 0, i % 16);
+        if (record)
+            return *record;
+    }
+    ADD_FAILURE() << "No learned record";
+    return {};
+}
+
+void
+replaceRecord(Engine &engine, uint64_t trigger, uint64_t start)
+{
+    engine.observe(TestPC, 0, trigger);
+    engine.visitTables([](unsigned index, auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        if constexpr (std::is_same_v<Entry, Recorder>) {
+            if (index == 3)
+                for (auto &set : table.data)
+                    for (auto &entry : set)
+                        entry = {};
+        }
+    });
+    for (unsigned i = 0; i < 12; ++i)
+        engine.observe(TestPC, 0, start + i);
+}
+} // anonymous namespace
+
+TEST(TemporalFeedback, LifecycleKeepsSendAfterEarlyDemandAndDeduplicates)
+{
+    RecordRef owner(24575, 32767);
+    EXPECT_FALSE(owner.sent());
+    EXPECT_FALSE(owner.settled());
+    owner.settle();
+    EXPECT_TRUE(owner.settled());
+    EXPECT_FALSE(owner.sent());
+    owner.markSent();
+    EXPECT_TRUE(owner.sent());
+    EXPECT_TRUE(owner.settled());
+    owner.markSent();
+    owner.settle();
+    EXPECT_EQ(owner.slot(), 24575);
+    EXPECT_EQ(owner.generation(), 32767);
+}
+
+TEST(TemporalFeedback, ChangedContentsRejectOldReferences)
+{
+    auto engine = std::make_unique<Engine>();
+    const auto record = learnRecord(*engine);
+    ASSERT_TRUE(engine->inspect(record.reference));
+    replaceRecord(*engine, record.trigger, 1000);
+    EXPECT_FALSE(engine->inspect(record.reference));
+    EXPECT_FALSE(engine->feedback(record.reference, FeedbackKind::Timely));
+    EXPECT_EQ(engine->counters.staleFeedback, 1);
+}
+
+TEST(TemporalFeedback, SameContentsPreserveGeneration)
+{
+    auto engine = std::make_unique<Engine>();
+    replaceRecord(*engine, 0, 1000);
+    // Prime Filter frequency, then install this exact record twice.
+    for (unsigned i = 0; i < 64; ++i)
+        engine->observe(TestPC, 0, 2000 + i);
+    replaceRecord(*engine, 0, 1000);
+    const auto first = engine->observe(TestPC, 0, 0);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(engine->feedback(first->reference, FeedbackKind::Timely));
+    const auto before = engine->inspect(first->reference);
+    ASSERT_TRUE(before);
+    replaceRecord(*engine, 0, 1000);
+    const auto after = engine->inspect(first->reference);
+    ASSERT_TRUE(after);
+    EXPECT_EQ(before->bits, after->bits);
+    EXPECT_GT(engine->counters.recordRefreshes, 0);
+}
+
+TEST(TemporalFeedback, WrapInvalidatesOwnersBeforeGenerationReuse)
+{
+    auto engine = std::make_unique<Engine>();
+    auto record = learnRecord(*engine);
+    auto owner = record.reference;
+    unsigned wraps = 0;
+    engine->setInvalidationHandler([&](unsigned slot) {
+        ++wraps;
+        if (owner.slot() == slot)
+            owner.settle();
+    });
+    for (unsigned i = 0; i < 65537 && !wraps; ++i)
+        replaceRecord(*engine, record.trigger, 1000 + (i & 1) * 100);
+    EXPECT_GT(wraps, 0);
+    EXPECT_TRUE(owner.settled());
+    EXPECT_GT(engine->counters.generationWraps, 0);
+}
+
+TEST(TemporalHash, DistinguishesAdjacentCompressedInstructions)
+{
+    for (uint64_t base : {0ULL, 0x10000ULL, 0x80000000ULL,
+                          0xffffffffffff0000ULL}) {
+        for (unsigned offset = 0; offset < 4096; offset += 4) {
+            EXPECT_NE(hashPC(base + offset), hashPC(base + offset + 2));
+            EXPECT_LT(hashPC(base + offset), 1ULL << 22);
+        }
+    }
+}
+
+TEST(TemporalReplacement, FirstUseControlsRripAndLookupDoesNotPromote)
+{
+    auto engine = std::make_unique<Engine>();
+    const auto record = learnRecord(*engine);
+    ASSERT_TRUE(engine->replacementPriority(record.reference));
+    EXPECT_EQ(*engine->replacementPriority(record.reference), 2);
+    engine->feedback(record.reference, FeedbackKind::Timely);
+    EXPECT_EQ(*engine->replacementPriority(record.reference), 0);
+    engine->feedback(record.reference, FeedbackKind::Late);
+    EXPECT_EQ(*engine->replacementPriority(record.reference), 1);
+    engine->observe(TestPC, 0, record.trigger);
+    EXPECT_EQ(*engine->replacementPriority(record.reference), 1);
+    engine->feedback(record.reference, FeedbackKind::Unused);
+    EXPECT_EQ(*engine->replacementPriority(record.reference), 3);
+    replaceRecord(*engine, record.trigger, 1000);
+    EXPECT_FALSE(engine->feedback(record.reference, FeedbackKind::Timely));
+    EXPECT_FALSE(engine->replacementPriority(record.reference));
+}
+
+TEST(TemporalReplacement, SameContentsKeepPriorityAndPcConfidence)
+{
+    auto engine = std::make_unique<Engine>();
+    engine->mark(TestPC, 0, 2);
+    for (unsigned i = 0; i < 64; ++i)
+        engine->observe(TestPC, 0, 2000 + i);
+    replaceRecord(*engine, 0, 1000);
+    const auto record = engine->observe(TestPC, 0, 0);
+    ASSERT_TRUE(record);
+    EXPECT_EQ(*engine->replacementPriority(record->reference), 2);
+    engine->feedback(record->reference, FeedbackKind::Timely);
+    replaceRecord(*engine, 0, 1000);
+    EXPECT_EQ(*engine->replacementPriority(record->reference), 0);
+    engine->visitTables([](unsigned, const auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        if constexpr (std::is_same_v<Entry, Confidence>)
+            for (const auto &set : table.data)
+                for (const auto &entry : set)
+                    if (entry.valid) {
+                        EXPECT_EQ(entry.issue, 32);
+                        EXPECT_EQ(entry.meta, 32);
+                    }
+    });
+}
+
+TEST(TemporalPlacement, FixedMappingKeepsPcAndContextIdentity)
+{
+    auto engine = std::make_unique<Engine>();
+    unsigned replays = 0;
+    for (unsigned i = 0; i < 4096; ++i) {
+        const unsigned pcIndex = (i / 32) % 2;
+        const uint64_t pc = TestPC + pcIndex * 2;
+        const int context = (i / 256) % 2;
+        const uint64_t base = 1000 + (pcIndex * 2 + context) * 100000;
+        engine->mark(pc, context, 1);
+        const auto record = engine->observe(pc, context, base + i % 16);
+        if (record) {
+            ++replays;
+            EXPECT_EQ(record->pc, hashPC(pc));
+            EXPECT_EQ(record->context, context);
+            for (auto line : record->lines) {
+                EXPECT_GE(line, base);
+                EXPECT_LT(line, base + 16);
+            }
+        }
+    }
+    EXPECT_GT(replays, 0);
+    engine->visitTables([](unsigned index, const auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        for (unsigned set = 0; set < table.data.size(); ++set) {
+            for (const auto &entry : table.data[set]) {
+                if (!entryValid(entry))
+                    continue;
+                uint64_t pc;
+                if constexpr (std::is_same_v<Entry, Filter>) {
+                    pc = restorePlacementTag<Engine::FILTER_SETS>(
+                        entry.pcTag, set);
+                } else if constexpr (std::is_same_v<Entry, Confidence>) {
+                    pc = restoreConfidenceTag(
+                        entry.pcTag, set);
+                } else if constexpr (std::is_same_v<Entry, Recorder>) {
+                    pc = restoreIndexTag<Engine::RECORDER_SETS>(
+                        entry.pcTag, set);
+                } else if constexpr (std::is_same_v<Entry, IndexedPCEntry>) {
+                    pc = restoreIndexTag<256>(entry.pcTag, set);
+                } else {
+                    pc = entry.pc;
+                }
+                EXPECT_TRUE(pc == hashPC(TestPC) || pc == hashPC(TestPC + 2));
+                EXPECT_TRUE(entry.context == 0 || entry.context == 1);
+                if constexpr (std::is_same_v<Entry, Filter>) {
+                    EXPECT_EQ(set, placementPC(pc) &
+                              (Engine::FILTER_SETS - 1));
+                } else if constexpr (std::is_same_v<Entry, Confidence>) {
+                    EXPECT_EQ(set, Engine::confidenceSet(pc));
+                } else if constexpr (std::is_same_v<Entry, Sample>) {
+                    const auto base = restoreIndexTag<Engine::SAMPLER_SETS>(
+                        entry.baseTag, set);
+                    EXPECT_GE(base, 1000);
+                    EXPECT_LT(base, 301016);
+                } else if constexpr (std::is_same_v<Entry, Recorder>) {
+                    EXPECT_EQ(set, pc & (Engine::RECORDER_SETS - 1));
+                } else if constexpr (std::is_same_v<Entry, MetaEntry>) {
+                    const auto trigger = restoreMetaTrigger<Engine::META_SETS>(
+                        entry.triggerTag, pc, set);
+                    const auto rotated = ((pc << 5) | (pc >> 37)) &
+                        ((1ULL << 42) - 1);
+                    EXPECT_EQ(set, (trigger ^ (trigger >> 10) ^
+                        (trigger >> 20) ^ (trigger >> 30) ^ rotated ^
+                        (pc >> 6)) % Engine::META_SETS);
+                } else {
+                    EXPECT_EQ(set, pc & 255);
+                }
+            }
+        }
+    });
+}
+
+TEST(TemporalPlacement, IndexedPcKeysRecoverEveryHashIdentity)
+{
+    for (uint64_t pc = 0; pc < (1ULL << 22); ++pc) {
+        ASSERT_EQ(restorePlacementTag<Engine::FILTER_SETS>(
+            indexTag<Engine::FILTER_SETS>(pc),
+            placementPC(pc) & (Engine::FILTER_SETS - 1)), pc);
+        ASSERT_EQ(restoreConfidenceTag(
+            indexTag<Engine::CONF_SETS>(pc),
+            Engine::confidenceSet(pc)), pc);
+        ASSERT_EQ(restoreIndexTag<Engine::RECORDER_SETS>(
+            indexTag<Engine::RECORDER_SETS>(pc),
+            pc & (Engine::RECORDER_SETS - 1)), pc);
+        ASSERT_EQ(restoreIndexTag<256>(indexTag<256>(pc), pc & 255), pc);
+    }
+}
+
+TEST(TemporalPlacement, IndexedSamplerPreservesAddressAndContext)
+{
+    auto engine = std::make_unique<Engine>();
+    constexpr uint64_t Limit = (1ULL << 42) - 1;
+    for (uint64_t line : std::array<uint64_t, 8>{
+             0, 1, 126, 127, 128, 129, Limit - 1, Limit})
+    {
+        for (int context : {0, 1}) {
+            // Reset only the Filter so each pair has the chosen base.
+            engine->visitTables([](unsigned, auto &table) {
+                using Entry = std::decay_t<decltype(table.data[0][0])>;
+                if constexpr (std::is_same_v<Entry, Filter>)
+                    for (auto &row : table.data)
+                        for (auto &entry : row)
+                            entry = {};
+            });
+            engine->observe(TestPC, context, line);
+            engine->observe(TestPC, context, line);
+            unsigned found = 0;
+            engine->visitTables([&](unsigned, const auto &table) {
+                using Entry = std::decay_t<decltype(table.data[0][0])>;
+                if constexpr (std::is_same_v<Entry, Sample>) {
+                    const unsigned set = line & (Engine::SAMPLER_SETS - 1);
+                    for (const auto &entry : table.data[set]) {
+                        if (!entry.valid || entry.context != context ||
+                            entry.baseTag != indexTag<Engine::SAMPLER_SETS>(line))
+                            continue;
+                        ++found;
+                        EXPECT_EQ(entry.target, line);
+                        EXPECT_EQ(entry.pc, hashPC(TestPC));
+                        EXPECT_EQ(restoreIndexTag<Engine::SAMPLER_SETS>(
+                            entry.baseTag, set), line);
+                    }
+                }
+            });
+            EXPECT_EQ(found, 1);
+        }
+    }
+}
+
+TEST(TemporalPlacement, RecorderVictimRestoresItsOwnPcBeforeInstall)
+{
+    auto engine = std::make_unique<Engine>();
+    const auto victimPc = hashPC(TestPC);
+    const unsigned set = victimPc & (Engine::RECORDER_SETS - 1);
+    uint64_t incomingPc = 0;
+    while ((hashPC(incomingPc) & (Engine::RECORDER_SETS - 1)) != set ||
+           hashPC(incomingPc) == victimPc ||
+           indexTag<Engine::RECORDER_SETS>(hashPC(incomingPc)) ==
+               indexTag<Engine::RECORDER_SETS>(victimPc) + 1)
+        incomingPc += 2;
+    const std::vector<uint64_t> targets{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    engine->visitTables([&](unsigned, auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        if constexpr (std::is_same_v<Entry, Recorder>) {
+            for (unsigned way = 0; way < Engine::RECORDER_WAYS; ++way) {
+                auto &entry = table.data[set][way];
+                entry.valid = true;
+                entry.pcTag = indexTag<Engine::RECORDER_SETS>(victimPc) + way;
+                entry.context = 0;
+                entry.roles = 3;
+                entry.trigger = 12345;
+                entry.lines = targets;
+            }
+        }
+    });
+    for (unsigned i = 0; i < 3; ++i)
+        engine->observe(incomingPc, 0, 999);
+    const auto installed = engine->peek(TestPC, 0, 12345);
+    ASSERT_TRUE(installed);
+    EXPECT_EQ(installed->pc, victimPc);
+    EXPECT_EQ(installed->roles, 3);
+    EXPECT_EQ(installed->lines, targets);
+    EXPECT_EQ(engine->counters.replacements, 1);
+    EXPECT_FALSE(engine->peek(incomingPc, 0, 12345));
+}
+
+TEST(TemporalPlacement, MetaTriggerRecoveryPreservesEveryLowBit)
+{
+    uint64_t random = 0x342abc;
+    constexpr uint64_t Limit = (1ULL << 42) - 1;
+    for (uint64_t high : std::array<uint64_t, 6>{
+             0, 1, 2, (1ULL << 24), (1ULL << 33) - 2, (1ULL << 33) - 1})
+    {
+        for (uint64_t low = 0; low < 512; ++low) {
+            const auto trigger = (high << 9) | low;
+            for (uint64_t pc : {0ULL, 1ULL, (1ULL << 22) - 1}) {
+                const unsigned set = metaHash(pc, trigger) % Engine::META_SETS;
+                ASSERT_EQ(restoreMetaTrigger<Engine::META_SETS>(
+                    metaTriggerTag<Engine::META_SETS>(trigger), pc, set), trigger);
+            }
+        }
+    }
+    for (unsigned i = 0; i < 100000; ++i) {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        const auto trigger = random & Limit;
+        const auto pc = (random >> 42) & ((1ULL << 22) - 1);
+        const unsigned set = metaHash(pc, trigger) % Engine::META_SETS;
+        ASSERT_EQ(restoreMetaTrigger<Engine::META_SETS>(
+            metaTriggerTag<Engine::META_SETS>(trigger), pc, set), trigger);
+    }
+}
+
+TEST(TemporalCompression, MetaReferenceKeepsAllCompletedLengthsAndInvalidity)
+{
+    MetaPoolRef invalid;
+    EXPECT_FALSE(invalid.valid());
+    EXPECT_FALSE(invalid.reference().valid());
+    EXPECT_EQ(invalid.reference().length, 0);
+    for (unsigned slot : {0U, 1U, 6143U, 18431U, 32766U}) {
+        for (unsigned length = 9; length <= 16; ++length) {
+            for (bool compact : {false, true}) {
+                const MetaPoolRef packed(PoolRef{slot, uint8_t(length), compact});
+                ASSERT_TRUE(packed.valid());
+                const auto reference = packed.reference();
+                EXPECT_EQ(reference.slot, slot);
+                EXPECT_EQ(reference.length, length);
+                EXPECT_EQ(reference.compact, compact);
+            }
+        }
+    }
+    EXPECT_THROW((MetaPoolRef(PoolRef{32767, 12, true})), std::invalid_argument);
+    EXPECT_THROW((MetaPoolRef(PoolRef{0, 8, true})), std::invalid_argument);
+    EXPECT_THROW((MetaPoolRef(PoolRef{0, 17, false})), std::invalid_argument);
+    EXPECT_FALSE(MetaPoolRef(PoolRef{PoolRef::Invalid, 12, true}).valid());
+}
+
+TEST(TemporalPlacement, MetaSeparatesSameSetTagsAndPreservesExistingHashAliases)
+{
+    auto engine = std::make_unique<Engine>();
+    const auto pc = hashPC(TestPC);
+    const unsigned set = metaHash(pc, 0) % Engine::META_SETS;
+    uint64_t other = 0;
+    for (uint64_t tag = 1; !other; ++tag) {
+        const auto trigger = restoreMetaTrigger<Engine::META_SETS>(tag, pc, set);
+        if (metaHash(pc, trigger) % Engine::META_SETS == set)
+            other = trigger;
+    }
+    for (unsigned i = 0; i < 64; ++i)
+        engine->observe(TestPC, 0, 10000 + i);
+    replaceRecord(*engine, 0, 100);
+    replaceRecord(*engine, other, 100000);
+    const auto first = engine->peek(TestPC, 0, 0);
+    const auto second = engine->peek(TestPC, 0, other);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    EXPECT_NE(first->lines, second->lines);
+    const uint64_t alias = TestPC ^ 2 ^ (1ULL << 23);
+    ASSERT_EQ(hashPC(alias), pc);
+    const auto aliased = engine->query(alias, 0, other);
+    ASSERT_TRUE(aliased);
+    EXPECT_EQ(aliased->pc, pc);
+    EXPECT_EQ(aliased->trigger, other);
+    EXPECT_EQ(aliased->lines, second->lines);
+    EXPECT_FALSE(engine->peek(TestPC, 1, other));
+    uint64_t unrelated = 0;
+    while (hashPC(unrelated) == pc ||
+           metaHash(hashPC(unrelated), other) % Engine::META_SETS != set)
+        unrelated += 2;
+    EXPECT_FALSE(engine->peek(unrelated, 0, other));
+}
+
+TEST(TemporalCompression, ExhaustedFullPoolRetainsMetaPayloadAndGeneration)
+{
+    auto engine = std::make_unique<Engine>();
+    for (unsigned i = 0; i < 64; ++i)
+        engine->observe(TestPC, 0, 10000 + i);
+    replaceRecord(*engine, 0, 100);
+    const auto before = engine->query(TestPC, 0, 0);
+    ASSERT_TRUE(before);
+    const auto state = engine->inspect(before->reference);
+    ASSERT_TRUE(state);
+    for (unsigned i = 0; i < Engine::FULL_SLOTS; ++i)
+        replaceRecord(*engine, 1000 + i, (1ULL << 35) + i * 16);
+    ASSERT_EQ(engine->recordPools().fullOccupancy(), Engine::FULL_SLOTS);
+    const auto installed = engine->counters.records;
+    const auto failures = engine->recordPools().failures;
+    replaceRecord(*engine, 0, 1ULL << 40);
+    const auto after = engine->peek(TestPC, 0, 0);
+    ASSERT_TRUE(after);
+    EXPECT_EQ(after->pc, before->pc);
+    EXPECT_EQ(after->trigger, before->trigger);
+    EXPECT_EQ(after->lines, before->lines);
+    ASSERT_TRUE(engine->inspect(before->reference));
+    EXPECT_EQ(engine->inspect(before->reference)->bits, state->bits);
+    EXPECT_EQ(engine->counters.records, installed);
+    EXPECT_EQ(engine->recordPools().failures, failures + 1);
+}
+
+TEST(TemporalEngine, FixedCapacitySupportsTheExistingRecordLengths)
+{
+    for (unsigned length = 9; length <= 16; ++length) {
+        auto engine = std::make_unique<Engine>(length);
+        engine->visitTables([](unsigned index, const auto &table) {
+            if (index == 4)
+                EXPECT_EQ(table.data.size() * table.data[0].size(), Engine::META_ENTRIES);
+        });
+        EXPECT_EQ(engine->recordPools().allocatedBytes(),
+            uint64_t(length) * (Engine::COMPACT_SLOTS * sizeof(uint16_t) +
+                                Engine::FULL_SLOTS * sizeof(uint64_t)));
+    }
+    EXPECT_THROW(Engine(8), std::invalid_argument);
+    EXPECT_THROW(Engine(17), std::invalid_argument);
+}
+
+TEST(TemporalCompression, SignedBoundariesAndCrossPageOrderAreLossless)
+{
+    RecordPools pools(12, 2, 2);
+    PoolRef reference;
+    const uint64_t trigger = 65536;
+    const std::vector<uint64_t> lines = {
+        trigger - 32768, trigger + 32767, trigger, trigger - 65,
+        trigger + 65, trigger - 1, trigger + 1, trigger + 4096,
+        trigger - 4096};
+    ASSERT_TRUE(pools.store(reference, trigger, lines));
+    EXPECT_TRUE(reference.compact);
+    EXPECT_EQ(pools.load(reference, trigger), lines);
+    EXPECT_EQ(pools.compactOccupancy(), 1);
+    EXPECT_EQ(pools.fullOccupancy(), 0);
+}
+
+TEST(TemporalCompression, OutOfRangeAndUint64LimitsUseFullAddresses)
+{
+    RecordPools pools(12, 2, 2);
+    PoolRef reference;
+    for (auto lines : {std::vector<uint64_t>{0, 32768},
+                       std::vector<uint64_t>{0, UINT64_MAX}}) {
+        ASSERT_TRUE(pools.store(reference, 0, lines));
+        EXPECT_FALSE(reference.compact);
+        EXPECT_EQ(pools.load(reference, 0), lines);
+    }
+    const std::vector<uint64_t> high = {UINT64_MAX, UINT64_MAX - 32768};
+    ASSERT_TRUE(pools.store(reference, UINT64_MAX, high));
+    EXPECT_TRUE(reference.compact);
+    EXPECT_EQ(pools.load(reference, UINT64_MAX), high);
+    EXPECT_EQ(pools.formatSwitches, 1);
+}
+
+TEST(TemporalCompression, SupportsEveryConfiguredRecordLength)
+{
+    for (unsigned length = 9; length <= 16; ++length) {
+        RecordPools pools(length, 1, 1);
+        PoolRef reference;
+        std::vector<uint64_t> lines;
+        for (unsigned n = 1; n <= length; ++n) {
+            lines.push_back(4000 + n * 2);
+            ASSERT_TRUE(pools.store(reference, 4000, lines));
+            EXPECT_EQ(pools.load(reference, 4000), lines);
+        }
+        lines.push_back(0);
+        EXPECT_THROW(pools.store(reference, 4000, lines), std::invalid_argument);
+    }
+}
+
+TEST(TemporalCompression, DecodeRejectsRelativeAddressOverflow)
+{
+    RecordPools pools(12, 1, 1);
+    PoolRef reference;
+    ASSERT_TRUE(pools.store(reference, 65536, {32768}));
+    EXPECT_THROW(pools.load(reference, 0), std::overflow_error);
+    ASSERT_TRUE(pools.store(reference, 65536, {98303}));
+    EXPECT_THROW(pools.load(reference, UINT64_MAX), std::overflow_error);
+}
+
+TEST(TemporalCompression, FullPoolsPreserveVictimAndReleasedSlotsAreReusable)
+{
+    RecordPools pools(12, 1, 1);
+    PoolRef compact, full, third;
+    ASSERT_TRUE(pools.store(compact, 100, {101, 102}));
+    ASSERT_TRUE(pools.store(full, 100, {100000, 1}));
+    EXPECT_FALSE(pools.store(third, 100, {103}));
+    EXPECT_FALSE(third.valid());
+    EXPECT_FALSE(pools.store(compact, 100, {1000000}));
+    EXPECT_EQ(pools.load(compact, 100), (std::vector<uint64_t>{101, 102}));
+    // A compact update can fall back to its already allocated full slot.
+    ASSERT_TRUE(pools.store(full, 100, {103, 104}));
+    EXPECT_FALSE(full.compact);
+    EXPECT_EQ(pools.load(full, 100), (std::vector<uint64_t>{103, 104}));
+    EXPECT_EQ(pools.compactOccupancy() + pools.fullOccupancy(), 2);
+
+    RecordPools switching(12, 1, 1);
+    PoolRef moving, reused;
+    ASSERT_TRUE(switching.store(moving, 100, {101}));
+    ASSERT_TRUE(switching.store(moving, 100, {100000}));
+    ASSERT_TRUE(switching.store(reused, 100, {102}));
+    EXPECT_EQ(switching.load(moving, 100), (std::vector<uint64_t>{100000}));
+    EXPECT_EQ(switching.load(reused, 100), (std::vector<uint64_t>{102}));
+}
+
+TEST(TemporalCompression, ExpandedSlotsPreserveFeedbackIdentity)
+{
+    auto engine = std::make_unique<Engine>();
+    const auto record = learnRecord(*engine);
+    EXPECT_TRUE(engine->inspect(record.reference));
+    EXPECT_TRUE(engine->feedback(record.reference, FeedbackKind::Timely));
+    const auto copy = engine->peek(TestPC, 0, record.trigger);
+    ASSERT_TRUE(copy);
+    EXPECT_EQ(copy->lines, record.lines);
+    RecordRef upper(24575, 32767);
+    upper.markSent();
+    upper.settle();
+    EXPECT_EQ(upper.slot(), 24575);
+    EXPECT_EQ(upper.generation(), 32767);
+    EXPECT_THROW(RecordRef(32768, 1), std::out_of_range);
+    EXPECT_THROW(RecordRef(0, 32768), std::out_of_range);
+}
+
+TEST(TemporalHash, EveryHalfwordIn22BitWindowIsUnique)
+{
+    std::vector<bool> seen(1 << 22);
+    for (uint64_t pc = 0; pc < (1ULL << 23); pc += 2) {
+        const auto hash = hashPC(pc);
+        ASSERT_LT(hash, seen.size());
+        ASSERT_FALSE(seen[hash]) << "PC " << pc;
+        seen[hash] = true;
+    }
+}
+
+TEST(TemporalHash, AlignedStridesReachEveryPcIndexedSet)
+{
+    for (const auto stride : {2, 4, 16, 64, 4096}) {
+        std::array<unsigned, 256> counts{};
+        for (uint64_t i = 0; i < 65536; ++i)
+            ++counts[hashPC(0x400000 + i * stride) & 255];
+        const auto min = *std::min_element(counts.begin(), counts.end());
+        const auto max = *std::max_element(counts.begin(), counts.end());
+        EXPECT_GT(min, 0) << stride;
+        EXPECT_LE(max, 2 * min) << stride;
+    }
+}
+
+TEST(TemporalRoles, HalfwordPcsAndContextsStayIndependent)
+{
+    auto engine = std::make_unique<Engine>();
+    engine->mark(0x1000, 0, 1);
+    engine->mark(0x1002, 0, 2);
+    EXPECT_EQ(engine->roles(0x1000, 0), 1);
+    EXPECT_EQ(engine->roles(0x1002, 0), 2);
+    EXPECT_EQ(engine->roles(0x1000, 1), 0);
+    engine->mark(0x1000, 1, 2);
+    EXPECT_EQ(engine->roles(0x1000, 0),
+              Engine::ROLE_WAYS == 1 ? 0 : 1);
+    EXPECT_EQ(engine->roles(0x1000, 1), 2);
+    const auto oldContext =
+        engine->confidenceForHash(hashPC(0x1000), 0, false);
+    const auto newContext =
+        engine->confidenceForHash(hashPC(0x1000), 1, false);
+    ASSERT_TRUE(oldContext);
+    ASSERT_TRUE(newContext);
+    EXPECT_TRUE(oldContext->dependent);
+    EXPECT_TRUE(newContext->dependent);
+    engine->mark(0x1000, 0, 2);
+    EXPECT_EQ(engine->roles(0x1000, 0),
+              Engine::ROLE_WAYS == 1 ? 2 : 3);
+}
+
+TEST(TemporalTables, ReadMissDoesNotEvictOrAllocate)
+{
+    Table<PCEntry, 1, 2> table;
+    for (uint64_t pc : {2, 4}) {
+        bool hit;
+        auto &entry = table.access(0,
+            [pc](const auto &e) { return e.pc == pc; }, hit);
+        EXPECT_FALSE(hit);
+        entry.valid = true;
+        entry.pc = pc;
+    }
+    bool hit;
+    table.access(0, [](const auto &e) { return e.pc == 6; }, hit, false);
+    EXPECT_FALSE(hit);
+    EXPECT_EQ(table.setEvictions[0], 0);
+    EXPECT_TRUE(table.data[0][0].valid);
+    EXPECT_TRUE(table.data[0][1].valid);
+    table.access(0, [](const auto &e) { return e.pc == 6; }, hit);
+    EXPECT_EQ(table.setEvictions[0], 1);
+    EXPECT_EQ(table.setAccesses[0], 4);
+}
+
+TEST(TemporalEngine, RepeatedSequenceProducesContextLocalReplay)
+{
+    auto engine = std::make_unique<Engine>();
+    bool replay = false;
+    for (unsigned i = 0; i < 1024; ++i) {
+        const auto output = engine->observe(0x1002, 0, i % 16);
+        if (output) {
+            replay = true;
+            EXPECT_EQ(output->context, 0);
+            EXPECT_FALSE(output->lines.empty());
+            EXPECT_LE(output->lines.size(), 12);
+        }
+    }
+    EXPECT_TRUE(replay);
+    EXPECT_GT(engine->counters.records, 0);
+    EXPECT_FALSE(engine->observe(0x1002, 1, 0));
+}
+
+TEST(TemporalEngine, MeasureAllTablesWithHalfwordPcTraffic)
+{
+    auto engine = std::make_unique<Engine>();
+    for (uint64_t index = 0; index < 4096; ++index) {
+        const uint64_t pc = 0x400000 + index * 2;
+        engine->mark(pc, 0, 1);
+        for (uint64_t i = 0; i < 64; ++i)
+            engine->observe(pc, 0, (index * 131 + i * 17) & 16383);
+    }
+    engine->visitTables([](unsigned index, const auto &table) {
+        const auto used = std::count_if(table.setAccesses.begin(),
+            table.setAccesses.end(), [](auto count) { return count != 0; });
+        EXPECT_GE(used, table.data.size() * 9 / 10) << index;
+        for (const auto &set : table.data) {
+            const auto occupied = std::count_if(set.begin(), set.end(),
+                [](const auto &entry) { return entryValid(entry); });
+            EXPECT_LE(occupied, set.size());
+        }
+    });
+}
+
+TEST(TemporalOutcome, FirstLoadAndResidencyAreIndependentOfLegacySettlement)
+{
+    RecordRef legacy(1, 1);
+    OutcomeState outcome;
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Sent), OutcomeState::Send);
+    legacy.settle(); // A store or another legacy terminal event.
+    EXPECT_EQ(outcome.advance(OutcomeEvent::HitReady),
+              OutcomeState::Useful | OutcomeState::Timely);
+    EXPECT_TRUE(legacy.settled());
+    EXPECT_TRUE(outcome.resolved());
+    EXPECT_EQ(outcome.advance(OutcomeEvent::HitReady), 0);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Late), 0);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Evicted), 0);
+}
+
+TEST(TemporalOutcome, UnsentEventsDoNotCreditAndEarlyLateSendIsCountedOnce)
+{
+    OutcomeState outcome;
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Late), 0);
+    EXPECT_FALSE(outcome.sent());
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Sent),
+              OutcomeState::Send | OutcomeState::Late);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Sent), 0);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::HitReady), OutcomeState::Useful);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Evicted), 0);
+}
+
+TEST(TemporalOutcome, LateMshrAloneIsNotAProvenLoadHit)
+{
+    OutcomeState outcome;
+    outcome.advance(OutcomeEvent::Sent);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Late), OutcomeState::Late);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Evicted), OutcomeState::Unused);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::HitReady), 0);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Evicted), 0);
+}
+
+TEST(TemporalOutcome, DataNotReadyHitIsUsefulButNotTimely)
+{
+    OutcomeState outcome;
+    outcome.advance(OutcomeEvent::Sent);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::HitDelayed),
+              OutcomeState::Useful | OutcomeState::Late);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::HitReady), 0);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Evicted), 0);
+}
+
+TEST(TemporalOutcome, EvictionBeforeSendRetainsPendingOutcome)
+{
+    OutcomeState outcome;
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Evicted), 0);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::Sent),
+              OutcomeState::Send | OutcomeState::Unused);
+    EXPECT_EQ(outcome.advance(OutcomeEvent::HitReady), 0);
+}
+
+TEST(TemporalConfidence, DependenceIsStickyPerEntryAndContextSpecific)
+{
+    auto engine = std::make_unique<Engine>();
+    engine->mark(TestPC, 0, 1);
+    engine->mark(TestPC + 2, 0, 2);
+    const auto a = engine->confidenceForHash(hashPC(TestPC), 0, false);
+    const auto b = engine->confidenceForHash(hashPC(TestPC + 2), 0, false);
+    ASSERT_TRUE(a);
+    ASSERT_TRUE(b);
+    EXPECT_TRUE(a->dependent);
+    EXPECT_TRUE(b->dependent);
+    EXPECT_FALSE(engine->confidenceForHash(hashPC(TestPC), 1, false));
+    engine->visitTables([](unsigned index, auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        if constexpr (std::is_same_v<Entry, IndexedPCEntry>)
+            if (index == 0)
+                for (auto &set : table.data)
+                    for (auto &entry : set)
+                        entry = {};
+    });
+    EXPECT_EQ(engine->roles(TestPC, 0), 0);
+    EXPECT_TRUE(engine->confidenceForHash(hashPC(TestPC), 0, false)->dependent);
+    engine->outcome(hashPC(TestPC), 1, OutcomeState::Send);
+    EXPECT_FALSE(engine->confidenceForHash(hashPC(TestPC), 1, false)->dependent);
+}
+
+TEST(TemporalConfidence, NewEntryResetsScoresWithoutChangingLegacyCredits)
+{
+    auto engine = std::make_unique<Engine>();
+    const auto pc = hashPC(TestPC);
+    engine->mark(TestPC, 0, 2);
+    engine->outcome(pc, 0, OutcomeState::Send);
+    engine->outcome(pc, 0, OutcomeState::Useful | OutcomeState::Timely);
+    const auto c = engine->confidenceForHash(pc, 0, false);
+    ASSERT_TRUE(c);
+    EXPECT_EQ(c->usefulness, 33);
+    EXPECT_EQ(c->timeliness, 33);
+    EXPECT_EQ(c->sentEvidence, 1);
+    EXPECT_EQ(c->issue, 32);
+    EXPECT_EQ(c->meta, 32);
+    engine->visitTables([](unsigned index, auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        if constexpr (std::is_same_v<Entry, Confidence>)
+            if (index == 5)
+                for (auto &set : table.data)
+                    for (auto &entry : set)
+                        entry = {};
+    });
+    engine->outcome(pc, 0, OutcomeState::Send);
+    const auto reset = engine->confidenceForHash(pc, 0, false);
+    ASSERT_TRUE(reset);
+    EXPECT_TRUE(reset->dependent); // Still in the bounded role table.
+    EXPECT_EQ(reset->usefulness, 31);
+    EXPECT_EQ(reset->sentEvidence, 1);
+}
+
+TEST(TemporalConfidence, EffectScoresSaturateAndDoNotGateTraining)
+{
+    auto engine = std::make_unique<Engine>();
+    for (unsigned i = 0; i < 100; ++i)
+        engine->outcome(hashPC(TestPC), 0, OutcomeState::Send);
+    auto c = engine->confidenceForHash(hashPC(TestPC), 0, false);
+    ASSERT_TRUE(c);
+    EXPECT_EQ(c->usefulness, 0);
+    EXPECT_EQ(c->timeliness, 0);
+    EXPECT_EQ(c->sentEvidence, 15);
+    for (unsigned i = 0; i < 100; ++i)
+        engine->outcome(hashPC(TestPC), 0,
+                        OutcomeState::Useful | OutcomeState::Timely);
+    c = engine->confidenceForHash(hashPC(TestPC), 0, false);
+    EXPECT_EQ(c->usefulness, 63);
+    EXPECT_EQ(c->timeliness, 63);
+    EXPECT_EQ(c->issue, 32);
+    EXPECT_EQ(c->meta, 32);
+    EXPECT_TRUE(learnRecord(*engine).reference.bits != 0xffffffff);
+}
+
+TEST(TemporalHash, ZeroHashIsAValidStoredTriggerIdentity)
+{
+    constexpr uint64_t pc = (1ULL << 23) + 2;
+    ASSERT_EQ(hashPC(pc), 0);
+    auto engine = std::make_unique<Engine>();
+    engine->mark(pc, 0, 1);
+    bool replayed = false;
+    for (unsigned i = 0; i < 2048; ++i) {
+        const auto replay = engine->observe(pc, 0, i % 16);
+        if (replay) {
+            EXPECT_EQ(replay->pc, 0);
+            replayed = true;
+        }
+    }
+    EXPECT_TRUE(replayed);
+    ASSERT_TRUE(engine->confidenceForHash(0, 0, false));
+    EXPECT_TRUE(engine->confidenceForHash(0, 0, false)->dependent);
+}
+
+TEST(TemporalTraining, BypassUsesFeedbackAndKeepsUnmarkedFallback)
+{
+    auto engine = std::make_unique<Engine>();
+    for (unsigned i = 0; i < 4096; ++i)
+        engine->observe(TestPC, 0, i % 128);
+    EXPECT_EQ(engine->counters.bypassPairs, 0);
+    for (unsigned i = 0; i < 32; ++i)
+        engine->outcome(hashPC(TestPC), 0,
+            OutcomeState::Send | OutcomeState::Useful | OutcomeState::Timely);
+    const auto before = engine->counters.bypassPairs;
+    for (unsigned i = 0; i < 4096; ++i)
+        engine->observe(TestPC, 0, i % 128);
+    EXPECT_GT(engine->counters.bypassPairs, before);
+    const auto installed = engine->counters.records;
+    for (unsigned i = 0; i < 4096; ++i)
+        engine->observe(TestPC + 2, 0, 100000 + i % 128);
+    EXPECT_GT(engine->counters.records, installed);
+    EXPECT_EQ(engine->samplerSets(), Engine::SAMPLER_SETS);
+    EXPECT_EQ(engine->roles(TestPC + 2, 0), 0);
+}
+
+TEST(TemporalTraining, LateHistoryAndOtherContextsKeepSamplerValidation)
+{
+    auto engine = std::make_unique<Engine>();
+    engine->mark(TestPC, 0, 3);
+    for (unsigned i = 0; i < 64; ++i)
+        engine->outcome(hashPC(TestPC), 0,
+            OutcomeState::Send | OutcomeState::Useful);
+    for (unsigned i = 0; i < 4096; ++i)
+        engine->observe(TestPC, 0, i % 128);
+    EXPECT_EQ(engine->counters.bypassPairs, 0);
+    EXPECT_GT(engine->counters.samplerWrites, 0);
+    for (unsigned i = 0; i < 64; ++i)
+        engine->outcome(hashPC(TestPC), 0,
+            OutcomeState::Send | OutcomeState::Useful | OutcomeState::Timely);
+    const auto before = engine->counters.bypassPairs;
+    for (unsigned i = 0; i < 4096; ++i)
+        engine->observe(TestPC, 1, i % 128);
+    EXPECT_EQ(engine->counters.bypassPairs, before);
+    for (unsigned i = 0; i < 4096; ++i)
+        engine->observe(TestPC, 0, i % 128);
+    EXPECT_GT(engine->counters.bypassPairs, before);
+}
+
+TEST(TemporalTraining, SaturatedPairKeepsRecorderInputWithoutRewritingSample)
+{
+    for (unsigned length = 9; length <= 16; ++length) {
+        auto engine = std::make_unique<Engine>(length);
+        for (unsigned i = 0; i < 32; ++i)
+            engine->observe(TestPC, 0, 77);
+        EXPECT_EQ(engine->counters.filterHits, 31);
+        EXPECT_EQ(engine->counters.pairs, 30);
+        EXPECT_EQ(engine->counters.samplerWrites, 8);
+        EXPECT_EQ(engine->counters.samplerWriteSkips, 23);
+        EXPECT_EQ(engine->counters.bypassPairs, 0);
+        engine->visitTables([](unsigned index, const auto &table) {
+            using Entry = std::decay_t<decltype(table.data[0][0])>;
+            for (const auto &set : table.data) {
+                for (const auto &entry : set) {
+                    if (!entryValid(entry))
+                        continue;
+                    if constexpr (std::is_same_v<Entry, Sample>) {
+                        EXPECT_EQ(entry.baseTag,
+                                  indexTag<Engine::SAMPLER_SETS>(77));
+                        EXPECT_EQ(entry.target, 77);
+                        EXPECT_EQ(entry.matches, 7);
+                    } else if constexpr (std::is_same_v<Entry, Filter>) {
+                        EXPECT_EQ(entry.count, 31);
+                        EXPECT_EQ(entry.last, 77);
+                    } else if constexpr (std::is_same_v<Entry, Recorder>) {
+                        if (index == 3) {
+                            EXPECT_EQ(entry.trigger, 77);
+                            EXPECT_EQ(entry.lines,
+                                      (std::vector<uint64_t>{77}));
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+TEST(TemporalTraining, ChangedRolesAndTargetsStillUpdateSaturatedSample)
+{
+    auto engine = std::make_unique<Engine>();
+    for (unsigned i = 0; i < 32; ++i)
+        engine->observe(TestPC, 0, 77);
+    const auto writes = engine->counters.samplerWrites;
+    const auto skips = engine->counters.samplerWriteSkips;
+    engine->mark(TestPC, 0, 1);
+    engine->observe(TestPC, 0, 77);
+    EXPECT_EQ(engine->counters.samplerWrites, writes + 1);
+    EXPECT_EQ(engine->counters.samplerWriteSkips, skips);
+    engine->observe(TestPC, 0, 77);
+    EXPECT_EQ(engine->counters.samplerWriteSkips, skips + 1);
+    engine->observe(TestPC, 0, 78);
+    EXPECT_EQ(engine->counters.samplerWrites, writes + 2);
+    engine->visitTables([](unsigned, const auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        if constexpr (std::is_same_v<Entry, Sample>) {
+            for (unsigned set = 0; set < table.data.size(); ++set) {
+                for (const auto &entry : table.data[set]) {
+                    if (entry.valid &&
+                        restoreIndexTag<Engine::SAMPLER_SETS>(
+                            entry.baseTag, set) == 77)
+                    {
+                        EXPECT_EQ(entry.target, 78);
+                        EXPECT_EQ(entry.matches, 6);
+                        EXPECT_EQ(entry.roles, 1);
+                    }
+                }
+            }
+        }
+    });
+}
+
+TEST(TemporalTraining, SaturatedHistoryDoesNotSuppressOtherContextTraining)
+{
+    auto engine = std::make_unique<Engine>();
+    for (unsigned i = 0; i < 32; ++i)
+        engine->observe(TestPC, 0, 77);
+    const auto writes = engine->counters.samplerWrites;
+    const auto skips = engine->counters.samplerWriteSkips;
+    engine->observe(TestPC, 1, 77);
+    engine->observe(TestPC, 1, 77);
+    EXPECT_EQ(engine->counters.samplerWrites, writes + 1);
+    EXPECT_EQ(engine->counters.samplerWriteSkips, skips);
+    for (unsigned i = 0; i < 2048; ++i)
+        engine->observe(TestPC, 1, 1000 + i % 16);
+    EXPECT_TRUE(engine->peek(TestPC, 1, 1000));
+    EXPECT_EQ(engine->roles(TestPC, 1), 0);
+}
+
+TEST(TemporalConfidence, ConflictsRecreateOnlyTheMatchingPcAndContext)
+{
+    auto engine = std::make_unique<Engine>();
+    std::vector<uint64_t> collisions{TestPC};
+    const auto set = Engine::confidenceSet(hashPC(TestPC));
+    for (uint64_t pc = TestPC + 2; collisions.size() <= Engine::CONF_WAYS;
+         pc += 2) {
+        if (Engine::confidenceSet(hashPC(pc)) == set)
+            collisions.push_back(pc);
+    }
+    engine->mark(TestPC, 0, 3);
+    for (unsigned i = 0; i < 64; ++i)
+        engine->outcome(hashPC(TestPC), 0,
+            OutcomeState::Send | OutcomeState::Useful | OutcomeState::Timely);
+    for (unsigned i = 1; i < collisions.size(); ++i)
+        engine->outcome(hashPC(collisions[i]), 1, OutcomeState::Send);
+    EXPECT_FALSE(engine->confidenceForHash(hashPC(TestPC), 0, false));
+    const auto other = engine->confidenceForHash(hashPC(collisions.back()),
+                                                1, false);
+    ASSERT_TRUE(other);
+    EXPECT_FALSE(other->dependent);
+    EXPECT_EQ(other->usefulness, 31);
+    engine->outcome(hashPC(TestPC), 0, OutcomeState::Send);
+    const auto reset = engine->confidenceForHash(hashPC(TestPC), 0, false);
+    ASSERT_TRUE(reset);
+    EXPECT_TRUE(reset->dependent);
+    EXPECT_EQ(reset->usefulness, 31);
+    EXPECT_EQ(reset->sentEvidence, 1);
+    EXPECT_FALSE(engine->confidenceForHash(hashPC(TestPC), 1, false));
+}
+
+TEST(LldpAddressKeys, RecoversEveryByteOffsetWithAndWithoutPcSalt)
+{
+    constexpr uint64_t Limit = (1ULL << 56) - 1;
+    for (uint64_t high : std::array<uint64_t, 6>{
+             0, 1, 2, 1ULL << 40, Limit - 1, Limit})
+    {
+        for (unsigned low = 0; low < 256; ++low) {
+            const uint64_t address = (high << 8) | low;
+            for (uint64_t salt : std::array<uint64_t, 6>{
+                     0, 1, 63, 255, 0x123456789abcdef0ULL, UINT64_MAX})
+            {
+                const unsigned set = gem5::lldp::addressSet<256>(address ^ salt);
+                ASSERT_EQ(gem5::lldp::restoreAddressTag<256>(
+                    gem5::lldp::addressTag<256>(address), set, salt), address);
+            }
+        }
+    }
+}
+
+TEST(LldpAddressKeys, PreservesFullByteAddressAtSmallerSetCounts)
+{
+    uint64_t random = 0x342cc03;
+    for (unsigned i = 0; i < 100000; ++i) {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        const auto salt = random ^ (random >> 19);
+        const auto set64 = gem5::lldp::addressSet<64>(random ^ salt);
+        const auto set128 = gem5::lldp::addressSet<128>(random ^ salt);
+        const auto set256 = gem5::lldp::addressSet<256>(random ^ salt);
+        ASSERT_EQ(gem5::lldp::restoreAddressTag<64>(
+            gem5::lldp::addressTag<64>(random), set64, salt), random);
+        ASSERT_EQ(gem5::lldp::restoreAddressTag<128>(
+            gem5::lldp::addressTag<128>(random), set128, salt), random);
+        ASSERT_EQ(gem5::lldp::restoreAddressTag<256>(
+            gem5::lldp::addressTag<256>(random), set256, salt), random);
+    }
+}
+
+TEST(LldpProducerValues, RejectsOldWritesAcrossAllReusedSlots)
+{
+    using namespace gem5::lldp;
+    const auto index = Chain::start(0x1002);
+    auto chain = index.extendRegister("sh1add", index, {});
+    constexpr unsigned depth = 120;
+    ProducerValues values(depth);
+    for (unsigned i = 0; i < depth; ++i) {
+        values.allocate(i, i + 1);
+        values.write(i, i + 1, i);
+    }
+    for (unsigned i = 0; i < depth; ++i) {
+        chain.producerLq = i;
+        chain.producerSeq = i + 1;
+        ASSERT_EQ(values.infer(chain, 1024 + 2 * i, 0), 1024);
+        values.allocate(i + depth, i + depth + 1);
+        values.write(i + depth, i + depth + 1, i + 1);
+        values.write(i, i + 1, 0);
+        EXPECT_FALSE(values.infer(chain, 1024 + 2 * i, 0));
+        chain.producerLq += depth;
+        chain.producerSeq += depth;
+        EXPECT_EQ(values.infer(chain, 1026 + 2 * i, 0), 1024);
+    }
+}
+
+TEST(LldpReplayDescriptor, PreservesEligibilityLengthAndOperationSnapshots)
+{
+    using namespace gem5::lldp;
+    const std::array<uint32_t, 9> lengths = {
+        0, 1, 2, 3, 4, 7, 255, UINT32_MAX - 1, UINT32_MAX};
+    for (const auto length : lengths) {
+        for (unsigned flags = 0; flags < 16; ++flags) {
+            for (uint32_t dual : {0U, 1U, 2U, UINT32_MAX}) {
+                Chain chain = Chain::start(0x1002);
+                chain.length = length;
+                chain.valid = flags & 1;
+                chain.replayable = flags & 2;
+                chain.producerFloating = flags & 4;
+                chain.producerSeq = (flags & 8) ? UINT64_MAX : 0;
+                chain.dualSrcRegisterOps = dual;
+                chain.ops[0] = decodeOperation("addi", -2048);
+                chain.ops[1] = decodeOperation("sraiw", 31);
+                ReplayDescriptor descriptor(chain);
+                EXPECT_EQ(descriptor.trainable(), chain.trainable());
+                EXPECT_EQ(descriptor.observedLength, length);
+                EXPECT_EQ(descriptor.producerFloating,
+                          chain.producerFloating);
+                for (unsigned i = 0; i < 2; ++i) {
+                    EXPECT_EQ(descriptor.ops[i].op, chain.ops[i].op);
+                    EXPECT_EQ(descriptor.ops[i].word, chain.ops[i].word);
+                    EXPECT_EQ(descriptor.ops[i].replayable,
+                              chain.ops[i].replayable);
+                    EXPECT_EQ(descriptor.observedImmediates[i],
+                              chain.ops[i].imm);
+                }
+                EXPECT_EQ(descriptor.replayLength,
+                          chain.trainable() ? length : 0);
+                chain.ops[0].imm = 123;
+                chain.producerPC = 0;
+                EXPECT_EQ(descriptor.ops[0].imm, -2048);
+            }
+        }
+    }
+}
+
+TEST(LldpReplayDescriptor, ReplaysIdenticalSignedAndWordOperations)
+{
+    using namespace gem5::lldp;
+    const std::array<const char *, 10> names = {
+        "addi", "addiw", "slli", "slliw", "srli", "srliw", "srai",
+        "sraiw", "andi", "xori"};
+    for (const auto name : names) {
+        for (int64_t imm : {-2048, -1, 0, 1, 31, 32, 63, 2047}) {
+            auto chain = Chain::start(0x1002).extend(decodeOperation(name, imm));
+            const ReplayDescriptor descriptor(chain);
+            ASSERT_TRUE(descriptor.trainable());
+            for (uint64_t input : {0ULL, 1ULL, 0x7fffffffULL, 0x80000000ULL,
+                                   0xffffffffffffffffULL})
+            {
+                auto expected = input;
+                auto actual = input;
+                for (unsigned i = 0; i + 1 < chain.length; ++i)
+                    ASSERT_TRUE(apply(chain.ops[i], expected));
+                for (unsigned i = 0; i + 1 < descriptor.replayLength; ++i)
+                    ASSERT_TRUE(apply(descriptor.ops[i], actual));
+                EXPECT_EQ(actual, expected);
+            }
+        }
+    }
+    ReplayDescriptor empty;
+    EXPECT_FALSE(empty.trainable());
+}
+
+TEST(LldpLoadDescriptor, ImmediatePartsPreserveNegativeFloorAndBoundaries)
+{
+    using namespace gem5::lldp;
+    for (int64_t immediate = -4096; immediate <= 4096; ++immediate) {
+        const auto line = immediate >= 0 ? immediate / 64 :
+            -(((-immediate + 63) / 64));
+        EXPECT_EQ(immediateLine(immediate), line);
+        EXPECT_EQ(immediateOffset(immediate), uint64_t(immediate) & 63);
+        EXPECT_EQ(immediateLine(immediate) * 64 +
+                  immediateOffset(immediate), immediate);
+    }
+    EXPECT_EQ(immediateLine(INT64_MIN), INT64_MIN / 64);
+    EXPECT_EQ(immediateOffset(INT64_MIN), 0);
+    EXPECT_EQ(immediateLine(INT64_MAX), INT64_MAX / 64);
+    EXPECT_EQ(immediateOffset(INT64_MAX), 63);
+}
+
+TEST(LldpReplayOperation, ExhaustiveSignedPayloadAndReplay)
+{
+    using namespace gem5::lldp;
+    const std::array<const char *, 21> names = {
+        "addi", "addiw", "slli", "slliw", "srli", "srliw", "srai",
+        "sraiw", "andi", "ori", "xori", "c_addi", "c_addiw", "c_slli",
+        "c_srli", "c_srai", "c_andi", "c_addi4spn", "c_addi16sp",
+        "addi4spn", "addi16sp"};
+    for (const auto name : names) {
+        for (int64_t imm = -2048; imm <= 2047; ++imm) {
+            const auto original = decodeOperation(name, imm);
+            auto chain = Chain::start(0x1002).extend(original);
+            const ReplayDescriptor descriptor(chain);
+            ASSERT_TRUE(descriptor.trainable());
+            ASSERT_EQ(descriptor.ops[0].imm, imm);
+            ASSERT_EQ(descriptor.observedImmediates[0], imm);
+            for (uint64_t input : {0ULL, 1ULL, 0x7fffffffULL, 0x80000000ULL,
+                    0x8000000000000000ULL, 0xffffffffffffffffULL}) {
+                auto expected = input;
+                auto actual = input;
+                ASSERT_TRUE(apply(original, expected));
+                ASSERT_TRUE(apply(descriptor.ops[0], actual));
+                ASSERT_EQ(actual, expected);
+            }
+        }
+    }
+}
+
+TEST(LldpReplayOperation, RejectsActiveOutOfDomainWithoutInvalidReplay)
+{
+    using namespace gem5::lldp;
+    for (int64_t imm : {INT64_MIN, int64_t(-2049), int64_t(2048), INT64_MAX}) {
+        auto chain = Chain::start(2).extend(decodeOperation("addi", imm));
+        EXPECT_FALSE(ReplayDescriptor::canEncode(chain));
+        const ReplayDescriptor descriptor(chain);
+        EXPECT_FALSE(descriptor.trainable());
+        EXPECT_EQ(descriptor.observedImmediates[0], imm);
+        chain = chain.extendDependencyOnly(SourceForm::DualRegister);
+        EXPECT_TRUE(ReplayDescriptor::canEncode(chain));
+        const ReplayDescriptor dependency(chain);
+        EXPECT_FALSE(dependency.trainable());
+        EXPECT_EQ(dependency.observedImmediates[0], imm);
+    }
+}
+
+TEST(LldpReplayOperation, PreservesUnsupportedAndUnusedObservations)
+{
+    using namespace gem5::lldp;
+    for (const auto name : {"lui", "c_lui", "mul", "sub", "slli_uw"}) {
+        auto chain = Chain::start(2).extend(decodeOperation(name, INT64_MIN));
+        EXPECT_TRUE(ReplayDescriptor::canEncode(chain));
+        const ReplayDescriptor descriptor(chain);
+        EXPECT_FALSE(descriptor.trainable());
+        EXPECT_EQ(descriptor.ops[0].op, chain.ops[0].op);
+        EXPECT_EQ(descriptor.ops[0].word, chain.ops[0].word);
+        EXPECT_EQ(descriptor.ops[0].replayable, chain.ops[0].replayable);
+        EXPECT_EQ(descriptor.observedImmediates[0], INT64_MIN);
+        chain.ops[0].imm = 42;
+        EXPECT_EQ(descriptor.observedImmediates[0], INT64_MIN);
+    }
+    auto direct = Chain::start(2);
+    direct.ops[0] = decodeOperation("addi", INT64_MAX);
+    EXPECT_TRUE(ReplayDescriptor::canEncode(direct));
+    EXPECT_TRUE(ReplayDescriptor(direct).trainable());
+}
+
+TEST(TemporalConfidence, SeparateNearbyGapLoadsAndKeepFeedbackLocal)
+{
+    Engine engine;
+    const std::array<uint64_t, 9> pcs = {
+        0x12ec0, 0x12ec8, 0x12ed4, 0x12ee2, 0x12ee4, 0x12ee6, 0x12ef8,
+        0x12f4e, 0x26c8}; // Same set or same tag as the first load.
+    const std::array<unsigned, 9> sets = {46, 42, 36, 63, 60, 61, 50, 46, 26};
+    for (unsigned i = 0; i < pcs.size(); ++i) {
+        const auto hash = hashPC(pcs[i]);
+        if (i < 7) {
+            ASSERT_EQ(placementPC(hash) & (Engine::CONF_SETS - 1), 10);
+        }
+        EXPECT_EQ(Engine::confidenceSet(hash), sets[i]);
+        engine.mark(pcs[i], 0, 1);
+        engine.issued(pcs[i], 0, 1);
+    }
+    engine.useful(pcs[0], 0);
+    for (unsigned i = 0; i < pcs.size(); ++i) {
+        const auto hash = hashPC(pcs[i]);
+        const auto entry = engine.confidenceForHash(hash, 0);
+        ASSERT_TRUE(entry);
+        EXPECT_EQ(entry->issue, i == 0 ? 32 : 31);
+        EXPECT_FALSE(engine.confidenceForHash(hash, 1));
+    }
+}
+
+TEST(TemporalAccuracy, ExactBoundaryAndCooldown)
+{
+    AccuracyMonitor monitor(true, 1000, 800, 100000);
+    // Match TPMonitorTest: a healthy window with 799 unused lines.
+    for (unsigned i = 0; i < 999; ++i)
+        EXPECT_EQ(monitor.observe(i, i < 201), AccuracyMonitor::None);
+    EXPECT_EQ(monitor.observe(999, false), AccuracyMonitor::Healthy);
+    // The 800th unused line arrives early. Wait for the last outcome.
+    for (unsigned i = 0; i < 999; ++i)
+        EXPECT_EQ(monitor.observe(1000 + i, i >= 800), AccuracyMonitor::None);
+    EXPECT_FALSE(monitor.paused(1998));
+    EXPECT_EQ(monitor.observe(1999, true), AccuracyMonitor::Disable);
+    EXPECT_TRUE(monitor.paused(1999));
+    EXPECT_EQ(monitor.pausedCycles(2008), 9);
+    EXPECT_TRUE(monitor.paused(101998));
+    EXPECT_EQ(monitor.observe(101998, false), AccuracyMonitor::None);
+    EXPECT_FALSE(monitor.paused(101999));
+    EXPECT_EQ(monitor.pausedCycles(102000), 100000);
+    for (unsigned i = 0; i < 999; ++i)
+        EXPECT_EQ(monitor.observe(101999 + i, false), AccuracyMonitor::None);
+    EXPECT_EQ(monitor.observe(102998, false), AccuracyMonitor::Disable);
+}
+
+TEST(TemporalAccuracy, DisabledAndInvalidParameters)
+{
+    AccuracyMonitor monitor(false, 4, 3, 10);
+    for (unsigned i = 0; i < 16; ++i) {
+        EXPECT_EQ(monitor.observe(i, false), AccuracyMonitor::None);
+        EXPECT_FALSE(monitor.paused(i));
+    }
+    EXPECT_THROW(AccuracyMonitor(true, 4, 5, 10), std::invalid_argument);
+    EXPECT_THROW(AccuracyMonitor(true, 4, 3, 0), std::invalid_argument);
+}

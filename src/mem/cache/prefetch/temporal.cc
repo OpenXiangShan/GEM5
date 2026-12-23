@@ -27,6 +27,14 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
       ADD_STAT(late, statistics::units::Count::get(), "TP late feedback"),
       ADD_STAT(dropped, statistics::units::Count::get(), "TP queue drops"),
       ADD_STAT(ownerExpired, statistics::units::Count::get(), "Bounded feedback owners evicted"),
+      ADD_STAT(monitorHits, statistics::units::Count::get(), "First TP line hits"),
+      ADD_STAT(monitorUnused, statistics::units::Count::get(), "Unused TP evictions"),
+      ADD_STAT(accuracyWindows, statistics::units::Count::get(), "Completed TP accuracy windows"),
+      ADD_STAT(backoffs, statistics::units::Count::get(), "Low-accuracy pauses"),
+      ADD_STAT(pausedCycles, statistics::units::Cycle::get(), "TP send cycles disabled"),
+      ADD_STAT(backoffDrops, statistics::units::Count::get(), "Queued TP requests cancelled"),
+      ADD_STAT(pausedGroups, statistics::units::Count::get(), "Native TP groups suppressed"),
+      ADD_STAT(pausedCooperative, statistics::units::Count::get(), "Cooperative TP targets suppressed"),
       ADD_STAT(trainRoles, statistics::units::Count::get(), "LLDP roles on training PCs"),
       ADD_STAT(recordRoles, statistics::units::Count::get(), "LLDP roles on replay records"),
       ADD_STAT(roleSets, statistics::units::Count::get(), "Role table set access/eviction/occupancy"),
@@ -174,6 +182,8 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
 TemporalPrefetcher::TemporalPrefetcher(const TemporalPrefetcherParams &p)
     : Queued(p), engine(p.record_length),
       trainingCPU(p.training_cpu), throttleCycles(p.throttle_cycles),
+      monitor(p.enable_accuracy_monitor, p.accuracy_window,
+              p.unused_threshold, p.backoff_cycles),
       stats(this, temporal::Engine::META_SETS, engine.samplerSets())
 {
     fatal_if(p.record_length < 9 || p.record_length > 16 || !throttleCycles,
@@ -320,8 +330,12 @@ TemporalPrefetcher::trainLoad(const PacketPtr &pkt, bool miss)
     const Addr line = pkt->req->getPaddr() / blkSize;
     const bool joint = cooperation && LldpTpCooperation::eligible(pkt);
     const auto record = engine.observe(pc, context, line, kind, joint && !miss);
-    if (record)
-        replay(pkt, pc, context, line, kind, *record, miss);
+    if (record) {
+        if (monitor.paused(curCycle()))
+            stats.pausedGroups++;
+        else
+            replay(pkt, pc, context, line, kind, *record, miss);
+    }
     if (joint)
         cooperation->observeEdge(pkt, pc, line, miss,
                                  record ? &record->lines : nullptr);
@@ -332,6 +346,10 @@ uint64_t
 TemporalPrefetcher::queueCooperativeTarget(const PacketPtr &pkt, Addr pc,
                                           Addr target)
 {
+    if (monitor.paused(curCycle())) {
+        stats.pausedCooperative++;
+        return 0;
+    }
     PrefetchInfo origin(pkt, pkt->getAddr(), true,
                         Request::XsMetadata(PrefetchSourceType::TP));
     PrefetchInfo candidate(origin, target * blkSize);
@@ -453,6 +471,28 @@ TemporalPrefetcher::prefetchDropped(const DeferredPacket &dpp)
 }
 
 void
+TemporalPrefetcher::resolveLine(bool useful)
+{
+    if (useful)
+        stats.monitorHits++;
+    else
+        stats.monitorUnused++;
+    const auto result = monitor.observe(curCycle(), useful);
+    if (result == temporal::AccuracyMonitor::None)
+        return;
+    stats.accuracyWindows++;
+    if (result == temporal::AccuracyMonitor::Disable) {
+        stats.backoffs++;
+        // Only TP requests live in this child. Use normal drop callbacks
+        // so a cancelled cooperative owner is released exactly once.
+        const auto dropped = cancelPending([](const auto &) { return true; });
+        stats.backoffDrops += dropped;
+        DPRINTF(TemporalPrefetcher, "TP accuracy backoff, dropped %u\n",
+                dropped);
+    }
+}
+
+void
 TemporalPrefetcher::notifyPrefetchUseful(PrefetchSourceType source, uint64_t id)
 {
     Queued::notifyPrefetchUseful(source);
@@ -465,6 +505,10 @@ TemporalPrefetcher::notifyPrefetchDemandHit(PrefetchSourceType source,
     Queued::notifyPrefetchUseful(source);
     if (source != PrefetchSourceType::TP)
         return;
+    // Only a satisfied demand clears the cache line's prefetched bit.
+    // Cooperative sends have no native record owner but still count here.
+    if (!miss)
+        resolveLine(true);
     const auto it = owners.find(id);
     const bool first = it != owners.end() && !it->second.record.settled();
     if (first && ready)
@@ -567,8 +611,10 @@ void
 TemporalPrefetcher::prefetchUnused(PrefetchSourceType source, uint64_t id)
 {
     Queued::prefetchUnused(source);
-    if (source == PrefetchSourceType::TP)
+    if (source == PrefetchSourceType::TP) {
+        resolveLine(false);
         finish(id, FeedbackEvent::Unused, temporal::FeedbackKind::Unused);
+    }
 }
 void
 TemporalPrefetcher::prefetchUnused(Addr, PrefetchSourceType source, uint64_t id)
@@ -585,6 +631,7 @@ void
 TemporalPrefetcher::resetStats()
 {
     Queued::resetStats();
+    pausedBaseline = monitor.pausedCycles(curCycle());
     ++feedbackWindow;
     // Reset the reporting baseline, preserving the learned state and the
     // engine's lifetime counters (which also drive its aging epochs).
@@ -602,6 +649,7 @@ void
 TemporalPrefetcher::preDumpStats()
 {
     Queued::preDumpStats();
+    stats.pausedCycles = monitor.pausedCycles(curCycle()) - pausedBaseline;
     const auto &c = engine.counters;
     const auto &pool = engine.recordPools();
     const std::array<uint64_t, 5> poolCounters = {

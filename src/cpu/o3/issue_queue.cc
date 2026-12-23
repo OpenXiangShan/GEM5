@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "arch/riscv/regs/int.hh"
 #include "base/logging.hh"
 #include "base/stats/group.hh"
 #include "base/stats/info.hh"
@@ -918,6 +919,8 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative)
                     chain = {};
                     if (inst->isLoad() && !inst->isAtomic()) {
                         chain = lldp::Chain::start(inst->pcState().instAddr());
+                        chain.producerLq = inst->lqIdx;
+                        chain.producerSeq = inst->seqNum;
                         chain.producerFloating = inst->isFloating();
                         chain.replayable = !inst->isVector() &&
                             !inst->isFloating() && !inst->isLoadReserved();
@@ -933,9 +936,25 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative)
                                 inst->lldpSource == 0 && !inst->isVector() &&
                                 !inst->isFloating();
                             chain = inst->lldpChain.extend(op);
+                        } else if (inst->isFusion() &&
+                                   inst->lldpInputs.size() == 3 &&
+                                   ((inst->srcRegIdx(1) == RiscvISA::FuseTmpReg) !=
+                                    (inst->srcRegIdx(2) == RiscvISA::FuseTmpReg))) {
+                            // ChainFusionInst keeps the SLLI index in slot 0.
+                            // ADD may put its temporary in either input slot.
+                            const auto base = inst->srcRegIdx(1) ==
+                                RiscvISA::FuseTmpReg ? 2 : 1;
+                            chain = inst->lldpChain.extendRegister(
+                                inst->staticInst->getName(),
+                                inst->lldpInputs[0], inst->lldpInputs[base]);
+                        } else if (form == lldp::SourceForm::DualRegister &&
+                                   inst->staticInst->supportsLldp() &&
+                                   !inst->isVector() && !inst->isFloating() &&
+                                   inst->lldpInputs.size() == 2) {
+                            chain = inst->lldpChain.extendRegister(
+                                inst->staticInst->getName(),
+                                inst->lldpInputs[0], inst->lldpInputs[1]);
                         } else {
-                            // Dual-source operations never decode/store an
-                            // op, immediate, or either register value.
                             chain = inst->lldpChain.extendDependencyOnly(form);
                         }
                     }
@@ -1654,8 +1673,11 @@ Scheduler::addToFU(const DynInstPtr& inst)
             !load.floating;
         meta.lldpSize = load.size;
         meta.lldpSigned = load.signExtend;
-        if (meta.lldpChain.valid && first_issue)
-            cpu->ppLldpDependenceTrain->notify(inst->xsMeta);
+        if (meta.lldpChain.valid && first_issue) {
+            meta.lldpAwaitAddress = meta.lldpChain.needsBase();
+            if (!meta.lldpAwaitAddress)
+                cpu->ppLldpDependenceTrain->notify(inst->xsMeta);
+        }
     }
     instsToFu.push_back(inst);
 }

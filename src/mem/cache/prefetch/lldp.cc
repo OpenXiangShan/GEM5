@@ -19,6 +19,12 @@ LLDPrefetcher::LLDPStats::LLDPStats(statistics::Group *parent)
       ADD_STAT(trainSquashed, statistics::units::Count::get(), "Squashed training requests"),
       ADD_STAT(dualSourceReplayExcluded, statistics::units::Count::get(),
                "Dual-register dependencies excluded from value replay"),
+      ADD_STAT(shAddSamples, statistics::units::Count::get(), "Paired SHxADD base samples"),
+      ADD_STAT(shAddUnpaired, statistics::units::Count::get(), "Missing SHxADD producer values"),
+      ADD_STAT(shAddChanged, statistics::units::Count::get(), "SHxADD base changes"),
+      ADD_STAT(shAddBlocked, statistics::units::Count::get(), "Replays awaiting base confidence"),
+      ADD_STAT(shAddStale, statistics::units::Count::get(), "Cancelled stale SHxADD requests"),
+      ADD_STAT(shAddIssued, statistics::units::Count::get(), "Issued SHxADD prefetches"),
       ADD_STAT(candidatesByType, statistics::units::Count::get(), "Candidates by independent trigger/provider type"),
       ADD_STAT(producerWrites, statistics::units::Count::get(), "LLDT producer allocations and updates"),
       ADD_STAT(producerReplacements, statistics::units::Count::get(), "LLDT producer evictions"),
@@ -175,11 +181,12 @@ LLDPrefetcher::LLDPrefetcher(const LLDPrefetcherParams &p)
       initialConf(p.initial_confidence), producerInitialConf(p.producer_initial_confidence),
       producerThreshold(p.producer_threshold), consumerThreshold(p.consumer_threshold),
       immediateThreshold(p.immediate_threshold),
+      baseThreshold(p.base_threshold),
       maxChainDepth(p.max_lldpc_chain_depth), enableFpDirect(p.enable_fp_direct),
       trainingCPU(p.training_cpu), stats(this)
 {
     fatal_if(p.confidence_bits == 0 || p.confidence_bits > 8 ||
-        !p.training_queue_size ||
+        !p.training_queue_size || !p.base_threshold || p.base_threshold > 255 ||
         initialConf > maxConf || producerInitialConf > maxConf ||
         producerThreshold > maxConf || consumerThreshold > maxConf ||
         immediateThreshold > maxConf, "Invalid LLDP confidence/FIFO parameters");
@@ -193,6 +200,8 @@ LLDPrefetcher::regProbeListeners()
     if (trainingCPU) {
         dependenceListener = trainingCPU->getProbeManager()
             ->connect<DependenceListener>(*this, "dependenceTrain");
+        flushListener = trainingCPU->getProbeManager()
+            ->connect<FlushListener>(*this, "lldpTranslationFlush");
     }
     fatal_if(!tlb, "LLDP requires a registered data TLB");
     // Use the timing PTW retry path on a TLB miss, rather than functional lookup.
@@ -300,6 +309,41 @@ LLDPrefetcher::prefetchDropped(const DeferredPacket &dpp)
 }
 
 void
+LLDPrefetcher::cancelScaled(uint64_t oldGeneration)
+{
+    stats.shAddStale += cancelPending([=](const DeferredPacket &dpp) {
+        const auto &meta = dpp.pfInfo.getXsMetadata();
+        return meta.prefetchCandidateId &&
+            meta.prefetchGeneration == oldGeneration;
+    });
+}
+
+void
+LLDPrefetcher::translationFlush(ContextID context)
+{
+    // Flush pending training as well, so it cannot reinstall a virtual base.
+    input.erase(std::remove_if(input.begin(), input.end(),
+        [=](const Training &t) { return t.context == context; }), input.end());
+    if (s0 && s0->context == context)
+        s0.reset();
+    if (s1 && s1->training.context == context)
+        s1.reset();
+    for (unsigned row = 0; row < table.size(); ++row) {
+        auto &entry = table[row];
+        if (!entry.valid || entry.context != context ||
+            !entry.consumers[0].chain.needsBase())
+            continue;
+        cancelScaled(entry.generation);
+        if (cooperation && context == 0)
+            cooperation->invalidate(row);
+        entry.valid = false;
+        ++version;
+        DPRINTF(LLDPrefetcher, "Flush SHxADD row=%u context=%d\n", row,
+                context);
+    }
+}
+
+void
 LLDPrefetcher::dependenceTrain(const o3::XsDynInstMetaPtr &meta)
 {
     if (!meta || !meta->lldpDirectLoad ||
@@ -314,7 +358,12 @@ LLDPrefetcher::dependenceTrain(const o3::XsDynInstMetaPtr &meta)
         !meta->lldpLoad;
     if (kind)
         stats.fpDirectEligible++;
-    if (meta->lldpChain.dualSrcRegisterOps != 0) {
+    // L2 observes forwarded loads without a CPU translation-flush probe.
+    // Keep those dependencies visible, but never retain a scaled VA there.
+    lldp::ReplayDescriptor descriptor(meta->lldpChain);
+    if (!trainingCPU && descriptor.needsBase())
+        descriptor.replayLength = 0;
+    if (meta->lldpChain.dualSrcRegisterOps && !descriptor.trainable()) {
         stats.dualSourceReplayExcluded++;
         DPRINTF(LLDPrefetcher,
                 "Dependency only PCp=%#x PCc=%#x len=%u dual=%u imm=%u\n",
@@ -331,7 +380,7 @@ LLDPrefetcher::dependenceTrain(const o3::XsDynInstMetaPtr &meta)
              "LLDP replay operation exceeds its signed 12-bit encoding");
     fatal_if(meta->lldpLoadImm < -2048 || meta->lldpLoadImm > 2047,
              "LLDP direct-load displacement exceeds its signed 12-bit encoding");
-    input.push_back({meta, lldp::ReplayDescriptor(meta->lldpChain),
+    input.push_back({meta, descriptor,
                      meta->lldpChain.producerPC, meta->instAddr,
                      meta->lldpContext, int16_t(meta->lldpLoadImm),
                      meta->lldpSize, meta->lldpSigned, meta->lldpLoad});
@@ -545,16 +594,39 @@ LLDPrefetcher::commitUpdate(const Update &update)
                 sub.demandHitCount, oldSub.demandHitCount);
         }
     }
-    if (cooperation && old.valid && old.context == 0) {
-        const auto &before = old.consumers[0];
-        const auto &after = committed.consumers[0];
-        if (old.generation != committed.generation || !after.valid ||
-            before.aliasGeneration != after.aliasGeneration ||
-            before.loadImm != after.loadImm ||
-            before.loadSizeLog2 != after.loadSizeLog2 ||
-            before.loadSigned != after.loadSigned ||
-            before.loadReplayable != after.loadReplayable ||
-            !sameReplayOperations(before.chain, after.chain))
+    // The single LLDT consumer owns the inferred register. A missing
+    // writeback still trains roles but cannot change a stable base.
+    static_assert(SubEntries == 1);
+    const auto &before = old.consumers[0];
+    auto &after = committed.consumers[0];
+    const bool sameRow = old.valid && old.generation == committed.generation;
+    const bool sameRule = sameRow && before.valid && after.valid &&
+        before.aliasGeneration == after.aliasGeneration &&
+        before.loadImm == after.loadImm &&
+        before.loadSizeLog2 == after.loadSizeLog2 &&
+        before.loadSigned == after.loadSigned &&
+        before.loadReplayable == after.loadReplayable &&
+        sameReplayOperations(before.chain, after.chain);
+    if (!sameRule)
+        after.base = {};
+    bool changedBase = false;
+    if (after.chain.needsBase()) {
+        const auto sample = update.training.owner->lldpBaseSample;
+        changedBase = after.base.observe(sample, baseThreshold);
+        stats.shAddSamples += sample.has_value();
+        stats.shAddUnpaired += !sample;
+        stats.shAddChanged += changedBase;
+        DPRINTF(LLDPrefetcher, "SHxADD row=%u PCp=%#x PCc=%#x "
+                "paired=%d base=%#x conf=%u\n", update.row, next.producerPC,
+                after.consumerPC, sample.has_value(), after.base.value,
+                unsigned(after.base.confidence));
+    }
+    if (!sameRule || changedBase) {
+        if (sameRow && (before.chain.needsBase() || after.chain.needsBase()))
+            committed.generation = ++generation;
+        if (old.valid && before.chain.needsBase())
+            cancelScaled(old.generation);
+        if (cooperation && old.valid && old.context == 0)
             cooperation->invalidate(update.row);
     }
     table[update.row] = committed;
@@ -564,6 +636,14 @@ LLDPrefetcher::commitUpdate(const Update &update)
     DPRINTF(LLDPrefetcher, "s2 PCp=%#x PCc=%#x len=%u row=%u\n",
             next.producerPC, update.training.consumerPC,
             update.training.chain.observedLength, update.row);
+}
+
+bool
+LLDPrefetcher::qualified(const SubEntry &sub) const
+{
+    return sub.valid && sub.cConf >= consumerThreshold &&
+        sub.immConf >= immediateThreshold && sub.chain.trainable() &&
+        (!sub.chain.needsBase() || sub.base.confidence >= baseThreshold);
 }
 
 void
@@ -658,8 +738,8 @@ LLDPrefetcher::loadTrain(const PacketPtr &pkt, bool miss)
         (!meta || !meta->lldpDirectLoad || meta->squashed ||
          (!enableFpDirect && !meta->lldpLoad)))
         return {};
-    // L1 learns at successful IQ issue. L2 sees only requests forwarded by
-    // L1, and learns those at its own tag-result boundary (hit or miss).
+    // L1 learns at issue (at address generation for scaled rules). L2
+    // learns forwarded loads at its own tag result, on a hit or miss.
     if (!spatial_pf && !chained_pf && !trainingCPU) {
         const auto identity = std::make_pair(meta->lldpContext, meta->seqNum);
         // A split load contributes only its first byte, once per dynamic load.
@@ -797,24 +877,20 @@ LLDPrefetcher::hintData(const lldp::Hint &hint, const PacketPtr &demand,
     }
     if (hint.cooperativeReplay && !cooperation->ruleCurrent(demand, hint))
         return;
-    uint64_t value = 0;
-    for (unsigned byte = 0; byte < hint.size; ++byte)
-        value |= uint64_t(data[hint.offset + byte]) << (8 * byte);
-    if (hint.signExtend && hint.size < 8 &&
-        (value & (uint64_t(1) << (hint.size * 8 - 1))))
-        value |= (~uint64_t(0)) << (hint.size * 8);
+    const auto value = lldp::loadValue(data + hint.offset, hint.size,
+                                        hint.signExtend);
     std::set<Addr> generated;
     const unsigned consumers = hint.cooperativeReplay ? 1 : SubEntries;
     for (unsigned col = 0; col < consumers; ++col) {
         auto &sub = table[row].consumers[col];
         if (!sub.valid || sub.cConf < consumerThreshold || sub.immConf < immediateThreshold)
             continue;
-        bool valid = sub.chain.trainable();
         uint64_t address = value;
-        for (unsigned i = 0; valid && i + 1 < sub.chain.replayLength; ++i)
-            valid &= lldp::apply(sub.chain.ops[i], address);
-        if (!valid) {
-            stats.unsupported++;
+        if (!sub.base.replay(sub.chain, baseThreshold, address)) {
+            if (sub.chain.needsBase())
+                stats.shAddBlocked++;
+            else
+                stats.unsupported++;
             continue;
         }
         address += uint64_t(sub.loadImm);
@@ -1133,6 +1209,13 @@ LLDPrefetcher::recordIssuedPrefetchStats(const PacketPtr &pkt)
     if (pkt && pkt->req && pkt->req->hasXsMetadata() &&
         pkt->req->getXsMetadata().prefetchCandidateId) {
         stats.candidateIssued++;
+        const auto id = pkt->req->getXsMetadata().prefetchCandidateId;
+        const auto it = candidateOwners.find(id);
+        if (it != candidateOwners.end()) {
+            auto *entry = feedbackProducer(it->second);
+            if (entry && entry->consumers[it->second.col].chain.needsBase())
+                stats.shAddIssued++;
+        }
     }
 }
 } // namespace prefetch

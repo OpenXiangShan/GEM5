@@ -7,6 +7,54 @@
 namespace gem5::prefetch::temporal
 {
 
+// One outcome per resolved TP line. The cache clears wasPrefetched on
+// the first hit. MSHR merges and request duplicates are not resolutions.
+class AccuracyMonitor
+{
+    const bool enabled;
+    const unsigned window;
+    const unsigned threshold;
+    const uint64_t duration;
+    unsigned resolved = 0;
+    unsigned unused = 0;
+    uint64_t resume = 0;
+    uint64_t totalPaused = 0;
+
+  public:
+    enum Result { None, Healthy, Disable };
+
+    AccuracyMonitor(bool enable, unsigned lines, unsigned limit,
+                    uint64_t cycles)
+        : enabled(enable), window(lines), threshold(limit), duration(cycles)
+    {
+        if (enabled && (!threshold || threshold > window || !duration))
+            throw std::invalid_argument("Invalid TP accuracy parameters");
+    }
+
+    bool paused(uint64_t cycle) const { return cycle < resume; }
+
+    uint64_t pausedCycles(uint64_t cycle) const
+    {
+        return totalPaused - (paused(cycle) ? resume - cycle : 0);
+    }
+
+    Result observe(uint64_t cycle, bool useful)
+    {
+        if (!enabled || paused(cycle))
+            return None;
+        unused += !useful;
+        if (++resolved < window)
+            return None;
+        const bool disable = unused >= threshold;
+        resolved = unused = 0;
+        if (!disable)
+            return Healthy;
+        resume = cycle + duration;
+        totalPaused += duration;
+        return Disable;
+    }
+};
+
 enum class CandidatePhase : uint32_t
 {
     Queued, Sent, SettledQueued, SettledSent

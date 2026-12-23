@@ -246,6 +246,10 @@ class TemporalPrefetcher(QueuedPrefetcher):
     training_cpu = Param.BaseCPU(NULL, "CPU providing LLDP PC role probes")
     record_length = Param.Unsigned(12, "Maximum lines per TP record")
     throttle_cycles = Param.Unsigned(4, "Minimum cycles between TP packet issues")
+    enable_accuracy_monitor = Param.Bool(True, "Pause TP after inaccurate windows")
+    accuracy_window = Param.Unsigned(1000, "Resolved TP lines per accuracy window")
+    unused_threshold = Param.Unsigned(800, "Unused lines triggering TP backoff")
+    backoff_cycles = Param.Unsigned(100000, "Cycles to suspend TP sends")
     on_write = False
     on_inst = False
     use_virtual_addresses = False
@@ -275,6 +279,7 @@ class LLDPrefetcher(QueuedPrefetcher):
     producer_threshold = Param.Unsigned(2, "Producer hint confidence threshold")
     consumer_threshold = Param.Unsigned(3, "Consumer replay confidence threshold")
     immediate_threshold = Param.Unsigned(3, "Load immediate stability threshold")
+    base_threshold = Param.Unsigned(3, "Matching samples required for SHxADD replay")
     max_lldpc_chain_depth = Param.Unsigned(1, "Maximum extra LLDP-family trigger hops")
 
 

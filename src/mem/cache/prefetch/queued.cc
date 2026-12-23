@@ -1154,6 +1154,31 @@ Queued::admitIncomingPrefetchPacket(const PacketPtr &pkt)
     return admitPfControlCandidate(source);
 }
 
+// A TLB callback can still hold a raw pointer to an in-flight translation.
+// Retire ownership once, then preserve the list node until that callback.
+unsigned
+Queued::cancelPending(
+    const std::function<bool(const DeferredPacket &)> &cancel)
+{
+    unsigned count = 0;
+    for (auto *queue : {&pfq, &pfqMissingTranslation}) {
+        for (auto it = queue->begin(); it != queue->end();) {
+            auto current = it++;
+            if (!cancel(*current))
+                continue;
+            ++count;
+            prefetchDropped(*current);
+            if (current->ongoingTranslation) {
+                pfqSquashed.splice(pfqSquashed.end(), *queue, current);
+            } else {
+                delete current->pkt;
+                queue->erase(current);
+            }
+        }
+    }
+    return count;
+}
+
 PacketPtr
 Queued::getPacket()
 {

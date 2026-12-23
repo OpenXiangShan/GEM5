@@ -432,6 +432,7 @@ LSQUnit::LSQUnit(uint32_t lqEntries, uint32_t sqEntries,
       lsqID(-1),
       storeQueue(sqEntries),
       loadQueue(lqEntries),
+      lldpValues(lqEntries),
       // Use head-1 as a sentinel: no completed entry yet; advance must verify head.
       loadCompletedIdx(loadQueue.head() - 1),
       // Use head-1 as a sentinel: no completed entry yet; advance must verify head.
@@ -796,6 +797,7 @@ LSQUnit::insertLoad(const DynInstPtr &load_inst)
     assert(!loadQueue.back().valid());
     loadQueue.back().set(load_inst);
     load_inst->lqIdx = loadQueue.tail();
+    lldpValues.allocate(load_inst->lqIdx, load_inst->seqNum);
     assert(load_inst->lqIdx > 0);
     load_inst->lqIt = loadQueue.getIterator(load_inst->lqIdx);
 
@@ -3022,6 +3024,19 @@ LSQUnit::writebackReg(const DynInstPtr &inst, PacketPtr pkt)
         if (inst->fault == NoFault) {
             // Complete access to copy data to proper place.
             inst->completeAcc(pkt);
+            const auto &meta = *inst->xsMeta;
+            // Use the same bytes as the successful scalar completeAcc.
+            // A replay can assemble data in a ReadReq, whose command
+            // does not have the HasData attribute of a ReadResp.
+            if (inst->isLoad() && meta.lldpLoad && !inst->isSquashed() &&
+                inst->fault == NoFault && pkt && meta.lldpSize &&
+                pkt->getSize() == meta.lldpSize) {
+                lldpValues.write(inst->lqIdx, inst->seqNum,
+                    lldp::loadValue(pkt->getConstPtr<uint8_t>(),
+                                    meta.lldpSize, meta.lldpSigned));
+                DPRINTF(LoadPipeline, "LLDP write sn=%llu lq=%llu cmd=%s\n",
+                        inst->seqNum, inst->lqIdx, pkt->cmdString());
+            }
         } else {
             // If the instruction has an outstanding fault, we cannot complete
             // the access as this discards the current fault.

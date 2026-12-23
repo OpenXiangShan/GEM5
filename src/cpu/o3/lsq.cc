@@ -882,6 +882,12 @@ LSQ::dcacheMainPipeStage(DcacheMainPipeStage stage) const
     return dcacheMainPipe.at(dcacheMainPipeIndex(stage));
 }
 
+void
+LSQ::flushLldpValues(ThreadID tid)
+{
+    thread[tid].lldpValues.flush();
+}
+
 bool
 LSQ::willDcacheRefillTagWriteNextCycle() const
 {
@@ -2956,6 +2962,18 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
     }
 
     ThreadID tid = cpu->contextToThread(inst->contextId());
+    // Scaled rules need the consumer's actual address. Notify once even
+    // on an unpaired issue, so TP still learns the two PC roles.
+    if (isLoad && inst->xsMeta->lldpAwaitAddress && !inst->isSquashed()) {
+        auto &meta = *inst->xsMeta;
+        meta.lldpAwaitAddress = false;
+        meta.lldpBaseSample = thread[tid].lldpValues.infer(
+            meta.lldpChain, addr, meta.lldpLoadImm);
+        DPRINTF(LoadPipeline, "LLDP read sn=%llu producer=%llu lq=%llu "
+                "paired=%d\n", inst->seqNum, meta.lldpChain.producerSeq,
+                meta.lldpChain.producerLq, meta.lldpBaseSample.has_value());
+        cpu->ppLldpDependenceTrain->notify(inst->xsMeta);
+    }
     auto cacheLineSize = cpu->cacheLineSize();
     bool needs_burst = transferNeedsBurst(addr, size, cacheLineSize);
     LSQRequest* request = nullptr;

@@ -6,7 +6,9 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace gem5
 {
@@ -89,7 +91,7 @@ inline SourceForm sourceForm(unsigned registers, bool immediate)
 
 enum class Op : uint8_t
 {
-    Other, Add, Sub, Shl, Shr, Sar, And, Or, Xor, Mul, Div, Rem
+    Other, Add, Sub, Shl, Shr, Sar, And, Or, Xor, Mul, Div, Rem, ShAdd
 };
 
 struct Operation
@@ -110,16 +112,14 @@ inline unsigned category(Op op)
 {
     switch (op) {
       case Op::Add: case Op::Sub: return 0;
-      case Op::Shl: case Op::Shr: case Op::Sar: return 1;
+      case Op::Shl: case Op::Shr: case Op::Sar: case Op::ShAdd: return 1;
       case Op::And: case Op::Or: case Op::Xor: return 2;
       case Op::Mul: case Op::Div: case Op::Rem: return 3;
       default: return 4;
     }
 }
 
-// Decode the scalar RISC-V operations that can be reconstructed from one
-// loaded value and an instruction immediate. Register-register operations
-// remain observable, but cannot be replayed without the other register value.
+// Decode immediate operations. Scaled register adds need both input chains.
 inline Operation decodeOperation(std::string name, int64_t imm)
 {
     if (name.compare(0, 2, "c_") == 0)
@@ -186,6 +186,9 @@ struct Chain
     bool replayable{true};
     bool producerFloating{false};
     uint64_t producerPC{0};
+    // Dynamic identity for training only. Never copied to the replay table.
+    uint64_t producerLq{0};
+    uint64_t producerSeq{0};
     uint32_t length{0};
     std::array<Operation, 2> ops{};
     // Count all operations, including those beyond the two replay slots.
@@ -212,7 +215,7 @@ struct Chain
             ++c.length;
         ++c.categories[category(op.op)];
         ++c.singleSrcImmediateOps;
-        c.replayable &= op.replayable;
+        c.replayable &= op.replayable && !needsBase();
         return c;
     }
 
@@ -233,14 +236,112 @@ struct Chain
         return c;
     }
 
+    bool needsBase() const
+    {
+        return length == 2 && ops[0].op == Op::ShAdd;
+    }
+
+    bool shiftedIndex() const
+    {
+        return trainable() && length == 2 && ops[0].op == Op::Shl &&
+            !ops[0].word && ops[0].imm >= 1 && ops[0].imm <= 3;
+    }
+
+    // The selected dependency can be the base. Check both actual sources
+    // for ADD, but only rs1 is shifted by a native Zba instruction.
+    Chain extendRegister(const std::string &name, const Chain &rs1,
+                         const Chain &rs2) const
+    {
+        unsigned shift = (name == "sh1add" || name == "sll1add") ? 1 :
+            (name == "sh2add" || name == "sll2add") ? 2 :
+            (name == "sh3add" || name == "sll3add") ? 3 : 0;
+        const Chain *index = nullptr;
+        if (shift && rs1.trainable() && rs1.length == 1) {
+            index = &rs1;
+        } else if ((name == "add" || name == "c_add") &&
+                   rs1.shiftedIndex() != rs2.shiftedIndex()) {
+            index = rs1.shiftedIndex() ? &rs1 : &rs2;
+            shift = index->ops[0].imm;
+        }
+        if (!index)
+            return extendDependencyOnly(SourceForm::DualRegister);
+
+        Chain c = *index;
+        c.length = 2;
+        c.ops[0] = {Op::ShAdd, int64_t(shift), false, true};
+        ++c.dualSrcRegisterOps;
+        if (index->length == 1)
+            ++c.categories[category(Op::ShAdd)];
+        return c;
+    }
+
     bool trainable() const
     {
         return valid && replayable && !producerFloating &&
-            dualSrcRegisterOps == 0 &&
+            (dualSrcRegisterOps == 0 || needsBase()) &&
             length >= 1 && length <= 3;
     }
 };
 
+// The IQ can wake consumers before data is available. Keep the producer
+// writeback in a per-thread LQ-sized side table until its slot is reused.
+class ProducerValues
+{
+    struct Slot
+    {
+        uint64_t seq;
+        uint64_t value;
+        bool written;
+    };
+    std::vector<Slot> slots;
+
+  public:
+    explicit ProducerValues(unsigned entries) : slots(entries) {}
+
+    void flush()
+    {
+        for (auto &slot : slots)
+            slot = {};
+    }
+
+    void allocate(uint64_t lq, uint64_t seq)
+    {
+        slots[lq % slots.size()] = {seq, 0, false};
+    }
+
+    void write(uint64_t lq, uint64_t seq, uint64_t value)
+    {
+        auto &slot = slots[lq % slots.size()];
+        if (slot.seq == seq) {
+            slot.value = value;
+            slot.written = true;
+        }
+    }
+
+    std::optional<uint64_t>
+    infer(const Chain &chain, uint64_t effective, int64_t displacement) const
+    {
+        const auto &slot = slots[chain.producerLq % slots.size()];
+        if (!chain.needsBase() || !slot.written ||
+            slot.seq != chain.producerSeq)
+            return std::nullopt;
+        // RTL receives src(0). gem5's effective address includes the load
+        // displacement, which must be removed exactly once before training.
+        return effective - uint64_t(displacement) -
+            (slot.value << chain.ops[0].imm);
+    }
+};
+
+inline uint64_t
+loadValue(const uint8_t *data, unsigned size, bool sign)
+{
+    uint64_t value = 0;
+    for (unsigned byte = 0; byte < size; ++byte)
+        value |= uint64_t(data[byte]) << (8 * byte);
+    if (sign && size < 8 && (value & (uint64_t(1) << (size * 8 - 1))))
+        value |= ~uint64_t(0) << (size * 8);
+    return value;
+}
 
 // Functional persistent immediate; the complete observation stays separate.
 struct ReplayOperation
@@ -297,6 +398,45 @@ struct ReplayDescriptor
     {}
 
     bool trainable() const { return replayLength != 0; }
+    bool needsBase() const
+    { return replayLength == 2 && ops[0].op == Op::ShAdd; }
+};
+
+// One inferred rs2 per LLDT consumer rule. Zero is a valid base.
+struct ScaledBase
+{
+    uint64_t value{0};
+    uint8_t confidence{0};
+
+    bool observe(std::optional<uint64_t> sample, uint8_t threshold)
+    {
+        if (!sample)
+            return false;
+        const bool changed = confidence && value != *sample;
+        if (changed)
+            confidence = 0;
+        value = *sample;
+        if (confidence < threshold)
+            ++confidence;
+        return changed;
+    }
+
+    bool replay(const ReplayDescriptor &rule, uint8_t threshold,
+                uint64_t &address) const
+    {
+        if (!rule.trainable())
+            return false;
+        if (rule.needsBase()) {
+            if (confidence < threshold)
+                return false;
+            address = value + (address << rule.ops[0].imm);
+            return true;
+        }
+        for (unsigned i = 0; i + 1 < rule.replayLength; ++i)
+            if (!apply(rule.ops[i], address))
+                return false;
+        return true;
+    }
 };
 
 

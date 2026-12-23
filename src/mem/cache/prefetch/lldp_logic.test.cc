@@ -185,3 +185,94 @@ TEST(LldpChain, MixedChainsStayExcludedAndLoadRestarts)
     EXPECT_EQ(invalid.length, 0);
     EXPECT_EQ(invalid.dualSrcRegisterOps, 0);
 }
+
+TEST(LldpScaled, NativeFusedAndUnfusedAddressChains)
+{
+    const auto root = Chain::start(0x100);
+    const auto other = Chain::start(0x200);
+    for (int k = 1; k <= 3; ++k) {
+        const auto name = "sh" + std::to_string(k) + "add";
+        const auto direct = root.extendRegister(name, root, other);
+        ASSERT_TRUE(direct.trainable());
+        ASSERT_TRUE(direct.needsBase());
+        EXPECT_EQ(direct.ops[0].imm, k);
+        EXPECT_EQ(direct.dualSrcRegisterOps, 1);
+        const auto fused = "sll" + std::to_string(k) + "add";
+        const auto combined = other.extendRegister(fused, root, other);
+        EXPECT_EQ(combined.producerPC, root.producerPC);
+        EXPECT_EQ(combined.ops, direct.ops);
+        EXPECT_FALSE(other.extendRegister(fused, {}, other).trainable());
+        const auto shift = root.extend(decodeOperation("slli", k));
+        for (const auto &rule : {shift.extendRegister("add", shift, other),
+                                 other.extendRegister("add", other, shift)}) {
+            EXPECT_EQ(rule.ops, direct.ops);
+            EXPECT_EQ(rule.producerPC, root.producerPC);
+            EXPECT_EQ(ReplayDescriptor(rule).replayLength, 2);
+        }
+        EXPECT_FALSE(root.extendRegister(name, {}, root).trainable());
+        EXPECT_FALSE(root.extendRegister(name + "_uw", root, {}).trainable());
+        EXPECT_FALSE(shift.extendRegister("add", shift, shift).trainable());
+        EXPECT_FALSE(direct.extend(decodeOperation("addi", 1)).trainable());
+    }
+    for (const auto &op : {decodeOperation("slliw", 2),
+                           decodeOperation("slli", 4),
+                           decodeOperation("slli", 0)}) {
+        const auto shifted = root.extend(op);
+        EXPECT_FALSE(shifted.extendRegister("add", shifted, {}).trainable());
+    }
+    EXPECT_FALSE(root.extendRegister("sh4add", root, {}).trainable());
+    EXPECT_FALSE(root.extendRegister("sll4add", root, {}).trainable());
+    EXPECT_FALSE(root.extendRegister("add", root, other).trainable());
+}
+
+TEST(LldpScaled, DynamicPairingAndConsumerBaseLifetime)
+{
+    auto root = Chain::start(0x100);
+    root.producerLq = 1;
+    root.producerSeq = 7;
+    auto chain = root.extendRegister("sh2add", root, {});
+    const ReplayDescriptor rule(chain);
+    ProducerValues values(120);
+    const uint64_t base = 0xffffffff80000120ULL;
+    const int64_t offset = -12;
+    const uint8_t bytes[] = {0xfe, 0xff, 0xff, 0xff};
+    EXPECT_EQ(loadValue(bytes, 4, false), 0xfffffffeULL);
+    const auto index = loadValue(bytes, 4, true);
+    ASSERT_EQ(index, uint64_t(-2));
+    const uint64_t effective = base - 8 + offset;
+    values.allocate(1, 7);
+    EXPECT_FALSE(values.infer(chain, effective, offset));
+    values.write(1, 7, index);
+    auto sample = values.infer(chain, effective, offset);
+    ASSERT_EQ(sample, base);
+    ScaledBase state;
+    uint64_t address = 9;
+    state.observe(sample, 3);
+    state.observe(sample, 3);
+    EXPECT_FALSE(state.replay(rule, 3, address));
+    values.allocate(121, 14);
+    values.write(1, 7, 0x1234); // Stale write after slot reuse.
+    EXPECT_FALSE(values.infer(chain, effective, offset));
+    state.observe(values.infer(chain, effective, offset), 3);
+    EXPECT_EQ(state.confidence, 2);
+    chain.producerLq = 121;
+    chain.producerSeq = 14;
+    EXPECT_FALSE(values.infer(chain, effective, offset));
+    values.write(121, 14, 0x100000001ULL);
+    sample = values.infer(chain, base + (0x100000001ULL << 2) + 8, 8);
+    ASSERT_EQ(sample, base);
+    EXPECT_FALSE(state.observe(sample, 3));
+    ASSERT_TRUE(state.replay(rule, 3, address));
+    EXPECT_EQ(address + offset, base + 24);
+    EXPECT_TRUE(state.observe(0, 3));
+    EXPECT_FALSE(state.replay(rule, 3, address));
+    for (unsigned i = 0; i < 8; ++i)
+        state.observe(0, 3);
+    EXPECT_EQ(state.confidence, 3);
+    address = index;
+    ASSERT_TRUE(state.replay(rule, 3, address));
+    EXPECT_EQ(address + offset, uint64_t(-20));
+    values.flush();
+    values.write(121, 14, index);
+    EXPECT_FALSE(values.infer(chain, effective, offset));
+}

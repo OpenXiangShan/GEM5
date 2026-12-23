@@ -333,6 +333,8 @@ CPU::regProbePoints()
 
     ppLldpDependenceTrain = new ProbePointArg<XsDynInstMetaPtr>(
         getProbeManager(), "dependenceTrain");
+    ppLldpTranslationFlush = new ProbePointArg<ContextID>(
+        getProbeManager(), "lldpTranslationFlush");
     ppInstAccessComplete = new ProbePointArg<PacketPtr>(
             getProbeManager(), "InstAccessComplete");
     ppDataAccessComplete = new ProbePointArg<
@@ -1149,16 +1151,56 @@ CPU::readMiscReg(int misc_reg, ThreadID tid)
 }
 
 void
+CPU::flushLldpTranslation(ThreadID tid)
+{
+    if (ppLldpTranslationFlush && ppLldpTranslationFlush->hasListeners()) {
+        iew.ldstQueue.flushLldpValues(tid);
+        ppLldpTranslationFlush->notify(thread[tid]->contextId());
+    }
+}
+
+// Compare the architectural result of a CSR write, including masked writes
+// and guest SATP aliases. Ignore unrelated status updates such as FS/VS.
+static RegVal
+lldpTranslationField(const CPU &cpu, int reg, ThreadID tid)
+{
+    using namespace RiscvISA;
+    switch (reg) {
+      case MISCREG_SATP:
+        if (cpu.readMiscRegNoEffect(MISCREG_VIRMODE, tid))
+            reg = MISCREG_VSATP;
+        [[fallthrough]];
+      case MISCREG_VSATP:
+      case MISCREG_HGATP:
+      case MISCREG_PRV:
+      case MISCREG_VIRMODE:
+        return cpu.readMiscRegNoEffect(reg, tid);
+      case MISCREG_STATUS: {
+        const STATUS status = cpu.readMiscRegNoEffect(reg, tid);
+        return status.mprv ? 1 | (status.mpp << 1) | (status.mpv << 3) : 0;
+      }
+      default:
+        return 0;
+    }
+}
+
+void
 CPU::setMiscRegNoEffect(int misc_reg, RegVal val, ThreadID tid)
 {
+    const auto before = lldpTranslationField(*this, misc_reg, tid);
     isa[tid]->setMiscRegNoEffect(misc_reg, val);
+    if (before != lldpTranslationField(*this, misc_reg, tid))
+        flushLldpTranslation(tid);
 }
 
 void
 CPU::setMiscReg(int misc_reg, RegVal val, ThreadID tid)
 {
     cpuStats.miscRegfileWrites++;
+    const auto before = lldpTranslationField(*this, misc_reg, tid);
     isa[tid]->setMiscReg(misc_reg, val);
+    if (before != lldpTranslationField(*this, misc_reg, tid))
+        flushLldpTranslation(tid);
 }
 
 RegVal
