@@ -1,5 +1,5 @@
 {
-  "release": "bec5a55198fb-gem5-r5-20261214",
+  "release": "bec5a55198fb-gem5-r7-zcmop-20261222",
   "commit": "bec5a55198fbca79b3b2dec011dd19ee9d95240d",
   "repository": "https://github.com/OpenXiangShan/NEMU.git",
   "base_defconfig": "riscv64-gem5-ref_defconfig",
@@ -9,10 +9,12 @@
     "resource/LibCheckpoint": "1d8905cc2803c242ef257569128c2e68bf4272aa",
     "resource/nanopb": "0f6d088e777a33dd7b54297f137ef10d745c5da8"
   },
-  "variants": [
-    "normal",
-    "normal-dedup",
-    "h",
-    "multi"
-  ]
+  "variants": {
+    "normal": {"fragments": ["scalar", "normal"], "register_size": 1376},
+    "normal-dedup": {"fragments": ["scalar", "normal-dedup"], "register_size": 1376},
+    "normal-dedup-32g": {"fragments": ["scalar", "normal-dedup", "normal-dedup-32g"], "register_size": 1376},
+    "h": {"fragments": ["h"], "register_size": 1376},
+    "multi": {"fragments": ["multi"], "register_size": 1376},
+    "matrix": {"fragments": ["matrix"], "register_size": 1544}
+  }
 }

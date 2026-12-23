@@ -21,10 +21,11 @@ def ref_path(variant, root=RELEASE_ROOT):
 
 def verify_ref(variant, root=RELEASE_ROOT):
     path = ref_path(variant, root)
+    profile = LOCK["variants"][variant]
     manifest = json.loads((path.parent / "manifest.json").read_text())
     for key, expected in (
         ("commit", LOCK["commit"]), ("release", LOCK["release"]),
-        ("variant", variant), ("register_size", 1376),
+        ("variant", variant), ("register_size", profile["register_size"]),
         ("dependencies", LOCK["dependencies"]),
         ("lock_sha256", hashlib.sha256((HERE / "lock.json").read_bytes()).hexdigest()),
     ):
@@ -34,10 +35,8 @@ def verify_ref(variant, root=RELEASE_ROOT):
                       (Path(str(path) + ".config"), "config_sha256")):
         if hashlib.sha256(file.read_bytes()).hexdigest() != manifest[key]:
             raise ValueError(f"NEMU checksum mismatch: {file}")
-    fragments = ["common.config", f"{variant}.config"]
-    if variant in ("normal", "normal-dedup"):
-        fragments.append("scalar.config")
-    for name in fragments:
+    for fragment in ["common", *profile["fragments"]]:
+        name = f"{fragment}.config"
         if hashlib.sha256((HERE / name).read_bytes()).hexdigest() != \
                 manifest["fragment_sha256"][name]:
             raise ValueError(f"NEMU config fragment mismatch: {name}")

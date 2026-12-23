@@ -146,8 +146,6 @@ def prepare_command(repo, profile, args):
     custom_ref = mode.ref_env == "GCBV_REF_SO" and args.gcbv_ref_so
     if custom_ref:
         ref = Path(args.gcbv_ref_so)
-    elif isinstance(mode.reference, Path):
-        ref = mode.reference
     else:
         resolver = repo / "util/nemu_ref/resolve.py"
         output = subprocess.check_output(
