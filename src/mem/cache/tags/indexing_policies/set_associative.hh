@@ -119,6 +119,12 @@ class SetAssociative : public BaseIndexingPolicy
     std::vector<ReplaceableEntry*> getPossibleEntries(const Addr addr) const
                                                                      override;
 
+    const std::vector<ReplaceableEntry*> *
+    getPossibleEntriesView(const Addr addr) const override
+    {
+        return &sets[extractSet(addr)];
+    }
+
     /**
      * Regenerate an entry's address from its tag and assigned set and way.
      *

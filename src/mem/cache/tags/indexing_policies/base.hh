@@ -166,6 +166,13 @@ class BaseIndexingPolicy : public SimObject
     virtual std::vector<ReplaceableEntry*> getPossibleEntries(const Addr addr)
                                                                     const = 0;
 
+    /** Borrow stable candidates when the policy stores a complete set. */
+    virtual const std::vector<ReplaceableEntry*> *
+    getPossibleEntriesView(const Addr addr) const
+    {
+        return nullptr;
+    }
+
     /**
      * Regenerate an entry's address from its tag and assigned indexing bits.
      *
