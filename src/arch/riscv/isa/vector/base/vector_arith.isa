@@ -255,6 +255,9 @@ let {{
 def format VectorIntFormat(code, category, *flags) {{
     macroop_class_name = 'VectorArithMacroInst'
     microop_class_name = 'VectorArithMicroInst'
+    # In VXUNARY0, vs1 selects the operation and is not a register.
+    unary = name in ("vclz_v", "vcpop_v")
+    zvbb = unary or name in ("vandn_vv", "vror_vv")
 
     if name == "vid_v" :
         macroop_class_name = 'VectorVMUNARY0MacroInst'
@@ -275,14 +278,14 @@ def format VectorIntFormat(code, category, *flags) {{
     num_src_regs += 1
 
     src1_reg_id = ""
-    if category in ["OPIVV", "OPMVV"]:
+    if unary or category == "OPIVI":
+        pass
+    elif category in ["OPIVV", "OPMVV"]:
         src1_reg_id = "RegId(VecRegClass, _machInst.vs1 + _microIdx)"
         num_src_regs += 1
     elif category in ["OPIVX", "OPMVX"]:
         src1_reg_id = "RegId(IntRegClass, _machInst.rs1)"
         num_src_regs += 1
-    elif category == "OPIVI":
-        pass
     else:
         error("not supported category for VectorIntFormat: %s" % category)
 
@@ -291,7 +294,7 @@ def format VectorIntFormat(code, category, *flags) {{
     set_dest_reg_idx = setDestWrapper(dest_reg_id)
 
     set_src_reg_idx = ""
-    if category != "OPIVI":
+    if src1_reg_id:
         set_src_reg_idx += setSrcWrapper(src1_reg_id)
     set_src_reg_idx += setSrcWrapper(src2_reg_id)
     set_src_reg_idx += setOldDestWrapper(dest_reg_id)
@@ -303,6 +306,8 @@ def format VectorIntFormat(code, category, *flags) {{
     code = regularAgnosticWrapper(code, mask_cond)
     code = eiDeclarePrefix(code)
     code = loopWrapper(code)
+    if zvbb:
+        code = ZvbbCheckState.subst(iop) + code
 
     vm_decl_rd = ""
     if v0_required:
@@ -320,14 +325,18 @@ def format VectorIntFormat(code, category, *flags) {{
 
     # Because of the use of templates, we had to put all parts in header to
     # keep the compiler happy.
+    micro_decl = VectorIntExtMicroDeclare if unary else VectorIntMicroDeclare
+    macro_decl = VectorIntExtMacroDeclare if unary else VectorIntMacroDeclare
     header_output = \
-        VectorIntMicroDeclare.subst(microiop) + \
+        micro_decl.subst(microiop) + \
         VectorIntMicroConstructor.subst(microiop) + \
         VectorIntMicroExecute.subst(microiop) + \
-        VectorIntMacroDeclare.subst(iop) + \
+        macro_decl.subst(iop) + \
         VectorIntMacroConstructor.subst(iop)
 
     decode_block = VectorIntDecodeBlock.subst(iop)
+    if zvbb:
+        decode_block = ZvbbCheckGroups.subst(iop) + decode_block
 }};
 
 
@@ -417,6 +426,8 @@ def format VectorIntWideningFormat(code, category, *flags) {{
     code = loopWrapper(code)
 
     code = wideningOpRegisterConstraintChecks(code)
+    if name == "vwsll_vx":
+        code = ZvbbCheckState.subst(iop) + code
 
     vm_decl_rd = ""
     if v0_required:
@@ -442,6 +453,8 @@ def format VectorIntWideningFormat(code, category, *flags) {{
         VectorIntWideningMacroConstructor.subst(iop)
 
     decode_block = VectorIntWideningDecodeBlock.subst(iop)
+    if name == "vwsll_vx":
+        decode_block = ZvbbCheckGroups.subst(iop) + decode_block
 }};
 
 def format VectorIntWideningShiftFormat(code, category, *flags) {{
