@@ -147,6 +147,7 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
       tagLoadReadPorts(p.tag_load_read_ports),
       icacheDataBankBytes(p.icache_data_bank_bytes),
       sliceNum(p.num_slices),
+      sliceAcceptInterval(p.slice_accept_interval),
       freeTagLoadReadPorts(p.tag_load_read_ports),
       lastTagAccessCheckCycle(0),
       lastMSHRAllocCycle(0),
@@ -2255,6 +2256,13 @@ BaseCache::calculateSliceBusy(PacketPtr pkt, bool isOnlyTag)
 {
     int sliceidx = getSliceIdx(pkt->getAddr());
     if (sliceidx >= 0) {
+        // Slice throughput can be independent of access latency.
+        if (sliceAcceptInterval > 0) {
+            sliceReadyTick[sliceidx] =
+                curTick() + cyclesToTicks(sliceAcceptInterval);
+            return;
+        }
+
         Tick arrival_time = curTick() + pkt->headerDelay;
         int additional = 1;
         int opLatency = additional + (lookupLatency == 1 ? 0 : lookupLatency);
@@ -2267,13 +2275,14 @@ BaseCache::calculateSliceBusy(PacketPtr pkt, bool isOnlyTag)
 }
 
 bool
-BaseCache::checkSLiceBusy(PacketPtr pkt, uint32_t sliceidx)
+BaseCache::isSliceBusy(uint32_t sliceIdx) const
 {
-    Tick arrival_time = curTick();
-    if (sliceReadyTick[sliceidx] < arrival_time) {
-        return false;
+    const Tick ready = sliceReadyTick[sliceIdx];
+    if (sliceAcceptInterval > 0) {
+        return curTick() < ready;
     }
-    return true;
+    // The latency-based model also blocks the final tick of the access.
+    return curTick() <= ready;
 }
 
 bool
@@ -3879,7 +3888,7 @@ BaseCache::CpuSidePort::tryTiming(PacketPtr pkt)
     }
     int sliceidx = cache.getSliceIdx(pkt->getAddr());
     if (sliceidx >= 0 && cache.cacheLevel != 1) {
-        if (cache.checkSLiceBusy(pkt, sliceidx)) {
+        if (cache.isSliceBusy(sliceidx)) {
             //no more buffer
             if (sendRetryEvent.scheduled()) {
                 cache.reschedule(sendRetryEvent, cache.nextCycle());
