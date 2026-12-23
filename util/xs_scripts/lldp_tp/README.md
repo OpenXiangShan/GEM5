@@ -15,22 +15,41 @@ python3 util/xs_scripts/lldp_tp/check.py "$HOME/.tmp/lldp-tp-check"
 
 ## 基址和重放
 
+两次 load 之间最多记录两个 uop。`SHxADD` 只允许单独出现或作为第二个 uop。
+普通立即数运算包括 `ADDI`、`ADDIW`、`SLLI`、`SLLIW`、`SRLI`、`SRLIW`、
+`SRAI`、`SRAIW`、`ANDI`、`ORI`、`XORI`。
+
+| 第一条 uop | 无第二条 | 普通立即数运算 | SH1ADD / SH2ADD / SH3ADD |
+| --- | --- | --- | --- |
+| 普通立即数运算 | 直接重放 | 直接重放 | 反推基址 |
+| SH1ADD / SH2ADD / SH3ADD | 反推基址 | 仅记录依赖 | 仅记录依赖 |
+
 原生 `sh2add rd, rs1, rs2` 的索引来自 `rs1`，基址来自 `rs2`。
 GEM5 融合的 `sll2add` 把索引放在源槽 0，另外两个槽中有一个
 `FuseTmpReg`。未融合的 `slli + add` 也允许交换加法的两个源。
-三种形式都用同一条重放规则，左移量只接受 1、2、3。
+三种形式都用同一条重放规则，左移量只接受 1、2、3。未融合时只替换
+末尾的 `slli`，保留前一条普通运算。
 
 RTL 在消费 load 发射时看到的是加立即数之前的 `src(0)`。
-GEM5 在 LSQ 第一次拿到有效地址时采样，按 64 位运算反推
-`base = VA - sign_extend(imm12) - (producer_value << shift)`。
+GEM5 在 LSQ 第一次拿到有效地址时采样。令 `F` 为第一条普通运算，
+没有普通运算时取 `F(x) = x`。训练与重放共用各步的 RV64 运算语义。
+
+```text
+index = F(producer_value) << shift
+base  = VA - sign_extend(imm12) - index
+VA'   = base + (F(new_value) << shift) + sign_extend(imm12)
+```
+
 每个线程按 LQ 深度保存生产者写回值，槽号和动态序号共同校验归属。
 基址和置信度保存在 L1 LLDT 的消费者规则里。未配对时保留原置信度，
 基址改变时回到 1 并撤销旧请求。地址空间切换会清除相关规则和在途训练。
 L2 只保留这类依赖信息。
 
 `shadd.S` 同时运行三条原生链和一条可融合链，途中切换 `sh2add` 基址。
-第二轮交换 ADD 的输入并插入 `sfence.vma`。检查器按 ELF 符号核对基址，
-逐条验证 `VA = base + (value << shift) + imm`，并检查基址变化后重新训练。
+第二轮交换 ADD 的输入并插入 `sfence.vma`。第三轮用 `WITH_PREFIX`
+覆盖 `andi`、`addiw` 和 BFS 的 `srli 6 → sh3add`，包括插入 `nop` 强制
+不融合的路径和压缩指令融合的路径。检查器按 ELF 符号核对基址，
+逐条验证重放地址，并检查基址变化后重新训练。
 查看 `LLDPrefetcher` 的 `SHxADD` 日志和 `shAdd*` 统计。发射乱序可能使
 切换附近的两个基址交错出现。
 
