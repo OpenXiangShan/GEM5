@@ -2318,10 +2318,8 @@ LSQUnit::commitStores(InstSeqNum &youngest_inst)
 bool
 LSQUnit::hasStoresToWBBefore(InstSeqNum seq_num) const
 {
-    if (storesToWB == 0) {
-        return false;
-    }
-
+    // Commit can reach a fence before IEW marks the preceding store canWB.
+    // That store is still outstanding even if storesToWB is currently zero.
     for (auto it = storeQueue.begin(); it != storeQueue.end(); ++it) {
         if (!it->valid() || !it->instruction()) {
             continue;
@@ -2332,7 +2330,7 @@ LSQUnit::hasStoresToWBBefore(InstSeqNum seq_num) const
             break;
         }
 
-        if (it->canWB() && !it->completed()) {
+        if (!it->completed()) {
             return true;
         }
     }
