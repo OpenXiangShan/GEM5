@@ -153,12 +153,14 @@ workflow 的并行 runner 传递。
 
 给目标分支为 `xs-dev` 的同仓库 PR 添加 **`perf`**、**`perf-align`** 或 **`perf-smt`**，
 分别对比 Ideal、Align 或 SMT 配置的 PR head 与分叉点（打标签时 PR 和 `xs-dev` 的最近共同祖先）
-的 SPEC06 0.3c 分数。若分叉点没有成功的对应主线 CI，或结果中缺少 `metrics_summary.json`，
+的 SPEC06 0.3c 分数。若分叉点没有成功的对应主线 CI，或无法获取基线数据，
 则沿第一父提交向前最多查找 10 个提交。报告会标明回退所用的提交，仍找不到时提示基线缺失并跳过对比。
 提交更新后需重新加标签才能重跑。
 
-PR 评论和 Actions 摘要展示各项分数、变化最大的 6 个 benchmark 的加权分支 MPKI 和
-Topdown 指标，以及 DeepSeek 分析。缺少可比数据时跳过对比，AI 不可用时仍展示数值。
+`gem5-perf-template.yml` 通过 `export_perf_metrics` 导出 checkpoint 指标和评分 CSV 中的分数。
+双方都有 `checkpoint_metrics.json` 时，报告使用 JSON 对比分数、IPC 和计数器，并提供 DeepSeek 分析。
+如果任一方缺少 JSON，则从双方的 `score.txt` 对比同一 SPEC 套件中同名子项的分数。
+子项集合一致时一并比较汇总分数。此时不核对切片和权重，也不进行 checkpoint 或 AI 分析。
 
 原有评论机器人 `actions_gem5.py` 继续独立运行。
 
@@ -305,7 +307,8 @@ python actions_gem5.py --token <github-token> --always-on
 - `.github/workflows/gem5-ideal-btb-perf.yml` - `xs-dev` / `*-perf` / `perf` 标签默认性能测试
 - `.github/workflows/gem5-align-btb-0.3c.yml` - `xs-dev` / `*-align` / `perf-align` 标签默认对齐性能测试
 - `.github/workflows/gem5-smt-spec06-0.3c.yml` - `xs-dev` / `perf-smt` 标签默认 SMT 性能测试
-- `.github/workflows/gem5-pr-spec06-report.yml` - SPEC06 性能 PR 分数和计数器对比
+- `.github/workflows/gem5-pr-perf-report.yml` - 可复用的性能 PR 分数和 checkpoint 计数器对比
+- `.github/workflows/gem5-pr-perf.yml` - 通过 `perf`、`perf-align`、`perf-smt` 标签触发 PR 性能测试和报告
 - `.github/workflows/on-demand-spec-rvv.yml` - `rvv` 标签 RVV 性能测试
 - `env-scripts/github/actions_gem5.py` - 性能评论机器人
 
