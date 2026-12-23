@@ -594,6 +594,7 @@ def _configure_l2_composite_kmh_align(prefetcher):
     prefetcher.enable_cdp = True
     prefetcher.enable_despacito_stream = False
     configure_l2_teacher_student_bop(prefetcher)
+    prefetcher.rtl_bop_buffer = True
 
 
 def _configure_cdp(prefetcher, options):

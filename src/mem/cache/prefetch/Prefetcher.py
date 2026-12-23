@@ -1466,6 +1466,8 @@ class L2CompositeWithWorkerPrefetcher(CompositeWithWorkerPrefetcher):
                         prefetch_tlb=Parent.prefetch_tlb), "")
     rtl_tlb_port = Param.Bool(False,
         "Share one L2 prefetch TLB port, with virtual BOP before RTL CDP")
+    rtl_bop_buffer = Param.Bool(False,
+        "Use the RTL virtual BOP request buffer, pipeline and one-retry policy")
     cmc = Param.CMCPrefetcher(CMCPrefetcher(is_sub_prefetcher=True), "")
     bop_large = Param.BOPPrefetcher(BOPPrefetcher(is_sub_prefetcher=True),
                                      "Large BOP used in composite prefetcher ")

@@ -2,9 +2,11 @@
 #define __MEM_CACHE_PREFETCH_COMPOITE_WITH_WORKER_L2_HH__
 
 #include <functional>
+#include <memory>
 #include <vector>
 
 #include "mem/cache/prefetch/bop.hh"
+#include "mem/cache/prefetch/bop_rtl.hh"
 #include "mem/cache/prefetch/cdp.hh"
 #include "mem/cache/prefetch/cdp_tables.hh"
 #include "mem/cache/prefetch/cmc.hh"
@@ -22,6 +24,7 @@ namespace prefetch
 
 class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
 {
+    friend class BOPRtl;
 
   public:
     L2CompositeWithWorkerPrefetcher(const L2CompositeWithWorkerPrefetcherParams &p);
@@ -36,6 +39,8 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     void prefetchUnused(Addr paddr, PrefetchSourceType pfSource) override;
 
     void addToQueue(std::list<DeferredPacket> &queue, DeferredPacket &dpp) override;
+    void insert(const PacketPtr &pkt, PrefetchInfo &new_pfi,
+                const AddrPriority &addr_prio) override;
 
     void addHintDownStream(Base *down_stream) override
     {
@@ -77,6 +82,8 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     }
 
   private:
+    std::unique_ptr<BOPRtl> bopRtl;
+    std::function<bool(Addr)> bankAdmission;
     CDP* cdp;
     BOP* largeBOP;
     BOP* smallBOP;
