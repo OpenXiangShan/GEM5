@@ -84,6 +84,10 @@ class TLB : public BaseTLB
     size_t l2TlbL1Size;
     size_t l2TlbL0Size;
     size_t l2TlbSpSize;
+    const unsigned l2RequestCycles;
+    const unsigned l2LookupCycles;
+    const unsigned l2TwoStageLookupCycles;
+    const unsigned l2RefillCycles;
 
     uint64_t regulationNum;
     std::vector<TlbEntry> tlb;  // our TLB
@@ -325,6 +329,9 @@ class TLB : public BaseTLB
                                       uint8_t translateMode,
                                       TlbEntry &compressed_entry) const;
     bool isL1DirectCompressionEnabled() const { return enableL1DirectCompression; }
+    bool isDataTlb() const { return is_dtlb; }
+    unsigned getL2LookupCycles() const { return l2LookupCycles; }
+    unsigned getL2RefillCycles() const { return l2RefillCycles; }
     Addr translateWithTLB(Addr vaddr, uint16_t asid, BaseMMU::Mode mode, uint8_t translateMode);
     void recordL1CompressionPotential(Addr vaddr, PTE base_pte,
                                       const std::array<PTE, l2tlbLineSize> &ptes,
@@ -465,12 +472,17 @@ class TLB : public BaseTLB
                           BaseMMU::Mode mode);
     MMUMode isaMMUCheck(ThreadContext *tc, Addr vaddr, BaseMMU::Mode mode);
 
+    bool scheduleL2Lookup(const RequestPtr &req, ThreadContext *tc,
+                          BaseMMU::Translation *translation,
+                          BaseMMU::Mode mode);
     Fault translate(const RequestPtr &req, ThreadContext *tc,
                     BaseMMU::Translation *translation, BaseMMU::Mode mode,
-                    bool &delayed, bool from_miss_queue = false);
+                    bool &delayed, bool from_miss_queue = false,
+                    bool resume_l2_lookup = false);
     Fault doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
                       BaseMMU::Translation *translation, BaseMMU::Mode mode,
-                      bool &delayed, bool from_miss_queue = false);
+                      bool &delayed, bool from_miss_queue,
+                      bool resume_l2_lookup);
     std::pair<int, Fault> checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
                                       BaseMMU::Mode mode);
     std::pair<bool, Fault> prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc,
@@ -478,7 +490,8 @@ class TLB : public BaseTLB
                                              BaseMMU::Mode mode);
     Fault doTranslate(const RequestPtr &req, ThreadContext *tc,
                       BaseMMU::Translation *translation, BaseMMU::Mode mode,
-                      bool &delayed, bool from_miss_queue = false);
+                      bool &delayed, bool from_miss_queue,
+                      bool resume_l2_lookup);
 
 };
 

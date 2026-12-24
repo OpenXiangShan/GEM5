@@ -78,6 +78,13 @@ class RiscvTLB(BaseTLB):
     l2tlb_l0_size = Param.Int(256, "l2TLB_l0 size")
     l2tlb_sp_size = Param.Int(16, "l2TLB_sp size")
 
+    dtlb_l2_request_cycles = Param.Unsigned(2, "DTLB miss to L2 request latency")
+    itlb_l2_request_cycles = Param.Unsigned(5, "ITLB miss to L2 request latency")
+    l2_lookup_cycles = Param.Unsigned(3, "Parallel L2 TLB lookup latency")
+    l2_two_stage_lookup_cycles = Param.Unsigned(12, "Combined VS/G lookup and handoff latency")
+    dtlb_l2_refill_cycles = Param.Unsigned(2, "L2-to-DTLB response and refill latency")
+    itlb_l2_refill_cycles = Param.Unsigned(3, "L2-to-ITLB response and refill latency")
+
     replacement_policy = Param.BaseReplacementPolicy(
         TlbTreePLRURP(num_leaves=Parent.size),
         "L1 TLB replacement policy")

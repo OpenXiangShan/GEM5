@@ -197,6 +197,7 @@ namespace RiscvISA
             TLB::TranslationContext walkContext;
             bool resultStale;
             bool finishing;
+            Tick walkStartTick = 0;
 
             Request::Flags tlbflags;
             bool waitingForPtwLevel;
@@ -270,6 +271,7 @@ namespace RiscvISA
             Fault twoStageStepWalk(PacketPtr &write);
             Fault twoStageWalk(PacketPtr &write);
             Fault stepWalk(PacketPtr &write);
+            bool isFinalLeafResponse(PacketPtr pkt) const;
             void sendPackets();
             void endWalk();
             bool usePtwLevelLimit() const;
@@ -291,7 +293,10 @@ namespace RiscvISA
         struct L2TlbState
         {
               TLB *source;
+              Tick enqueueTick;
               Tick readyTick;
+              bool isDataTlb;
+              bool twoStage;
               RequestPtr req;
               ThreadContext *tc;
 
@@ -330,7 +335,15 @@ namespace RiscvISA
 
             statistics::Scalar ptwMemCount;
             statistics::Scalar ptwMemCycle;
+            statistics::Scalar ptwMemLatencyCycles;
             statistics::Formula ptwAvgMemLatency;
+            statistics::Distribution ptwMemLatency;
+            statistics::Distribution walkLatency;
+            statistics::Distribution l2TlbHitLatency;
+            statistics::Distribution itlbL2HitLatency;
+            statistics::Distribution dtlbL2HitLatency;
+            statistics::Distribution itlbTwoStageL2HitLatency;
+            statistics::Distribution dtlbTwoStageL2HitLatency;
         } stats;
 
         struct WalkerSenderState : public Packet::SenderState
@@ -338,6 +351,7 @@ namespace RiscvISA
             WalkerState * senderWalk;
             Addr readAddr = 0;
             unsigned readSize = 0;
+            Tick sendTick = 0;
             std::vector<std::pair<WalkerState *, PacketPtr>> coalescedReads;
 
             explicit WalkerSenderState(WalkerState *state) : senderWalk(state) {}
@@ -359,7 +373,7 @@ namespace RiscvISA
                                 BaseMMU::Mode mode, Addr paddr,
                                 const TlbEntry &entry, uint8_t translateMode,
                                 const TLB::TranslationContext &context,
-                                int delaytick);
+                                unsigned refill_cycles);
 
 
 
@@ -396,6 +410,7 @@ namespace RiscvISA
         std::deque<MissQueueEntry> ptwMissQueue;
         std::deque<MissQueueEntry> ptwMissQueueWaiters;
         bool retryingPtwMissQueue;
+        bool ptwMissQueueLookupPending = false;
         bool processingPtwMissQueueHint;
         bool ptwMissQueueHeadRequeued;
         /** Last tick at which PTW in-flight time accounting was updated. */
@@ -447,7 +462,8 @@ namespace RiscvISA
                             const RequestPtr &req, BaseMMU::Mode mode, bool front = false);
         bool hasPendingPtwMiss() const
         {
-            return !ptwMissQueue.empty() || !ptwMissQueueWaiters.empty();
+            return ptwMissQueueLookupPending || !ptwMissQueue.empty() ||
+                   !ptwMissQueueWaiters.empty();
         }
         void notifyTlbRefillHint(const TLB &source, const TlbEntry &entry, uint8_t translateMode);
         void retryPtwMissQueue();
