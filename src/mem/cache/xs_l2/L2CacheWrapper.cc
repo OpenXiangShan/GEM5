@@ -73,6 +73,28 @@ L2CacheWrapper::scheduleSendPrefetch(Tick ready)
 }
 
 void
+L2CacheWrapper::dispatchPrefetch(PortID id, PacketPtr &pending,
+                                 bool &waiting_for_retry)
+{
+    assert(pending && !waiting_for_retry);
+    using Action = L2CacheSlice::PrefetchAction;
+    switch (slice_accessors[id]->checkPrefetch(pending)) {
+      case Action::Stall:
+        return;
+      case Action::Drop:
+        delete pending;
+        break;
+      case Action::Send:
+        if (!slice_cpuside_ports[id].sendTimingReq(pending)) {
+            waiting_for_retry = true;
+            return;
+        }
+        break;
+    }
+    pending = nullptr;
+}
+
+void
 L2CacheWrapper::processSendPrefetchEvent()
 {
     if (prefetch_blocked) {
@@ -94,16 +116,14 @@ L2CacheWrapper::processSendPrefetchEvent()
     auto slice_id = getSliceId(pkt->getAddr());
 
     if (upper_req_blocked) {
-        DPRINTF(L2CacheWrapper, "Upper req is blocked, dropping prefetch for addr %#x\n", pkt->getAddr());
+        DPRINTF(L2CacheWrapper, "Upper req is blocked, holding prefetch %#x\n",
+                pkt->getAddr());
         return;
     }
 
-    prefetch_blocked = !slice_cpuside_ports[slice_id].sendTimingReq(pkt);
-    if (prefetch_blocked) {
-        return;
-    }
-    outstanding_prefetch = nullptr;
-    scheduleSendPrefetch();
+    dispatchPrefetch(slice_id, outstanding_prefetch, prefetch_blocked);
+    if (!prefetch_blocked)
+        scheduleSendPrefetch();
 }
 
 Port &
@@ -246,6 +266,7 @@ L2CacheWrapper::SliceCPUSidePort::recvReqRetry()
     if (owner.upper_req_blocked) {
         owner.upper_req_blocked = false;
         owner.cpu_side_port.sendRetryReq();
+        owner.scheduleSendPrefetch();
     }
 }
 

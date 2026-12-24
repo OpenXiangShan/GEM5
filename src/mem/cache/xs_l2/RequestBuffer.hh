@@ -2,6 +2,7 @@
 #define __MEM_CACHE_XS_L2_REQUEST_BUFFER_HH__
 
 #include <deque>
+#include <optional>
 
 #include "mem/cache/xs_l2/TaskSource.hh"
 #include "mem/packet.hh"
@@ -19,13 +20,18 @@ class RequestBuffer
     };
 
     explicit RequestBuffer(unsigned size);
+    ~RequestBuffer();
 
     bool isFull() const;
     bool empty() const;
     unsigned size() const;
+    bool canAcceptPrefetch() const;
+    bool hasMatch(PacketPtr pkt, unsigned block_size) const;
+
+    std::optional<unsigned> nextReadyIndex(bool allow_prefetch) const;
     void push(PacketPtr pkt, TaskSource source);
-    void pop();
-    Entry front() const;
+    Entry at(unsigned index) const { return buffer.at(index); }
+    void pop(unsigned index);
 
   private:
     const unsigned _size;

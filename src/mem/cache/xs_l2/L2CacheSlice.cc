@@ -37,8 +37,31 @@ L2CacheSlice::L2CacheSliceStats::L2CacheSliceStats(statistics::Group *parent)
       ADD_STAT(l1ReqPipeMCP2Stall, statistics::units::Count::get(),
                "Number of MCP2 stalls in L2MainPipe for L1 MSHR requests"),
       ADD_STAT(l1ReqPipeDirSramStall, statistics::units::Count::get(),
-               "Number of DirSram stalls in L2MainPipe for L1 MSHR requests")
+               "Number of DirSram stalls in L2MainPipe for L1 MSHR requests"),
+      ADD_STAT(pfBlockedByMSHR, statistics::units::Count::get(),
+               "Prefetch intake attempts stalled by cache or MSHR pressure"),
+      ADD_STAT(pfBlockedByReqBuf, statistics::units::Count::get(),
+               "Prefetch intake attempts stalled by request buffer occupancy"),
+      ADD_STAT(pfDuplicate, statistics::units::Count::get(),
+               "Prefetches matching a buffered request or an existing miss"),
+      ADD_STAT(pfRejectedByPolicy, statistics::units::Count::get(),
+               "Incoming prefetches rejected by the prefetcher"),
+      ADD_STAT(pfEnterMainPipe, statistics::units::Count::get(),
+               "Prefetches entering S1"),
+      ADD_STAT(pfIssueInMainPipe, statistics::units::Count::get(),
+               "Prefetches reaching the S3 lookup"),
+      ADD_STAT(pfMSHRAllocated, statistics::units::Count::get(),
+               "Prefetch misses allocated at S3"),
+      ADD_STAT(pfMSHRAllocFailed, statistics::units::Count::get(),
+               "Prefetch misses losing MSHR capacity or bandwidth at S3")
 {
+}
+
+DrainState
+L2CacheSlice::drain()
+{
+    return requestBuffer.empty() && !mainPipe.hasWork() ?
+        DrainState::Drained : DrainState::Draining;
 }
 
 void
@@ -136,6 +159,10 @@ L2CacheSlice::tickMainPipe()
 {
     mainPipe.advance(curCycle());
     scheduleTickMainPipe();
+    if (drainState() == DrainState::Draining &&
+        requestBuffer.empty() && !mainPipe.hasWork()) {
+        signalDrainDone();
+    }
 }
 
 void
@@ -146,11 +173,69 @@ L2CacheSlice::innerMemPortRecvRespRetry()
 
 /* CPU-Side internal logic */
 bool
+L2CacheSlice::canIssuePrefetch() const
+{
+    return cache_accessor->hasL2PrefetchCapacity(mainPipe.pendingPrefetchCount());
+}
+
+bool
+L2CacheSlice::hasReadyBufferedRequest() const
+{
+    return requestBuffer.nextReadyIndex(canIssuePrefetch()).has_value();
+}
+
+bool
+L2CacheSlice::isDuplicatePrefetch(PacketPtr pkt) const
+{
+    return requestBuffer.hasMatch(pkt, cache_accessor->getBlockSize()) ||
+           cache_accessor->hasMatchingL2Miss(pkt);
+}
+
+L2CacheSlice::PrefetchAction
+L2CacheSlice::checkPrefetch(PacketPtr pkt)
+{
+    // Duplicates can drain even when the buffer or MSHRs are full.
+    const bool duplicate = isDuplicatePrefetch(pkt);
+    if (!duplicate) {
+        if (!requestBuffer.canAcceptPrefetch()) {
+            ++stats.pfBlockedByReqBuf;
+            return PrefetchAction::Stall;
+        }
+        if (!canIssuePrefetch()) {
+            ++stats.pfBlockedByMSHR;
+            return PrefetchAction::Stall;
+        }
+    }
+
+    // Apply policy to all requests that can drain, including duplicates.
+    if (!cache_accessor->admitL2Prefetch(pkt)) {
+        ++stats.pfRejectedByPolicy;
+        return PrefetchAction::Drop;
+    }
+    if (duplicate) {
+        ++stats.pfDuplicate;
+        return PrefetchAction::Drop;
+    }
+    return PrefetchAction::Send;
+}
+
+void
+L2CacheSlice::issuePrefetch(std::unique_ptr<Packet> pkt)
+{
+    ++stats.pfIssueInMainPipe;
+    const auto result = cache_accessor->issueL2Prefetch(std::move(pkt));
+    if (result == BaseCache::PrefetchOutcome::Allocated)
+        ++stats.pfMSHRAllocated;
+    else if (result == BaseCache::PrefetchOutcome::NoMSHR)
+        ++stats.pfMSHRAllocFailed;
+}
+
+bool
 L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
 {
-    assert(!pending_l1_retry);
     DPRINTF(L2CacheSlice, "Got req from CPU side for addr: %#x\n", pkt->getAddr());
 
+    // Only the wrapper sends HardPFReq, after checking slice admission.
     bool is_prefetch = pkt->cmd.isHWPrefetch();
 
     // Express snoop packets should bypass any flow control,
@@ -159,10 +244,12 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
         DPRINTF(L2CacheSlice, "Express snoop request, forwarding directly to inner cache\n");
         return CacheWrapper::cpuSidePortRecvTimingReq(pkt);
     }
+    assert(!pending_l1_retry);
+
     // If the request is from write_queue(WriteBackClean/CleanEvict etc.),
     // we cannot buffer it and just forward it to inner cache
     if (!pkt->needsResponse() && !is_prefetch) {
-        if (inner_cache_blocked || !requestBuffer.empty()) {
+        if (inner_cache_blocked || hasReadyBufferedRequest()) {
             DPRINTF(L2CacheSlice, "Inner cache busy, rejecting WQ request from CPU side\n");
             pending_l1_retry = true;
             return false;
@@ -230,37 +317,24 @@ L2CacheSlice::innerCpuPortRecvReqRetry()
 void
 L2CacheSlice::trySendFromBuffer()
 {
-    if (requestBuffer.empty() && !inner_cache_blocked && pending_l1_retry) {
-        DPRINTF(L2CacheSlice, "No pending request in buffer, send retry to L1\n");
-        pending_l1_retry = false;
-        cpu_side_port.sendRetryReq();
+    if (inner_cache_blocked)
         return;
-    }
 
-    if (requestBuffer.empty() || inner_cache_blocked) {
-        DPRINTF(L2CacheSlice, "No pending request in buffer or inner cache is blocked, skipping\n");
-        return;
-    }
-
-    DPRINTF(L2CacheSlice, "Attempting to send delayed request from buffer, buffer size: %d\n",
-            requestBuffer.size());
-
-    const RequestBuffer::Entry entry = requestBuffer.front();
-
-    if (!innerCpuPortSendTimingReq(entry.pkt, entry.source)) {
-        DPRINTF(L2CacheSlice, "Send delayed request failed, blocking again\n");
-        inner_cache_blocked = true;
-    } else {
-        requestBuffer.pop();
-        DPRINTF(L2CacheSlice, "Send delayed request successful, popping from buffer, buffer size: %d\n",
-                requestBuffer.size());
-        if (!requestBuffer.empty() && !trySendEvent.scheduled()) {
-            schedule(trySendEvent, nextCycle());
+    const auto ready_index = requestBuffer.nextReadyIndex(canIssuePrefetch());
+    if (ready_index) {
+        const auto entry = requestBuffer.at(*ready_index);
+        if (!innerCpuPortSendTimingReq(entry.pkt, entry.source)) {
+            inner_cache_blocked = true;
+            return;
         }
+        requestBuffer.pop(*ready_index);
     }
 
-    if (requestBuffer.empty() && !inner_cache_blocked && pending_l1_retry) {
-        DPRINTF(L2CacheSlice, "Buffer empty, sending retry to L1\n");
+    // Throttling does not generate a port retry. Recheck credits next cycle.
+    if (!requestBuffer.empty() && !trySendEvent.scheduled())
+        schedule(trySendEvent, nextCycle());
+
+    if (pending_l1_retry && !hasReadyBufferedRequest()) {
         pending_l1_retry = false;
         cpu_side_port.sendRetryReq();
     }
@@ -273,13 +347,14 @@ L2CacheSlice::innerCpuPortSendTimingReq(PacketPtr pkt, TaskSource source)
     if (reqArb.arbitrate(source, curCycle()) &&
         mainPipe.isTaskAvailable(pkt, source))
     {
-        DPRINTF(L2CacheSlice, "Request arbitration succeeded, sending request to inner cache\n");
-        bool success = CacheWrapper::cpuSidePortRecvTimingReq(pkt);
-        if (success) {
-            mainPipe.buildTask(pkt, source);
-            scheduleTickMainPipe();
+        if (source == TaskSource::L2PF) {
+            ++stats.pfEnterMainPipe;
+        } else if (!CacheWrapper::cpuSidePortRecvTimingReq(pkt)) {
+            return false;
         }
-        return success;
+        mainPipe.buildTask(pkt, source);
+        scheduleTickMainPipe();
+        return true;
     } else {
         DPRINTF(L2CacheSlice, "Request arbitration failed, scheduling retry event\n");
         schedule(arbFailRetryEvent, nextCycle());

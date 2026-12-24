@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <list>
+#include <memory>
 #include <queue>
 #include <random>
 #include <vector>
@@ -26,6 +27,12 @@ class L2CacheSlice : public CacheWrapper
 {
   public:
     L2CacheSlice(const L2CacheSliceParams &p);
+
+    enum class PrefetchAction { Send, Stall, Drop };
+
+    /** Decide whether to send, retain or discard a wrapper prefetch. */
+    PrefetchAction checkPrefetch(PacketPtr pkt);
+    DrainState drain() override;
 
     void setCacheAccessor(BaseCache* accessor) {
         cache_accessor = accessor;
@@ -73,7 +80,7 @@ class L2CacheSlice : public CacheWrapper
     // For response pipeline logic
     std::deque<PacketPtr> ready_responses;
 
-    CacheAccessor* cache_accessor = nullptr;
+    BaseCache* cache_accessor = nullptr;
 
     // lower priority events are scheduled earlier in the same tick
     const Event::Priority processResponsesPri = Event::Minimum_Pri;
@@ -96,6 +103,14 @@ class L2CacheSlice : public CacheWrapper
         statistics::Scalar l1ReqPipeSetConflict;
         statistics::Scalar l1ReqPipeMCP2Stall;
         statistics::Scalar l1ReqPipeDirSramStall;
+        statistics::Scalar pfBlockedByMSHR;
+        statistics::Scalar pfBlockedByReqBuf;
+        statistics::Scalar pfDuplicate;
+        statistics::Scalar pfRejectedByPolicy;
+        statistics::Scalar pfEnterMainPipe;
+        statistics::Scalar pfIssueInMainPipe;
+        statistics::Scalar pfMSHRAllocated;
+        statistics::Scalar pfMSHRAllocFailed;
     };
     L2CacheSliceStats stats;
 
@@ -118,6 +133,10 @@ class L2CacheSlice : public CacheWrapper
     bool memSidePortRecvTimingResp(PacketPtr pkt) override;
     void innerMemPortRecvRespRetry() override;
 
+    bool canIssuePrefetch() const;
+    bool hasReadyBufferedRequest() const;
+    bool isDuplicatePrefetch(PacketPtr pkt) const;
+    void issuePrefetch(std::unique_ptr<Packet> pkt);
     void trySendFromBuffer();
     void processResponses();
     void scheduleTickMainPipe();
