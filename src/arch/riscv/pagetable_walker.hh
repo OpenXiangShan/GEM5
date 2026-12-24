@@ -400,6 +400,8 @@ namespace RiscvISA
         bool ptwMissQueueHeadRequeued;
         /** Last tick at which PTW in-flight time accounting was updated. */
         Tick lastPtwMemCycleTick;
+        /** Exact cumulative ticks during which >=1 PTW mem req is in flight. */
+        Tick ptwMemBusyTicks;
         /** Number of PTW memory requests currently in flight. */
         unsigned outstandingPtwMemReqs;
 
@@ -488,6 +490,7 @@ namespace RiscvISA
             processingPtwMissQueueHint(false),
             ptwMissQueueHeadRequeued(false),
             lastPtwMemCycleTick(0),
+            ptwMemBusyTicks(0),
             outstandingPtwMemReqs(0),
             doL2TLBHitEvent([this]{dol2TLBHit();},name())
         {
