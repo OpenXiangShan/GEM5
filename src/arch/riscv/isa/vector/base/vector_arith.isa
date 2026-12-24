@@ -44,6 +44,17 @@ let {{
         return """
         SET_VM_SRC();
         """
+    def intReductionOperands():
+        # Keep vd available as a source (including v0 as the mask) until
+        # the last chunk. Carry the full register through the temporary so
+        # inactive chunks, VL=0 and undisturbed tails preserve their data.
+        dest = setDestWrapper(
+            "RegId(VecRegClass, _microIdx + 1 < vflmul ? VecTempReg0 : _machInst.vd)")
+        src = setSrcWrapper("RegId(VecRegClass, _machInst.vs1)")
+        src += setSrcWrapper("RegId(VecRegClass, _machInst.vs2 + _microIdx)")
+        src += setOldDestWrapper(
+            "RegId(VecRegClass, _microIdx == 0 ? _machInst.vd : VecTempReg0)")
+        return dest, src + setSrcVL() + setSrcVm()
     def vmDeclAndReadData():
         return '''
         VM_REQUIRED();
@@ -1226,19 +1237,7 @@ def format VectorMaskFormat(code, category, *flags) {{
 def format VectorReduceIntFormat(code, category, *flags) {{
     iop = InstObjParams(name, Name, 'VectorArithMacroInst', {'code': code},
                         flags)
-    inst_name, inst_suffix = name.split("_", maxsplit=1)
-    dest_reg_id = "RegId(VecRegClass, _machInst.vd)"
-    src1_reg_id = "RegId(VecRegClass, _machInst.vs1)"
-    src2_reg_id = "RegId(VecRegClass, _machInst.vs2 + _microIdx)"
-    old_dest_reg_id = "RegId(VecRegClass, _machInst.vd)"
-    set_dest_reg_idx = setDestWrapper(dest_reg_id)
-    set_src_reg_idx = setSrcWrapper(src1_reg_id)
-    set_src_reg_idx += setSrcWrapper(src2_reg_id)
-    # Old vd is required for reduction chaining and tail-undisturbed
-    # We always need old rd as src vreg
-    set_src_reg_idx += setOldDestWrapper(old_dest_reg_id)
-    set_src_reg_idx += setSrcVL()
-    set_src_reg_idx += setSrcVm()
+    set_dest_reg_idx, set_src_reg_idx = intReductionOperands()
     vm_decl_rd = vmDeclAndReadData()
     type_def = '''
         using vu [[maybe_unused]] = std::make_unsigned_t<ElemType>;
@@ -1462,19 +1461,7 @@ def format VectorIntVxsatFormat(code, category, *flags) {{
 def format VectorReduceIntWideningFormat(code, category, *flags) {{
     iop = InstObjParams(name, Name, 'VectorArithMacroInst', {'code': code},
                         flags)
-    inst_name, inst_suffix = name.split("_", maxsplit=1)
-    dest_reg_id = "RegId(VecRegClass, _machInst.vd)"
-    src1_reg_id = "RegId(VecRegClass, _machInst.vs1)"
-    src2_reg_id = "RegId(VecRegClass, _machInst.vs2 + _microIdx)"
-    old_dest_reg_id = "RegId(VecRegClass, _machInst.vd)"
-    set_dest_reg_idx = setDestWrapper(dest_reg_id)
-    set_src_reg_idx = setSrcWrapper(src1_reg_id)
-    set_src_reg_idx += setSrcWrapper(src2_reg_id)
-    # Old vd is required for reduction chaining and tail-undisturbed
-    # We always need old rd as src vreg
-    set_src_reg_idx += setOldDestWrapper(old_dest_reg_id)
-    set_src_reg_idx += setSrcVL()
-    set_src_reg_idx += setSrcVm()
+    set_dest_reg_idx, set_src_reg_idx = intReductionOperands()
     vm_decl_rd = vmDeclAndReadData()
 
     microiop = InstObjParams(name + "_micro",
