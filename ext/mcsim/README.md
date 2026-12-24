@@ -41,7 +41,7 @@ scons build/RISCV/gem5.opt MCSIM_DIR=ext/mcsim/MCSim
 本 PR 固定使用 MCSim commit：
 
 ```text
-838e8183649a2dc880a13907f3e4d519948630de
+b26b9bbb4e1b80e773432ac84d048ca955ec028f
 ```
 
 可以用上面的 `git -C ext/mcsim/MCSim rev-parse HEAD` 检查本地检出的版本是否一致。
@@ -59,7 +59,8 @@ build/RISCV/gem5.opt configs/example/kmhv3.py \
 `--mem-channels=1` 表示 GEM5 只在 Classic 总线上挂**一个内存对象**。固定版本的 MCSim
 内部仍有两个通道，由物理地址 bit 6 选通道。使用时要求 64 B cache line 和一个连续的
 RAM 地址区间，区间首尾按 64 B 对齐，实际物理地址低于 32 GiB。RAM 端口不支持直接收到
-timing 模式的 AMO 或 LL/SC 请求。
+timing 模式的 AMO 或 LL/SC 请求。MCSim 配置要求系统带 cache hierarchy；没有 cache 的配置会在
+启动时被拒绝，因为 LL/SC 必须由上游 cache 处理。
 
 ## 和香山 RTL 做对照
 

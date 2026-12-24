@@ -163,6 +163,10 @@ def config_mem(options, system):
     if opt_mem_type == "MCSim":
         if opt_mem_channels != 1 or len(system.mem_ranges) != 1:
             fatal("MCSim requires --mem-channels=1 and one contiguous RAM range")
+        if not (getattr(options, "caches", False) or
+                getattr(options, "l2cache", False) or
+                getattr(options, "l3cache", False)):
+            fatal("MCSim requires a cache hierarchy to handle timing LL/SC requests")
         if (opt_nvm_type or opt_tlm_memory or opt_external_memory_system or
                 opt_elastic_trace_en):
             fatal("MCSim requires Classic RAM without elastic trace")
