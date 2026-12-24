@@ -215,10 +215,11 @@ MSHRQueue::forceDeallocateTarget(MSHR *mshr)
 {
     bool was_full = isFull();
     assert(mshr->hasTargets());
-    // Pop the prefetch off of the target list
     mshr->popTarget();
-    // Delete mshr if no remaining targets
-    if (!mshr->hasTargets() && !mshr->promoteDeferredTargets()) {
+    if (mshr->hasTargets()) {
+        // A merged read must not inherit HardPFReq's writable requirement.
+        mshr->targets.populateFlags();
+    } else if (!mshr->promoteDeferredTargets()) {
         deallocate(mshr);
     }
 
