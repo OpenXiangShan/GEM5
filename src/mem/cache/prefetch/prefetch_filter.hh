@@ -39,6 +39,7 @@ class PrefetchFilter
         uint64_t l1_bits;     // Blocks targeting L1
         uint64_t l2_bits;     // Blocks targeting L2
         uint64_t l3_bits;     // Blocks targeting L3
+        uint64_t stride_bits{0}; // Stride contributions, for statistics only
         bool decr_mode;       // Select the highest pending block first
         ContextID contextId;  // Trigger context used for region matching
         // All blocks share the region base PA and ready tick.
@@ -107,7 +108,7 @@ class PrefetchFilter
     std::pair<Entry *, uint64_t> findOrInsertRegion(
         Addr region, bool secure, ContextID context, bool decr,
         const std::array<uint64_t, 3> &bits);
-    void countIssued(unsigned level);
+    void countIssued(unsigned level, bool from_stride);
 
     // Compute region-hash tag as described by chisel:
     // low  = region_tag[BLK_ADDR_RAW_WIDTH-1:0]
@@ -124,6 +125,8 @@ class PrefetchFilter
         statistics::Scalar insertCount;         // Region lookups
         statistics::Scalar queryHitCount;       // Resident region matches
         statistics::Scalar prefetchIssued;      // Blocks taken across levels
+        statistics::Scalar streamIssued;        // Includes store streams
+        statistics::Scalar strideIssued;        // Blocks accepted from Stride
         statistics::Scalar replacementCount;    // All new region allocations
         statistics::Scalar l1Issued;            // Blocks taken for L1
         statistics::Scalar l2Issued;            // Blocks taken for L2

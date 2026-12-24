@@ -14,6 +14,10 @@ PrefetchFilter::Stats::Stats(statistics::Group *parent, const std::string &name)
       ADD_STAT(insertCount, statistics::units::Count::get(), "Region inputs"),
       ADD_STAT(queryHitCount, statistics::units::Count::get(), "Region merges"),
       ADD_STAT(prefetchIssued, statistics::units::Count::get(), "Blocks sent"),
+      ADD_STAT(streamIssued, statistics::units::Count::get(),
+               "Blocks sent from Stream, including StoreStream"),
+      ADD_STAT(strideIssued, statistics::units::Count::get(),
+               "Blocks sent from Stride"),
       ADD_STAT(replacementCount, statistics::units::Count::get(), "Region allocations"),
       ADD_STAT(l1Issued, statistics::units::Count::get(), "Blocks sent to L1"),
       ADD_STAT(l2Issued, statistics::units::Count::get(), "Blocks sent to L2"),
@@ -26,6 +30,8 @@ PrefetchFilter::Stats::Stats(statistics::Group *parent, const std::string &name)
       ADD_STAT(overwrittenBlocks, statistics::units::Count::get(), "Unsent blocks removed by region replacement"),
       ADD_STAT(inputConflicts, statistics::units::Count::get(), "Region inputs lost in the same cycle")
 {
+    streamIssued.flags(statistics::nozero);
+    strideIssued.flags(statistics::nozero);
 }
 
 PrefetchFilter::PrefetchFilter(gem5::BaseIndexingPolicy *indexing,
@@ -121,6 +127,7 @@ PrefetchFilter::findOrInsertRegion(Addr region, bool secure, ContextID context,
         entry->l1_bits = 0;
         entry->l2_bits = 0;
         entry->l3_bits = 0;
+        entry->stride_bits = 0;
         entry->decr_mode = decr;
         entry->contextId = context;
         entry->request.reset();
@@ -154,6 +161,13 @@ PrefetchFilter::tryInsert(Queued &owner, Addr base, bool decr,
     const Addr region = base / regionSize;
     const auto [entry, accepted] = findOrInsertRegion(
         region, request.isSecure(), request.contextId(), decr, bits);
+    // Attribute only newly accepted blocks. Training keeps the region source.
+    if (source == PrefetchSourceType::SStride) {
+        entry->stride_bits |= accepted;
+    } else {
+        entry->stride_bits &= ~accepted;
+    }
+
     // A hit inherits the pending, in-flight or completed region translation.
     if (entry->request) {
         if (accepted && entry->request->paddr) {
@@ -288,7 +302,7 @@ PrefetchFilter::takeReadyPrefetch(Queued &owner, unsigned level, uint64_t handle
         markBlockSent(&entry, block);
         // Reuse the same block offset in the virtual and physical regions.
         const Addr offset = Addr(block) * blkSize;
-        countIssued(level);
+        countIssued(level, (entry.stride_bits & bit) != 0);
         return entry.request->createPacket(
             owner, *entry.request->paddr + offset,
             entry.region_addr * regionSize + offset);
@@ -297,9 +311,15 @@ PrefetchFilter::takeReadyPrefetch(Queued &owner, unsigned level, uint64_t handle
 }
 
 void
-PrefetchFilter::countIssued(unsigned level)
+PrefetchFilter::countIssued(unsigned level, bool from_stride)
 {
     ++stats.prefetchIssued;
+
+    if (pfSourceType == PrefetchSourceType::SStream) {
+        auto &counter = from_stride ? stats.strideIssued : stats.streamIssued;
+        ++counter;
+    }
+
     statistics::Scalar *issued[] = {
         &stats.l1Issued, &stats.l2Issued, &stats.l3Issued};
     ++*issued[level - 1];
