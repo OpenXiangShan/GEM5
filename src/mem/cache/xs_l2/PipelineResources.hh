@@ -11,7 +11,6 @@ namespace gem5
 enum PipelineResources : uint8_t
 {
     Free      = 0,
-    ReserveDS = 1 << 5, // S1 MCP2 reservation, independent of actual access
     DataRead  = 1 << 0, // need a data read operation
     DataWrite = 1 << 1, // need a data write operation
     DirRead   = 1 << 2, // need a directory read operation
@@ -51,12 +50,6 @@ operator&=(PipelineResources& a, PipelineResources b)
 {
     a = a & b;
     return a;
-}
-
-inline bool
-reservesDataBank(PipelineResources resources)
-{
-    return resources & (DataRead | DataWrite | ReserveDS);
 }
 
 } // namespace gem5

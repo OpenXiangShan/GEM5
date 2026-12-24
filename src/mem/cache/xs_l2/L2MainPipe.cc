@@ -44,12 +44,7 @@ L2MainPipe::getDirWriteStage() const
 PipelineResources
 L2MainPipe::getPipelineResources(PacketPtr pkt, TaskSource source) const
 {
-    auto resources = taskResourceMap.at(source) | getExtraResources(pkt, source);
-    // S1 cannot see the lookup result. Only an A-channel Hint is exempt.
-    if (source != TaskSource::L2PF) {
-        resources |= PipelineResources::ReserveDS;
-    }
-    return resources;
+    return taskResourceMap.at(source) | getExtraResources(pkt, source);
 }
 
 void
@@ -107,12 +102,13 @@ L2MainPipe::getExtraResources(PacketPtr pkt, TaskSource source) const
 }
 
 bool
-L2MainPipe::hasMCP2Stall(PipelineResources resource, PacketPtr pkt) const
+L2MainPipe::hasMCP2Stall(TaskSource source, Addr addr) const
 {
-    return reservesDataBank(resource) &&
-           reservesDataBank(scoreboardResources[1]) &&
-           owner->getDataBankIdx(pkt->getAddr()) ==
-               owner->getDataBankIdx(scoreboardTasks[1].addr);
+    // Only A-channel Hints (L2PF) bypass MCP2 on either side of a pair.
+    const auto &prev = scoreboardTasks[1];
+    return prev.source != TaskSource::NoWhere &&
+           prev.source != TaskSource::L2PF && source != TaskSource::L2PF &&
+           owner->getDataBankIdx(addr) == owner->getDataBankIdx(prev.addr);
 }
 
 bool
@@ -130,12 +126,6 @@ L2MainPipe::hasDirSramStall(PipelineResources resource, PacketPtr pkt) const
         }
     }
     return false;
-}
-
-bool
-L2MainPipe::isResourceAvailable(PipelineResources resource, PacketPtr pkt) const
-{
-    return !hasMCP2Stall(resource, pkt) && !hasDirSramStall(resource, pkt);
 }
 
 bool
@@ -166,8 +156,10 @@ L2MainPipe::isTaskAvailable(PacketPtr pkt, TaskSource source,
         }
         setBlock = false;
     }
-    bool available = (scoreboardTasks[0].source == TaskSource::NoWhere) && !setBlock &&
-                     isResourceAvailable(resources, pkt);
+    const bool mcp2Stall = hasMCP2Stall(source, pkt->getAddr());
+    const bool dirStall = hasDirSramStall(resources, pkt);
+    const bool available = scoreboardTasks[0].source == TaskSource::NoWhere &&
+                           !setBlock && !mcp2Stall && !dirStall;
 
     // record stats
     if (source == TaskSource::L1MSHR) {
@@ -177,10 +169,10 @@ L2MainPipe::isTaskAvailable(PacketPtr pkt, TaskSource source,
         if (setBlock) {
             owner->stats.l1ReqPipeSetConflict++;
         }
-        if (hasMCP2Stall(resources, pkt)) {
+        if (mcp2Stall) {
             owner->stats.l1ReqPipeMCP2Stall++;
         }
-        if (hasDirSramStall(resources, pkt)) {
+        if (dirStall) {
             owner->stats.l1ReqPipeDirSramStall++;
         }
     }

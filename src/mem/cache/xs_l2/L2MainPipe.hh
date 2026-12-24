@@ -46,14 +46,8 @@ class L2MainPipe
      */
     bool setBlockByDir(PacketPtr pkt, TaskSource source) const;
 
-    /**
-     * Check if we should be blocked by MCP2 in the start stage.
-     * With DataSram bank checking - requests to different banks won't stall each other.
-     * @param resource The resource to check.
-     * @param pkt The packet to check for bank conflicts.
-     * @return True if the resource is available, false otherwise.
-     */
-    bool hasMCP2Stall(PipelineResources resource, PacketPtr pkt) const;
+    // S1 checks the previous issue before the actual DS access is known.
+    bool hasMCP2Stall(TaskSource source, Addr addr) const;
 
     /**
      * Check if we should be blocked by DirSram in the start stage.
@@ -62,14 +56,6 @@ class L2MainPipe
      * @return True if the resource is available, false otherwise.
      */
     bool hasDirSramStall(PipelineResources resource, PacketPtr pkt) const;
-
-    /**
-     * Check if all pipeline resources are available for the task.
-     * @param resource The resource to check.
-     * @param pkt The packet to check for bank conflicts.
-     * @return True if the resource is available, false otherwise.
-     */
-    bool isResourceAvailable(PipelineResources resource, PacketPtr pkt) const;
 
     /**
      * Check if a task is available in the start stage.
