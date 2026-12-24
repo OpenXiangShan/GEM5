@@ -963,11 +963,7 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
 {
     Addr blk_addr = blockAddress(pfi.getAddr());
 
-    // Restored buffered outcomes feed observation below. Preserve the existing
-    // predictor routing policy: a late stream source must not suppress PHT
-    // training as a side effect of enabling feedback collection.
-    const bool late_in_mshr = pkt->missOnLatePf && !useTrainingBuffer();
-    const bool miss_repeat = pkt->coalescingMSHR && !useTrainingBuffer();
+    bool late_in_mshr = pkt->missOnLatePf;  // hit in pf mshr
 
     bool late_in_pfq = false;  // hit in pf queue
     PrefetchSourceType late_pfq_src = PrefetchSourceType::PF_NONE;
@@ -993,15 +989,6 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
         }
     }
 
-    // Observe the original outcome even when routing retains its legacy
-    // policy. Repeated demand merges must not count as new late matches.
-    if (pfi.isCacheMiss() && !pkt->coalescingMSHR) {
-        if (pkt->missOnLatePf)
-            notifyLatePrefetch(pkt->getPFSource());
-        else if (late_in_pfq)
-            notifyLatePrefetch(late_pfq_src);
-    }
-
     PrefetchSourceType pf_source = PrefetchSourceType::PF_NONE;
     if (!pfi.isCacheMiss()) {
         pf_source = pfi.getXsMetadata().prefetchSource;
@@ -1015,7 +1002,7 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
     // if (!pkt->coalescingMSHR) {  // hit to Other cpu access
     pfi.setTriggerInfo(pkt);
     calculatePrefetch(pfi, addresses, pfi.isCacheMiss() && (late_in_mshr || late_in_pfq), pf_source,
-                      miss_repeat);
+                      pkt->coalescingMSHR);
     // }
     if (usePFBuffer) {
         //PFs supposed to be stored in buffer,just trigger PF send event

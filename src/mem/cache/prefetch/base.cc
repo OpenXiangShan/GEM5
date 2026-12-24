@@ -50,7 +50,6 @@
 
 #include "base/intmath.hh"
 #include "debug/HWPrefetch.hh"
-#include "debug/PrefetchTrainMetadata.hh"
 #include "mem/cache/base.hh"
 #include "params/BasePrefetcher.hh"
 #include "sim/system.hh"
@@ -236,7 +235,7 @@ Base::Base(const BasePrefetcherParams &p)
       prefetchOnPfHit(p.prefetch_on_pf_hit),
       useVirtualAddresses(p.use_virtual_addresses),
       prefetchStats(this), issuedPrefetches(0),
-      usefulPrefetches(0), streamlatenum(0),tlb(nullptr)
+      usefulPrefetches(0), tlb(nullptr)
 {
 }
 
@@ -549,10 +548,6 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
                 InstSeqNum seqNum = getSeqNum(pkt);
                 Addr blockAddr = getBlockAddr(addr);
                 bool isLoad = isLoadRequest(pkt);
-                DPRINTF(PrefetchTrainMetadata,
-                        "Capture seq=%llu addr=%#lx late=%d repeat=%d source=%u depth=%d\n",
-                        seqNum, addr, pkt->missOnLatePf, pkt->coalescingMSHR,
-                        unsigned(pkt->getPFSource()), pkt->getPFDepth());
 
                 // Collect into Load or Store temporary buffer based on request type
                 if (isLoad) {
@@ -729,14 +724,6 @@ Base::processTraining()
 
     PacketPtr temp_pkt = new Packet(req.req, req.cmd);
     temp_pkt->flags.set(Packet::FIRST_ISSUE_SCALAR_LOAD, req.firstIssueScalarLoad);
-    temp_pkt->missOnLatePf = req.missOnLatePf;
-    temp_pkt->coalescingMSHR = req.coalescingMSHR;
-    temp_pkt->pfSource = req.packetPfSource;
-    temp_pkt->pfDepth = req.packetPfDepth;
-    DPRINTF(PrefetchTrainMetadata,
-            "Restore seq=%llu addr=%#lx late=%d repeat=%d source=%u depth=%d\n",
-            req.seqNum, req.addr, temp_pkt->missOnLatePf, temp_pkt->coalescingMSHR,
-            unsigned(temp_pkt->getPFSource()), temp_pkt->getPFDepth());
 
     bool isWrite = temp_pkt->isWrite();
     bool willAccessData = (isWrite || !req.miss) && !temp_pkt->isStorePFTrain();

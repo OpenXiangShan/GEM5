@@ -10,8 +10,6 @@
 #include "base/types.hh"
 #include "debug/XsStreamPrefetcher.hh"
 #include "mem/cache/prefetch/associative_set.hh"
-#include "mem/cache/prefetch/stream_depth.hh"
-#include "mem/cache/prefetch/stream_depth_trial.hh"
 // #include "mem/cache/prefetch/queued.hh"
 #include "mem/packet.hh"
 #include "params/XsStreamPrefetcher.hh"
@@ -26,38 +24,24 @@ class XsStreamPrefetcher : public Queued
 {
   protected:
     const unsigned int regionSize;
+    const int initialDepth;
     int depth;
-    int badPreNum;
-    bool enableAutoDepth;
+    const bool enableAutoDepth;
+    unsigned demands = 0;
+    unsigned useful = 0;
+    unsigned unused = 0;
+    unsigned lateMatches = 0;
+    unsigned votes = 0;
+    unsigned cooldown = 0;
+    void updateDepth();
+
     bool enableL3StreamPre;
     const bool allowCrossRegion;
     const bool strictActive;
     const unsigned l2Depth;
     const unsigned l3Depth;
-    const unsigned initialDepth;
-    const bool enableFeedbackDepth;
-    StreamDepthControl depthControl;
-    const bool enableDepthTrial;
-    StreamDepthTrial depthTrial;
-    bool feedbackClockStarted = false;
-    Tick feedbackWindowStart = 0;
-    uint64_t feedbackMisses = 0;
-    struct DepthFeedbackStats : public statistics::Group
-    {
-        explicit DepthFeedbackStats(statistics::Group *parent);
-        statistics::Scalar demands, useful, unused, late, dequeued;
-        statistics::Scalar windows, increases, decreases, sparse, cooldown;
-        statistics::Scalar fallbacks, fixedWindows;
-        statistics::Scalar trials, acceptedTrials, rejectedTrials;
-        statistics::Scalar trialFixedWindows, trialAdaptiveWindows;
-        statistics::Scalar trialLockedWindows;
-        statistics::Vector windowsByDepth;
-    } depthFeedback;
     const int l2Ratio = 2;
     const int l3Ratio = 3;
-    const int DEPTHRIGHT = 1 << 9;
-    const int DEPTHLEFT = 1;
-    const int DEPTHSTEP = 1;
     const int L1BLKDEGREE = 2;
     const int L2BLKDEGREE = 4;
     const int L3BLKDEGREE = 8;
@@ -67,10 +51,6 @@ class XsStreamPrefetcher : public Queued
     const int REGIONTAGOFFSET = 10;
     const int REGIONTAGNUM = 16;
     const int ACTIVETHRESHOLD = 12;
-    const int VALIDITYCHECKINTERVAL = 1000;
-    const double LATECOVERAGE = 0.4;
-    const int LATEMISSTHRESHOLD = 200;
-    const int LATEHITTHRESHOLD = 900;
     const int LOWMASK = 0x3ff;
     const int HIGHMASK = 0x7ff;
     const int VADDRHASHOFFSET = 5;
@@ -115,20 +95,20 @@ class XsStreamPrefetcher : public Queued
 
   public:
     boost::compute::detail::lru_cache<Addr, Addr> *filter;
-    const unsigned pfFilterSize{256};
-    boost::compute::detail::lru_cache<Addr, Addr> streamBlkFilter;
     XsStreamPrefetcher(const XsStreamPrefetcherParams &p);
-    void feedbackDemand(bool miss);
-    void feedbackUseful();
-    void feedbackUnused();
-    void feedbackLate();
-    void feedbackDequeued();
-    using Queued::calculatePrefetch;
-    void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses) override
+
+    void onDemand()
     {
-        panic("not implemented");
-    };
-    void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, int late_num);
+        if (enableAutoDepth && ++demands == 4096)
+            updateDepth();
+    }
+    void onUseful() { if (enableAutoDepth) ++useful; }
+    void onUnused() { if (enableAutoDepth) ++unused; }
+    void onLate() { if (enableAutoDepth) ++lateMatches; }
+
+    using Queued::calculatePrefetch;
+    void calculatePrefetch(const PrefetchInfo &pfi,
+                           std::vector<AddrPriority> &addresses) override;
     PrefetchFilter* stridestream_pfFilter_l1;
     PrefetchFilter* stridestream_pfFilter_l2l3;
 };

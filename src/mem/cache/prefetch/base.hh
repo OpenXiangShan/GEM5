@@ -712,11 +712,6 @@ class Base : public ClockedObject
         bool pfFirstHit;
         bool pfHit;
         bool firstIssueScalarLoad;
-        // These belong to the original cache access, not the training cycle.
-        bool missOnLatePf;
-        bool coalescingMSHR;
-        PrefetchSourceType packetPfSource;
-        int packetPfDepth;
         bool squashMark;                // Request after squash
 
         // TrainFilter fields for ROB-order training
@@ -741,10 +736,6 @@ class Base : public ClockedObject
               pfFirstHit(_pfFirstHit),
               pfHit(_pfHit),
               firstIssueScalarLoad(pkt->flags.isSet(Packet::FIRST_ISSUE_SCALAR_LOAD)),
-              missOnLatePf(pkt->missOnLatePf),
-              coalescingMSHR(pkt->coalescingMSHR),
-              packetPfSource(pkt->getPFSource()),
-              packetPfDepth(pkt->getPFDepth()),
               squashMark(_squashMark),
               seqNum(_seqNum),
               blockAddr(_blockAddr),
@@ -778,10 +769,6 @@ class Base : public ClockedObject
               pfFirstHit(other.pfFirstHit),
               pfHit(other.pfHit),
               firstIssueScalarLoad(other.firstIssueScalarLoad),
-              missOnLatePf(other.missOnLatePf),
-              coalescingMSHR(other.coalescingMSHR),
-              packetPfSource(other.packetPfSource),
-              packetPfDepth(other.packetPfDepth),
               squashMark(other.squashMark),
               seqNum(other.seqNum),
               blockAddr(other.blockAddr),
@@ -808,10 +795,6 @@ class Base : public ClockedObject
                 pfFirstHit = other.pfFirstHit;
                 pfHit = other.pfHit;
                 firstIssueScalarLoad = other.firstIssueScalarLoad;
-                missOnLatePf = other.missOnLatePf;
-                coalescingMSHR = other.coalescingMSHR;
-                packetPfSource = other.packetPfSource;
-                packetPfDepth = other.packetPfDepth;
                 squashMark = other.squashMark;
                 seqNum = other.seqNum;
                 blockAddr = other.blockAddr;
@@ -1037,8 +1020,6 @@ class Base : public ClockedObject
     /** Total prefetches that has been useful */
     uint64_t usefulPrefetches;
 
-    uint64_t streamlatenum;
-
     /**
      * A forwarder owns the cache-side issue boundary for this prefetcher.
      * This is set by PrefetcherForwarder::setRealPrefetcher(), rather than
@@ -1249,7 +1230,6 @@ class Base : public ClockedObject
         prefetchStats.pfHitInWB_srcs[pf_type]++;
         prefetchStats.late_srcs[pf_type]++;
     }
-    void streamPflate() { streamlatenum++; }
 
     /**
      * Register probe points for this object.

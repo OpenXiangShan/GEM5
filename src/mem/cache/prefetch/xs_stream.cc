@@ -31,9 +31,7 @@
 #include <cassert>
 #include <cstdint>
 
-#include "base/logging.hh"
 #include "debug/XsStreamPrefetcher.hh"
-#include "debug/XsStreamDepth.hh"
 #include "mem/cache/prefetch/associative_set_impl.hh"
 
 namespace gem5
@@ -44,187 +42,17 @@ namespace prefetch
 XsStreamPrefetcher::XsStreamPrefetcher(const XsStreamPrefetcherParams &p)
     : Queued(p),
       regionSize(p.region_size),
-      depth(p.xs_stream_depth),
-      badPreNum(0),
+      initialDepth(p.xs_stream_depth),
+      depth(initialDepth),
       enableAutoDepth(p.enable_auto_depth),
       enableL3StreamPre(p.enable_l3_stream_pre),
       allowCrossRegion(p.allow_cross_region),
       strictActive(p.strict_active),
       l2Depth(p.xs_stream_l2_depth),
       l3Depth(p.xs_stream_l3_depth),
-      initialDepth(p.xs_stream_depth),
-      enableFeedbackDepth(p.enable_feedback_depth),
-      depthControl({p.stream_depth_min, p.stream_depth_max,
-                    p.stream_depth_window, p.stream_depth_min_samples,
-                    unsigned(p.stream_depth_low_useful_pct),
-                    unsigned(p.stream_depth_high_useful_pct),
-                    unsigned(p.stream_depth_late_pct), p.stream_depth_confirm_windows,
-                    p.stream_depth_cooldown_windows, p.stream_depth_shrink_timely,
-                    unsigned(p.stream_depth_timely_pct),
-                    p.stream_depth_fallback_reversals,
-                    p.stream_depth_fallback_low_quality,
-                    p.stream_depth_fallback_window}, p.xs_stream_depth),
-      enableDepthTrial(p.enable_depth_trial),
-      depthTrial({p.stream_depth_trial_windows, p.stream_depth_trial_settle,
-                  unsigned(p.stream_depth_trial_gain_pct),
-                  unsigned(p.stream_depth_trial_loss_pct),
-                  unsigned(p.stream_depth_trial_miss_tolerance_pct),
-                  p.stream_depth_trial_max_rejects,
-                  p.stream_depth_trial_hold_windows}, p.xs_stream_depth),
-      depthFeedback(this),
       stream_array(p.xs_stream_entries, p.xs_stream_entries, p.xs_stream_indexing_policy,
-                   p.xs_stream_replacement_policy, STREAMEntry()),
-      streamBlkFilter(pfFilterSize)
+                   p.xs_stream_replacement_policy, STREAMEntry())
 {
-    fatal_if(enableDepthTrial && !enableFeedbackDepth,
-             "Depth trials require feedback control");
-    fatal_if(enableDepthTrial && (!p.stream_depth_trial_windows ||
-             !p.stream_depth_trial_max_rejects || !p.stream_depth_trial_hold_windows ||
-             !p.stream_depth_trial_gain_pct || p.stream_depth_trial_gain_pct >= 100),
-             "Invalid stream depth trial parameters");
-    if (enableFeedbackDepth) {
-        fatal_if(!p.stream_depth_fallback_window, "Fallback interval must be positive");
-        const auto powerOfTwo = [](unsigned value) {
-            return value && !(value & (value - 1));
-        };
-        fatal_if(enableAutoDepth, "Choose only one stream depth controller");
-        fatal_if(!powerOfTwo(p.stream_depth_min) ||
-                 !powerOfTwo(p.stream_depth_max) || !powerOfTwo(depth) ||
-                 p.stream_depth_min > unsigned(depth) ||
-                 p.stream_depth_max < unsigned(depth) ||
-                 p.stream_depth_max > 512,
-                 "Feedback depths must be powers of two in [1, 512] containing the initial depth");
-        fatal_if(!p.stream_depth_window || !p.stream_depth_min_samples ||
-                 !p.stream_depth_confirm_windows ||
-                 p.stream_depth_low_useful_pct >= p.stream_depth_high_useful_pct ||
-                 p.stream_depth_timely_pct >= p.stream_depth_late_pct,
-                 "Invalid stream depth feedback windows or thresholds");
-    }
-    depthFeedback.windowsByDepth.init(10);
-    for (unsigned i = 0; i < 10; ++i)
-        depthFeedback.windowsByDepth.subname(i, std::to_string(1U << i));
-}
-
-XsStreamPrefetcher::DepthFeedbackStats::DepthFeedbackStats(statistics::Group *parent)
-    : statistics::Group(parent, "depthFeedback"),
-      ADD_STAT(demands, statistics::units::Count::get(), "L1 demand accesses"),
-      ADD_STAT(useful, statistics::units::Count::get(), "Stream first-use outcomes"),
-      ADD_STAT(unused, statistics::units::Count::get(), "Unused stream evictions"),
-      ADD_STAT(late, statistics::units::Count::get(), "Demand overtakes stream queue or prefetch-only MSHR"),
-      ADD_STAT(dequeued, statistics::units::Count::get(), "Composite stream dequeues"),
-      ADD_STAT(windows, statistics::units::Count::get(), "Completed feedback windows"),
-      ADD_STAT(increases, statistics::units::Count::get(), "L1 depth increases"),
-      ADD_STAT(decreases, statistics::units::Count::get(), "L1 depth decreases"),
-      ADD_STAT(sparse, statistics::units::Count::get(), "Windows lacking outcome samples"),
-      ADD_STAT(cooldown, statistics::units::Count::get(), "Cooldown windows"),
-      ADD_STAT(fallbacks, statistics::units::Count::get(), "Fixed-depth fallback events"),
-      ADD_STAT(fixedWindows, statistics::units::Count::get(), "Windows after fallback"),
-      ADD_STAT(trials, statistics::units::Count::get(), "Shadow depth trials started"),
-      ADD_STAT(acceptedTrials, statistics::units::Count::get(), "Trials beating both fixed references"),
-      ADD_STAT(rejectedTrials, statistics::units::Count::get(), "Rejected or aborted trials"),
-      ADD_STAT(trialFixedWindows, statistics::units::Count::get(), "Fixed reference and verification windows"),
-      ADD_STAT(trialAdaptiveWindows, statistics::units::Count::get(), "Trial and accepted depth windows"),
-      ADD_STAT(trialLockedWindows, statistics::units::Count::get(), "Windows locked to fixed after rejection"),
-      ADD_STAT(windowsByDepth, statistics::units::Count::get(), "Windows spent at each L1 depth")
-{}
-
-void
-XsStreamPrefetcher::feedbackDemand(bool miss)
-{
-    if (!enableFeedbackDepth)
-        return;
-    if (!feedbackClockStarted) {
-        feedbackWindowStart = curTick();
-        feedbackClockStarted = true;
-    }
-    feedbackMisses += miss;
-    depthFeedback.demands++;
-    const auto result = depthControl.demand();
-    if (!result.complete)
-        return;
-    const unsigned oldDepth = depth;
-    unsigned nextDepth = result.after;
-    if (enableDepthTrial) {
-        const Tick elapsed = curTick() - feedbackWindowStart;
-        const auto selected = depthTrial.observe(result.after, elapsed,
-                                                 feedbackMisses, depthControl.fixed());
-        using Mode = StreamDepthTrial::Mode;
-        using Action = StreamDepthTrial::Action;
-        depthFeedback.trials += selected.action == Action::Start;
-        depthFeedback.acceptedTrials += selected.action == Action::Accept;
-        depthFeedback.rejectedTrials += selected.action == Action::Reject ||
-                                        selected.action == Action::EarlyReject;
-        depthFeedback.trialFixedWindows += selected.before == Mode::Fixed ||
-                                          selected.before == Mode::Verify;
-        depthFeedback.trialAdaptiveWindows += selected.before == Mode::Trial ||
-                                             selected.before == Mode::Adaptive;
-        depthFeedback.trialLockedWindows += selected.before == Mode::Locked;
-        nextDepth = depthTrial.depth();
-        DPRINTF(XsStreamDepth,
-                "Select mode_before=%u mode_after=%u action=%u fixed=%u "
-                "proposal=%u old=%u new=%u ticks=%llu misses=%llu rejects=%u\n",
-                unsigned(selected.before), unsigned(selected.after),
-                unsigned(selected.action), initialDepth, result.after,
-                oldDepth, nextDepth, elapsed, feedbackMisses, depthTrial.failures());
-    }
-    feedbackWindowStart = curTick();
-    feedbackMisses = 0;
-    depthFeedback.windows++;
-    unsigned bin = 0;
-    for (unsigned value = oldDepth; value > 1; value >>= 1)
-        ++bin;
-    depthFeedback.windowsByDepth[bin]++;
-    depthFeedback.sparse += result.reason == StreamDepthControl::Reason::Sparse;
-    depthFeedback.cooldown += result.reason == StreamDepthControl::Reason::Cooldown;
-    depthFeedback.increases += nextDepth > oldDepth;
-    depthFeedback.decreases += nextDepth < oldDepth;
-    depthFeedback.fallbacks +=
-        result.reason == StreamDepthControl::Reason::UnstableFallback ||
-        result.reason == StreamDepthControl::Reason::PoorFallback;
-    depthFeedback.fixedWindows += result.reason == StreamDepthControl::Reason::Fixed;
-    depth = nextDepth;
-    DPRINTF(XsStreamDepth,
-            "Depth window old=%u new=%u reason=%u "
-            "useful=%llu unused=%llu late=%llu dequeued=%llu\n",
-            oldDepth, nextDepth, unsigned(result.reason),
-            result.samples.useful, result.samples.unused,
-            result.samples.late, result.samples.dequeued);
-}
-
-void
-XsStreamPrefetcher::feedbackUseful()
-{
-    if (enableFeedbackDepth) {
-        depthControl.useful();
-        depthFeedback.useful++;
-    }
-}
-
-void
-XsStreamPrefetcher::feedbackUnused()
-{
-    if (enableFeedbackDepth) {
-        depthControl.unused();
-        depthFeedback.unused++;
-    }
-}
-
-void
-XsStreamPrefetcher::feedbackLate()
-{
-    if (enableFeedbackDepth) {
-        depthControl.late();
-        depthFeedback.late++;
-    }
-}
-
-void
-XsStreamPrefetcher::feedbackDequeued()
-{
-    if (enableFeedbackDepth) {
-        depthControl.dequeued();
-        depthFeedback.dequeued++;
-    }
 }
 
 bool
@@ -235,13 +63,36 @@ XsStreamPrefetcher::isActiveNeighbor(const STREAMEntry *entry) const
 }
 
 void
-XsStreamPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, int late_num)
+XsStreamPrefetcher::updateDepth()
 {
-    Addr pc = pfi.getPC();
-    Addr vaddr = pfi.getAddr();
-    Addr block_addr = blockAddress(vaddr);
-    ContextID context_id = pfi.hasContextId() ?
-        pfi.contextId() : InvalidContextID;
+    // A late prefetch predicted the right block but needed more lead.
+    const unsigned matched = useful + lateMatches;
+    const unsigned total = matched + unused;
+    const bool shorten = depth == initialDepth && depth > 1 &&
+        total >= 128 && 100 * matched < 40 * total;
+    const bool restore = depth != initialDepth && matched >= 128 &&
+        100 * matched >= 75 * total && 100 * lateMatches >= 20 * matched;
+
+    // Require four consecutive windows and let old requests drain after
+    // a switch. Only one direction is possible at each depth.
+    if (cooldown) {
+        --cooldown;
+    } else if (!shorten && !restore) {
+        votes = 0;
+    } else if (++votes == 4) {
+        depth = shorten ? initialDepth / 2 : initialDepth;
+        DPRINTF(XsStreamPrefetcher, "L1 depth changed to %d\n", depth);
+        votes = 0;
+        cooldown = 2;
+    }
+    demands = useful = unused = lateMatches = 0;
+}
+
+void
+XsStreamPrefetcher::calculatePrefetch(const PrefetchInfo &pfi,
+                                      std::vector<AddrPriority> &addresses)
+{
+    Addr block_addr = blockAddress(pfi.getAddr());
     PrefetchSourceType stream_type = PrefetchSourceType::SStream;
     bool in_active_page = false;
     bool decr = false;
@@ -249,35 +100,16 @@ XsStreamPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrP
         stream_type = PrefetchSourceType::StoreStream;
         DPRINTF(XsStreamPrefetcher, "prefetch trigger come from store unit\n");
     }
-    if (pfi.isCacheMiss() &&
-        streamBlkFilter.contains(contextKey(block_addr, context_id))) {
-        badPreNum++;
-    }
     STREAMEntry *entry = streamLookup(pfi, in_active_page, decr);
-    if ((issuedPrefetches >= VALIDITYCHECKINTERVAL) && (enableAutoDepth)) {
-        if ((double)late_num / issuedPrefetches >= LATECOVERAGE) {
-            if (depth != DEPTHRIGHT)
-                depth = depth << DEPTHSTEP;
-        }
-        if (badPreNum > LATEMISSTHRESHOLD) {
-            badPreNum = 0;
-            if (depth != DEPTHLEFT) {
-                depth = depth >> DEPTHSTEP;
-            }
-        }
-        issuedPrefetches = 0;
-    }
-
     if (in_active_page) {
         Addr pf_stream_l1 = decr ? block_addr - depth * blkSize : block_addr + depth * blkSize;
         sendPFWithFilter(pfi, pf_stream_l1, addresses, 1, stream_type, L1BLKDEGREE, 1, entry);
-        const unsigned base_depth = enableFeedbackDepth ? initialDepth : depth;
-        const auto l2_depth = l2Depth ? l2Depth : (base_depth << l2Ratio);
+        const auto l2_depth = l2Depth ? l2Depth : (initialDepth << l2Ratio);
         Addr pf_stream_l2 = decr ? block_addr - l2_depth * blkSize :
                                    block_addr + l2_depth * blkSize;
         sendPFWithFilter(pfi, pf_stream_l2, addresses, 1, stream_type, L2BLKDEGREE, 2, entry);
         if (enableL3StreamPre) {
-            const Addr l3_distance = (l3Depth ? l3Depth : (base_depth << l3Ratio)) * Addr(blkSize);
+            const Addr l3_distance = (l3Depth ? l3Depth : (initialDepth << l3Ratio)) * Addr(blkSize);
             Addr pf_stream_l3 = decr ? block_addr - l3_distance : block_addr + l3_distance;
             sendPFWithFilter(pfi, pf_stream_l3, addresses, 1, stream_type, L3BLKDEGREE, 3, entry);
         }
@@ -388,7 +220,6 @@ XsStreamPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::ve
             DPRINTF(XsStreamPrefetcher, "Send pf: %lx\n", pf_addr);
             filter->insert(filter_key, 0);
             addresses.push_back(AddrPriority(pf_addr, prio, src));
-            streamBlkFilter.insert(filter_key, 0);
             if (ahead_level > 1) {
                 assert(ahead_level == 2 || ahead_level == 3);
                 addresses.back().pfahead_host = ahead_level;

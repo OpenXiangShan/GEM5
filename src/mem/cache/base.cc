@@ -1074,8 +1074,6 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
         late = "write buffer";
     }
     if (late) {
-        if (source == PrefetchSourceType::SStream)
-            prefetcher->streamPflate();
         DPRINTF(HWPrefetch, "%s prefetch %#x hit in %s\n",
                 main_pipe ? "MainPipe" : "Classic", addr, late);
         return nullptr;
