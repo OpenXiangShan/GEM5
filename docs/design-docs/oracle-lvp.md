@@ -133,3 +133,14 @@ class at both endpoints. A changing stride or period can still qualify if the
 score stays above threshold. A class loss counts as a failed pattern trial
 even if NEMU supplied the correct value. Only a real Oracle value mismatch
 causes a fatal error. Use VPpredicted and VPcorrected for issued-value accuracy.
+
+## Last-value experiment
+
+Use `--oracle-lvp --oracle-lvp-classes=last_value` alone to measure perfect
+confidence for a single candidate per PC. At Rename, the last committed
+eligible value must exist and equal the private REF result. A cold PC or
+a different result means abstention. Commit trains every eligible load.
+This mode bypasses window thresholds and sampling. The PC table is unbounded.
+The result estimates the benefit of predicting every correct last value
+under this timing model. It does not optimize which correct predictions
+to issue. The regular Constant predictor reads its table earlier at Fetch.

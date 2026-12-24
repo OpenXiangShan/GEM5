@@ -1000,7 +1000,7 @@ def xiangshan_system_init(*, smt=False):
                         type=float, default=0.95,
                         help="Minimum window score for pattern membership (0, 1]")
     parser.add_argument("--oracle-lvp-classes", default=None,
-                        help="Comma-separated patterns allowed to use --oracle-lvp")
+                        help="Comma-separated Oracle patterns, or last_value for perfect confidence")
     parser.add_argument("--oracle-lvp-window-size", type=int, default=128,
                         help="Committed values per PC in Oracle LVP sample mode")
     vp_group.add_argument(

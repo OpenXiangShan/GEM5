@@ -150,3 +150,15 @@ assert float(rows[-1]["low_cardinality_next_pct"]) == 0
 assert float(rows[0]["constant_next_pct"]) == 100
 print("selective oracle passed with 33/120 loads predicted correctly")
 PY
+
+# Only the constant stream repeats its immediately preceding value.
+"$gem5" --outdir="$out/last" configs/example/kmhv3.py \
+    --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+    --difftest-ref-so="$ref" --oracle-lvp --oracle-lvp-classes=last_value \
+    --raw-cpt --generic-rv-cpt="$out/patterns.bin" --maxinsts=50000 \
+    > "$out/last.log" 2>&1 || { tail -40 "$out/last.log"; exit 1; }
+grep -q 'because m5_exit instruction encountered' "$out/last.log"
+for stat in VPpredicted VPcorrected; do
+    grep -Eq "^system.cpu.valuePred.$stat[[:space:]]+23[[:space:]]" "$out/last/stats.txt"
+done
+echo "perfect-confidence last value passed with 23 correct predictions"

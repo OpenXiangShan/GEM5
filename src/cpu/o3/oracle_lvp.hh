@@ -3,6 +3,7 @@
 
 #include <deque>
 #include <memory>
+#include <unordered_map>
 
 #include "cpu/difftest.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
@@ -49,6 +50,8 @@ class OracleLVP final : public valuepred::VPUnit
 
   private:
     const bool sampleOnly;
+    const bool lastValueOnly;
+    std::unordered_map<Addr, RegVal> lastCommitted;
 
     struct Step
     {

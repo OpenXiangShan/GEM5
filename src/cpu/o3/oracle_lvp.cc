@@ -78,9 +78,11 @@ class OracleNemu final : public NemuProxy
 };
 
 OracleLVP::OracleLVP(const Params &p)
-    : VPUnit(p), sampleOnly(p.sample), oracleStats(this)
+    : VPUnit(p), sampleOnly(p.sample), lastValueOnly(p.classes == "last_value"),
+      oracleStats(this)
 {
-    if (sampleOnly || !p.classes.empty())
+    fatal_if(sampleOnly && !p.classes.empty(), "Sampling cannot issue Oracle values");
+    if (sampleOnly || (!p.classes.empty() && !lastValueOnly))
         sampler = std::make_unique<LoadPatternSampler>(
             p.windowSize, p.patternThreshold, p.classes);
     oracleStats.eligibleCoverage = stats.VPcorrected / oracleStats.eligibleLoads;
@@ -243,6 +245,13 @@ OracleLVP::step(const DynInstPtr &inst, InstSeqNum seq)
     entry.seq = seq;
     if (entry.predicted) {
         fatal_if(!isScalarLoad(inst), "OracleLVP replay changed at PC %#lx", pc);
+        // Perfect confidence only: reject cold or incorrect last-value
+        // candidates. Check again on replay against current committed state.
+        if (lastValueOnly) {
+            auto last = lastCommitted.find(pc);
+            if (last == lastCommitted.end() || last->second != entry.value)
+                return;
+        }
         if (sampler && !sampler->selected(inst->vpRecord.get()))
             return;
         if (!sampler)
@@ -333,6 +342,10 @@ OracleLVP::checkCoverage(const DynInstPtr &inst)
         ++oracleStats.unsupportedLoads;
     else {
         ++oracleStats.eligibleLoads;
+        if (lastValueOnly) {
+            lastCommitted[inst->getPC()] = inst->actualValue;
+            return;
+        }
         if (sampler) {
             fatal_if(inst->vpApplied != sampler->selected(inst->vpRecord.get()),
                      "OracleLVP pattern selection mismatch at PC %#lx", inst->getPC());
