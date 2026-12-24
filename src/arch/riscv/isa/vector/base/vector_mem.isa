@@ -122,10 +122,12 @@ def VMemBase(name, Name, ea_code, memacc_code, mem_flags, inst_flags,
 
     if vecWhole:
         calc_memsize_code = 'VLENB'
+        load_mask_empty = 'false'
         is_vecWhole = 'true'
         wb_elem_mask = 'true'
     else:
         calc_memsize_code = 'calc_memsize(vmi.rs, vmi.re, eew_, rVl)'
+        load_mask_empty = '!this->vm && loadMaskEmpty(tmp_v0.as<uint64_t>(), vmi, rVl)'
         is_vecWhole = 'false'
         wb_elem_mask = '(ei < rVl) && (this->vm || elem_mask(v0, ei))'
 
@@ -271,6 +273,7 @@ def VMemBase(name, Name, ea_code, memacc_code, mem_flags, inst_flags,
             'vfof_get_code' : vfof_get_code,
             'vfof_adjust_mem_size_code' : vfof_adjust_mem_size_code,
             'calc_memsize_code' : calc_memsize_code,
+            'load_mask_empty' : load_mask_empty,
             'is_vecWhole'   : is_vecWhole,
             'is_vecIndex'   : is_vecIndex,
 
