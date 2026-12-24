@@ -43,6 +43,7 @@ if sf_env['GCC']:
 elif sf_env['CLANG']:
     sf_env.Append(CCFLAGS=['-Wno-unused-variable',
                            '-Wno-unused-label',
+                           '-Wno-uninitialized',
                            '-g'])
 
 # Add the appropriate files for the library
