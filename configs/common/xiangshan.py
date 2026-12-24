@@ -996,8 +996,11 @@ def xiangshan_system_init(*, smt=False):
         action="store_true",
         help="Profile scalar load patterns without predicting values in kmhv3",
     )
-    parser.add_argument("--oracle-lvp-unknown-threshold", type=float, default=0.95,
-                        help="Minimum score to exclude a window from unknown (0, 1]")
+    parser.add_argument("--oracle-lvp-threshold", "--oracle-lvp-unknown-threshold",
+                        type=float, default=0.95,
+                        help="Minimum window score for pattern membership (0, 1]")
+    parser.add_argument("--oracle-lvp-classes", default=None,
+                        help="Comma-separated patterns allowed to use --oracle-lvp")
     parser.add_argument("--oracle-lvp-window-size", type=int, default=128,
                         help="Committed values per PC in Oracle LVP sample mode")
     vp_group.add_argument(

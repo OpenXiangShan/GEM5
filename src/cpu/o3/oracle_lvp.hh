@@ -48,10 +48,7 @@ class OracleLVP final : public valuepred::VPUnit
     }
 
   private:
-    struct Record : valuepred::VPPredictionRecord
-    {
-        bool verified = false;
-    };
+    const bool sampleOnly;
 
     struct Step
     {

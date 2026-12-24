@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <map>
 #include <set>
+#include <sstream>
 #include <vector>
 
 #include "base/logging.hh"
@@ -27,13 +28,10 @@ constexpr const char *Names[] = {
 };
 constexpr unsigned MaxPeriod = 8;
 
-struct Snapshot : valuepred::VPPredictionRecord
+struct Snapshot : OracleRecord
 {
     std::array<double, Count> match{};
-    std::array<RegVal, Count> candidate{};
-    bool hasContext = false;
-    std::array<RegVal, 4> distinct{};
-    unsigned numDistinct = 0;
+    unsigned mask = 0;
 };
 
 struct Totals
@@ -41,6 +39,7 @@ struct Totals
     uint64_t commits = 0;
     uint64_t samples = 0;
     std::array<double, Count> match{};
+    std::array<uint64_t, Count> trials{};
     std::array<uint64_t, Count> hits{};
 };
 
@@ -55,6 +54,7 @@ sameStride(RegVal a, RegVal b, RegVal c)
 struct LoadPatternSampler::Entry
 {
     Totals totals;
+    Snapshot current;
     std::deque<RegVal> values;
     std::array<unsigned, MaxPeriod + 1> equal{};
     unsigned strides = 0;
@@ -112,11 +112,20 @@ struct LoadPatternSampler::Entry
     }
 };
 
-LoadPatternSampler::LoadPatternSampler(unsigned size, double cutoff)
+LoadPatternSampler::LoadPatternSampler(unsigned size, double cutoff,
+                                       const std::string &classes)
     : window(size), threshold(cutoff)
 {
     fatal_if(!(threshold > 0 && threshold <= 1),
-             "Unknown pattern threshold must be in (0, 1]");
+             "Pattern threshold must be in (0, 1]");
+    std::istringstream list(classes);
+    std::string name;
+    while (std::getline(list, name, ',')) {
+        auto it = std::find(std::begin(Names), std::end(Names), name);
+        fatal_if(it == std::end(Names), "Invalid Oracle LVP class '%s'", name);
+        enabled |= 1u << (it - std::begin(Names));
+    }
+    fatal_if(!classes.empty() && classes.back() == ',', "Empty Oracle LVP class");
     fatal_if(window < 4, "Load sampling requires at least four values");
 }
 
@@ -129,72 +138,60 @@ LoadPatternSampler::snapshot(Addr pc) const
     if (it == entries.end() || it->second->values.size() < window)
         return nullptr;
 
-    const auto &e = *it->second;
-    const auto &h = e.values;
-    auto r = std::make_unique<Snapshot>();
-    r->match[Constant] = double(e.equal[1]) / (window - 1);
-    r->candidate[Constant] = h.back();
-    r->match[Stride] = double(e.strides) / (window - 2);
-    r->candidate[Stride] = h.back() + (h.back() - h[window - 2]);
-    for (unsigned i = 2; i <= MaxPeriod && i <= window / 2; ++i) {
-        double score = double(e.equal[i]) / (window - i);
-        if (i == 2 || score > r->match[Periodic]) {
-            r->match[Periodic] = score;
-            r->candidate[Periodic] = h[window - i];
-        }
-    }
-    auto best = e.ranked.rbegin();
-    r->match[Dominant] = double(best->first) / window;
-    r->candidate[Dominant] = best->second;
-    if (e.frequency.size() <= r->distinct.size()) {
-        r->match[LowCardinality] = 1;
-        for (const auto &item : e.frequency)
-            r->distinct[r->numDistinct++] = item.first;
-    }
-    r->match[Context] = double(e.contextHits) / (window - 2);
-    auto next = e.successors.find({h[window - 2], h.back()});
-    if (next != e.successors.end()) {
-        r->hasContext = true;
-        r->candidate[Context] = next->second.back();
-    }
-    // Classify with Rename-visible history only, before inspecting the value.
-    r->match[Unknown] = *std::max_element(r->match.begin(),
-                                          r->match.begin() + Unknown) < threshold;
-    return r;
+    return std::make_unique<Snapshot>(it->second->current);
+}
+
+bool
+LoadPatternSampler::selected(const Record *record) const
+{
+    return record && (static_cast<const Snapshot *>(record)->mask & enabled);
 }
 
 void
 LoadPatternSampler::commit(Addr pc, RegVal value, const Record *record)
 {
-    auto &e = entries[pc];
-    if (!e)
-        e = std::make_unique<Entry>();
-    auto &t = e->totals;
+    auto &entry = entries[pc];
+    if (!entry)
+        entry = std::make_unique<Entry>();
+    auto &e = *entry;
+    auto &t = e.totals;
     ++t.commits;
-    if (record) {
-        const auto &r = static_cast<const Snapshot &>(*record);
-        ++t.samples;
-        bool anyHit = false;
-        for (unsigned i = 0; i < Unknown; ++i) {
-            t.match[i] += r.match[i];
-            bool hit = r.candidate[i] == value;
-            if (i == Stride)
-                hit &= r.candidate[Stride] != r.candidate[Constant];
-            if (i == Context)
-                hit &= r.hasContext;
-            if (i == LowCardinality) {
-                auto end = r.distinct.begin() + r.numDistinct;
-                hit = std::find(r.distinct.begin(), end, value) != end;
-            }
-            t.hits[i] += hit;
-            anyHit |= hit;
-        }
-        if (r.match[Unknown]) {
-            ++t.match[Unknown];
-            t.hits[Unknown] += !anyHit;
+    e.append(value, window);
+    if (e.values.size() < window)
+        return;
+
+    // Recompute membership once per committed load. All intervening Renames
+    // see this same committed history, including after a squash.
+    auto &now = e.current;
+    auto &score = now.match;
+    score[Constant] = double(e.equal[1]) / (window - 1);
+    score[Stride] = double(e.strides) / (window - 2);
+    score[Periodic] = 0;
+    for (unsigned i = 2; i <= MaxPeriod && i <= window / 2; ++i)
+        score[Periodic] = std::max(score[Periodic], double(e.equal[i]) / (window - i));
+    score[Dominant] = double(e.ranked.rbegin()->first) / window;
+    score[Context] = double(e.contextHits) / (window - 2);
+    score[LowCardinality] = e.frequency.size() <= 4;
+    now.mask = 0;
+    for (unsigned i = 0; i < Unknown; ++i) {
+        if (score[i] >= threshold)
+            now.mask |= 1u << i;
+    }
+    score[Unknown] = now.mask == 0;
+    if (!now.mask)
+        now.mask = 1u << Unknown;
+
+    if (!record)
+        return;
+    const auto &before = static_cast<const Snapshot &>(*record);
+    ++t.samples;
+    for (unsigned i = 0; i < Count; ++i) {
+        t.match[i] += before.match[i];
+        if (before.mask & (1u << i)) {
+            ++t.trials[i];
+            t.hits[i] += (now.mask >> i) & 1u;
         }
     }
-    e->append(value, window);
 }
 
 void
@@ -231,8 +228,7 @@ LoadPatternSampler::dump() const
             out << ',';
             if (t->samples)
                 out << 100 * t->match[i] / t->samples;
-            // Binary classes only have a next-value test when selected.
-            const double trials = i >= LowCardinality ? t->match[i] : t->samples;
+            const auto trials = t->trials[i];
             out << ',';
             if (trials)
                 out << 100.0 * t->hits[i] / trials;

@@ -77,11 +77,12 @@ class OracleNemu final : public NemuProxy
     }
 };
 
-OracleLVP::OracleLVP(const Params &p) : VPUnit(p), oracleStats(this)
+OracleLVP::OracleLVP(const Params &p)
+    : VPUnit(p), sampleOnly(p.sample), oracleStats(this)
 {
-    if (p.sample)
+    if (sampleOnly || !p.classes.empty())
         sampler = std::make_unique<LoadPatternSampler>(
-            p.windowSize, p.unknownThreshold);
+            p.windowSize, p.patternThreshold, p.classes);
     oracleStats.eligibleCoverage = stats.VPcorrected / oracleStats.eligibleLoads;
     fatal_if(numThreads != 1, "OracleLVP requires a single hart");
 }
@@ -242,8 +243,11 @@ OracleLVP::step(const DynInstPtr &inst, InstSeqNum seq)
     entry.seq = seq;
     if (entry.predicted) {
         fatal_if(!isScalarLoad(inst), "OracleLVP replay changed at PC %#lx", pc);
+        if (sampler && !sampler->selected(inst->vpRecord.get()))
+            return;
+        if (!sampler)
+            inst->vpRecord = std::make_unique<OracleRecord>();
         inst->vpResult = {true, entry.value};
-        inst->vpRecord = std::make_unique<Record>();
         inst->vpRecord->offeredPrediction = true;
         inst->vpRecord->predictedValue = entry.value;
         ++oracleStats.issued;
@@ -253,11 +257,10 @@ OracleLVP::step(const DynInstPtr &inst, InstSeqNum seq)
 void
 OracleLVP::observe(CPU &cpu, const DynInstPtr &inst)
 {
-    if (sampler) {
-        if (isScalarLoad(inst))
-            inst->vpRecord = sampler->snapshot(inst->getPC());
+    if (sampler && isScalarLoad(inst))
+        inst->vpRecord = sampler->snapshot(inst->getPC());
+    if (sampleOnly)
         return;
-    }
     if (inst->notAnInst() || (inst->isMicroop() && !inst->isFirstMicroop()))
         return;
     if (!shadow || syncRegs)
@@ -277,7 +280,7 @@ OracleLVP::observe(CPU &cpu, const DynInstPtr &inst)
 void
 OracleLVP::rewind(InstSeqNum through, bool reset)
 {
-    if (sampler)
+    if (sampleOnly)
         return;
     if (reset) {
         trace.clear();
@@ -312,9 +315,9 @@ void
 OracleLVP::valueAvailable(const valuepred::VPValueAvailableInfo &info,
                           valuepred::VPPredictionRecord *base)
 {
-    if (sampler)
+    if (!base->offeredPrediction)
         return;
-    auto &record = static_cast<Record &>(*base);
+    auto &record = static_cast<OracleRecord &>(*base);
     record.verified = info.actualValue == record.predictedValue;
     if (!record.verified)
         ++oracleStats.transientMismatches;
@@ -331,7 +334,8 @@ OracleLVP::checkCoverage(const DynInstPtr &inst)
     else {
         ++oracleStats.eligibleLoads;
         if (sampler) {
-            panic_if(inst->vpApplied, "Sample mode applied a prediction");
+            fatal_if(inst->vpApplied != sampler->selected(inst->vpRecord.get()),
+                     "OracleLVP pattern selection mismatch at PC %#lx", inst->getPC());
             sampler->commit(inst->getPC(), inst->actualValue,
                             inst->vpRecord.get());
             return;
@@ -355,7 +359,7 @@ OracleLVP::update(const valuepred::VPUpdateInfo &info,
              info.pc, info.seqNo);
     if (!feedback.applied)
         return;
-    fatal_if(!record || !static_cast<const Record *>(record)->verified ||
+    fatal_if(!record || !static_cast<const OracleRecord *>(record)->verified ||
              info.isMisprediction ||
              info.actualValue != feedback.predictedValue,
              "OracleLVP mismatch at PC %#lx sn=%llu predicted=%#lx actual=%#lx",

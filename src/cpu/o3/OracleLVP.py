@@ -11,4 +11,5 @@ class OracleLVP(ValuePredictor):
     abstract = False
     sample = Param.Bool(False, "Measure load patterns without a shadow REF")
     windowSize = Param.Unsigned(128, "Committed values per sampled PC")
-    unknownThreshold = Param.Float(0.95, "Minimum score for a known pattern")
+    classes = Param.String("", "Enabled patterns, empty for full Oracle")
+    patternThreshold = Param.Float(0.95, "Minimum score for a known pattern")

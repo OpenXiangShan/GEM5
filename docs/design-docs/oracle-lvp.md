@@ -87,50 +87,49 @@ gcc_200/1187 at 200,000 instructions had 50,231 correct predictions out
 of 50,231 eligible loads. These runs do not establish coverage of every
 workload or every privileged execution environment.
 
-## Sample mode
+## Pattern sampling and selective prediction
 
-Pass `--oracle-lvp-sample` to kmhv3.py on its own. It is mutually exclusive
-with `--oracle-lvp` and `--enable-value-prediction`. It keeps the usual DiffTest
-settings, never starts the private NEMU, and never supplies values to consumers.
-`--oracle-lvp-window-size=128` sets the per-PC committed history length (min 4).
+Use `--oracle-lvp-sample` for statistics only. It never starts a private NEMU
+or supplies values to consumers. Use `--oracle-lvp --oracle-lvp-classes=constant,stride`
+to issue NEMU values when any enabled class matches at Rename. Omitting the
+class list preserves full Oracle behavior. All three modes are mutually
+exclusive with the normal value predictor.
 
-Each stats dump replaces `oracle_lvp_sample.csv` under the gem5 output directory.
-Stats reset clears counters and retains history. The final dump therefore
-covers the measurement interval in a warmup + measurement run. Rows are sorted
-by descending eligible scalar load commits, then ascending PC. `samples` counts
-committed loads whose PC had a full window at Rename. Rates are blank without
-samples. Wrong-path instances never train the window or contribute to counts.
+The window holds the last `--oracle-lvp-window-size` committed scalar loads
+per PC (default 128, minimum 4). A full window is required. Every eligible
+commit trains the window, including filtered loads. Squashed loads leave no
+history. A stats reset preserves the window and in-flight Rename snapshots.
+The shadow advances on the whole architectural stream in selective mode.
 
-Each pattern contributes two percentages. `match_pct`
-averages the window score seen at Rename. `next_pct` counts how often the
-candidate saved at Rename matched the actual value at Commit. The five
-single-value patterns use all samples, regardless of their scores. Older in-flight instances are invisible to the window.
-A stride of +1 can score 100% but miss when the last committed value is
-several iterations behind. All comparisons use architectural register bits.
+Each Rename saves the per-class scores and membership mask before consulting
+NEMU. A score at least `--oracle-lvp-threshold` (default 0.95, range (0, 1])
+qualifies. The old spelling `--oracle-lvp-unknown-threshold` is an alias.
+The threshold applies to all scored classes. Classes can overlap.
 
-| Pattern | Window score | Next candidate |
-| --- | --- | --- |
-| constant | Equal adjacent pairs | Last value |
-| stride | Triples with equal nonzero deltas | Last value plus latest delta, zero delta counts as a miss |
-| periodic | Best lag agreement for periods 2 through min(8, window/2), shorter wins ties | Value one chosen period back |
-| dominant | Fraction occupied by the most frequent value | Most frequent value |
-| context | Fraction of triples repeating the last successor of the same ordered pair | Last successor of the latest pair, missing context counts as a miss |
-| low_cardinality | Fraction of windows containing at most four distinct values | Among those windows, fraction whose next value belongs to that set |
-| unknown | Fraction of windows where every known score is below the cutoff | Among those windows, fraction where all known candidates miss |
+| Pattern | Window score |
+| --- | --- |
+| constant | Fraction of equal adjacent pairs |
+| stride | Fraction of triples with equal nonzero deltas |
+| periodic | Highest lag agreement for lags 2 to min(8, window/2) |
+| dominant | Share of the most frequent value |
+| context | Fraction of triples repeating the last successor of the same ordered pair |
+| low_cardinality | One if there are at most four distinct values, zero otherwise |
+| unknown | One if none of the six known classes qualify, zero otherwise |
 
-Frequency ties prefer larger unsigned values. A repeated context needs a
-previous occurrence in the window to score a match. The two conditional
-next rates are blank if no window qualified. Low cardinality replaces the
-old top4 columns. Its per-window score is 0 or 1. A fifth distinct value
-disqualifies the window even if the four most frequent values dominate it.
-With a window of four every full window qualifies as low cardinality.
+Each stats dump replaces `oracle_lvp_sample.csv`. Rows are sorted by descending
+eligible commits and ascending PC. The CSV layout is unchanged.
 
-Only unknown classification uses `--oracle-lvp-unknown-threshold=0.95`
-(range 0 exclusive to 1 inclusive). It tests the six scores at Rename.
-Its next rate checks every available candidate, even below the cutoff.
-Unknown measures unexplained outcomes under these rules. It cannot prove
-that a PC is unpredictable. Cold windows are excluded from all seven rates.
+* `samples` counts committed loads with a full window at Rename.
+* `*_match_pct` averages the Rename score over all samples.
+* `*_next_pct` measures class retention. Among samples belonging to that class
+  at Rename, it reports the percentage still in that class after appending
+  the actual committed value and evicting the oldest. A zero denominator
+  leaves the field blank. All classes are measured independently, even when
+  the Oracle only issues values for a subset.
 
-Updates track a bounded set of lags and maintain frequency ranks in
-O(log window) time. Storage is proportional to the total retained history
-across PCs plus in-flight snapshots.
+This replaces the previous candidate-value accuracy metric. Older same-PC
+instructions may commit between the two observations. The check compares the
+class at both endpoints. A changing stride or period can still qualify if the
+score stays above threshold. A class loss counts as a failed pattern trial
+even if NEMU supplied the correct value. Only a real Oracle value mismatch
+causes a fatal error. Use VPpredicted and VPcorrected for issued-value accuracy.

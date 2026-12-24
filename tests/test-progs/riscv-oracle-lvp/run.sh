@@ -89,6 +89,7 @@ for row in rows:
             assert float(row["constant_next_pct"]) == 100
         else:
             assert float(row["stride_match_pct"]) == 100
+            assert float(row["stride_next_pct"]) == 100
 print("sample passed with unchanged timing and 3073 retired loads")
 PY
 
@@ -115,11 +116,37 @@ for row, pattern in ((constant, "constant"), (constant, "dominant"),
                      (periodic, "low_cardinality"), (unknown, "unknown")):
     assert float(row[pattern + "_match_pct"]) == 100, row
     assert float(row[pattern + "_next_pct"]) == 100, row
-assert float(periodic["context_next_pct"]) == 100
+assert periodic["context_next_pct"] == ""
 assert float(periodic["context_match_pct"]) == 33.333333
 assert float(change["low_cardinality_match_pct"]) == 6.25
 assert float(change["low_cardinality_next_pct"]) == 0
 assert stride["low_cardinality_next_pct"] == ""
 assert constant["unknown_next_pct"] == ""
 print("seven load patterns passed")
+PY
+
+# The fifth distinct value breaks the class after Rename. NEMU must still
+# provide that value correctly. The next instance must be filtered out.
+"$gem5" --outdir="$out/selected" configs/example/kmhv3.py \
+    --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+    --difftest-ref-so="$ref" --oracle-lvp --oracle-lvp-window-size=8 \
+    --oracle-lvp-classes=low_cardinality,constant \
+    --raw-cpt --generic-rv-cpt="$out/patterns.bin" --maxinsts=50000 \
+    > "$out/selected.log" 2>&1 || { tail -40 "$out/selected.log"; exit 1; }
+grep -q 'because m5_exit instruction encountered' "$out/selected.log"
+python3 - "$out/selected" <<'PY'
+from pathlib import Path
+import csv
+import sys
+
+root = Path(sys.argv[1])
+lines = (root / "stats.txt").read_text().splitlines()
+stats = {p[0]: p[1] for line in lines if len(p := line.split()) >= 2}
+for key, expected in (("eligibleLoads", 120), ("VPpredicted", 33), ("VPcorrected", 33)):
+    assert int(stats["system.cpu.valuePred." + key]) == expected, key
+with (root / "oracle_lvp_sample.csv").open() as stream:
+    rows = list(csv.DictReader(stream))
+assert float(rows[-1]["low_cardinality_next_pct"]) == 0
+assert float(rows[0]["constant_next_pct"]) == 100
+print("selective oracle passed with 33/120 loads predicted correctly")
 PY
