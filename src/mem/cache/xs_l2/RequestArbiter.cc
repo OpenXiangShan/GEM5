@@ -23,18 +23,20 @@ RequestArbiter::arbitrate(TaskSource task_source, Cycles now)
 
     bool success = false;
     switch (task_source) {
+        case TaskSource::L2MSHRRelease:
+        case TaskSource::L2MSHRCopyBack:
         case TaskSource::L2MSHRGrant:
-            _has_L2MSHR_grant = true;
+            _has_L2MSHR_task = true;
             success = true;
             break;
         case TaskSource::L1WQ:
             _has_L1WQ_req = true;
-            success = !_has_L2MSHR_grant;
+            success = !_has_L2MSHR_task;
             break;
         case TaskSource::L1MSHR:
         case TaskSource::L2PF:
             _has_L1MSHR_req = true;
-            success = !_has_L2MSHR_grant && !_has_L1WQ_req;
+            success = !_has_L2MSHR_task && !_has_L1WQ_req;
             break;
         default:
             panic("Invalid task source");
@@ -51,7 +53,7 @@ RequestArbiter::reset()
 {
     _has_L1WQ_req = false;
     _has_L1MSHR_req = false;
-    _has_L2MSHR_grant = false;
+    _has_L2MSHR_task = false;
 }
 
 } // namespace gem5
