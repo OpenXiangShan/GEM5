@@ -274,6 +274,7 @@ namespace RiscvISA
             Fault twoStageStepWalk(PacketPtr &write);
             Fault twoStageWalk(PacketPtr &write);
             Fault stepWalk(PacketPtr &write);
+            bool isFinalLeafResponse(PacketPtr pkt) const;
             void sendPackets();
             void endWalk();
             bool usePtwLevelLimit() const;
@@ -375,7 +376,7 @@ namespace RiscvISA
                                 BaseMMU::Mode mode, Addr paddr,
                                 const TlbEntry &entry, uint8_t translateMode,
                                 const TLB::TranslationContext &context,
-                                int delaytick);
+                                unsigned refill_cycles);
 
 
 
@@ -412,6 +413,7 @@ namespace RiscvISA
         std::deque<MissQueueEntry> ptwMissQueue;
         std::deque<MissQueueEntry> ptwMissQueueWaiters;
         bool retryingPtwMissQueue;
+        bool ptwMissQueueLookupPending = false;
         bool processingPtwMissQueueHint;
         bool ptwMissQueueHeadRequeued;
         /** Last tick at which PTW in-flight time accounting was updated. */
@@ -466,7 +468,8 @@ namespace RiscvISA
                             const RequestPtr &req, BaseMMU::Mode mode, bool front = false);
         bool hasPendingPtwMiss() const
         {
-            return !ptwMissQueue.empty() || !ptwMissQueueWaiters.empty();
+            return ptwMissQueueLookupPending || !ptwMissQueue.empty() ||
+                   !ptwMissQueueWaiters.empty();
         }
         void notifyTlbRefillHint(const TLB &source, const TlbEntry &entry, uint8_t translateMode);
         void retryPtwMissQueue();
