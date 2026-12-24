@@ -32,7 +32,8 @@ PrefetchFilter::PrefetchFilter(gem5::BaseIndexingPolicy *indexing,
     gem5::replacement_policy::Base *replacement, unsigned entries,
     unsigned region_size, unsigned block_size, statistics::Group *parent,
     unsigned hash_width, PrefetchSourceType source, const std::string &name)
-    : table(entries, entries, indexing, replacement),
+    : indexingPolicy(*indexing),
+      table(indexing->getAssociativity(), entries, indexing, replacement),
       regionSize(region_size), blkSize(block_size),
       regionBlks(region_size / block_size), REGION_ADDR_RAW_WIDTH(6),
       vaddrHashWidth(hash_width), stats(parent, name), pfSourceType(source)
@@ -79,10 +80,13 @@ PrefetchFilter::findOrInsertRegion(Addr region, bool secure, ContextID context,
     bool decr, const std::array<uint64_t, 3> &bits)
 {
     ++stats.insertCount;
-    const Addr tag = contextKey(regionHashTag(region), context);
+    const Addr key = contextKey(regionHashTag(region), context);
+    const Addr tag = indexingPolicy.extractTag(key);
     // Verify the full region and context before sharing a translation.
     Entry *entry = nullptr;
-    for (auto &candidate : table) {
+    for (auto *way : table.getPossibleEntries(key)) {
+        const Entry &candidate = *way;
+
         if (!candidate.isValid() || candidate.isSecure() != secure) {
             continue;
         }
@@ -92,7 +96,7 @@ PrefetchFilter::findOrInsertRegion(Addr region, bool secure, ContextID context,
         if (candidate.getTag() == tag) {
             if (candidate.region_addr == region &&
                 candidate.contextId == context) {
-                entry = &candidate;
+                entry = way;
                 break;
             }
             ++stats.hashcollisionCount;
@@ -104,7 +108,7 @@ PrefetchFilter::findOrInsertRegion(Addr region, bool secure, ContextID context,
         table.accessEntry(entry);
     } else {
         ++stats.replacementCount;
-        entry = table.findVictim(tag);
+        entry = table.findVictim(key);
         // findVictim invalidates the tag. Only a live victim still owns
         // a request, since failed translations release theirs immediately.
         if (entry->request) {
@@ -122,7 +126,7 @@ PrefetchFilter::findOrInsertRegion(Addr region, bool secure, ContextID context,
         entry->request.reset();
         entry->generation = ++nextGeneration;
         entry->translating = false;
-        table.insertEntry(tag, secure, entry);
+        table.insertEntry(key, secure, entry);
     }
     const uint64_t accepted1 = applyLevelBits(*entry, bits[0], 1);
     const uint64_t accepted2 = applyLevelBits(*entry, bits[1], 2);

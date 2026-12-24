@@ -85,6 +85,7 @@ class PrefetchFilter
     PacketPtr takeReadyPrefetch(Queued &owner, unsigned level, uint64_t handle);
 
   private:
+    const gem5::BaseIndexingPolicy &indexingPolicy;
     AssociativeSet<Entry> table;
     unsigned regionSize;
     unsigned blkSize;

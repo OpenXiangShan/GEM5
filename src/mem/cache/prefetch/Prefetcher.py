@@ -1265,7 +1265,7 @@ class XSCompositePrefetcher(QueuedPrefetcher):
         "Indexing policy of filter table"
     )
     sms_filter_replacement_policy = Param.BaseReplacementPolicy(
-        TreePLRURP(num_leaves=Parent.sms_filter_entries),
+        TreePLRURP(num_leaves=Parent.sms_filter_indexing_policy.assoc),
         "Replacement policy of filter table"
     )
 
@@ -1282,7 +1282,7 @@ class XSCompositePrefetcher(QueuedPrefetcher):
         "Indexing policy of filter table"
     )
     stridestream_L1_filter_replacement_policy = Param.BaseReplacementPolicy(
-        TreePLRURP(num_leaves=Parent.stridestream_L1_filter_entries),
+        TreePLRURP(num_leaves=Parent.stridestream_L1_filter_indexing_policy.assoc),
         "Replacement policy of filter table"
     )
     
@@ -1299,7 +1299,7 @@ class XSCompositePrefetcher(QueuedPrefetcher):
         "Indexing policy of filter table"
     )
     stridestream_L2_filter_replacement_policy = Param.BaseReplacementPolicy(
-        TreePLRURP(num_leaves=Parent.stridestream_L2_filter_entries),
+        TreePLRURP(num_leaves=Parent.stridestream_L2_filter_indexing_policy.assoc),
         "Replacement policy of filter table"
     )
     stridestream_L3_filter_entries = Param.MemorySize(
@@ -1313,7 +1313,7 @@ class XSCompositePrefetcher(QueuedPrefetcher):
         "Indexing policy of the Stream L3 prefetch filter"
     )
     stridestream_L3_filter_replacement_policy = Param.BaseReplacementPolicy(
-        TreePLRURP(num_leaves=Parent.stridestream_L3_filter_entries),
+        TreePLRURP(num_leaves=Parent.stridestream_L3_filter_indexing_policy.assoc),
         "Replacement policy of the Stream L3 prefetch filter"
     )
     vaddr_hash_width = Param.Int(5, "Width of virtual address hash")
