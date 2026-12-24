@@ -151,9 +151,12 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
         thread.s0History.resize(historyBits, 0);
         thread.s0PHistory.resize(historyBits, 0);
         thread.s0BwHistory.resize(historyBits, 0);
-        thread.s0LHistory.resize(mgsc->getNumEntriesFirstLocalHistories());
-        for (unsigned int i = 0; i < mgsc->getNumEntriesFirstLocalHistories(); ++i) {
-            thread.s0LHistory[i].resize(historyBits, 0);
+        // Leave the vector empty when no consumer needs speculative
+        // local history. Fetch targets then copy an empty vector too.
+        if (mgsc->isEnabled() && mgsc->needsLocalHistory()) {
+            thread.s0LHistory.resize(mgsc->getNumEntriesFirstLocalHistories());
+            for (auto &history : thread.s0LHistory)
+                history.resize(historyBits, 0);
         }
         thread.commitHistory.resize(historyBits, 0);
         thread.squashing = true;
@@ -1389,7 +1392,7 @@ DecoupledBPUWithBTB::updateHistoryForPrediction(FetchTarget &entry,
                  phist_update.pc, phist_update.target);
 
     // Update local history
-    if (!alternateQuery) {
+    if (!alternateQuery && !s0LHistory.empty()) {
         const Addr localHistoryIndex =
             mgsc->getPcIndex(pred.bbStart,
                              log2(mgsc->getNumEntriesFirstLocalHistories()));
@@ -1471,7 +1474,7 @@ DecoupledBPUWithBTB::recoverHistoryForSquash(
         histShiftIn(bwhistUpdate.shamt, bwhistUpdate.taken, s0BwHistory);
 
     // Update local history with actual outcome
-    if (!alternateQuery) {
+    if (!alternateQuery && !s0LHistory.empty()) {
         const Addr localHistoryIndex =
             mgsc->getPcIndex(context.startPC,
                              log2(mgsc->getNumEntriesFirstLocalHistories()));

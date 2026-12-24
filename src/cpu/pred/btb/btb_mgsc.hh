@@ -536,6 +536,19 @@ class BTBMGSC : public TimedBaseBTBPredictor
 #endif
 
   public:
+    // The database records local indices even when the local table
+    // contributes nothing to the prediction. Both switches are fixed
+    // before the first prediction.
+    bool
+    needsLocalHistory() const
+    {
+#ifndef UNIT_TEST
+        if (enableDB)
+            return true;
+#endif
+        return enableLTable;
+    }
+
     // Recover folded history after misprediction
     void recoverFoldedHist(const boost::dynamic_bitset<> &history);
     unsigned getNumEntriesFirstLocalHistories() { return numEntriesFirstLocalHistories; };
