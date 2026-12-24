@@ -236,8 +236,12 @@ class QueuedPrefetcher(BasePrefetcher):
         "Maximum per-source admission movement per adaptive update")
 
     max_pfahead_recv = Param.Int(1,"Maximum number of pfahead received")
-    use_pf_buffer = Param.Bool(False, "use prefetch buffer to filter prefetches")
-    max_pf_buffer_size = Param.Int(16, "size of prefetch buffer")
+    use_xs_rtl_pf_framework = Param.Bool(
+        False,
+        "Use XiangShan RTL-aligned prefetch buffering, translation, "
+        "arbitration and dispatch where supported")
+    use_pf_buffer = DeprecatedParam(
+        use_xs_rtl_pf_framework, "Use use_xs_rtl_pf_framework instead.")
 
 
 class LLDPrefetcher(QueuedPrefetcher):
@@ -1259,7 +1263,7 @@ class XSCompositePrefetcher(QueuedPrefetcher):
         "Indexing policy of filter table"
     )
     sms_filter_replacement_policy = Param.BaseReplacementPolicy(
-        TreePLRURP(num_leaves=Parent.sms_filter_entries),
+        TreePLRURP(num_leaves=Parent.sms_filter_indexing_policy.assoc),
         "Replacement policy of filter table"
     )
 
@@ -1276,25 +1280,39 @@ class XSCompositePrefetcher(QueuedPrefetcher):
         "Indexing policy of filter table"
     )
     stridestream_L1_filter_replacement_policy = Param.BaseReplacementPolicy(
-        TreePLRURP(num_leaves=Parent.stridestream_L1_filter_entries),
+        TreePLRURP(num_leaves=Parent.stridestream_L1_filter_indexing_policy.assoc),
         "Replacement policy of filter table"
     )
     
-    stridestream_L2L3_filter_entries = Param.MemorySize(
-        "16",
-        "num of pattern history table entries"
+    stridestream_L2_filter_entries = Param.MemorySize(
+        "16", "Stream/Stride L2 prefetch filter entries"
     )
-    stridestream_L2L3_filter_assoc = Param.Int(16, "Associativity of the pattern history table")
-    stridestream_L2L3_filter_indexing_policy = Param.BaseIndexingPolicy(
+    stridestream_L2_filter_assoc = Param.Int(
+        16, "Associativity of the Stream/Stride L2 prefetch filter")
+    stridestream_L2_filter_indexing_policy = Param.BaseIndexingPolicy(
         SetAssociative(
             entry_size=1,
-            assoc=Parent.stridestream_L2L3_filter_assoc,
-            size=Parent.stridestream_L2L3_filter_entries),
+            assoc=Parent.stridestream_L2_filter_assoc,
+            size=Parent.stridestream_L2_filter_entries),
         "Indexing policy of filter table"
     )
-    stridestream_L2L3_filter_replacement_policy = Param.BaseReplacementPolicy(
-        TreePLRURP(num_leaves=Parent.stridestream_L2L3_filter_entries),
+    stridestream_L2_filter_replacement_policy = Param.BaseReplacementPolicy(
+        TreePLRURP(num_leaves=Parent.stridestream_L2_filter_indexing_policy.assoc),
         "Replacement policy of filter table"
+    )
+    stridestream_L3_filter_entries = Param.MemorySize(
+        "16", "Stream L3 prefetch filter entries"
+    )
+    stridestream_L3_filter_indexing_policy = Param.BaseIndexingPolicy(
+        SetAssociative(
+            entry_size=1,
+            assoc=Parent.stridestream_L3_filter_entries,
+            size=Parent.stridestream_L3_filter_entries),
+        "Indexing policy of the Stream L3 prefetch filter"
+    )
+    stridestream_L3_filter_replacement_policy = Param.BaseReplacementPolicy(
+        TreePLRURP(num_leaves=Parent.stridestream_L3_filter_indexing_policy.assoc),
+        "Replacement policy of the Stream L3 prefetch filter"
     )
     vaddr_hash_width = Param.Int(5, "Width of virtual address hash")
     re_act_replacement_policy = Param.BaseReplacementPolicy(

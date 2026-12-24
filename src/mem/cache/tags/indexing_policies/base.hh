@@ -117,6 +117,9 @@ class BaseIndexingPolicy : public SimObject
      */
     ~BaseIndexingPolicy() {};
 
+    /** Number of candidate ways for a lookup. */
+    unsigned getAssociativity() const { return assoc; }
+
     /**
      * Associate a pointer to an entry to its physical counterpart.
      *
