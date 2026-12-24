@@ -223,15 +223,53 @@ std::string VectorArithMicroInst::generateDisassembly(Addr pc,
 std::string VectorArithMacroInst::generateDisassembly(Addr pc,
         const Loader::SymbolTable *symtab) const
 {
+    // Only the micro-ops have dependency arrays. Use the encoded operands
+    // for the architectural instruction.
+    const unsigned funct3 = machInst.funct3;
+    const unsigned funct6 = machInst.vfunct6;
+    const bool opi = funct3 == 0 || funct3 == 3 || funct3 == 4;
+    const bool opf = funct3 == 1 || funct3 == 5;
+    const bool opm = funct3 == 2 || funct3 == 6;
+    const bool mergeOrMove = funct6 == 0x17 && (opi || funct3 == 5);
+    const bool move = mergeOrMove && machInst.vm;
+    // Destructive multiply-adds spell the multiplicand before vs2.
+    // Integer encodings in 0x28..0x2f use only the odd funct6 values.
+    const bool multiplyAdd = ((opf || (opm && (funct6 & 1))) &&
+                              funct6 >= 0x28 && funct6 <= 0x2f) ||
+                             ((opf || opm) && funct6 >= 0x3c);
+
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(destRegIdx(0)) << ", ";
-    if (machInst.funct3 == 0x3) {
-        // OPIVI
-      ss  << registerName(srcRegIdx(0)) << ", " << machInst.vecimm;
-    } else {
-      ss  << registerName(srcRegIdx(1)) << ", " << registerName(srcRegIdx(0));
+    ss << mnemonic << ' ' << VecRegNames[machInst.vd] << ", ";
+    if (!move && !multiplyAdd)
+        ss << VecRegNames[machInst.vs2] << ", ";
+    switch (funct3) {
+      case 0x3: // OPIVI
+        // Gather, slide, shift and narrowing clip take an unsigned uimm5.
+        if (funct6 == 0x0c || funct6 == 0x0e || funct6 == 0x0f ||
+            funct6 == 0x25 || (funct6 >= 0x28 && funct6 <= 0x2f)) {
+            ss << machInst.vecimm;
+        } else {
+            ss << static_cast<int64_t>(sext<5>(machInst.vecimm));
+        }
+        break;
+      case 0x4: // OPIVX
+      case 0x6: // OPMVX
+        ss << int_reg::RegNames[machInst.rs1];
+        break;
+      case 0x5: // OPFVF
+        ss << float_reg::RegNames[machInst.rs1];
+        break;
+      default: // OPIVV, OPFVV, OPMVV
+        ss << VecRegNames[machInst.vs1];
+        break;
     }
-    if (machInst.vm == 0) ss << ", v0.t";
+    if (multiplyAdd)
+        ss << ", " << VecRegNames[machInst.vs2];
+    if (!machInst.vm) {
+        // Merge and add/subtract with carry consume v0 as an operand.
+        const bool carry = opi && funct6 >= 0x10 && funct6 <= 0x13;
+        ss << (mergeOrMove || carry ? ", v0" : ", v0.t");
+    }
     return ss.str();
 }
 
@@ -248,7 +286,7 @@ std::string VectorVMUNARY0MacroInst::generateDisassembly(Addr pc,
         const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(destRegIdx(0));
+    ss << mnemonic << ' ' << VecRegNames[machInst.vd];
     if (machInst.vm == 0) ss << ", v0.t";
     return ss.str();
 }
@@ -262,20 +300,6 @@ std::string VectorSlideMicroInst::generateDisassembly(Addr pc,
       ss  << registerName(srcRegIdx(0)) << "|" << registerName(srcRegIdx(1)) << ", " << machInst.vecimm;
     } else {
       ss  << registerName(srcRegIdx(1)) << "|" << registerName(srcRegIdx(2)) << ", " << registerName(srcRegIdx(0));
-    }
-    if (machInst.vm == 0) ss << ", v0.t";
-    return ss.str();
-}
-
-std::string VectorSlideMacroInst::generateDisassembly(Addr pc,
-        const loader::SymbolTable *symtab) const
-{
-    std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(destRegIdx(0)) << ", ";
-    if (machInst.funct3 == 0x3) {
-      ss  << registerName(srcRegIdx(0)) << ", " << machInst.vecimm;
-    } else {
-      ss  << registerName(srcRegIdx(1)) << ", " << registerName(srcRegIdx(0));
     }
     if (machInst.vm == 0) ss << ", v0.t";
     return ss.str();
@@ -335,8 +359,8 @@ std::string VleMacroInst::generateDisassembly(Addr pc,
         const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(destRegIdx(0)) << ", " <<
-        '(' << registerName(srcRegIdx(0)) << ')';
+    ss << mnemonic << ' ' << VecRegNames[machInst.vd] << ", " <<
+        '(' << int_reg::RegNames[machInst.rs1] << ')';
     if (!machInst.vm) ss << ", v0.t";
     return ss.str();
 }
@@ -345,8 +369,8 @@ std::string VlWholeMacroInst::generateDisassembly(Addr pc,
         const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(destRegIdx(0)) << ", " <<
-        '(' << registerName(srcRegIdx(0)) << ')';
+    ss << mnemonic << ' ' << VecRegNames[machInst.vd] << ", " <<
+        '(' << int_reg::RegNames[machInst.rs1] << ')';
     return ss.str();
 }
 
@@ -354,8 +378,8 @@ std::string VseMacroInst::generateDisassembly(Addr pc,
         const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(srcRegIdx(1)) << ", " <<
-        '(' << registerName(srcRegIdx(0)) << ')';
+    ss << mnemonic << ' ' << VecRegNames[machInst.vs3] << ", " <<
+        '(' << int_reg::RegNames[machInst.rs1] << ')';
     if (!machInst.vm) ss << ", v0.t";
     return ss.str();
 }
@@ -364,8 +388,8 @@ std::string VsWholeMacroInst::generateDisassembly(Addr pc,
         const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(srcRegIdx(1)) << ", " <<
-        '(' << registerName(srcRegIdx(0)) << ')';
+    ss << mnemonic << ' ' << VecRegNames[machInst.vs3] << ", " <<
+        '(' << int_reg::RegNames[machInst.rs1] << ')';
     return ss.str();
 }
 
@@ -373,9 +397,9 @@ std::string VlStrideMacroInst::generateDisassembly(Addr pc,
         const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(destRegIdx(0)) << ", " <<
-        '(' << registerName(srcRegIdx(0)) << ')' <<
-        ", " << registerName(srcRegIdx(1));
+    ss << mnemonic << ' ' << VecRegNames[machInst.vd] << ", " <<
+        '(' << int_reg::RegNames[machInst.rs1] << ')' <<
+        ", " << int_reg::RegNames[machInst.rs2];
     if (!machInst.vm) ss << ", v0.t";
     return ss.str();
 }
@@ -397,9 +421,9 @@ std::string VsStrideMacroInst::generateDisassembly(Addr pc,
         const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(srcRegIdx(2)) << ", " <<
-        '(' << registerName(srcRegIdx(0)) << ')' <<
-        ", " << registerName(srcRegIdx(1));
+    ss << mnemonic << ' ' << VecRegNames[machInst.vs3] << ", " <<
+        '(' << int_reg::RegNames[machInst.rs1] << ')' <<
+        ", " << int_reg::RegNames[machInst.rs2];
     if (!machInst.vm) ss << ", v0.t";
     return ss.str();
 }
@@ -421,9 +445,9 @@ std::string VlIndexMacroInst::generateDisassembly(Addr pc,
         const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(destRegIdx(0)) << ", "
-        << '(' << registerName(srcRegIdx(0)) << "),"
-        << registerName(srcRegIdx(1));
+    ss << mnemonic << ' ' << VecRegNames[machInst.vd] << ", "
+        << '(' << int_reg::RegNames[machInst.rs1] << "),"
+        << VecRegNames[machInst.vs2];
     if (!machInst.vm) ss << ", v0.t";
     return ss.str();
 }
@@ -448,9 +472,9 @@ std::string VsIndexMacroInst::generateDisassembly(Addr pc,
         const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(srcRegIdx(2)) << ", "
-        << '(' << registerName(srcRegIdx(0)) << "),"
-        << registerName(srcRegIdx(1));
+    ss << mnemonic << ' ' << VecRegNames[machInst.vs3] << ", "
+        << '(' << int_reg::RegNames[machInst.rs1] << "),"
+        << VecRegNames[machInst.vs2];
     if (!machInst.vm) ss << ", v0.t";
     return ss.str();
 }
@@ -474,8 +498,8 @@ VMvWholeMacroInst::generateDisassembly(Addr pc,
     const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(destRegIdx(0)) << ", " <<
-        registerName(srcRegIdx(1));
+    ss << mnemonic << ' ' << VecRegNames[machInst.vd] << ", " <<
+        VecRegNames[machInst.vs2];
     return ss.str();
 }
 
