@@ -1,35 +1,67 @@
-# MCSim for Classic memory
+# 在 GEM5 Classic 内存中使用 MCSim
 
-The [OpenXiangShan MCSim](https://github.com/OpenXiangShan/MCSim) submodule
-pins the library source. Initialize it explicitly from the GEM5 root:
+[MCSim](https://github.com/OpenXiangShan/MCSim) 是一个内存时序模型：它决定一笔请求
+什么时候能接收、什么时候完成。原来 XS-GEM5 默认在 Classic 内存总线后面接 DRAMsim3；
+现在也可以选择 MCSim，和[香山 RTL 仿真](https://github.com/OpenXiangShan/XiangShan/pull/6807)
+使用同一版模型做性能对照。默认仍是 DRAMsim3。
+
+## 一笔内存请求怎么走
+
+```text
+CPU / cache → Classic 内存总线 → GEM5 的 MCSim 适配器
+                                     ├─ MCSim：接收事务、计算完成时间
+                                     └─ GEM5 RAM：保存和读写实际数据
+```
+
+1. **GEM5 接包。** [适配器](../../src/mem/mcsim/mcsim.cc) 保留原始请求包
+   (`Packet`)，包括地址、大小、数据和写掩码。按总线延迟等到可以发出时，再把请求交给模型。
+2. **MCSim 计算时序。** GEM5 每个模型前端周期推进一次 MCSim。提交时只传
+   **64 B 行基址、读写方向和事务 ID**；如果原请求跨行，就依次提交各行，模型暂时收不下就稍后再试。
+3. **GEM5 读写数据、按需回包。** 读要等所有行完成，才从 GEM5 RAM 取出原请求需要的字节。
+   写在最后一行被模型接收时就更新 GEM5 RAM，需要应答的写可以先回包；适配器仍要按 ID
+   收到最后的写完成，才把这笔请求移出在途队列。
+
+例如，读 `0x103c` 开始的 8 个字节会跨两条 64 B 行。MCSim 看到的是 `0x1000`
+和 `0x1040` 两笔事务；上游最后只收到一个包含原来 8 个字节的读响应。
+
+请求重试和响应背压仍由 GEM5 的端口处理。保存 checkpoint 前，GEM5 会等待模型在途事务
+和待发响应排空。checkpoint 保存的是 GEM5 RAM 数据，恢复后不会延续 MCSim 库内的时序状态。
+
+## 编译和运行
+
+在 GEM5 仓库根目录执行：
 
 ```sh
 git submodule update --init ext/mcsim/MCSim
 git -C ext/mcsim/MCSim rev-parse HEAD
 make -C ext/mcsim/MCSim verilator-lib
 scons build/RISCV/gem5.opt MCSIM_DIR=ext/mcsim/MCSim
+```
+
+子模块固定了模型版本。`verilator-lib` 是 MCSim 的库构建目标，这一步不需要编译香山 RTL。
+只有编译 GEM5 时传入 `MCSIM_DIR`，才会把 MCSim 编进去。也可以指向外部 MCSim 目录，
+该目录需要有 `include/mcsim_c_api.h` 和 `build-verilator-lib/libmcsim.a`。
+
+运行时再选择 MCSim，例如用 `kmhv3.py` 跑 checkpoint：
+
+```sh
 build/RISCV/gem5.opt configs/example/kmhv3.py \
     --mem-type=MCSim --mem-channels=1 --generic-rv-cpt=/path/to/checkpoint.zstd
 ```
 
-Omitting `MCSIM_DIR` builds GEM5 without MCSim, even if the submodule is
-initialized. You may also set `MCSIM_DIR` to an external checkout that
-supplies `include/mcsim_c_api.h` and `build-verilator-lib/libmcsim.a`.
-An external checkout may use different model settings; record its revision
-when comparing results.
+`--mem-channels=1` 表示 GEM5 只在 Classic 总线上挂**一个内存对象**。固定版本的 MCSim
+内部仍有两个通道，由物理地址 bit 6 选通道。使用时要求 64 B cache line 和一个连续的
+RAM 地址区间，区间首尾按 64 B 对齐，实际物理地址低于 32 GiB。RAM 端口不支持直接收到
+timing 模式的 AMO 或 LL/SC 请求。
 
-For a paired [XiangShan](https://github.com/OpenXiangShan/XiangShan/pull/6807)
-build, use the same checkout as `MCSIM_HOME` with `WITH_MCSIM=1` and set
-`MCSIM_CPU_FREQ_MHZ` to the GEM5 `cpu_freq_mhz` value (3000 by default).
-The pinned model's `include/config.h` sets the 800 MHz controller clock, DDR
-timings and two internal channels; physical address bit 6 selects the channel.
-The model's `src/AddrMap/AddrMap.cc` defines the per-channel mapping and two
-ranks. GEM5's `--mem-channels=1` selects one Classic memory object; the model
-performs channel interleaving internally. Use 64-byte cache lines and one
-contiguous memory range below 32 GiB. Checkpoints preserve GEM5 RAM contents,
-but do not restore the internal timing state of MCSim.
+## 和香山 RTL 做对照
 
-For performance results, record the submodule revision, library hash, CPU
-frequency, checkpoint and measurement window. DRAMsim3 uses a separate timing
-and address mapping configuration; the two backends can differ even when
-channel count and workload match.
+RTL 侧用 `WITH_MCSIM=1`，并让 `MCSIM_HOME` 指向与 GEM5 `MCSIM_DIR` 相同版本的模型。
+RTL 的 `MCSIM_CPU_FREQ_MHZ` 要与 GEM5 的 [`cpu_freq_mhz`](../../src/mem/mcsim/MCSim.py)
+一致，默认都是 3000 MHz。GEM5 的这个参数不会自动跟随 `--cpu-clock`。模型内部的
+800 MHz 控制器时钟和 DDR 时序由 MCSim 的 `include/config.h` 配置；地址映射由
+`src/AddrMap/AddrMap.cc` 定义。
+
+记录模型版本、库哈希、时钟、checkpoint 和测量窗口，方便复现。同一版 MCSim 可以让两边
+使用相同的内存控制器模型，但 GEM5 和 RTL 的 cache、预取和总线仍可能送出不同的请求流，
+所以 IPC 不一定相同。DRAMsim3 还使用独立的 DDR 时序和地址映射配置。
