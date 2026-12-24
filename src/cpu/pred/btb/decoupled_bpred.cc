@@ -435,12 +435,10 @@ DecoupledBPUWithBTB::generateFinalPredAndCreateBubbles(ThreadID tid)
 
     setPredictionSources(tid);
 
-    // 3. Calculate override bubbles needed for pipeline consistency
-    // Override bubbles are needed when earlier stages predict differently from later stages
+    // 3. Attribute the prediction to the earliest matching stage.
     unsigned first_hit_stage = 0;
     OverrideReason overrideReason = OverrideReason::NO_OVERRIDE;
 
-    // Find first stage that matches the chosen prediction
     while (first_hit_stage < numStages - 1) {
         auto [matches, reason] = predsOfEachStage[first_hit_stage].match(*chosenPrediction, predictWidth);
         if (matches) {
@@ -450,9 +448,16 @@ DecoupledBPUWithBTB::generateFinalPredAndCreateBubbles(ThreadID tid)
         overrideReason = reason;
     }
 
+    // A later redirect can restore an earlier prediction.
+    const auto [bubbles, reverted] = overrideBubbleCount(
+        predsOfEachStage, first_hit_stage, predictWidth);
+    if (reverted) {
+        dbpBtbStats.overrideRevertCount++;
+    }
+
     fastTrainPredictors(tid);
 
-    // 4. Record override bubbles and update statistics
+    // 4. Keep override attribution based on the first matching stage.
     if (first_hit_stage > 0) {
         dbpBtbStats.overrideCount++;
         if (finalPred.s1Source == ubtb->getComponentIdx()) {
@@ -473,8 +478,8 @@ DecoupledBPUWithBTB::generateFinalPredAndCreateBubbles(ThreadID tid)
     // Clear stage predictions for next cycle
     clearPreds(tid);
 
-    DPRINTF(Override, "Prediction complete: override bubbles=%d\n", first_hit_stage);
-    threads[tid].numOverrideBubbles = first_hit_stage;
+    DPRINTF(Override, "Prediction complete: override bubbles=%u\n", bubbles);
+    threads[tid].numOverrideBubbles = bubbles;
 }
 
 void
