@@ -488,8 +488,12 @@ ISA::readMiscRegNoEffect(int misc_reg) const
 RegVal
 ISA::readMiscReg(int misc_reg)
 {
+    // The common mode/status reads need no VS redirection. Neither
+    // register is a counter or a synthesized CSR.
+    if (misc_reg == MISCREG_PRV || misc_reg == MISCREG_VIRMODE)
+        return readMiscRegNoEffect(misc_reg);
+
     int v = readMiscRegNoEffect(MISCREG_VIRMODE);
-    auto pm = readMiscRegNoEffect(MISCREG_PRV);
     if ((v == 1) && (misc_reg == MISCREG_SSCRATCH)) {
         return readMiscRegNoEffect(MISCREG_VSSCRATCH);
     }
