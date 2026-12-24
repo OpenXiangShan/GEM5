@@ -11,6 +11,10 @@ For complex or ambiguous tasks, make a concise plan before editing and keep it
 updated during the task. Do not create a separate plan file unless explicitly
 requested or the work needs to span multiple sessions or contributors.
 
+Before implementing a non-trivial mechanism, identify the behavior to validate
+and check whether existing XS-GEM5 settings or code can provide it. Compare
+relevant upstream gem5 or XiangShan RTL implementations where applicable.
+
 ## Repository Map
 
 Use the directories relevant to the task:
@@ -90,9 +94,17 @@ Use an imperative verb, prefer an existing gem5 scope (`bpu`, `cpu-o3`, `mem-cac
 Types: `feat`, `fix`, `perf`, `refactor`, `ci`, `test`, `build`, `docs`, `chore`, `style`.
 Use `feat` for new capabilities, `fix` for defects, `perf` for tuning existing policies or parameters, and `refactor` for behavior-preserving restructuring.
 
+Prefer small, independently reviewable PRs. Split unrelated changes and keep
+each behavior change with its regression tests. Stack PRs only for genuine
+dependencies and document the review order.
+
 Use the default PR template (Motivation, Design, Validation). Carry the agreed rationale from design discussions into the PR so a reviewer can understand the choice from the body alone.
 For a consequential decision, explain which requirement, reference, or alternative shaped it and what tradeoff follows. Scale the detail to the change, omit inapplicable sections, and report actual results and untested cases.
 For fixes, include the cause and regression check. For refactors, explain why and how you checked behavior.
+
+Authors should address blocking feedback before requesting re-review. For
+substantial revisions, summarize what changed, how prior concerns were handled,
+and what remains unverified.
 
 Use these labels when applicable. Routine maintenance needs neither.
 
@@ -111,5 +123,5 @@ tool-specific directories such as `.codex/skills/`.
   to check scope, reuse, correctness, and validation.
 - When preparing Design, use [pr-visualize](.agents/skills/pr-visualize/SKILL.md)
   to illustrate timing, ownership, or other behavior that is hard to follow in a diff.
-- Use [pr-follow-up](.agents/skills/pr-follow-up/SKILL.md) for feedback,
-  PR CI failures, and re-review summaries.
+- Authors can use [pr-follow-up](.agents/skills/pr-follow-up/SKILL.md) on demand
+  for feedback, PR CI failures, and re-review summaries.
