@@ -55,6 +55,10 @@ Source('reg_abi.cc', tags='riscv isa')
 Source('remote_gdb.cc', tags='riscv isa')
 Source('tlb.cc', tags='riscv isa')
 
+if env['CONF']['TARGET_ISA'] == 'riscv':
+    GTest('pagetable_walker.test', 'pagetable_walker.test.cc',
+          'pagetable.cc', with_tag('gem5 serialize'))
+
 Source('linux/se_workload.cc', tags='riscv isa')
 Source('linux/fs_workload.cc', tags='riscv isa')
 

@@ -41,6 +41,7 @@
 
 #include <array>
 #include <deque>
+#include <optional>
 #include <vector>
 
 #include "arch/generic/mmu.hh"
@@ -279,15 +280,35 @@ namespace RiscvISA
 
         struct L2TlbState
         {
-              RequestPtr req;
-              ThreadContext *tc;
+            RequestPtr req;
+            ThreadContext *tc;
+            BaseMMU::Translation *translation;
+            BaseMMU::Mode mode;
+            Addr Paddr;
+            std::optional<TlbEntry> entry;
+            std::optional<TlbEntry> entryVsstage;
+            std::optional<TlbEntry> entryGstage;
 
-              BaseMMU::Translation *translation;
-              BaseMMU::Mode mode;
-              Addr Paddr;
-              TlbEntry *entry;
-              TlbEntry *entryVsstage;
-              TlbEntry *entryGstage;
+            // L2 can reuse the slot before the delayed L1 refill. Keep the
+            // PTE that produced Paddr, without the L2 trie membership.
+            static std::optional<TlbEntry>
+            snapshot(const TlbEntry *src)
+            {
+                if (!src)
+                    return std::nullopt;
+                TlbEntry copy = *src;
+                copy.trieHandle = nullptr;
+                return copy;
+            }
+
+            L2TlbState(const RequestPtr &req, ThreadContext *tc,
+                       BaseMMU::Translation *translation, BaseMMU::Mode mode,
+                       Addr paddr, const TlbEntry *directEntry,
+                       const TlbEntry *vsEntry, const TlbEntry *gEntry)
+                : req(req), tc(tc), translation(translation), mode(mode),
+                  Paddr(paddr), entry(snapshot(directEntry)),
+                  entryVsstage(snapshot(vsEntry)), entryGstage(snapshot(gEntry))
+            {}
         };
         std::list<L2TlbState> L2TLBrequestors;
 
