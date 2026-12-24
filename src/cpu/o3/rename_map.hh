@@ -50,7 +50,6 @@
 #include <vector>
 
 #include "arch/generic/isa.hh"
-#include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/free_list.hh"
 #include "cpu/o3/regfile.hh"
 #include "cpu/reg_class.hh"
@@ -127,7 +126,7 @@ class SimpleRenameMap
      * @param arch_reg The architectural register to look up.
      * @return The physical register it is currently mapped to.
      */
-    VirtRegId
+    const VirtRegId &
     lookup(const RegId& arch_reg) const
     {
         assert(arch_reg.index() <= map.size());
@@ -294,10 +293,14 @@ class UnifiedRenameMap
         return renameMaps[type].numFreeEntries();
     }
 
-    /**
-     * Return whether there are enough registers to serve the request.
-     */
-    bool canRename(DynInstPtr inst) const;
+    /** Remaining pinned writes to an existing renameable mapping. */
+    int
+    numPinnedWrites(const RegId &reg) const
+    {
+        assert(reg.isRenameable());
+        const auto &mapping = renameMaps[reg.classValue()].lookup(reg);
+        return mapping.PhyReg()->getNumPinnedWrites();
+    }
 };
 
 } // namespace o3
