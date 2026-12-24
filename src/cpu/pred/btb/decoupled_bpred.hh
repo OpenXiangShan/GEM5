@@ -65,6 +65,14 @@ class DecoupledBPUWithBTB : public BPredUnit
 
   public:
     typedef DecoupledBPUWithBTBParams Params;
+    struct AlternateCandidate
+    {
+        FetchTargetId ftqId = 0;
+        BranchInfo branch;
+        bool predictedTaken = false;
+        std::shared_ptr<void> sourceTageMeta;
+    };
+
     class AlternateCheckpoint
     {
         friend class DecoupledBPUWithBTB;
@@ -391,6 +399,13 @@ class DecoupledBPUWithBTB : public BPredUnit
      * - Statistics collection
      */
     void tick();
+
+    // Candidates are selected in FTQ order, once each. Resolve and squash
+    // invalidate requests; selection itself keeps the source live.
+    bool nextAlternateCandidate(AlternateCandidate &candidate);
+    bool alternateSourceLive(const AlternateCandidate &candidate) const;
+    void resolveAlternateCandidate(const BranchOutcome &branch);
+    AlternateCheckpoint startAlternate(const AlternateCandidate &candidate);
 
     // A fork is query-local; trained tables and the live FTQ remain shared.
     // Retain the source's TAGE metadata when saving a request: an ID alone can

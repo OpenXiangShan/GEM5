@@ -2690,6 +2690,7 @@ Fetch::processResolveUpdates()
             if (!resolveSquashCutoff[tid] ||
                 resolved.seqNum <= *resolveSquashCutoff[tid]) {
                 enqueueSize++;
+                dbpbtb->resolveAlternateCandidate(resolved);
             } else {
                 fetchStats.resolveSquashedEvents++;
                 DPRINTF(Fetch,

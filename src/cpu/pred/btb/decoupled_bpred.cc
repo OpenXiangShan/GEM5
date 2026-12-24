@@ -723,6 +723,11 @@ DecoupledBPUWithBTB::handleSquash(ThreadID tid, unsigned target_id,
 
     // Get reference to the target
     auto &target = ftq.get(target_id, tid);
+    auto &candidates = target.alternateBranches;
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+        [&](const auto &candidate) {
+            return candidate.branch.pc >= squash_pc.instAddr();
+        }), candidates.end());
 
     BranchInfo recovery_branch = target.predBranchInfo;
     if (squash_type == SQUASH_CTRL && control_branch) {
@@ -1241,6 +1246,7 @@ DecoupledBPUWithBTB::classifyH2PBranches(
                                  info->second.tage_pred_conf_mid));
                 if (accepted) {
                     target.h2pBranchPCs.push_back(branch.pc);
+                    target.alternateBranches.push_back({branch});
                 }
             }
         }
@@ -1526,6 +1532,68 @@ DecoupledBPUWithBTB::checkFoldedHistories(ThreadID tid, const char *reason)
 }
 #endif
 
+
+bool
+DecoupledBPUWithBTB::nextAlternateCandidate(AlternateCandidate &candidate)
+{
+    fatal_if(numThreads != 1 || !mbtb->isEnabled() || !tage->isEnabled() ||
+             dynamic_cast<BTBTAGEUpperBound *>(tage),
+             "Alternate candidates require one thread, MBTB and standard TAGE");
+    candidate = {};
+    if (ftq.empty(0))
+        return false;
+    for (auto id = ftq.frontId(0); id <= ftq.backId(0); ++id) {
+        auto &target = ftq.get(id, 0);
+        const auto &meta = target.predMetas[tage->getComponentIdx()];
+        if (!meta)
+            continue;
+        for (auto &entry : target.alternateBranches) {
+            if (entry.selected)
+                continue;
+            entry.selected = true;
+            candidate = {id, entry.branch, target.predTaken &&
+                         target.predBranchInfo.pc == entry.branch.pc, meta};
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+DecoupledBPUWithBTB::alternateSourceLive(
+    const AlternateCandidate &candidate) const
+{
+    if (numThreads != 1 || !candidate.sourceTageMeta ||
+        !ftq.hasTarget(candidate.ftqId, 0))
+        return false;
+    const auto &target = ftq.get(candidate.ftqId, 0);
+    return target.predMetas[tage->getComponentIdx()] == candidate.sourceTageMeta &&
+        std::any_of(target.alternateBranches.begin(),
+            target.alternateBranches.end(), [&](const auto &entry) {
+                return entry.branch.pc == candidate.branch.pc;
+            });
+}
+
+void
+DecoupledBPUWithBTB::resolveAlternateCandidate(const BranchOutcome &branch)
+{
+    if (branch.tid != 0 || !ftq.hasTarget(branch.ftqId, 0))
+        return;
+    auto &candidates = ftq.get(branch.ftqId, 0).alternateBranches;
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+        [&](const auto &candidate) {
+            return candidate.branch.pc == branch.branch.pc;
+        }), candidates.end());
+}
+
+DecoupledBPUWithBTB::AlternateCheckpoint
+DecoupledBPUWithBTB::startAlternate(const AlternateCandidate &candidate)
+{
+    if (!alternateSourceLive(candidate))
+        return {};
+    return startAlternate(candidate.ftqId, candidate.sourceTageMeta,
+                          candidate.branch, candidate.predictedTaken);
+}
 
 DecoupledBPUWithBTB::AlternateCheckpoint
 DecoupledBPUWithBTB::checkpointAlternateState()

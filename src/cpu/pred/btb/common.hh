@@ -221,6 +221,13 @@ struct FetchTarget
     std::vector<Addr> predictedBranchPCs;
     std::vector<Addr> h2pBranchPCs;
     std::vector<Addr> h2pAllocateBranchPCs;
+    // APF eligibility follows this target's lifetime, separate from H2P stats.
+    struct AlternateBranch
+    {
+        BranchInfo branch;
+        bool selected = false;
+    };
+    std::vector<AlternateBranch> alternateBranches;
 
     unsigned predSource;   // source of the prediction(numStage)
     OverrideReason overrideReason; // reason of the override(for profiling)
