@@ -15,6 +15,7 @@ sys.path.insert(
     0, str(Path(__file__).resolve().parents[3] / "util/xs_scripts")
 )
 from ci import benchmarks as MODULE
+from ci.perf_analysis import comparison_args
 from ci.run_perf_ci import prepare_command
 from ci.perf_archive import (
     complete_stats,
@@ -734,6 +735,21 @@ class RunnerTest(unittest.TestCase):
 
 
 class ArchiveTest(unittest.TestCase):
+    def test_h_comparison_uses_dram_settings_across_runners(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def args(runner, settings):
+                ini = Path(tmp) / runner / "dram.ini"
+                ini.parent.mkdir(exist_ok=True)
+                ini.write_text(settings)
+                return comparison_args(
+                    f"--mem-size=16GB --dramsim3-ini='{ini}'"
+                )
+
+            baseline = args("runner A", "tCL=16")
+            self.assertEqual(baseline, args("runner B", "tCL=16"))
+            self.assertNotEqual(baseline, args("runner B", "tCL=18"))
+            self.assertIn("--mem-size=16GB", baseline)
+
     def test_statistics_must_have_finished_dump(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "stats.txt"

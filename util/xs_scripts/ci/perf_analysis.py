@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import shlex
 from pathlib import Path
 
 
@@ -125,6 +126,19 @@ def score_summary(score_script, names):
     return {"scores": scores, "score_inputs": digest.hexdigest()}
 
 
+def comparison_args(extra_args):
+    """Compare DRAMSim3 settings independently of the runner checkout path."""
+    if "--dramsim3-ini=" not in extra_args:
+        return extra_args
+    args = shlex.split(extra_args)
+    for index, arg in enumerate(args):
+        if arg.startswith("--dramsim3-ini="):
+            ini = Path(arg.split("=", 1)[1])
+            digest = hashlib.sha256(ini.read_bytes()).hexdigest()
+            args[index] = f"--dramsim3-ini=sha256:{digest}"
+    return shlex.join(args)
+
+
 def archive_summary(archive, stats_path, score_script=None):
     """Export checkpoint metrics and any scores supplied by the scorer."""
     metadata = dict(
@@ -132,6 +146,7 @@ def archive_summary(archive, stats_path, score_script=None):
         for line in (archive / "metadata.txt").read_text().splitlines()
         if ": " in line
     )
+    metadata["extra_args"] = comparison_args(metadata["extra_args"])
     keys = ("benchmark_type", "config_path", "checkpoint_root", "ref_so", "extra_args")
     digest = hashlib.sha256(json.dumps([metadata[key] for key in keys]).encode())
     digest.update((archive / "checkpoints.lst").read_bytes())
