@@ -2063,6 +2063,9 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
 void
 Scheduler::resetDepGraph(uint64_t numPhysRegs)
 {
+    regCache.init(numPhysRegs);
+    spmtRegCache0.init(numPhysRegs);
+    spmtRegCache1.init(numPhysRegs);
     scoreboard.resize(numPhysRegs, true);
     bypassScoreboard.resize(numPhysRegs, true);
     earlyScoreboard.resize(numPhysRegs, true);
@@ -2549,7 +2552,7 @@ void
 Scheduler::insertRegCache(const DynInstPtr& inst, PhysRegIdPtr reg)
 {
     if (!enableSpMT || reg->isIntReg())
-        regCacheFor(inst->threadNumber).insert(reg->flatIndex(), {});
+        regCacheFor(inst->threadNumber).insert(reg->flatIndex());
 }
 
 bool
@@ -2566,7 +2569,7 @@ Scheduler::accessRegCache(const DynInstPtr& inst, PhysRegIdPtr reg)
     auto &cache = regCacheFor(inst->threadNumber);
     if (!cache.contains(reg->flatIndex()))
         return false;
-    cache.get(reg->flatIndex());
+    cache.touch(reg->flatIndex());
     return true;
 }
 
