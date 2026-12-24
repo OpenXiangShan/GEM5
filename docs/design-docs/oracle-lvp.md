@@ -86,3 +86,39 @@ all 9,657 compared `sim*` and `system.*` statistic values. With DRAMsim3,
 gcc_200/1187 at 200,000 instructions had 50,231 correct predictions out
 of 50,231 eligible loads. These runs do not establish coverage of every
 workload or every privileged execution environment.
+
+## Sample mode
+
+Pass `--oracle-lvp-sample` to kmhv3.py on its own. It is mutually exclusive
+with `--oracle-lvp` and `--enable-value-prediction`. It keeps the usual DiffTest
+settings, never starts the private NEMU, and never supplies values to consumers.
+`--oracle-lvp-window-size=128` sets the per-PC committed history length (min 4).
+
+Each stats dump replaces `oracle_lvp_sample.csv` under the gem5 output directory.
+Stats reset clears counters and retains history. The final dump therefore
+covers the measurement interval in a warmup + measurement run. Rows are sorted
+by descending eligible scalar load commits, then ascending PC. `samples` counts
+committed loads whose PC had a full window at Rename. Rates are blank without
+samples. Wrong-path instances never train the window or contribute to counts.
+
+Each pattern contributes two percentages over the same samples. `match_pct`
+averages the window score seen at Rename. `next_pct` counts how often the
+candidate saved at Rename matched the actual value at Commit. There is no
+confidence threshold. Older in-flight instances are invisible to the window.
+A stride of +1 can score 100% but miss when the last committed value is
+several iterations behind. All comparisons use architectural register bits.
+
+| Pattern | Window score | Next candidate |
+| --- | --- | --- |
+| constant | Equal adjacent pairs | Last value |
+| stride | Triples with equal nonzero deltas | Last value plus latest delta, zero delta counts as a miss |
+| periodic | Best lag agreement for periods 2 through min(8, window/2), shorter wins ties | Value one chosen period back |
+| dominant | Fraction occupied by the most frequent value | Most frequent value |
+| context | Fraction of transitions repeating the last successor of their predecessor | Last successor of the latest value, missing context counts as a miss |
+| top4 | Combined share of the four most frequent values | Membership in this set |
+
+Frequency ties prefer larger unsigned values. Top4 is a set hit rate, so
+it only measures how often the answer is among up to four candidates.
+Updates track a bounded set of lags and maintain frequency ranks in
+O(log window) time. Storage is proportional to the total retained history
+across PCs plus in-flight snapshots.

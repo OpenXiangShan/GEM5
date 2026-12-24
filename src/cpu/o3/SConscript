@@ -61,6 +61,7 @@ if env['CONF']['TARGET_ISA'] != 'null':
     Source('rename.cc')
     SimObject('OracleLVP.py', sim_objects=['OracleLVP'])
     Source('oracle_lvp.cc')
+    Source('load_pattern_sampler.cc')
     Source('rename_map.cc')
     Source('rob.cc')
     Source('rob_hybrid.cc')

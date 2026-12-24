@@ -118,7 +118,12 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         cpu.numRABEntries = 352
         cpu.robWalkPolicy = args.rob_walk_policy
 
-        if getattr(args, "oracle_lvp", False):
+        if getattr(args, "oracle_lvp_sample", False):
+            if (args.num_cpus != 1 or args.smt or args.enable_spmt or
+                    args.enable_h_gcpt or args.oracle_lvp_window_size < 4):
+                m5.util.fatal("LVP sampling requires one normal hart and window >= 4")
+            cpu.valuePred = OracleLVP(sample=True, windowSize=args.oracle_lvp_window_size)
+        elif getattr(args, "oracle_lvp", False):
             if (args.num_cpus != 1 or args.smt or args.enable_spmt or
                     args.enable_h_gcpt or not args.enable_difftest):
                 m5.util.fatal("--oracle-lvp requires normal single-hart NEMU DiffTest")

@@ -43,3 +43,51 @@ PY
 run_case scalar 3073
 run_case atomic 62
 run_case trap 2
+
+# A sample must never wake consumers or launch a shadow reference.
+for mode in off sample; do
+    flags=()
+    if [[ $mode == sample ]]; then
+        flags+=(--oracle-lvp-sample)
+    fi
+    "$gem5" --outdir="$out/$mode" configs/example/kmhv3.py \
+        --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+        --difftest-ref-so="$ref" "${flags[@]}" --raw-cpt \
+        --generic-rv-cpt="$out/scalar.bin" --maxinsts=50000 \
+        > "$out/$mode.log" 2>&1 || { tail -40 "$out/$mode.log"; exit 1; }
+    grep -q 'because m5_exit instruction encountered' "$out/$mode.log"
+done
+python3 - "$out" <<'PY'
+import csv
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+
+
+def stats(mode):
+    lines = (root / mode / "stats.txt").read_text().splitlines()
+    return {parts[0]: parts[1] for line in lines if len(parts := line.split()) >= 2}
+
+
+off, sample = stats("off"), stats("sample")
+for key in ("simTicks", "simInsts", "system.cpu.numCycles"):
+    assert off[key] == sample[key], key
+for key in ("steps", "issued", "VPpredicted"):
+    assert int(sample["system.cpu.valuePred." + key]) == 0, key
+with (root / "sample" / "oracle_lvp_sample.csv").open() as stream:
+    rows = list(csv.DictReader(stream))
+counts = [int(row["commits"]) for row in rows]
+assert counts == sorted(counts, reverse=True) and sum(counts) == 3073
+assert len(rows) == len({row["pc"] for row in rows}) == 14
+for row in rows:
+    if int(row["commits"]) <= 128:
+        assert int(row["samples"]) == 0 and row["constant_next_pct"] == ""
+    else:
+        assert 0 < int(row["samples"]) <= 128
+        if float(row["constant_match_pct"]) == 100:
+            assert float(row["constant_next_pct"]) == 100
+        else:
+            assert float(row["stride_match_pct"]) == 100
+print("sample passed with unchanged timing and 3073 retired loads")
+PY

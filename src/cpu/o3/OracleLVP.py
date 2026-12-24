@@ -1,3 +1,4 @@
+from m5.params import Param
 from m5.objects.ValuePredictor import ValuePredictor
 
 
@@ -8,3 +9,5 @@ class OracleLVP(ValuePredictor):
     cxx_class = "gem5::o3::OracleLVP"
     cxx_header = "cpu/o3/oracle_lvp.hh"
     abstract = False
+    sample = Param.Bool(False, "Measure load patterns without a shadow REF")
+    windowSize = Param.Unsigned(128, "Committed values per sampled PC")

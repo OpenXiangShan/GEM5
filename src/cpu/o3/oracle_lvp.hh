@@ -14,6 +14,7 @@ namespace gem5::o3
 
 class CPU;
 class OracleNemu;
+class LoadPatternSampler;
 
 class OracleLVP final : public valuepred::VPUnit
 {
@@ -22,6 +23,8 @@ class OracleLVP final : public valuepred::VPUnit
     explicit OracleLVP(const Params &p);
     ~OracleLVP() override;
 
+    void preDumpStats() override;
+    void resetStats() override;
     void observe(CPU &cpu, const DynInstPtr &inst);
     void rewind(InstSeqNum through, bool reset);
     void checkCoverage(const DynInstPtr &inst);
@@ -66,6 +69,7 @@ class OracleLVP final : public valuepred::VPUnit
     InstSeqNum serializing = 0;
     bool syncRegs = false;
     bool syncMemory = false;
+    std::unique_ptr<LoadPatternSampler> sampler;
     std::unique_ptr<OracleNemu> shadow;
     riscv64_CPU_regfile regs{};
 

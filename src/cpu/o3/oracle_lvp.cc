@@ -10,6 +10,7 @@
 #include "arch/riscv/insts/standard.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/load_pattern_sampler.hh"
 #include "sim/system.hh"
 
 namespace gem5::o3
@@ -78,11 +79,29 @@ class OracleNemu final : public NemuProxy
 
 OracleLVP::OracleLVP(const Params &p) : VPUnit(p), oracleStats(this)
 {
+    if (p.sample)
+        sampler = std::make_unique<LoadPatternSampler>(p.windowSize);
     oracleStats.eligibleCoverage = stats.VPcorrected / oracleStats.eligibleLoads;
     fatal_if(numThreads != 1, "OracleLVP requires a single hart");
 }
 
 OracleLVP::~OracleLVP() = default;
+
+void
+OracleLVP::preDumpStats()
+{
+    VPUnit::preDumpStats();
+    if (sampler)
+        sampler->dump();
+}
+
+void
+OracleLVP::resetStats()
+{
+    VPUnit::resetStats();
+    if (sampler)
+        sampler->reset();
+}
 
 void
 OracleLVP::synchronize(CPU &cpu)
@@ -233,6 +252,11 @@ OracleLVP::step(const DynInstPtr &inst, InstSeqNum seq)
 void
 OracleLVP::observe(CPU &cpu, const DynInstPtr &inst)
 {
+    if (sampler) {
+        if (isScalarLoad(inst))
+            inst->vpRecord = sampler->snapshot(inst->getPC());
+        return;
+    }
     if (inst->notAnInst() || (inst->isMicroop() && !inst->isFirstMicroop()))
         return;
     if (!shadow || syncRegs)
@@ -252,6 +276,8 @@ OracleLVP::observe(CPU &cpu, const DynInstPtr &inst)
 void
 OracleLVP::rewind(InstSeqNum through, bool reset)
 {
+    if (sampler)
+        return;
     if (reset) {
         trace.clear();
         bound = diverged = serializing = 0;
@@ -285,6 +311,8 @@ void
 OracleLVP::valueAvailable(const valuepred::VPValueAvailableInfo &info,
                           valuepred::VPPredictionRecord *base)
 {
+    if (sampler)
+        return;
     auto &record = static_cast<Record &>(*base);
     record.verified = info.actualValue == record.predictedValue;
     if (!record.verified)
@@ -301,6 +329,12 @@ OracleLVP::checkCoverage(const DynInstPtr &inst)
         ++oracleStats.unsupportedLoads;
     else {
         ++oracleStats.eligibleLoads;
+        if (sampler) {
+            panic_if(inst->vpApplied, "Sample mode applied a prediction");
+            sampler->commit(inst->getPC(), inst->actualValue,
+                            inst->vpRecord.get());
+            return;
+        }
         fatal_if(!inst->vpApplied,
                  "OracleLVP missed load at PC %#lx sn=%llu PA=%#lx",
                  inst->getPC(), inst->seqNum, inst->physEffAddr);

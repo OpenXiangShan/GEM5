@@ -992,6 +992,13 @@ def xiangshan_system_init(*, smt=False):
     Options.addXiangshanTraceOptions(parser)
     vp_group = parser.add_mutually_exclusive_group()
     vp_group.add_argument(
+        "--oracle-lvp-sample",
+        action="store_true",
+        help="Profile scalar load patterns without predicting values in kmhv3",
+    )
+    parser.add_argument("--oracle-lvp-window-size", type=int, default=128,
+                        help="Committed values per PC in Oracle LVP sample mode")
+    vp_group.add_argument(
         "--oracle-lvp",
         action="store_true",
         help="Predict scalar load results at rename with a private NEMU in kmhv3",
