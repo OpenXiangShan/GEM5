@@ -1,6 +1,6 @@
 ---
 name: pr-visualize
-description: 为 XS-GEM5 的 PR 或本地改动准备 Design 图解，解释新旧行为、流水线时序或状态归属。需要切换场景、逐步对照源码时生成中文交互 HTML。仅检查正确性用 pr-self-review，处理反馈用 pr-follow-up。
+description: 为 XS-GEM5 的 PR 或本地改动准备 Design 图解，解释新旧行为、流水线时序或状态归属。复杂改动优先生成 GitHub 正文可读的 PNG，按需补充中文交互 HTML。仅检查正确性用 pr-self-review，处理反馈用 pr-follow-up。
 ---
 
 # 让 Reviewer 看懂改动
@@ -18,19 +18,40 @@ description: 为 XS-GEM5 的 PR 或本地改动准备 Design 图解，解释新�
 3. 保留真实函数和字段名，用固定提交的源码链接标出关键判断。未推送的代码用路径和符号。
    分清源码推演、作者报告和实测。没有逐周期 trace 时用事件顺序，不能编造周期或性能收益。
 
-## 先准备可直接贴入 Design 的 Markdown
+## 按问题选图
 
-沿用[现有模板](../../../.github/pull_request_template.md)。用英文概括行为和取舍，
-图解可用中文。分支用 Mermaid 流程图，模块交接用时序图，数值对照用表格。
-正文直接展示核心结论，较长的示例可用 `<details>` 折叠，折叠标签与 Markdown 之间留空行。
-参见 [#1265 的 Design 片段](references/fetch-example.md)。
+沿用[现有模板](../../../.github/pull_request_template.md)，用英文概括行为和取舍，图解可用中文。
+复杂路径优先用 HTML/CSS 或 SVG 画一张对照图，导出 PNG。可复用已安装的
+[visual-explainer](https://github.com/nicobailon/visual-explainer)，无需为此安装插件或更改仓库依赖。
+
+- 边界错误把有效范围和实际需求画在同一坐标轴上，见 [#1265 的双场景示例](references/fetch-example.md)。
+- 架构变化保持新旧模块位置一致，突出新增、移除或改道的路径。简单分支用 Mermaid 即可。
+- 流水线和状态恢复按事件或周期对齐各模块，标出写入、唤醒、冲刷或提交的时刻。
+- 性能变化用相同单位和坐标范围对比基线、改动和已有的对照实验，注明负载与统计口径。
+
+## 把关键图放进 Design
+
+在仓库外保留绘图源文件和 PNG。只导出讲解区域，去掉交互控件，靠文字、形状或纹理区分状态。
+按 PR 正文宽度缩小预览，检查标签和连线。图前给出结论，图片写明替代文本，长日志可折叠。
+发布前去掉凭据、内部地址及无关原始日志。
+
+授权发布后，先看对应的 `gh pr create --help` 或 `gh pr edit --help` 是否支持 `--attach`。
+例如更新已有 PR 时，在 `body.md` 中保留最新正文和自动生成区块，在 Design 中插入
+`![Fetch fault handling at a page boundary](./fetch.png)`，在这两个文件所在的目录执行
+
+```sh
+gh pr edit "$pr" --repo "$repo" --body-file body.md --attach ./fetch.png
+```
+
+发布后读回正文，确认图片已替换为可访问的附件链接。上传不可用时可在网页编辑器粘贴 PNG，
+或用示例中的 Markdown 表格直接说明差异。不要发布本地路径。
 
 ## 按需补充交互版
 
-需要对比多个场景或逐步查看状态时，在仓库外生成一个可离线打开的中文 HTML，
+需要对比多个场景或逐步查看状态时，用同一组场景在仓库外生成一个可离线打开的中文 HTML，
 内联样式、脚本和示例数据。首屏停在关键分歧处，左右对齐新旧路径，支持上一步、
 下一步和同一步切换场景。每一步给出原因、关键值和对应源码。源码和日志按文本插入，
-去掉凭据、内部地址及无关原始日志。
+避免把日志内容作为 HTML 执行。
 
 用浏览器检查首尾步骤、切换场景、窄屏和源码链接。逐项对照正文与实际代码，
 更新时复核变动的路径和行号。未能预览的部分明确说明。
