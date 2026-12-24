@@ -18,18 +18,19 @@ RtlDifftest::RtlDifftest(const std::string &library)
     member = reinterpret_cast<decltype(member)>(dlsym(libraryHandle, #symbol)); \
     fatal_if(!member, "RTL DiffTest library lacks %s", #symbol)
     LOAD_API(getVersion, rtl_difftest_get_abi_version);
+    fatal_if(getVersion() != RTL_DIFFTEST_ABI_VERSION,
+             "RTL DiffTest ABI %u does not match GEM5 ABI %u",
+             getVersion(), RTL_DIFFTEST_ABI_VERSION);
     LOAD_API(buildInfo, rtl_difftest_build_info);
     LOAD_API(create, rtl_difftest_create);
     LOAD_API(loadMemory, rtl_difftest_load_memory);
     LOAD_API(initializeState, rtl_difftest_initialize);
     LOAD_API(stepEvent, rtl_difftest_step);
+    LOAD_API(sbufferEvent, rtl_difftest_sbuffer);
     LOAD_API(finishChecker, rtl_difftest_finish);
     LOAD_API(lastError, rtl_difftest_last_error);
     LOAD_API(destroy, rtl_difftest_destroy);
 #undef LOAD_API
-    fatal_if(getVersion() != RTL_DIFFTEST_ABI_VERSION,
-             "RTL DiffTest ABI %u does not match GEM5 ABI %u",
-             getVersion(), RTL_DIFFTEST_ABI_VERSION);
     inform("RTL DiffTest checker: %s\n", buildInfo());
 }
 
@@ -119,6 +120,12 @@ RtlDifftest::step(rtl_difftest_event event, const rtl_difftest_state &state)
 }
 
 void
+RtlDifftest::sbuffer(uint64_t address, const uint8_t *data, uint64_t mask)
+{
+    check(sbufferEvent(checker, address, data, mask), "Sbuffer write");
+}
+
+void
 RtlDifftest::finish()
 {
     if (!checker || finished)
@@ -131,6 +138,8 @@ RtlDifftest::finish()
            "%lu events\n",
            stats.commits, stats.exceptions, stats.interrupts,
            stats.mmio_skips, stats.counter_skips, sequence);
+    inform("RTL DiffTest: %lu stores, %lu Sbuffer writes\n",
+           stats.stores, stats.sbuffer_writes);
 }
 
 } // namespace gem5

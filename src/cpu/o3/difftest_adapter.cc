@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 
@@ -29,6 +30,12 @@ architecturalInst(const DynInst &inst)
 {
     const auto &original = inst.macroop ? inst.macroop : inst.staticInst;
     return static_cast<const RiscvISA::RiscvStaticInst &>(*original);
+}
+
+bool
+ordinaryStore(const DynInst &inst)
+{
+    return inst.isStore() && !inst.isStoreConditional() && !inst.isAtomic();
 }
 
 // Validate the current scalar profile and flag reads of external counters.
@@ -69,6 +76,20 @@ CPU::initRtlDifftest()
                            !sys.map_to_raw_cpt);
     inform("GEM5 RTL DiffTest: single-core scalar instruction and "
            "event state comparison\n");
+}
+
+void
+CPU::rtlDifftestSbuffer(Addr address, const uint8_t *data,
+                        const std::vector<bool> &enabled)
+{
+    fatal_if(enabled.size() != 64,
+             "RTL DiffTest requires 64-byte Sbuffer lines");
+    uint64_t mask = 0;
+    for (size_t i = 0; i < enabled.size(); ++i) {
+        if (enabled[i])
+            mask |= uint64_t{1} << i;
+    }
+    rtlDifftest->sbuffer(address, data, mask);
 }
 
 uint64_t
@@ -123,6 +144,45 @@ CPU::observeRtlDifftestState(ThreadID tid, Addr next_pc)
 }
 
 void
+DynInst::captureRtlStore()
+{
+    // STA and STD have both finished. Keep only the actual SQ bytes and
+    // translations. A later squash discards this snapshot with the DynInst.
+    const auto &entry = *sqIt;
+    const auto *request = entry.request();
+    if (!ordinaryStore(*this) || faulted() || isSquashed() || !request ||
+        !entry.size() || entry.size() > sizeof(uint64_t))
+        return;
+
+    RtlStoreWords words{};
+    size_t count = 0;
+    for (const auto &part : request->_reqs) {
+        // Virtual offsets select SQ bytes even across disjoint physical pages.
+        const auto offset = part->getVaddr() - request->_addr;
+        if (!cpu->system->isMemAddr(part->getPaddr()))
+            return;
+        const auto &enabled = part->getByteEnable();
+        for (unsigned i = 0; i < part->getSize(); ++i) {
+            if (!enabled[i])
+                continue;
+            const Addr addr = part->getPaddr() + i;
+            const Addr base = addr & ~Addr{7};
+            if (!count || words[count - 1].addr != base) {
+                words[count++].addr = base;
+            }
+            auto &word = words[count - 1];
+            const unsigned lane = addr & 7;
+            const uint8_t byte =
+                entry.isAllZeros() ? 0 : entry.data()[offset + i];
+            word.mask |= 1u << lane;
+            word.data |= uint64_t{byte} << (8 * lane);
+        }
+    }
+    if (count)
+        rtlStore = std::make_unique<RtlStoreWords>(words);
+}
+
+void
 CPU::rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst)
 {
     const auto *fusion = inst->isFusion() ?
@@ -168,6 +228,12 @@ CPU::rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst)
     }
     if (pendingRtlDifftest.mmio)
         event.flags |= RTL_DIFFTEST_SKIP_MMIO;
+    else if (ordinaryStore(*inst)) {
+        fatal_if(!inst->rtlStore,
+                 "RTL DiffTest missing SQ store at PC %#lx address %#lx",
+                 inst->getPC(), inst->physEffAddr);
+        std::copy(inst->rtlStore->begin(), inst->rtlStore->end(), event.stores);
+    }
     if (pendingRtlDifftest.sc) {
         event.flags |= RTL_DIFFTEST_SC_VALID;
         if (pendingRtlDifftest.scSuccess)

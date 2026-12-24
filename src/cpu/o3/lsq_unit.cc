@@ -174,6 +174,8 @@ LSQUnit::SQEntry::setStatus(SplitStoreStatus status)
     _staFinish |= status == SplitStoreStatus::StaPipeFinish;
     _stdFinish |= status == SplitStoreStatus::StdPipeFinish;
     if (splitStoreFinish()) {
+        if (instruction()->cpu->rtlDifftestEnabled())
+            instruction()->captureRtlStore();
         instruction()->setExecuted();
     } else {
         assert(!instruction()->isExecuted());

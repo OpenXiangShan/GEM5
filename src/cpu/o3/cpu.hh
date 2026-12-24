@@ -852,6 +852,8 @@ class CPU : public BaseCPU
 
     // RTL DiffTest hooks for commit and fetch.
     void rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst);
+    void rtlDifftestSbuffer(Addr address, const uint8_t *data,
+                            const std::vector<bool> &enabled);
     // Only interrupts omit inst. Fetch faults supply a placeholder DynInst.
     void rtlDifftestTrap(ThreadID tid, Addr pc, uint64_t cause,
                          const DynInstPtr &inst = nullptr);

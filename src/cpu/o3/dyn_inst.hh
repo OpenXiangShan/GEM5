@@ -75,6 +75,7 @@
 #include "cpu/o3/replay_events.hh"
 #include "cpu/op_class.hh"
 #include "cpu/reg_class.hh"
+#include "cpu/rtl_difftest_abi.h"
 #include "cpu/static_inst.hh"
 #include "cpu/translation.hh"
 #include "cpu/valuepred/valuepred_metadata.hh"
@@ -553,6 +554,11 @@ class DynInst : public ExecContext, public RefCounted
     bool mdpPredStrictWait = false;
 
     std::unique_ptr<ScalarLoadSnapshot> loadSnapshot;
+
+    // Hybrid ROB can release the SQ entry before architectural retirement.
+    using RtlStoreWords = std::array<rtl_difftest_store, 2>;
+    std::unique_ptr<RtlStoreWords> rtlStore;
+    void captureRtlStore();
 
     /** Performance signature accumulated for Timing Event Attribution. */
     uint16_t teaPsv = 0;

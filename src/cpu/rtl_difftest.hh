@@ -20,6 +20,7 @@ class RtlDifftest
                     const uint8_t *memory, const rtl_difftest_state &state,
                     bool embedded_restorer);
     void step(rtl_difftest_event event, const rtl_difftest_state &state);
+    void sbuffer(uint64_t address, const uint8_t *data, uint64_t mask);
     void finish();
     uint64_t checkedCommits() const { return commits; }
 
@@ -38,6 +39,7 @@ class RtlDifftest
     decltype(&rtl_difftest_load_memory) loadMemory;
     decltype(&rtl_difftest_initialize) initializeState;
     decltype(&rtl_difftest_step) stepEvent;
+    decltype(&rtl_difftest_sbuffer) sbufferEvent;
     decltype(&rtl_difftest_finish) finishChecker;
     decltype(&rtl_difftest_last_error) lastError;
     decltype(&rtl_difftest_destroy) destroy;

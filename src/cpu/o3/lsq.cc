@@ -2169,6 +2169,12 @@ void
 LSQ::completeSbufferEvict(PacketPtr pkt)
 {
     auto request = dynamic_cast<SbufferRequest *>(pkt->senderState);
+    // The request retains the line even if a miss released its entry early.
+    if (cpu->rtlDifftestEnabled() && !pkt->isError()) {
+        const auto &req = request->mainReq();
+        cpu->rtlDifftestSbuffer(req->getPaddr(), request->_data,
+                                req->getByteEnable());
+    }
     if (!pkt->localWriteSnoopSent()) {
         notifyOtherThreadsStoreVisible(request->sbuffer_entry->tid,
                                        request->mainReq()->getPaddr());
