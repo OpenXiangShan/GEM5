@@ -25,6 +25,7 @@ class L2CacheSlice(CacheWrapper):
     ]
 
     buffer_size = Param.Unsigned(4, "Size of the request buffer")
+    release_entries = Param.Unsigned(0, "Pending eviction records (0 disables release timing)")
     pipeline_depth = Param.Unsigned(5, "Depth of the response pipeline")
 
     def __init__(self, **kwargs):

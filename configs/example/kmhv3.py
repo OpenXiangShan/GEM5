@@ -221,6 +221,8 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
                 l2_wrapper.pipe_dir_write_stage = 3
                 l2_wrapper.dir_read_bypass = False
                 for j in range(args.l2_slices):
+                    # Bound outstanding release work by the slice MSHR count.
+                    l2_wrapper.slices[j].release_entries = l2_wrapper.slices[j].inner_cache.mshrs
                     l2_wrapper.slices[j].inner_cache.wpu = NULL
                     l2_wrapper.slices[j].inner_cache.do_fast_writeline = True
                     l2_wrapper.slices[j].inner_cache.prefetch_can_offload = False

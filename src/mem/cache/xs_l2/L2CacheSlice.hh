@@ -73,6 +73,25 @@ class L2CacheSlice : public CacheWrapper
     // For response pipeline logic
     std::deque<PacketPtr> ready_responses;
 
+    // Keep timing metadata only. Downstream owns the accepted eviction.
+    struct Eviction
+    {
+        Addr addr;
+        bool hasData;
+    };
+    struct CopyBack
+    {
+        Addr addr;
+        Cycles ready;
+    };
+    const unsigned releaseEntries;
+    std::deque<Eviction> evictions;
+    // Both queues share releaseEntries. Releases can pass waiting copies.
+    std::deque<CopyBack> copyBacks;
+    bool retryEviction = false;
+    bool preferEviction = false;
+    void issueEviction(bool copyReady);
+
     CacheAccessor* cache_accessor = nullptr;
 
     // lower priority events are scheduled earlier in the same tick
@@ -91,6 +110,9 @@ class L2CacheSlice : public CacheWrapper
     {
         L2CacheSliceStats(statistics::Group *parent);
 
+        statistics::Scalar mshrReleases;
+        statistics::Scalar mshrCopyBacks;
+        statistics::Scalar releaseQueueFull;
         statistics::Scalar l1ReqArbFail;
         statistics::Scalar l1ReqEnterPipeFail;
         statistics::Scalar l1ReqPipeSetConflict;
