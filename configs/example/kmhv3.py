@@ -50,10 +50,6 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         cpu.fetchQueueSize = 64
         predecode_enabled = not getattr(args, "enable_trace_mode", False)
         cpu.enablePredecode = predecode_enabled
-        cpu.mmu.itb.itlb_l2_hit_cycles = 11
-        cpu.mmu.itb.itlb_two_stage_l2_hit_cycles = 20
-        cpu.mmu.dtb.dtlb_l2_hit_cycles = 7
-        cpu.mmu.dtb.dtlb_two_stage_l2_hit_cycles = 16
 
         # decode
         cpu.fetchToDecodeDelay = 3

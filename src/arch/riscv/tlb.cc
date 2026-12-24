@@ -65,6 +65,7 @@
 #include "mem/request.hh"
 #include "params/RiscvTLB.hh"
 #include "regs/misc.hh"
+#include "sim/eventq.hh"
 #include "sim/full_system.hh"
 #include "sim/process.hh"
 #include "sim/system.hh"
@@ -258,10 +259,12 @@ TLB::TLB(const Params &p) :
     l2TlbL3Size(p.l2tlb_l3_size),
     l2TlbL2Size(p.l2tlb_l2_size),l2TlbL1Size(p.l2tlb_l1_size),
     l2TlbL0Size(p.l2tlb_l0_size),l2TlbSpSize(p.l2tlb_sp_size),
-    dtlbL2HitCycles(p.dtlb_l2_hit_cycles),
-    itlbL2HitCycles(p.itlb_l2_hit_cycles),
-    dtlbTwoStageL2HitCycles(p.dtlb_two_stage_l2_hit_cycles),
-    itlbTwoStageL2HitCycles(p.itlb_two_stage_l2_hit_cycles),
+    l2RequestCycles(p.is_dtlb ? p.dtlb_l2_request_cycles :
+                               p.itlb_l2_request_cycles),
+    l2LookupCycles(p.l2_lookup_cycles),
+    l2TwoStageLookupCycles(p.l2_two_stage_lookup_cycles),
+    l2RefillCycles(p.is_dtlb ? p.dtlb_l2_refill_cycles :
+                              p.itlb_l2_refill_cycles),
     regulationNum(p.regulation_num),
     tlb(size),lruSeq(0),hitInSp(false),
     hitPreEntry(0),hitPreNum(0),
@@ -1853,9 +1856,8 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
     if (hitInSp) {
         if (fault == NoFault) {
             paddr = e_l2tlb->paddr << PageShift | (vaddr & mask(e_l2tlb->logBytes));
-            const int delay = is_dtlb ? dtlbL2HitCycles : itlbL2HitCycles;
             walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, paddr, *e_l2tlb,
-                                       direct, captureTranslationContext(tc, req, mode), delay);
+                                       direct, captureTranslationContext(tc, req, mode), l2RefillCycles);
             delayed = true;
             return std::make_pair(true, fault);
         }
@@ -1880,6 +1882,47 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
         }
     }
     return std::make_pair(false, fault);
+}
+
+bool
+TLB::scheduleL2Lookup(const RequestPtr &req, ThreadContext *tc,
+                      BaseMMU::Translation *translation, BaseMMU::Mode mode)
+{
+    if (!translation)
+        return false;
+
+    const auto context = captureTranslationContext(tc, req, mode);
+    const bool both_stages = context.twoStage &&
+        context.vsatp.mode != AddrXlateMode::BARE &&
+        context.hgatp.mode != AddrXlateMode::BARE;
+    // Approximate the VS recheck, G lookup and internal handoff as one wait.
+    const unsigned lookup_cycles = both_stages ? l2TwoStageLookupCycles :
+                                                 l2LookupCycles;
+    const Cycles delay = Cycles(l2RequestCycles) + Cycles(lookup_cycles);
+    if (delay == Cycles(0))
+        return false;
+
+    auto lookup = [this, req, tc, translation, mode, context] {
+        if (!translationContextValid(context, tc, req, mode)) {
+            if (translation->squashed())
+                translation->finish(NoFault, req, tc, mode);
+            else
+                retryTimingPtwMiss(tc, translation, req, mode, false);
+            return;
+        }
+
+        bool delayed = false;
+        const Fault fault = translate(req, tc, translation, mode, delayed,
+                                      false, true);
+        if (!delayed || fault != NoFault)
+            translation->finish(fault, req, tc, mode);
+    };
+
+    // Resume the parallel probes after request transit and lookup latency.
+    walker->schedule(new EventFunctionWrapper(lookup, name() + ".l2Lookup",
+                                              true),
+                     curTick() + walker->cyclesToTicks(delay));
+    return true;
 }
 
 bool
@@ -2169,9 +2212,8 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
         TlbEntry final_entry =
             buildAllStageEntry(vaddr, gpa, hpa, vs_leaf, g_leaf, vsatp.asid,
                                hgatp.vmid);
-        const int delay = is_dtlb ? dtlbTwoStageL2HitCycles : itlbTwoStageL2HitCycles;
         walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, hpa, final_entry,
-                                   allstage, captureTranslationContext(tc, req, mode), delay);
+                                   allstage, captureTranslationContext(tc, req, mode), l2RefillCycles);
         return std::make_pair(true, NoFault);
     }
 
@@ -2221,7 +2263,7 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
 Fault
 TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
                  BaseMMU::Translation *translation, BaseMMU::Mode mode,
-                 bool &delayed, bool from_miss_queue)
+                 bool &delayed, bool from_miss_queue, bool resume_l2_lookup)
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
@@ -2254,12 +2296,16 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
             req->setTwoStageState(true, virt, two_stage_pmode);
         }
 
-        std::pair<int, Fault> result = checkHL1Tlb(req, tc, mode);
-        if (result.second != NoFault) {
-            return result.second;
-        }
-        if (result.first == h_l1AllstageHit) {
-            return result.second;
+        if (!resume_l2_lookup) {
+            const auto [result, l1_fault] = checkHL1Tlb(req, tc, mode);
+            if (l1_fault != NoFault || result == h_l1AllstageHit)
+                return l1_fault;
+
+            if (!from_miss_queue &&
+                scheduleL2Lookup(req, tc, translation, mode)) {
+                delayed = true;
+                return NoFault;
+            }
         }
 
         std::pair<bool, Fault> l2_result =
@@ -2316,7 +2362,7 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
 Fault
 TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
                  BaseMMU::Translation *translation, BaseMMU::Mode mode,
-                 bool &delayed, bool from_miss_queue)
+                 bool &delayed, bool from_miss_queue, bool resume_l2_lookup)
 {
     delayed = false;
     SATP satp = tc->readMiscReg(MISCREG_SATP);
@@ -2331,6 +2377,27 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
                 raw_vaddr, vaddr, satp.mode);
         return createPagefault(raw_vaddr, 0, mode, false);
     }
+    TlbEntry *e[L_L2SUM] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    TlbEntry *forward_pre[L_L2SUM] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    TlbEntry *back_pre[L_L2SUM] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    const bool is_prefetch = req->isPrefetch();
+    if (!resume_l2_lookup)
+        e[0] = lookup(vaddr, satp.asid, mode, false, true, direct, is_prefetch);
+    if (!resume_l2_lookup && !is_prefetch) {
+        if (e[0]) {
+            stats.l1InitialLookupHits++;
+            if (e[0]->isCompressed)
+                stats.l1InitialCompressedHits++;
+        } else {
+            stats.l1InitialLookupMisses++;
+        }
+    }
+    if (!e[0] && !resume_l2_lookup && !from_miss_queue &&
+        scheduleL2Lookup(req, tc, translation, mode)) {
+        delayed = true;
+        return NoFault;
+    }
+
     Addr vaddr_trace = (vaddr >> (PageShift + L2TLB_BLK_OFFSET)) << (PageShift + L2TLB_BLK_OFFSET);
     if (((vaddr_trace != lastVaddr) || (req->getPC() != lastPc)) &&
         is_dtlb) {
@@ -2341,20 +2408,6 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
         traceFlag = false;
     }
 
-    TlbEntry *e[L_L2SUM] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-    TlbEntry *forward_pre[L_L2SUM] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-    TlbEntry *back_pre[L_L2SUM] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-    const bool is_prefetch = req->isPrefetch();
-    e[0] = lookup(vaddr, satp.asid, mode, false, true, direct, is_prefetch);
-    if (!is_prefetch) {
-        if (e[0]) {
-            stats.l1InitialLookupHits++;
-            if (e[0]->isCompressed)
-                stats.l1InitialCompressedHits++;
-        } else {
-            stats.l1InitialLookupMisses++;
-        }
-    }
     Addr paddr = 0;
     Fault fault = NoFault;
     Fault fault_return = NoFault;
@@ -2435,10 +2488,9 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
                 if (fault == NoFault) {
                     paddr = e[0]->paddr << PageShift | (vaddr & mask(e[0]->logBytes));
                     DPRINTF(TLBVerbosel2, "vaddr %#x,paddr %#x,pc %#x\n", vaddr, paddr, req->getPC());
-                    const int delay = is_dtlb ? dtlbL2HitCycles : itlbL2HitCycles;
                     walker->doL2TLBHitSchedule(
                         *this, req, tc, translation, mode, paddr, *e[L_L2L0],
-                        direct, captureTranslationContext(tc, req, mode), delay);
+                        direct, captureTranslationContext(tc, req, mode), l2RefillCycles);
                     DPRINTF(TLBVerbosel2, "finish Schedule\n");
                     delayed = true;
                     if ((forward_pre_block != vaddr_block) && (!forward_pre[L_L2L0])
@@ -2748,7 +2800,7 @@ TLB::isaMMUCheck(ThreadContext *tc, Addr vaddr, BaseMMU::Mode mode)
 Fault
 TLB::translate(const RequestPtr &req, ThreadContext *tc,
                BaseMMU::Translation *translation, BaseMMU::Mode mode,
-               bool &delayed, bool from_miss_queue)
+               bool &delayed, bool from_miss_queue, bool resume_l2_lookup)
 {
     delayed = false;
 
@@ -2774,7 +2826,7 @@ TLB::translate(const RequestPtr &req, ThreadContext *tc,
 
             if (useTwoStageRoute(tc, req, mode)) {
                 fault = doTwoStageTranslate(req, tc, translation, mode, delayed,
-                                             from_miss_queue);
+                                             from_miss_queue, resume_l2_lookup);
             } else {
                 req->setPaddr(req->getVaddr());
                 fault = NoFault;
@@ -2786,12 +2838,13 @@ TLB::translate(const RequestPtr &req, ThreadContext *tc,
                 assert((vsatp.mode == NEMU_SATP_SV39) || (hgatp.mode == NEMU_SATP_SV39)
                        || (vsatp.mode == NEMU_SATP_SV48) || (hgatp.mode == NEMU_SATP_SV48));
                 fault = doTwoStageTranslate(req, tc, translation, mode, delayed,
-                                             from_miss_queue);
+                                             from_miss_queue, resume_l2_lookup);
             } else {
                 req->setTwoStageState(false, 0, 0);
-                controlNum++;
+                if (!resume_l2_lookup)
+                    controlNum++;
                 fault = doTranslate(req, tc, translation, mode, delayed,
-                                    from_miss_queue);
+                                    from_miss_queue, resume_l2_lookup);
             }
         }
 
