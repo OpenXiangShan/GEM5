@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
-#include <limits>
 #include <queue>
 #include <stack>
 #include <string>
@@ -79,6 +78,35 @@ namespace o3
 
 namespace
 {
+
+bool
+isScalarFpMultiply(const DynInstPtr& inst)
+{
+    return (inst->opClass() == FloatMultOp ||
+            inst->opClass() == FloatMultAccOp) && !inst->isVector();
+}
+
+bool
+isScalarFpConsumer(const DynInstPtr& inst)
+{
+    return inst->isFloating() && !inst->isVector() && !inst->isMemRef() &&
+           !inst->isSplitStoreData();
+}
+
+bool
+isFmaAddend(const DynInstPtr& inst, int src)
+{
+    if (inst->opClass() != FloatMultAccOp || inst->isVector() ||
+        !inst->renamedSrcIdx(src)->isFloatReg()) {
+        return false;
+    }
+    // Count FP operands only, so implicit operands cannot change the slot.
+    int preceding = 0;
+    for (int i = 0; i < src; ++i) {
+        preceding += inst->renamedSrcIdx(i)->isFloatReg();
+    }
+    return preceding == 2;
+}
 
 struct FdivFormat
 {
@@ -303,7 +331,6 @@ void
 IssueQue::IssueStream::push(const DynInstPtr& inst)
 {
     assert(size < 8);
-    attempts[size] = inst->fpWakeAttempt;
     insts[size++] = inst;
 }
 
@@ -311,11 +338,7 @@ DynInstPtr
 IssueQue::IssueStream::pop()
 {
     assert(size > 0);
-    --size;
-    auto inst = std::move(insts[size]);
-    if (inst && inst->fpWakeAttempt != attempts[size])
-        return nullptr;
-    return inst;
+    return std::move(insts[--size]);
 }
 
 IssueQue::IssueQueStats::IssueQueStats(statistics::Group* parent, IssueQue* que, std::string name)
@@ -543,13 +566,16 @@ IssueQue::checkScoreboard(const DynInstPtr& inst)
 {
     for (int i = 0; i < inst->numSrcRegs(); i++) {
         auto src = inst->renamedSrcIdx(i);
-        if (scheduler->fpBound(inst, i))
-            continue;
         if (src->isFixedMapping()) [[unlikely]] {
             continue;
         }
         // check bypass data ready or not
         if (!scheduler->bypassScoreboard[src->flatIndex()]) [[unlikely]] {
+            // M4 permits selection only. By IQ release M2 must have arrived,
+            // guaranteeing the addend by the fixed-latency FMA's add stage.
+            if (scheduler->multiplyWake[src->flatIndex()] && isFmaAddend(inst, i)) {
+                continue;
+            }
             auto dst_inst = scheduler->getInstByDstReg(src->flatIndex(),
                                                        inst->threadNumber,
                                                        inst->seqNum);
@@ -574,9 +600,6 @@ IssueQue::addToFu(const DynInstPtr& inst)
     if (inst->isIssued()) [[unlikely]] {
         panic("%s [sn:%llu] has alreayd been issued\n", enums::OpClassStrings[inst->opClass()], inst->seqNum);
     }
-    if (scheduler->enableFpSpecWakeup && scheduler->fpRecords.count(inst->seqNum))
-        DPRINTF(Schedule, "FPA release tid=%u seq=%llu attempt=%llu\n",
-            inst->threadNumber, inst->seqNum, inst->fpWakeAttempt);
     inst->setIssued();
     POPINST(inst);
     if (hasInstsCounter()) {
@@ -963,7 +986,7 @@ IssueQue::issueToFu()
 
     for (int i = 0; i < size; i++) {
         auto inst = toFu->pop();
-        if (!inst || inst->isSquashed()) {
+        if (!inst || inst->isSquashed() || inst->canceled()) {
             continue;
         }
         // Loads selected here enter loadpipe S0 next cycle, so block on
@@ -979,20 +1002,21 @@ IssueQue::issueToFu()
             (inst->isLoad() && (issuedLoad >= numLoadPipe)) ||
             (inst->isStore() && (issuedStore >= numStorePipe)) || blockLoad;
         if (issueOccupied) {
-            if (scheduler->enableFpSpecWakeup &&
-                scheduler->fpRecords.count(inst->seqNum)) {
-                scheduler->fpCancel(inst);
+            // A producer in a mixed IQ can lose its slot to a memory replay.
+            // Revoke its wakes before retrying. STD has no output to revoke.
+            if (!inst->isMemRef() && inst->numDestRegs() > 0) {
+                cancel(inst);
+                scheduler->cancelDependents(inst, false);
                 addIfReady(inst);
             } else {
                 inst->clearScheduled();
-                // Only load/store queues normally encounter occupied issues.
                 READYQ_PUSH(inst);
             }
             DPRINTF(Schedule, "[sn:%llu] issue failed due to being occupied\n",
                     inst->seqNum);
             continue;
         }
-        if (!scheduler->fpAdmission(inst) || !checkScoreboard(inst)) {
+        if (!checkScoreboard(inst)) {
             continue;
         }
 
@@ -1094,10 +1118,14 @@ IssueQue::markMemDepDone(const DynInstPtr& inst)
 }
 
 void
-IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative,
+IssueQue::wakeUpDependents(const DynInstPtr& inst, WakeKind kind,
                            bool update_reg_cache)
 {
-    if (speculative && inst->canceled()) [[unlikely]] {
+    const bool speculative = kind != WakeKind::Writeback;
+    const bool addendOnly = kind == WakeKind::FmaAddend;
+    const bool multiply = speculative && scheduler->enableFpSpecWakeup &&
+                          isScalarFpMultiply(inst);
+    if (speculative && (inst->canceled() || inst->isSquashed())) [[unlikely]] {
         return;
     }
     for (int i = 0; i < inst->numDestRegs(); i++) {
@@ -1105,24 +1133,33 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative,
         if (dst->isFixedMapping() || dst->getNumPinnedWritesToComplete() != 1) [[unlikely]] {
             continue;
         }
-        if (update_reg_cache) {
+        if (multiply && !addendOnly && dst->isFloatReg() &&
+            readyQclassify[FloatMultAccOp]) {
+            scheduler->multiplyWake[dst->flatIndex()] = inst->issueQue;
+        }
+        if (update_reg_cache && !addendOnly) {
             scheduler->insertRegCache(inst, dst);
         }
-        DPRINTF(Schedule, "was %s woken by p%lu [sn:%llu]\n", speculative ? "spec" : "wb", dst->flatIndex(),
-                inst->seqNum);
+        DPRINTF(Schedule, "was %s woken by p%lu [sn:%llu]\n",
+                addendOnly ? "M4" : (speculative ? "spec" : "wb"),
+                dst->flatIndex(), inst->seqNum);
         auto& depgraph = subDepGraph[dst->flatIndex()];
         for (auto& it : depgraph) {
             int srcIdx = it.first;
             auto& consumer = it.second;
             if(consumer->threadNumber == inst->threadNumber){
-                if (speculative && scheduler->enableFpSpecWakeup &&
-                    scheduler->fpProducer(inst) && scheduler->fpConsumer(consumer, srcIdx))
-                    continue;
-                if (consumer->readySrcIdx(srcIdx)) {
+                if (consumer->readySrcIdx(srcIdx) ||
+                    (addendOnly && !isFmaAddend(consumer, srcIdx))) {
                     continue;
                 }
                 consumer->markSrcRegReady(srcIdx);
 
+                if (addendOnly) {
+                    scheduler->stats.fpM4Hits++;
+                } else if (multiply && dst->isFloatReg() &&
+                           isScalarFpConsumer(consumer)) {
+                    scheduler->stats.fpM2Hits++;
+                }
                 scheduler->stats.lldpWakeups++;
                 const bool arithmetic = !inst->isMemRef() &&
                     !inst->isControl() && inst->numDestRegs() != 0;
@@ -1227,12 +1264,11 @@ IssueQue::cancel(const DynInstPtr& inst)
     // before issued
     assert(!inst->isIssued());
 
-    scheduler->fpCancel(inst);
     inst->setCancel();
     if (inst->isScheduled() && !opPipelined[inst->opClass()]) {
-        inst->clearScheduled();
         portBusy[inst->issueportid] = 0;
     }
+    inst->clearScheduled();
 
     iqstats->canceledInst++;
 }
@@ -1268,7 +1304,7 @@ IssueQue::selectInst()
                 continue;
             }
 
-            uint32_t lat = scheduler->getOutputDistance(inst);
+            uint32_t lat = scheduler->getCorrectedOpLat(inst);
             uint64_t busy_bit = (lat > 63 ? -1 : (1llu << lat));
             if (!(portBusy[pi] & busy_bit)) {
                 DPRINTF(Schedule, "[sn %ld] was selected\n", inst->seqNum);
@@ -1329,15 +1365,15 @@ IssueQue::selectInst()
                     }
                 }
 
-                scheduler->fpSelected(inst, pi);
-                selectQ.push_back({static_cast<uint32_t>(pi), inst, inst->fpWakeAttempt});
+                selectQ.emplace_back(pi, inst);
                 inst->clearInReadyQ();
                 readyQ->erase(it);
                 break;
             } else {
-                iqstats->portBusy[pi]++;
-                if (scheduler->enableFpSpecWakeup && scheduler->fpProducer(inst))
+                if (scheduler->enableFpSpecWakeup && isScalarFpMultiply(inst)) {
                     scheduler->stats.fpOutputConflicts++;
+                }
+                iqstats->portBusy[pi]++;
             }
 
             it++;
@@ -1368,17 +1404,12 @@ IssueQue::scheduleInst()
     for (auto& info : selectQ) {
         auto& pi = info.first;  // issue port id
         auto& inst = info.second;
-        if (scheduler->enableFpSpecWakeup &&
-            info.attempt != inst->fpWakeAttempt) {
-            inst->clearArbFailed();
-            continue;
-        }
-        if (inst->canceled() || inst->isSquashed()) {
+        // A canceled select may already have been re-woken into the ready Q.
+        if (inst->inReadyQ() || inst->canceled() || inst->isSquashed()) {
             DPRINTF(Schedule, "[sn:%llu] was canceled or squashed\n", inst->seqNum);
         } else if (inst->arbFailed()) {
             DPRINTF(Schedule, "[sn:%llu] arbitration failed, retry\n", inst->seqNum);
             iqstats->arbFailed++;
-            scheduler->fpArbitrationFailed(inst);
             assert(inst->readyToIssue());
 
             READYQ_PUSH(inst);
@@ -1391,11 +1422,10 @@ IssueQue::scheduleInst()
 
             if (!opPipelined[inst->opClass()]) {
                 portBusy[pi] = -1ll;
-            } else if (scheduler->getOutputDistance(inst) > 1 && inst->numDestRegs() > 0) {
-                portBusy[pi] |= 1ll << scheduler->getOutputDistance(inst);
+            } else if (scheduler->getCorrectedOpLat(inst) > 1 && inst->numDestRegs() > 0) {
+                portBusy[pi] |= 1ll << scheduler->getCorrectedOpLat(inst);
             }
 
-            scheduler->fpPublished(inst);
             scheduler->specWakeUpDependents(inst, this);
             cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtIssueArb);
         }
@@ -1475,7 +1505,6 @@ IssueQue::insert(const DynInstPtr& inst)
     if (hasInstsCounter()) {
         incInIQInstsCounter(inst->threadNumber);
     }
-    scheduler->fpInsert(inst);
     bool addToDepGraph = false;
     for (int i = 0; i < inst->numSrcRegs(); i++) {
         auto src = inst->renamedSrcIdx(i);
@@ -1483,8 +1512,19 @@ IssueQue::insert(const DynInstPtr& inst)
             if (scheduler->scoreboard[src->flatIndex()]) {
                 inst->markSrcRegReady(i);
             } else {
+                // Inherit M2 only on a connected FP queue. Keep the edge
+                // until writeback, just as for a wake received after insert.
+                auto from = scheduler->multiplyWake[src->flatIndex()];
                 if (scheduler->earlyScoreboard[src->flatIndex()]) {
                     inst->markSrcRegReady(i);
+                } else if (from && readyQclassify[FloatMultAccOp] &&
+                           isScalarFpConsumer(inst)) {
+                    const auto& targets = scheduler->wakeMatrix[from->getId()];
+                    if (std::find(targets.begin(), targets.end(), this) !=
+                        targets.end()) {
+                        inst->markSrcRegReady(i);
+                        scheduler->stats.fpM2Hits++;
+                    }
                 }
                 DPRINTF(Schedule, "[sn:%llu] src p%d add to depGraph\n", inst->seqNum, src->flatIndex());
                 subDepGraph[src->flatIndex()].push_back({i, inst});
@@ -1560,7 +1600,6 @@ IssueQue::doCommit(const InstSeqNum seqNum, ThreadID tid)
         }
         if (inst->threadNumber == tid && inst->seqNum <= seqNum) {
             assert(inst->isIssued());
-            scheduler->fpForget(inst);
             vectorReadyQSeqs.erase(inst->seqNum);
             eraseVectorSplitBlocker(inst->seqNum);
             it = instList.erase(it);
@@ -1580,8 +1619,6 @@ IssueQue::doSquash(SquashInfo squashInfo)
 {
     for (auto it = instList.begin(); it != instList.end();) {
         if (((*it)->seqNum > squashInfo.squashSn) && ((*it)->threadNumber == squashInfo.squashTid)) {
-            scheduler->fpCancel(*it, true);
-            scheduler->fpForget(*it);
             if (!(*it)->isIssued()) {
                 if (hasInstsCounter()) {
                     decInIQInstsCounter((*it)->threadNumber);
@@ -1652,19 +1689,17 @@ IssueQue::decInIQInstsCounter(ThreadID tid)
 }
 
 Scheduler::SpecWakeupCompletion::SpecWakeupCompletion(const DynInstPtr& inst, IssueQue* to,
-                                                      PendingWakeEventsType* owner)
-    : Event(Stat_Event_Pri, AutoDelete), inst(inst), owner(owner), to_issue_queue(to), attempt(inst->fpWakeAttempt)
+                                                      PendingWakeEventsType* owner,
+                                                      WakeKind kind)
+    : Event(Stat_Event_Pri, AutoDelete), inst(inst), owner(owner),
+      to_issue_queue(to), kind(kind)
 {
 }
 
 void
 Scheduler::SpecWakeupCompletion::process()
 {
-    // Reject stale notifications even when FP speculative wakeup is disabled.
-    if (!inst->isSquashed() && !inst->canceled() &&
-        inst->fpWakeAttempt == attempt) {
-        to_issue_queue->wakeUpDependents(inst, true);
-    }
+    to_issue_queue->wakeUpDependents(inst, kind);
     auto it = owner->find(inst->seqNum);
     if (it != owner->end()) {
         it->second.erase(this);
@@ -1683,11 +1718,7 @@ Scheduler::SchedulerStats::SchedulerStats(statistics::Group* parent)
     : statistics::Group(parent),
       ADD_STAT(fpM2Hits, statistics::units::Count::get(), "FP M2 source wakes"),
       ADD_STAT(fpM4Hits, statistics::units::Count::get(), "FP M4 addend wakes"),
-      ADD_STAT(fpM4ArbFailed, statistics::units::Count::get(), "FP M4 endpoint arbitration losses"),
-      ADD_STAT(fpConfirmFailed, statistics::units::Count::get(), "FP confirmation failures before IQ release"),
-      ADD_STAT(fpRetries, statistics::units::Count::get(), "FP local replay attempts"),
       ADD_STAT(fpOutputConflicts, statistics::units::Count::get(), "FP output reservation conflicts"),
-      ADD_STAT(fpStatePeak, statistics::units::Count::get(), "Peak live FP instruction records"),
       ADD_STAT(exec_stall_cycle, "SUM(OpsExecuted[= FEW])"),
       ADD_STAT(memstall_any_load,
                "Cycles with no uops executed and at least X in-flight load that is not completed yet"),
@@ -2049,12 +2080,8 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
             }
         }
         panic_if(enableFpSpecWakeup && it->getIssueStages() != 2 &&
-                     (it->readyQclassify[FloatMultOp] || it->readyQclassify[FloatMultAccOp] ||
-                      it->readyQclassify[FloatAddOp] || it->readyQclassify[FloatDivOp] ||
-                      it->readyQclassify[FloatCmpOp] || it->readyQclassify[FloatCvtOp] ||
-                      it->readyQclassify[FloatMvOp] || it->readyQclassify[FloatMiscOp] ||
-                      it->readyQclassify[FloatSqrtOp]),
-                 "FP speculative wakeup requires two issue stages");
+                     (it->readyQclassify[FloatMultOp] || it->readyQclassify[FloatMultAccOp]),
+                 "FP multiply wakeup requires two issue stages");
         it->setCPU(cpu);
         it->selector->setparent(this, it);
     }
@@ -2066,6 +2093,7 @@ Scheduler::resetDepGraph(uint64_t numPhysRegs)
     scoreboard.resize(numPhysRegs, true);
     bypassScoreboard.resize(numPhysRegs, true);
     earlyScoreboard.resize(numPhysRegs, true);
+    multiplyWake.resize(numPhysRegs);
     for (auto it : issueQues) {
         it->resetDepGraph(numPhysRegs);
     }
@@ -2107,7 +2135,7 @@ Scheduler::addToFU(const DynInstPtr& inst)
         if (meta.lldpChain.valid)
             cpu->ppLldpDependenceTrain->notify(inst->xsMeta);
     }
-    instsToFu.push_back({inst, inst->fpWakeAttempt});
+    instsToFu.push_back(inst);
 }
 
 void
@@ -2124,8 +2152,6 @@ Scheduler::tick()
 void
 Scheduler::issueAndSelect()
 {
-    fpProcessWakes();
-    // must wait for all insts was issued
     iew->processLatePredictions();
     for (auto it : issueQues) {
         it->selectInst();
@@ -2289,16 +2315,6 @@ Scheduler::getInstByDstReg(RegIndex flatIdx, ThreadID tid,
 void
 Scheduler::addProducer(const DynInstPtr& inst)
 {
-    if (enableFpSpecWakeup) {
-        for (int i = 0; i < inst->numDestRegs(); ++i) {
-            auto reg = inst->renamedDestIdx(i);
-            auto it = fpRegisters.find(reg->flatIndex());
-            if (it != fpRegisters.end()) {
-                fpWakeState.clearRegister(it->first, it->second);
-                fpRegisters.erase(it);
-            }
-        }
-    }
     DPRINTF(Schedule, "[sn:%llu] addProdecer\n", inst->seqNum);
     for (int i = 0; i < inst->numDestRegs(); i++) {
         auto dst = inst->renamedDestIdx(i);
@@ -2308,6 +2324,7 @@ Scheduler::addProducer(const DynInstPtr& inst)
         scoreboard[dst->flatIndex()] = false;
         bypassScoreboard[dst->flatIndex()] = false;
         earlyScoreboard[dst->flatIndex()] = false;
+        multiplyWake[dst->flatIndex()] = nullptr;
         DPRINTF(Schedule, "mark scoreboard p%lu not ready\n", dst->flatIndex());
     }
 }
@@ -2362,6 +2379,20 @@ Scheduler::insertNonSpec(const DynInstPtr& inst)
 }
 
 void
+Scheduler::scheduleWakeup(const DynInstPtr& inst, IssueQue* to, unsigned delay,
+                          WakeKind kind)
+{
+    if (!delay) {
+        to->wakeUpDependents(inst, kind);
+        return;
+    }
+    auto event = new SpecWakeupCompletion(inst, to, &specWakeEvents, kind);
+    specWakeEvents[inst->seqNum].insert(event);
+    // Run one tick before the edge so IQ selection sees the wakeup.
+    cpu->schedule(event, cpu->clockEdge(Cycles(delay)) - 1);
+}
+
+void
 Scheduler::specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_queue)
 {
     if (!opPipelined[inst->opClass()] || inst->numDestRegs() == 0 ||
@@ -2369,12 +2400,13 @@ Scheduler::specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_que
         return;
     }
 
+    const auto oplat = getCorrectedOpLat(inst);
+    panic_if(oplat == 0, "[sn:%d] opClass:%d lat:%d\n",
+             inst->seqNum, (int)inst->opClass(), oplat);
+    assert(oplat < 64);
+    const bool earlyAddend = enableFpSpecWakeup && isScalarFpMultiply(inst);
     for (auto to : wakeMatrix[from_issue_queue->getId()]) {
-        uint32_t oplat = getCorrectedOpLat(inst);
-        panic_if(oplat == 0, "[sn:%d] opClass:%d lat:%d\n",
-            inst->seqNum, (int)(inst->opClass()), oplat);
         int wakeDelay = oplat - 1;
-        assert(oplat < 64);
         int diff = std::abs(from_issue_queue->getIssueStages() - to->getIssueStages());
         if (from_issue_queue->getIssueStages() > to->getIssueStages()) {
             wakeDelay += diff;
@@ -2384,22 +2416,20 @@ Scheduler::specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_que
 
         DPRINTF(Schedule, "[sn:%llu] %s create wakeupEvent to %s, delay %d cycles\n", inst->seqNum,
                 from_issue_queue->getName(), to->getName(), wakeDelay);
-        if (wakeDelay == 0) {
-            to->wakeUpDependents(inst, true);
-            if (!(inst->isFloating() || inst->isVector())) {
-                for (int i = 0; i < inst->numDestRegs(); i++) {
-                    PhysRegIdPtr dst = inst->renamedDestIdx(i);
-                    if (dst->isFixedMapping()) [[unlikely]] {
-                        continue;
-                    }
+        // FMUL/FMA use the normal wake at T-2. Only the late FMA
+        // addend can use the same channel two cycles sooner (T-4).
+        if (earlyAddend && to->readyQclassify[FloatMultAccOp]) {
+            assert(wakeDelay >= 2);
+            scheduleWakeup(inst, to, wakeDelay - 2, WakeKind::FmaAddend);
+        }
+        scheduleWakeup(inst, to, wakeDelay);
+        if (!wakeDelay && !inst->isFloating() && !inst->isVector()) {
+            for (int i = 0; i < inst->numDestRegs(); i++) {
+                PhysRegIdPtr dst = inst->renamedDestIdx(i);
+                if (!dst->isFixedMapping()) {
                     earlyScoreboard[dst->flatIndex()] = true;
                 }
             }
-        } else {
-            auto wakeEvent = new SpecWakeupCompletion(inst, to, &specWakeEvents);
-            // track these pending events
-            specWakeEvents[inst->seqNum].insert(wakeEvent);
-            cpu->schedule(wakeEvent, cpu->clockEdge(Cycles(wakeDelay)) - 1);
         }
     }
 }
@@ -2429,14 +2459,7 @@ Scheduler::specWakeUpFromDiv(const DynInstPtr& inst, uint32_t latency)
                 "delay %u, wake %llu, data %llu\n",
                 inst->seqNum, to->getName(), latency, lead, wakeDelay,
                 wakeTick, dataTick);
-        if (wakeDelay == 0) {
-            to->wakeUpDependents(inst, true);
-        } else {
-            auto wakeEvent = new SpecWakeupCompletion(inst, to, &specWakeEvents);
-            specWakeEvents[inst->seqNum].insert(wakeEvent);
-            // Run one tick before the edge so IQ selection sees the wakeup.
-            cpu->schedule(wakeEvent, wakeTick - 1);
-        }
+        scheduleWakeup(inst, to, wakeDelay);
     }
 }
 
@@ -2446,7 +2469,7 @@ Scheduler::specWakeUpFromVP(const DynInstPtr& inst)
     DPRINTF(Schedule, "[sn:%llu] VP speculative wakeup dependents\n", inst->seqNum);
     // Wake consumers already in IQ via speculative wakeup (preserves subDepGraph)
     for (auto to : issueQues) {
-        to->wakeUpDependents(inst, true);  // speculative=true -> depgraph preserved
+        to->wakeUpDependents(inst, WakeKind::Speculative);
     }
     // Set earlyScoreboard + bypassScoreboard (but NOT scoreboard) so that
     // future consumers entering IQ via insert() will:
@@ -2475,7 +2498,7 @@ Scheduler::specWakeUpFromLoadPipe(const DynInstPtr& inst)
 
         DPRINTF(Schedule, "[sn:%llu] %s create wakeupEvent to %s at loadpipe, no delay\n", inst->seqNum,
                 from_issue_queue->getName(), to->getName());
-        to->wakeUpDependents(inst, true);
+        to->wakeUpDependents(inst, WakeKind::Speculative);
 
         for (int i = 0; i < inst->numDestRegs(); i++) {
             PhysRegIdPtr dst = inst->renamedDestIdx(i);
@@ -2491,12 +2514,13 @@ DynInstPtr
 Scheduler::getInstToFU()
 {
     while (!instsToFu.empty()) {
-        auto ret = std::move(instsToFu.back());
+        auto inst = std::move(instsToFu.back());
         instsToFu.pop_back();
-        if (fpAttemptCurrent(ret.inst, ret.attempt))
-            return ret.inst;
+        if (!inst->canceled()) {
+            return inst;
+        }
     }
-    return DynInstPtr(nullptr);
+    return nullptr;
 }
 
 void
@@ -2609,69 +2633,62 @@ Scheduler::loadCancel(const DynInstPtr& inst)
         inst->issueQue->iqstats->loadmiss++;
     }
 
-    bool needSquashFallback = false;
-
     // For VP load: if prediction is correct (no misprediction), skip cancel.
     // If VP misprediction detected, allow DFS to cancel dependent consumers.
     if (inst->vpResult.speculative && !inst->vpMisprediction) {
         return false;
     }
 
+    return cancelDependents(inst, inst->vpMisprediction);
+}
+
+bool
+Scheduler::cancelDependents(const DynInstPtr& inst, bool cancelIssued)
+{
+    bool needSquashFallback = false;
     dfs.push(inst);
     while (!dfs.empty()) {
         auto top = dfs.top();
         dfs.pop();
-        needSquashFallback |= fpCancel(top, inst->vpMisprediction);
-        // clear pending wake events scheduled by top
-        auto& pendingEvents = specWakeEvents[top->seqNum];
-        for (auto it = pendingEvents.begin(); it != pendingEvents.end(); it++) {
-            cpu->deschedule(*it);
+        auto pending = specWakeEvents.find(top->seqNum);
+        if (pending != specWakeEvents.end()) {
+            for (auto event : pending->second) {
+                cpu->deschedule(event);
+            }
+            specWakeEvents.erase(pending);
         }
-        specWakeEvents.erase(top->seqNum);
         for (int i = 0; i < top->numDestRegs(); i++) {
             auto dst = top->renamedDestIdx(i);
             if (dst->isFixedMapping()) {
                 continue;
             }
             earlyScoreboard[dst->flatIndex()] = false;
+            multiplyWake[dst->flatIndex()] = nullptr;
             for (auto iq : issueQues) {
-                for (auto& it : iq->subDepGraph[dst->flatIndex()]) {
-                    int srcIdx = it.first;
-                    auto& depInst = it.second;
-                    if (depInst->threadNumber == inst->threadNumber) {
-                        if (depInst->readySrcIdx(srcIdx)) {
-                            DPRINTF(Schedule, "cancel [sn:%llu], clear src p%d ready\n", depInst->seqNum,
-                                    depInst->renamedSrcIdx(srcIdx)->flatIndex());
-                            if (depInst->isIssued()) {
-                                if (inst->vpMisprediction) {
-                                    // VP misprediction: consumer may already be in-flight.
-                                    // Mark canceled and propagate to its dependents.
-                                    depInst->setCancel();
-                                    depInst->clearSrcRegReady(srcIdx);
-                                    if (!depInst->lldpInputs.empty()) {
-                                        depInst->lldpInputs[srcIdx] = {};
-                                        depInst->selectLldpChain();
-                                    }
-                                    dfs.push(depInst);
-                                    needSquashFallback = true;
-                                }
-                                continue;
-                            }
-
-                            // Preserve VP recovery through the FP cancellation
-                            // closure before the IQ's local cancel callback.
-                            needSquashFallback |=
-                                fpCancel(depInst, inst->vpMisprediction);
-                            depInst->issueQue->cancel(depInst);
-                            if (depInst->readySrcIdx(srcIdx))
-                                depInst->clearSrcRegReady(srcIdx);
-                            if (!depInst->lldpInputs.empty()) {
-                                depInst->lldpInputs[srcIdx] = {};
-                                depInst->selectLldpChain();
-                            }
-                            dfs.push(depInst);
-                        }
+                for (auto& [src, dep] : iq->subDepGraph[dst->flatIndex()]) {
+                    if (dep->threadNumber != inst->threadNumber ||
+                        !dep->readySrcIdx(src)) {
+                        continue;
                     }
+                    if (dep->isIssued()) {
+                        // Only VP recovery or a precise trap can invalidate
+                        // released instructions. Neither retries them locally.
+                        if (!cancelIssued) {
+                            continue;
+                        }
+                        dep->setCancel();
+                        needSquashFallback = true;
+                    } else {
+                        iq->cancel(dep);
+                    }
+                    DPRINTF(Schedule, "cancel [sn:%llu], clear src p%d ready\n",
+                            dep->seqNum, dst->flatIndex());
+                    dep->clearSrcRegReady(src);
+                    if (!dep->lldpInputs.empty()) {
+                        dep->lldpInputs[src] = {};
+                        dep->selectLldpChain();
+                    }
+                    dfs.push(dep);
                 }
             }
         }
@@ -2715,7 +2732,7 @@ Scheduler::writebackWakeup(const DynInstPtr& inst)
         }
     }
     for (auto iq : issueQues) {
-        iq->wakeUpDependents(inst, false, !cache_once);
+        iq->wakeUpDependents(inst, WakeKind::Writeback, !cache_once);
     }
 }
 
@@ -2741,6 +2758,13 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
                     "pc=%#lx\n",
                     inst->threadNumber, inst->seqNum, inst->pcState().instAddr());
         }
+        return;
+    }
+
+    // A late addend user can be in flight before a faulting multiply
+    // completes. Revoke the entire chain until the precise trap squashes it.
+    if (inst->getFault() != NoFault && isScalarFpMultiply(inst)) {
+        cancelDependents(inst, true);
         return;
     }
 
@@ -2865,17 +2889,6 @@ Scheduler::isDrained()
             return false;
         }
     }
-    if (!enableFpSpecWakeup) {
-        return true;
-    }
-    if (!fpRecords.empty()) {
-        return false;
-    }
-
-    // Every live wake or data check has a producer or consumer record.
-    // With no records left, queued entries are stale and need not delay drain.
-    fpWakeDue.clear();
-    fpDataDue.clear();
     return true;
 }
 

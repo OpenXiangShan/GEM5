@@ -118,9 +118,6 @@ class InstructionQueue
         /** Executing instruction. */
         DynInstPtr inst;
 
-        /** Attempt that owned this event when it was created. */
-        uint64_t attempt;
-
         /** Index of the FU used for executing. */
         int fuIdx;
 
@@ -240,8 +237,7 @@ class InstructionQueue
     void recordAddrOrDataReady(const DynInstPtr &inst);
 
     /** Process FU completion event. */
-    void processFUCompletion(const DynInstPtr &inst, int fu_idx,
-                             uint64_t attempt);
+    void processFUCompletion(const DynInstPtr &inst, int fu_idx);
 
     bool execLatencyCheck(const DynInstPtr& inst, uint32_t& op_latency);
 
@@ -250,9 +246,6 @@ class InstructionQueue
      * the queue to execute.
      */
     void scheduleReadyInsts();
-
-    /** Classify deferred FP operands after this cycle's real completions. */
-    void finishFpDeferredReads();
 
     /** Schedules a single specific non-speculative instruction. */
     void scheduleNonSpec(const InstSeqNum &inst);
@@ -353,19 +346,7 @@ class InstructionQueue
     Scheduler* scheduler;
 
     /** List of instructions that are ready to be executed. */
-    struct PendingExecute
-    {
-        DynInstPtr inst;
-        uint64_t attempt;
-    };
-    std::list<PendingExecute> instsToExecute;
-
-    struct DeferredFpRead
-    {
-        PendingExecute pending;
-        Tick atFuTick;
-    };
-    std::vector<DeferredFpRead> deferredFpReads;
+    std::list<DynInstPtr> instsToExecute;
 
     /** List of instructions waiting for their DTB translation to
      *  complete (hw page table walk in progress).
