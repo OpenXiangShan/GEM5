@@ -1064,8 +1064,9 @@ class BTBTAGE(TimedBaseBTBPredictor):
     numTablesToAlloc = Param.Unsigned(1,"The number of table to allocated each time")
     numWays = VectorParam.Unsigned([2] * 8,"the T0~Tn number of ways per set")
     maxBranchPositions = Param.Unsigned(32, "Maximum branch positions per 64-byte block")
-    useAltOnNaSize = Param.Unsigned(128, "Size of the useAltOnNa table")
-    useAltOnNaWidth = Param.Unsigned(7, "Width of the useAltOnNa table")
+    useAltOnNaSize = Param.Unsigned(
+        Self.numPredictors * 2, "UseAltOnNa counters per bank")
+    useAltOnNaWidth = Param.Unsigned(5, "Bits per UseAltOnNa counter")
     numBanks = Param.Unsigned(4, "Number of banks for bank conflict simulation")
     enableBankConflict = Param.Bool(False, "Enable bank conflict simulation")
     numDelay = 1
@@ -1076,6 +1077,9 @@ class BTBTAGEUpperBound(BTBTAGE):
     cxx_header = "cpu/pred/btb/btb_tage_ub.hh"
 
     updateOnRead = False
+    # The exact-history model retains its PC-indexed chooser.
+    useAltOnNaSize = 128
+    useAltOnNaWidth = 7
     usePathHashHistory = Param.Bool(
         False, "Use exact path-hash history instead of exact outcome history")
 
