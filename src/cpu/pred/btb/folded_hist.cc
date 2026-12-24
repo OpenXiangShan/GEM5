@@ -1,6 +1,8 @@
 #include "cpu/pred/btb/folded_hist.hh"
-// #include "debug/MGSC.hh"
 
+#include <boost/container/small_vector.hpp>
+
+#include "base/bitfield.hh"
 #include "base/logging.hh"
 
 namespace gem5
@@ -15,29 +17,28 @@ namespace btb_pred
 uint64_t
 FoldedHistBase::fold(const boost::dynamic_bitset<> &ghr) const
 {
-    // Create ideal folded history from GHR
+    using History = boost::dynamic_bitset<>;
+    constexpr auto blockBits = History::bits_per_block;
+    assert(histLen <= ghr.size());
+    // Keep the default 970-bit history inline on 64-bit hosts.
+    boost::container::small_vector<History::block_type, 16> blocks(
+        ghr.num_blocks());
+    boost::to_block_range(ghr, blocks.begin());
+
     uint64_t folded = 0;
-
-    // Create mask for foldedLen bits
-    const uint64_t foldedMask = ((1ULL << foldedLen) - 1);
-
-    // Process in chunks of foldedLen bits
-    for (size_t startBit = 0; startBit < histLen; startBit += foldedLen) {
-        uint64_t chunk = 0;
-        size_t chunkSize = std::min(foldedLen, histLen - startBit);
-
-        // Extract chunk from bitset
-        for (size_t i = 0; i < chunkSize; i++) {
-            chunk |= (ghr[startBit + i] << i);
+    for (size_t start = 0; start < histLen; start += blockBits) {
+        uint64_t word = blocks[start / blockBits] & mask(histLen - start);
+        // Bit i contributes to i % foldedLen. Finish the partial chunk
+        // at the block boundary, then XOR the remaining aligned chunks.
+        const auto offset = start % foldedLen;
+        folded ^= word << offset;
+        word >>= foldedLen - offset;
+        while (word) {
+            folded ^= word;
+            word >>= foldedLen;
         }
-
-        // XOR this chunk into the ideal folded history
-        folded ^= chunk;
     }
-
-    folded &= foldedMask;
-
-    return folded;
+    return folded & mask(foldedLen);
 }
 
 /**
