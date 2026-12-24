@@ -295,6 +295,106 @@ TEST(FullBTBPredictionTest, AbsentStageCannotMatchValidFallthrough)
     EXPECT_FALSE(fallthrough.valid);
 }
 
+TEST(FullBTBPredictionTest, OverrideBubblesFollowLastRedirect)
+{
+    FullBTBPrediction a;
+    a.valid = true; // Valid fallthrough.
+    auto b = a;
+    b.btbEntries.emplace_back(createBranchInfo(0x1004, 0x2000));
+    auto c = b;
+    c.btbEntries.front().branch.pc = 0x1008;
+
+    auto bubbles = [](std::vector<FullBTBPrediction> stages,
+                      unsigned firstHitStage) {
+        return overrideBubbleCount(stages, firstHitStage, 64).bubbles;
+    };
+
+    EXPECT_EQ(bubbles({}, 0), 0);
+    EXPECT_EQ(bubbles({a}, 0), 0);
+    EXPECT_EQ(bubbles({a, a}, 0), 0);
+    EXPECT_EQ(bubbles({a, b}, 1), 1);
+    EXPECT_EQ(bubbles({a, a, a}, 0), 0);
+    EXPECT_EQ(bubbles({a, b, b}, 1), 1);
+    EXPECT_EQ(bubbles({a, a, b}, 2), 2);
+    EXPECT_EQ(bubbles({a, b, c}, 2), 2);
+    EXPECT_EQ(bubbles({a, b, a}, 0), 2);
+    EXPECT_EQ(bubbles({b, a, b}, 0), 2);
+    EXPECT_EQ(bubbles({b, c, b}, 0), 2);
+    EXPECT_EQ(bubbles({a, b, a, a}, 0), 2);
+    EXPECT_EQ(bubbles({a, a, b, a}, 0), 3);
+    EXPECT_EQ(bubbles({a, b, c, b}, 1), 3);
+    EXPECT_EQ(bubbles({a, b, a, c}, 3), 3);
+    EXPECT_EQ(bubbles({a, b, a, b, a}, 0), 4);
+
+    FullBTBPrediction invalid;
+    EXPECT_EQ(bubbles({a, invalid, a}, 0), 0);
+    EXPECT_EQ(bubbles({a, invalid, b}, 2), 2);
+    EXPECT_EQ(bubbles({invalid, b, b}, 1), 1);
+    EXPECT_EQ(bubbles({a, b, invalid}, 1), 1);
+    EXPECT_EQ(bubbles({a, b, invalid, a}, 0), 3);
+    EXPECT_EQ(bubbles({invalid, invalid}, 1), 1);
+}
+
+TEST(FullBTBPredictionTest, OnlyFinalValidStageChecksTarget)
+{
+    FullBTBPrediction nt;
+    nt.valid = true;
+    auto ret = nt;
+    ret.btbEntries.emplace_back(
+        createBranchInfo(0x1004, 0x2000, false, true, false, true));
+    auto stale = ret;
+    stale.btbEntries.front().branch.target = 0x3000;
+    auto wrong = ret;
+    wrong.btbEntries.front().branch.target = 0x4000;
+    FullBTBPrediction invalid;
+
+    auto check = [](std::vector<FullBTBPrediction> stages,
+                    unsigned source, unsigned bubbles, bool reverted) {
+        const auto result = overrideBubbleCount(stages, source, 64);
+        EXPECT_EQ(result.bubbles, bubbles);
+        EXPECT_EQ(result.reverted, reverted);
+    };
+
+    check({ret, stale}, 1, 1, false);
+    check({ret, stale, invalid}, 1, 1, false);
+    check({ret, stale, ret}, 0, 0, false);
+    check({nt, ret, nt}, 0, 2, true);
+    check({ret, nt, ret}, 0, 2, true);
+    check({wrong, stale, ret}, 2, 2, false);
+    check({nt, stale, ret}, 2, 2, false);
+    check({nt, ret, ret}, 1, 1, false);
+    // An ignored target can match the final result without ever being active.
+    check({wrong, ret, ret}, 1, 2, false);
+    check({ret, stale, wrong, ret}, 0, 0, false);
+    check({nt, ret, stale, ret}, 1, 1, false);
+    check({wrong, ret, nt, ret}, 1, 3, false);
+    check({ret, stale, nt, ret}, 0, 3, true);
+    check({nt, ret, nt, ret}, 1, 3, true);
+}
+
+TEST(FullBTBPredictionTest, IntermediateStageChecksBranchAttributes)
+{
+    FullBTBPrediction jump;
+    jump.valid = true;
+    jump.btbEntries.emplace_back(createBranchInfo(0x1004, 0x2000));
+    auto indirect = jump;
+    indirect.btbEntries.front().branch.isIndirect = true;
+    auto ret = indirect;
+    ret.btbEntries.front().branch.isReturn = true;
+    auto call = indirect;
+    call.btbEntries.front().branch.isCall = true;
+    auto stale = ret;
+    stale.btbEntries.front().branch.target = 0x3000;
+
+    for (const auto &branch : {jump, ret, call, stale}) {
+        std::vector<FullBTBPrediction> stages{indirect, branch, branch};
+        const unsigned source = stages[0].match(stages[2], 64).first ? 0 : 1;
+        const auto result = overrideBubbleCount(stages, source, 64);
+        EXPECT_EQ(result.bubbles, 1);
+        EXPECT_FALSE(result.reverted);
+    }
+}
+
 // Interleaved SMT predictions must retain each thread's metadata until the
 // corresponding FetchTarget is created.
 TEST_F(BTBTest, PredictionMetadataIsPerThread) {

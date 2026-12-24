@@ -50,11 +50,35 @@ training live entries, confidence and squash behavior. Its output adapter clears
 older candidates on a hit: a taken block emits one candidate, while a fallthrough
 block leaves the vector empty. A miss preserves earlier predictions.
 
-`generateFinalPredAndCreateBubbles()` retains the latest nonempty-stage selection,
-S3 fast-training and override comparison rules. `processNewPrediction()` waits
-for override bubbles and FTQ space before enqueuing a FetchTarget and updating
-speculative histories. The optional PairTAGE second block uses the same metadata,
-FTQ-capacity and history-update paths as before.
+`generateFinalPredAndCreateBubbles()` selects the latest valid prediction,
+including fallthrough. The earliest matching stage determines `predSource`.
+The first valid stage sets the active prediction and the initial delay.
+Each redirect replaces both, setting the delay to the redirecting stage's
+zero-based index. Invalid stages keep their slots but cannot redirect.
+
+Intermediate stages compare taken status and, for taken branches, control
+PC and branch type (including the RAS action). A target difference alone
+leaves the active prediction intact. The last valid stage compares direction,
+control PC and target against the active prediction using `match()`. This
+models Kunminghu v3 S2 and S3 when RAS and ITTAGE provide late targets.
+
+For example, a stale intermediate MBTB target between identical uRAS and
+RAS predictions costs zero bubbles. If only the final target differs from
+the active target, the delay is two bubbles in a three-stage pipeline.
+A fallthrough → taken → fallthrough sequence also costs two bubbles and
+counts as a revert. With four stages, fallthrough → taken → fallthrough
+→ fallthrough still costs two bubbles.
+
+`overrideRevertCount` counts a prediction once if its last redirect restores
+an earlier active prediction. An ignored intermediate target that happens
+to match the final target does not qualify. `overrideBubbleNum` counts
+bubbles actually consumed, which can be fewer if a squash clears pending
+bubbles. `overrideCount` and `commitOverrideBubbleNum` retain their
+source-based definitions.
+
+`processNewPrediction()` waits for the thread's override bubbles and FTQ
+space before enqueuing a FetchTarget and updating speculative histories.
+The optional PairTAGE second block still uses the original source check.
 
 ## Training and Recovery
 

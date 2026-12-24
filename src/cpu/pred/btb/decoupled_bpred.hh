@@ -307,6 +307,7 @@ class DecoupledBPUWithBTB : public BPredUnit
 
         statistics::Vector predsOfEachStage;
         statistics::Scalar overrideBubbleNum;
+        statistics::Scalar overrideRevertCount;
         statistics::Scalar overrideCount;
 
         statistics::Vector commitPredsFromEachStage;

@@ -607,6 +607,65 @@ struct FullBTBPrediction
 
 };
 
+struct OverrideTiming
+{
+    unsigned bubbles;
+    bool reverted;
+};
+
+// Kunminghu's intermediate override checks the branch and RAS action.
+// RAS and ITTAGE supply the final target later in the pipeline.
+inline bool
+sameOverrideBranch(const FullBTBPrediction &lhs, const FullBTBPrediction &rhs)
+{
+    const auto a = lhs.getTakenEntry();
+    const auto b = rhs.getTakenEntry();
+    return a.valid == b.valid && (!a.valid ||
+        (a.branch.pc == b.branch.pc &&
+         a.branch.getType() == b.branch.getType()));
+}
+
+inline OverrideTiming
+overrideBubbleCount(std::vector<FullBTBPrediction> &stages,
+                    unsigned firstHitStage, Addr predictWidth)
+{
+    unsigned end = stages.size();
+    while (end && !stages[end - 1].valid) {
+        --end;
+    }
+    if (!end) {
+        return {firstHitStage, false};
+    }
+
+    const unsigned lastValid = end - 1;
+    auto &final = stages[lastValid];
+    FullBTBPrediction *activePred = nullptr;
+    OverrideTiming timing{0, false};
+    bool finalWasActive = false;
+    for (unsigned i = 0; i <= lastValid; ++i) {
+        auto &stage = stages[i];
+        if (!stage.valid) {
+            continue;
+        }
+        // A target-only difference must leave the active target intact.
+        if (activePred && (i == lastValid ?
+            activePred->match(stage, predictWidth).first :
+            sameOverrideBranch(*activePred, stage))) {
+            continue;
+        }
+
+        activePred = &stage;
+        timing.bubbles = i;
+        // Only an active prediction can subsequently be restored.
+        const bool matchesFinal = i == lastValid ||
+            (i >= firstHitStage && sameOverrideBranch(stage, final) &&
+             stage.match(final, predictWidth).first);
+        timing.reverted = finalWasActive && matchesFinal;
+        finalWasActive |= matchesFinal;
+    }
+    return timing;
+}
+
 struct TageMissTrace : public Record
 {
     void set(uint64_t startPC, uint64_t branchPC, uint64_t wayIdx,
