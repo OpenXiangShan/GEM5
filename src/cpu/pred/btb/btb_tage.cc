@@ -79,15 +79,16 @@ namespace test {
 #ifdef UNIT_TEST
 // Test constructor for unit testing mode
 BTBTAGE::BTBTAGE(unsigned numPredictors, unsigned numWaysPerTable,
-                 unsigned tableSize, unsigned numBanks, bool usePathHistory)
+                 unsigned tableSize, unsigned numBanks, bool usePathHistory,
+                 bool tidPartitioned)
     : TimedBaseBTBPredictor(),
       numPredictors(numPredictors),
       usePathHistory(usePathHistory),
       maxHistLen(0),
       numWays(numPredictors, numWaysPerTable),
       maxBranchPositions(32),
-      useAltOnNaSize(1024),
-      useAltOnNaWidth(7),
+      useAltOnNaSize(2 * numPredictors),
+      useAltOnNaWidth(5),
       updateOnRead(false),
       numBanks(numBanks),
       bankIdWidth(ceilLog2(numBanks)),
@@ -99,6 +100,7 @@ BTBTAGE::BTBTAGE(unsigned numPredictors, unsigned numWaysPerTable,
       predBankValid(false)
 {
     setNumDelay(1);
+    setSmtTidPartitioned(tidPartitioned);
 
     // Initialize with default parameters for testing
     tableSizes.resize(numPredictors, tableSize);
@@ -144,6 +146,10 @@ tageStats(this, p.numPredictors, p.numBanks)
     if (!p.updateOnRead) {
         warn("BTBTAGE: Bank simulation works better with updateOnRead=true");
     }
+    fatal_if(useAltOnNaSize < 2 * numPredictors,
+             "BTBTAGE needs two UseAltOnNa counters per provider");
+    fatal_if(useAltOnNaWidth == 0 || useAltOnNaWidth > 16,
+             "BTBTAGE UseAltOnNa counter width must be in [1, 16]");
 #endif
     if (numWays.size() == 1 && numPredictors > 1) {
         numWays.resize(numPredictors, numWays.front());
@@ -191,8 +197,9 @@ tageStats(this, p.numPredictors, p.numBanks)
     }
     usefulResetCnt = 0;
 
-    // initialize use_alt_on_na table
-    useAlt.resize(useAltOnNaSize, 0);
+    // Signed zero is weak positive. Keep both confidence bins for every
+    // provider in each tid partition, even with an odd number of tables.
+    useAlt.resize(useAltOnNaSize * (usesTidPartitionedStorage() ? 2 : 1), 0);
 #ifndef UNIT_TEST
     hasDB = true;
     switch (getDelay()) {
@@ -301,6 +308,7 @@ BTBTAGE::TagePrediction
 BTBTAGE::generateSinglePrediction(const BranchInfo &btb_entry,
                                  const Addr &startPC,
                                  bool baseTaken,
+                                 bool baseConf,
                                  std::shared_ptr<TageMeta> predMeta,
                                  ThreadID tid) const
 {
@@ -376,21 +384,12 @@ BTBTAGE::generateSinglePrediction(const BranchInfo &btb_entry,
     bool alt_taken = alt_info.taken();
     const bool base_taken = baseTaken;
     bool alt_pred = alt_provided ? alt_taken : base_taken; // if alt provided, use alt prediction, otherwise use base
-    Addr use_alt_idx = getUseAltIdx(btb_entry.pc);
-    short use_alt_ctr = useAlt[use_alt_idx];
-
-    // use_alt_on_na gating: when provider weak, consult per-PC counter
-    bool use_alt = false;
-    if (!provided) {
-        use_alt = true;
-    } else {
-        bool main_weak = (main_info.entry.counter == 0 || main_info.entry.counter == -1);
-        if (main_weak) {
-            use_alt = (use_alt_ctr >= 0);
-        } else {
-            use_alt = false;
-        }
-    }
+    const bool alt_conf = alt_provided ? !alt_info.entry.isWeak() : baseConf;
+    const Addr use_alt_idx = partitionIndex(
+        2 * main_info.table + alt_conf, useAlt.size(), tid);
+    const short use_alt_ctr = useAlt[use_alt_idx];
+    const bool use_alt = !provided ||
+        (main_info.entry.isWeak() && use_alt_ctr >= 0);
     bool taken = use_alt ? alt_pred : main_taken;
     int final_provider_table = -1;
     bool final_provider_is_alt = false;
@@ -409,7 +408,7 @@ BTBTAGE::generateSinglePrediction(const BranchInfo &btb_entry,
 
     return TagePrediction(btb_entry.pc, main_info, alt_info, use_alt, taken,
         alt_pred, base_taken, final_provider_table, final_provider_is_alt,
-        use_alt_idx, use_alt_ctr, hit_table_mask);
+        use_alt_idx, use_alt_ctr, hit_table_mask, baseConf);
 }
 
 /**
@@ -430,8 +429,8 @@ BTBTAGE::lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEnt
         // Only predict for valid conditional branches
         if (btb_entry.branch.isCond && btb_entry.valid) {
             auto pred = generateSinglePrediction(
-                btb_entry.branch, startPC, btb_entry.baseTaken, nullptr,
-                tid);
+                btb_entry.branch, startPC, btb_entry.baseTaken,
+                btb_entry.baseConf, nullptr, tid);
             threadMeta[tid]->preds[btb_entry.branch.pc] = pred;
             tageStats.updateStatsWithTagePrediction(pred, true);
             btb_entry.taken = pred.taken;
@@ -461,7 +460,8 @@ BTBTAGE::lookupNoSideEffect(const Addr &startPC,
     for (auto &btb_entry : btbEntries) {
         if (btb_entry.branch.isCond && btb_entry.valid) {
             auto pred = generateSinglePrediction(
-                btb_entry.branch, startPC, btb_entry.baseTaken, nullptr, tid);
+                btb_entry.branch, startPC, btb_entry.baseTaken,
+                btb_entry.baseConf, nullptr, tid);
             btb_entry.taken = pred.taken;
         }
     }
@@ -565,7 +565,8 @@ BTBTAGE::refreshPredictionMeta(Addr startPC,
         }
 
         auto tage_pred = generateSinglePrediction(
-            btb_entry.branch, startPC, btb_entry.baseTaken, nullptr, pred.tid);
+            btb_entry.branch, startPC, btb_entry.baseTaken,
+            btb_entry.baseConf, nullptr, pred.tid);
         meta->preds[btb_entry.branch.pc] = tage_pred;
 
         auto &tage_info = pred.tageInfoForMgscs[btb_entry.branch.pc];
@@ -588,17 +589,17 @@ BTBTAGE::refreshPredictionMeta(Addr startPC,
 /**
  * @brief Update predictor state for a single entry
  * 
- * @param entry The BTB entry being updated
  * @param actual_taken The actual outcome of the branch
  * @param pred The prediction made for this entry
- * @param stream The fetch stream containing update information
+ * @param control_mispred Whether this branch caused a redirect
+ * @param useAltDelta Net chooser updates in the current training packet
  * @return true if need to allocate new entry
  */
 bool
-BTBTAGE::updatePredictorStateAndCheckAllocation(const BranchInfo &entry,
-                             bool actual_taken,
-                             const TagePrediction &pred,
-                             bool control_mispred) {
+BTBTAGE::updatePredictorStateAndCheckAllocation(
+    bool actual_taken, const TagePrediction &pred, bool control_mispred,
+    std::vector<int> &useAltDelta)
+{
     tageStats.updateStatsWithTagePrediction(pred, false);
 
     auto &main_info = pred.mainInfo;
@@ -628,14 +629,14 @@ BTBTAGE::updatePredictorStateAndCheckAllocation(const BranchInfo &entry,
         tageStats.resolveUseAltTable[alt_info.table]++;
     }
 
-    // Update use_alt_on_na when provider is weak (0 or -1)
-    if (main_info.found) {
-        bool main_weak = (main_info.entry.counter == 0 || main_info.entry.counter == -1);
-        if (main_weak) {
-            tageStats.updateProviderNa++;
-            Addr uidx = getUseAltIdx(entry.pc);
-            bool alt_correct = (alt_taken == actual_taken);
-            updateCounter(alt_correct, useAltOnNaWidth, useAlt[uidx]);
+    if (main_info.found && main_info.entry.isWeak()) {
+        tageStats.updateProviderNa++;
+        if (main_info.taken() != alt_taken) {
+            if (useAltDelta.empty()) {
+                useAltDelta.resize(useAlt.size());
+            }
+            const bool alt_correct = alt_taken == actual_taken;
+            useAltDelta[pred.useAltIdx] += alt_correct ? 1 : -1;
             tageStats.updateUseAltOnNaUpdated++;
             if (alt_correct) {
                 tageStats.updateUseAltOnNaCorrect++;
@@ -919,6 +920,7 @@ BTBTAGE::update(
     // Process each BTB entry
     bool hasRecomputedVsActualDiff = false;
     bool hasRecomputedVsOriginalDiff = false;
+    std::vector<int> useAltDelta;
     for (const auto &branch : update.branches) {
         if (!branch.branch.isCond) {
             continue;
@@ -949,8 +951,9 @@ BTBTAGE::update(
         TagePrediction recomputed;
         if (updateOnRead) {
             // Re-read providers using snapshot (do not rely on prediction-time main/alt)
-            recomputed = generateSinglePrediction(btb_entry, startAddr, original_pred.basePred, predMeta,
-                                                 stream.tid);
+            recomputed = generateSinglePrediction(
+                btb_entry, startAddr, original_pred.basePred,
+                original_pred.baseConf, predMeta, stream.tid);
             // Track differences for statistics
             auto it = predMeta->preds.find(btb_entry.pc);
             if (it != predMeta->preds.end() &&
@@ -966,7 +969,7 @@ BTBTAGE::update(
 
         // Update predictor state and check if need to allocate new entry
         bool need_allocate = updatePredictorStateAndCheckAllocation(
-            btb_entry, actual_taken, recomputed, branch.mispredicted);
+            actual_taken, recomputed, branch.mispredicted, useAltDelta);
 
         // Handle new entry allocation if needed
         AllocationTraceInfo allocInfo;
@@ -1033,6 +1036,12 @@ BTBTAGE::update(
         }
 #endif
     }
+    // RTL combines all votes for a counter before saturating it once.
+    const int limit = 1 << (useAltOnNaWidth - 1);
+    for (size_t i = 0; i < useAltDelta.size(); ++i) {
+        useAlt[i] = std::clamp(useAlt[i] + useAltDelta[i], -limit, limit - 1);
+    }
+
     // Update recomputed difference statistics (per fetchBlock)
     if (hasRecomputedVsActualDiff) {
         tageStats.recomputedVsActualDiff++;

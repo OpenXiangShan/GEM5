@@ -102,6 +102,7 @@ struct BranchPrediction
     bool valid{false};
     bool taken{false};
     bool baseTaken{false};
+    bool baseConf{false};
     int source{-1};
 
     BranchPrediction() = default;
@@ -112,6 +113,7 @@ struct BranchPrediction
         : branch(entry.branch), valid(entry.valid),
           taken(!entry.branch.isCond || entry.ctr >= 0),
           baseTaken(entry.ctr >= 0),
+          baseConf(entry.ctr <= -2 || entry.ctr >= 1),
           source(entry.source)
     {}
 };

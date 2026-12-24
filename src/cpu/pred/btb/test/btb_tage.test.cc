@@ -630,6 +630,127 @@ TEST_F(BTBTAGETest, SamePcUsesThreadTagsOnlyInSharedStorage)
     }
 }
 
+TEST_F(BTBTAGETest, UseAltIndexesProviderAndAlternateConfidence)
+{
+    BTBTAGE odd(3);
+    const Addr pc = 0x1000;
+    ASSERT_EQ(odd.useAlt.size(), 6);
+    setupTageEntry(&odd, pc, 2, 0);
+    auto predict = [&](int baseCtr) {
+        const auto entry = createBTBEntry(pc, true, true, baseCtr);
+        predictTAGE(&odd, pc, {entry}, history, stagePreds);
+        auto meta = std::static_pointer_cast<BTBTAGE::TageMeta>(
+            odd.getPredictionMeta());
+        return meta->preds.at(pc);
+    };
+
+    EXPECT_EQ(predict(-2).useAltIdx, 5);
+    EXPECT_EQ(predict(-1).useAltIdx, 4);
+    EXPECT_EQ(predict(0).useAltIdx, 4);
+    EXPECT_EQ(predict(1).useAltIdx, 5);
+    setupTageEntry(&odd, pc, 0, -1);
+    EXPECT_EQ(predict(1).useAltIdx, 4);
+    setupTageEntry(&odd, pc, 0, -2);
+    EXPECT_EQ(predict(0).useAltIdx, 5);
+    EXPECT_FALSE(predict(0).taken);
+    odd.useAlt[5] = -1;
+    EXPECT_TRUE(predict(0).taken);
+}
+
+TEST_F(BTBTAGETest, UseAltTrainsOnlyOnWeakDisagreement)
+{
+    const Addr pc = 0x1000;
+    const auto entry = createBTBEntry(pc, true, true, -1);
+    auto train = [&](bool actual) {
+        predictTAGE(tage, pc, {entry}, history, stagePreds);
+        auto stream = createStream(pc, entry, tage->getPredictionMeta());
+        tage->update(PredictionUpdateContext(stream),
+                     createPreparedUpdate(stream, entry, actual));
+    };
+    train(false); // No provider.
+    setupTageEntry(tage, pc, 1, 1);
+    train(true); // Strong provider.
+    setupTageEntry(tage, pc, 1, -1);
+    train(false); // Weak provider agrees with base.
+    EXPECT_EQ(tage->tageStats.updateProviderNa, 1);
+    EXPECT_EQ(tage->tageStats.updateUseAltOnNaUpdated, 0);
+    setupTageEntry(tage, pc, 1, 0);
+    train(true);
+    EXPECT_EQ(tage->useAlt[2], -1);
+    setupTageEntry(tage, pc, 1, 0);
+    train(false); // Base wins even though the provider was selected.
+    EXPECT_EQ(tage->useAlt[2], 0);
+    EXPECT_EQ(tage->tageStats.updateUseAltOnNaUpdated, 2);
+    for (int i = 0; i < 40; ++i) {
+        setupTageEntry(tage, pc, 1, 0);
+        train(false);
+    }
+    EXPECT_EQ(tage->useAlt[2], 15);
+    for (int i = 0; i < 40; ++i) {
+        setupTageEntry(tage, pc, 1, 0);
+        train(true);
+    }
+    EXPECT_EQ(tage->useAlt[2], -16);
+}
+
+TEST_F(BTBTAGETest, UseAltCombinesVotesBeforeSaturation)
+{
+    const Addr pc = 0x1000;
+    const auto first = createBTBEntry(pc, true, true, -1);
+    const auto second = createBTBEntry(pc + 4, true, true, -1);
+    setupTageEntry(tage, pc, 1, 0);
+    const auto row = tage->getTageIndex(pc, 1);
+    const auto tag = tage->getTageTag(pc, 1, 2);
+    tage->tageTable[1][row][1] = BTBTAGE::TageEntry(tag, 0, pc + 4);
+    tage->useAlt[2] = 15;
+    predictTAGE(tage, pc, {first, second}, history, stagePreds);
+    auto stream = createStream(pc, first, tage->getPredictionMeta());
+    tage->update(PredictionUpdateContext(stream),
+                 PreparedUpdate({createBranchOutcome(first, false, false),
+                                 createBranchOutcome(second, true, true)}));
+    EXPECT_EQ(tage->tageStats.updateUseAltOnNaUpdated, 2);
+    EXPECT_EQ(tage->useAlt[2], 15);
+}
+
+TEST_F(BTBTAGETest, UseAltRereadRetainsBaseConfidence)
+{
+    const Addr pc = 0x1000;
+    const auto entry = createBTBEntry(pc, true, true, -2);
+    tage->updateOnRead = true;
+    setupTageEntry(tage, pc, 2, 0);
+    setupTageEntry(tage, pc, 1, -1);
+    predictTAGE(tage, pc, {entry}, history, stagePreds);
+    auto stream = createStream(pc, entry, tage->getPredictionMeta());
+    tage->tageTable[1][tage->getTageIndex(pc, 1)][0].valid = false;
+    tage->update(PredictionUpdateContext(stream),
+                 createPreparedUpdate(stream, entry, true));
+    EXPECT_EQ(tage->useAlt[4], 0);
+    EXPECT_EQ(tage->useAlt[5], -1);
+}
+
+TEST_F(BTBTAGETest, UseAltIsolatesTidBanks)
+{
+    BTBTAGE split(3, 2, 1024, 4, true, true);
+    const Addr pc = 0x1000;
+    const auto entry = createBTBEntry(pc, true, true, -2);
+    ASSERT_EQ(split.useAlt.size(), 12);
+    for (ThreadID tid : {1, 0}) {
+        for (auto &stage : stagePreds) {
+            stage.tid = tid;
+        }
+        const auto row = split.getTageIndex(pc, 2, tid);
+        const auto tag = split.getTageTag(pc, 2, 0, tid);
+        split.tageTable[2][row][0] = BTBTAGE::TageEntry(tag, 0, pc);
+        EXPECT_FALSE(predictTAGE(&split, pc, {entry}, history, stagePreds));
+        auto stream = createStream(pc, entry, split.getPredictionMeta(tid));
+        stream.tid = tid;
+        split.update(PredictionUpdateContext(stream),
+                     createPreparedUpdate(stream, entry, tid == 1));
+    }
+    EXPECT_EQ(split.useAlt[5], 1);
+    EXPECT_EQ(split.useAlt[11], -1);
+}
+
 // Test basic prediction functionality
 TEST_F(BTBTAGETest, BasicPrediction) {
     // Create a conditional branch entry biased towards taken
