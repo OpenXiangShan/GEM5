@@ -673,6 +673,39 @@ ISA::setMiscRegNoEffect(int misc_reg, RegVal val)
 }
 
 void
+ISA::writeStatus(int misc_reg, RegVal val)
+{
+    const STATUS status = val;
+    const bool dirty = status.fs == FPUStatus::DIRTY ||
+                       status.vs == static_cast<RegVal>(VPUStatus::DIRTY);
+    const bool guest32 = misc_reg == MISCREG_VSSTATUS &&
+                         HSTATUS(readMiscRegNoEffect(MISCREG_HSTATUS)).vsxl == 1;
+    // Only replace SD, preserving the upper bits of a stored RV32 vsstatus.
+    setMiscRegNoEffect(misc_reg, insertBits(val, guest32 ? 31 : 63, dirty));
+}
+
+void
+ISA::markStatusDirty(DirtyState state)
+{
+    // Merge only the requested fields into the current architectural state.
+    // An older instruction may have updated the other field since execution.
+    auto mark = [this, state](int reg) {
+        STATUS status = readMiscRegNoEffect(reg);
+        if (state == DirtyState::FS)
+            status.fs = FPUStatus::DIRTY;
+        else
+            status.vs = static_cast<RegVal>(VPUStatus::DIRTY);
+        writeStatus(reg, status);
+    };
+
+    mark(MISCREG_STATUS);
+    // FP updates also affect guest FS in virtual mode. Vector CSR writes
+    // and vector loads have always marked only host VS.
+    if (state == DirtyState::FS && readMiscRegNoEffect(MISCREG_VIRMODE))
+        mark(MISCREG_VSSTATUS);
+}
+
+void
 ISA::setMiscReg(int misc_reg, RegVal val)
 {
     int v = readMiscReg(MISCREG_VIRMODE);
@@ -705,9 +738,8 @@ ISA::setMiscReg(int misc_reg, RegVal val)
         if (matrixEnabled)
             mask |= NEMU_MSTATUS_WMASK_RV_AME;
 #endif
-        STATUS status = (readMiscRegNoEffect(misc_reg) & ~mask) | (val & mask);
-        status.sd = status.fs == 3 || status.vs == 3;
-        setMiscRegNoEffect(misc_reg, status);
+        const RegVal old = readMiscRegNoEffect(misc_reg);
+        writeStatus(misc_reg, (old & ~mask) | (val & mask));
     } else if ((v == 1) && ((misc_reg == MISCREG_SATP))) {
         auto satp_mode = (val & SATP_MODE_MASK) >> NEMU_SATP_RIGHT_OFFSET;
         if (satp_mode == NEMU_SATP_BARE) {
@@ -903,89 +935,35 @@ ISA::setMiscReg(int misc_reg, RegVal val)
           case MISCREG_ISA:
             break;
           case MISCREG_FFLAGS_EXE:
-            {
-                DPRINTF(RiscvMisc, "Will set fs\n");
-                STATUS mstatus = readMiscRegNoEffect(MISCREG_STATUS);
-                mstatus.fs = 3;
-                mstatus.sd = 1;
-                setMiscRegNoEffect(MISCREG_STATUS, mstatus);
-
-                // NEMU fp_set_dirty updates both host and guest FS when
-                // executing in virtual mode, including zero-flag operations.
-                if (readMiscRegNoEffect(MISCREG_VIRMODE)) {
-                    VSSTATUS vsstatus = readMiscRegNoEffect(MISCREG_VSSTATUS);
-                    vsstatus.fs = 3;
-                    vsstatus.sd = 1;
-                    setMiscRegNoEffect(MISCREG_VSSTATUS, vsstatus);
-                }
-
-                RegVal fflags = readMiscRegNoEffect(MISCREG_FFLAGS);
-                fflags |= (val & FFLAGS_MASK);
-                setMiscRegNoEffect(MISCREG_FFLAGS, fflags);
-            }
-            break;
-            case MISCREG_FFLAGS:
-            case MISCREG_FRM:
-            {
-                DPRINTF(RiscvMisc, "Will set fs\n");
-                STATUS mstatus = readMiscRegNoEffect(MISCREG_STATUS);
-                mstatus.fs = 3;
-                mstatus.sd = 1;
-                setMiscRegNoEffect(MISCREG_STATUS, mstatus);
-                // Explicit FP CSR writes dirty guest FS just like NEMU.
-                if (readMiscRegNoEffect(MISCREG_VIRMODE)) {
-                    VSSTATUS vsstatus = readMiscRegNoEffect(MISCREG_VSSTATUS);
-                    vsstatus.fs = 3;
-                    vsstatus.sd = 1;
-                    setMiscRegNoEffect(MISCREG_VSSTATUS, vsstatus);
-                }
-                setMiscRegNoEffect(misc_reg, val);
-            }
-            break;
+              // Executed FP operations accrue flags, including zero for loads.
+              markStatusDirty(DirtyState::FS);
+              if (val & FFLAGS_MASK) {
+                  const RegVal flags = readMiscRegNoEffect(MISCREG_FFLAGS);
+                  setMiscRegNoEffect(MISCREG_FFLAGS, flags | (val & FFLAGS_MASK));
+              }
+              break;
+          case MISCREG_FFLAGS:
+          case MISCREG_FRM:
+              markStatusDirty(DirtyState::FS);
+              setMiscRegNoEffect(misc_reg, val);
+              break;
           case MISCREG_VXSAT:
-            {
-                DPRINTF(RiscvMisc, "Will set vs\n");
-                STATUS mstatus = readMiscRegNoEffect(MISCREG_STATUS);
-                mstatus.vs = 3;
-                mstatus.sd = 1;
-                setMiscRegNoEffect(MISCREG_STATUS, mstatus);
-
-                setMiscRegNoEffect(misc_reg, val & 0x1);
-            }
-            break;
+              markStatusDirty(DirtyState::VS);
+              setMiscRegNoEffect(misc_reg, val & 0x1);
+              break;
           case MISCREG_VXRM:
-            {
-                DPRINTF(RiscvMisc, "Will set vs\n");
-                STATUS mstatus = readMiscRegNoEffect(MISCREG_STATUS);
-                mstatus.vs = 3;
-                mstatus.sd = 1;
-                setMiscRegNoEffect(MISCREG_STATUS, mstatus);
-
-                setMiscRegNoEffect(misc_reg, val & 0x3);
-            }
-            break;
+              markStatusDirty(DirtyState::VS);
+              setMiscRegNoEffect(misc_reg, val & 0x3);
+              break;
           case MISCREG_VCSR:
-            {
-                DPRINTF(RiscvMisc, "Will set vs\n");
-                STATUS mstatus = readMiscRegNoEffect(MISCREG_STATUS);
-                mstatus.vs = 3;
-                mstatus.sd = 1;
-                setMiscRegNoEffect(MISCREG_STATUS, mstatus);
-
-                setMiscRegNoEffect(MISCREG_VXSAT, val & 0x1);
-                setMiscRegNoEffect(MISCREG_VXRM, (val & 0x6) >> 1);
-            }
-            break;
+              markStatusDirty(DirtyState::VS);
+              setMiscRegNoEffect(MISCREG_VXSAT, val & 0x1);
+              setMiscRegNoEffect(MISCREG_VXRM, (val & 0x6) >> 1);
+              break;
           case MISCREG_VTYPE:
-            {
-                DPRINTF(RiscvMisc, "Will set vs\n");
-                STATUS mstatus = readMiscRegNoEffect(MISCREG_STATUS);
-                mstatus.vs = 3;
-                mstatus.sd = 1;
-                setMiscRegNoEffect(MISCREG_STATUS, mstatus);
-                setMiscRegNoEffect(misc_reg, val);
-            }
-            break;
+              markStatusDirty(DirtyState::VS);
+              setMiscRegNoEffect(misc_reg, val);
+              break;
 #if GEM5_ENABLE_MATRIX
           case MISCREG_XMISA:
           case MISCREG_XTLENB:
