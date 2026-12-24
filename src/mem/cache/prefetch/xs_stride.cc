@@ -165,7 +165,7 @@ XSStridePrefetcher::strideHashPc(Addr pc)
     Addr pc_high_2 = (pc >> 15) & (0x1f);
     Addr pc_high_3 = (pc >> 10) & (0x1f);
     Addr pc_high = pc_high_1 ^ pc_high_2 ^ pc_high_3;
-    Addr pc_low = pc & (0x1ff);
+    Addr pc_low = pc & (0x3ff);
     return (pc_high << 10) | pc_low;
 }
 
