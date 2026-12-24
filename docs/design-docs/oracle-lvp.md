@@ -101,10 +101,10 @@ by descending eligible scalar load commits, then ascending PC. `samples` counts
 committed loads whose PC had a full window at Rename. Rates are blank without
 samples. Wrong-path instances never train the window or contribute to counts.
 
-Each pattern contributes two percentages over the same samples. `match_pct`
+Each pattern contributes two percentages. `match_pct`
 averages the window score seen at Rename. `next_pct` counts how often the
-candidate saved at Rename matched the actual value at Commit. There is no
-confidence threshold. Older in-flight instances are invisible to the window.
+candidate saved at Rename matched the actual value at Commit. The five
+single-value patterns use all samples, regardless of their scores. Older in-flight instances are invisible to the window.
 A stride of +1 can score 100% but miss when the last committed value is
 several iterations behind. All comparisons use architectural register bits.
 
@@ -114,11 +114,23 @@ several iterations behind. All comparisons use architectural register bits.
 | stride | Triples with equal nonzero deltas | Last value plus latest delta, zero delta counts as a miss |
 | periodic | Best lag agreement for periods 2 through min(8, window/2), shorter wins ties | Value one chosen period back |
 | dominant | Fraction occupied by the most frequent value | Most frequent value |
-| context | Fraction of transitions repeating the last successor of their predecessor | Last successor of the latest value, missing context counts as a miss |
-| top4 | Combined share of the four most frequent values | Membership in this set |
+| context | Fraction of triples repeating the last successor of the same ordered pair | Last successor of the latest pair, missing context counts as a miss |
+| low_cardinality | Fraction of windows containing at most four distinct values | Among those windows, fraction whose next value belongs to that set |
+| unknown | Fraction of windows where every known score is below the cutoff | Among those windows, fraction where all known candidates miss |
 
-Frequency ties prefer larger unsigned values. Top4 is a set hit rate, so
-it only measures how often the answer is among up to four candidates.
+Frequency ties prefer larger unsigned values. A repeated context needs a
+previous occurrence in the window to score a match. The two conditional
+next rates are blank if no window qualified. Low cardinality replaces the
+old top4 columns. Its per-window score is 0 or 1. A fifth distinct value
+disqualifies the window even if the four most frequent values dominate it.
+With a window of four every full window qualifies as low cardinality.
+
+Only unknown classification uses `--oracle-lvp-unknown-threshold=0.95`
+(range 0 exclusive to 1 inclusive). It tests the six scores at Rename.
+Its next rate checks every available candidate, even below the cutoff.
+Unknown measures unexplained outcomes under these rules. It cannot prove
+that a PC is unpredictable. Cold windows are excluded from all seven rates.
+
 Updates track a bounded set of lags and maintain frequency ranks in
 O(log window) time. Storage is proportional to the total retained history
 across PCs plus in-flight snapshots.

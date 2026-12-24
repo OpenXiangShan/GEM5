@@ -91,3 +91,35 @@ for row in rows:
             assert float(row["stride_match_pct"]) == 100
 print("sample passed with unchanged timing and 3073 retired loads")
 PY
+
+"${prefix}gcc" -nostdlib -static -fno-pic -march=rv64gc -mabi=lp64d \
+    -Wl,-Ttext=0x80000000,--build-id=none,--no-relax \
+    tests/test-progs/riscv-oracle-lvp/patterns.S -o "$out/patterns.elf"
+"${prefix}objcopy" -O binary "$out/patterns.elf" "$out/patterns.bin"
+"$gem5" --outdir="$out/patterns" configs/example/kmhv3.py \
+    --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+    --difftest-ref-so="$ref" --oracle-lvp-sample --oracle-lvp-window-size=8 \
+    --raw-cpt --generic-rv-cpt="$out/patterns.bin" --maxinsts=50000 \
+    > "$out/patterns.log" 2>&1 || { tail -40 "$out/patterns.log"; exit 1; }
+grep -q 'because m5_exit instruction encountered' "$out/patterns.log"
+python3 - "$out/patterns/oracle_lvp_sample.csv" <<'PY'
+import csv
+import sys
+
+with open(sys.argv[1]) as stream:
+    rows = list(csv.DictReader(stream))
+assert all(r["commits"] == "24" and r["samples"] == "16" for r in rows)
+constant, stride, periodic, unknown, change = rows
+for row, pattern in ((constant, "constant"), (constant, "dominant"),
+                     (stride, "stride"), (periodic, "periodic"),
+                     (periodic, "low_cardinality"), (unknown, "unknown")):
+    assert float(row[pattern + "_match_pct"]) == 100, row
+    assert float(row[pattern + "_next_pct"]) == 100, row
+assert float(periodic["context_next_pct"]) == 100
+assert float(periodic["context_match_pct"]) == 33.333333
+assert float(change["low_cardinality_match_pct"]) == 6.25
+assert float(change["low_cardinality_next_pct"]) == 0
+assert stride["low_cardinality_next_pct"] == ""
+assert constant["unknown_next_pct"] == ""
+print("seven load patterns passed")
+PY

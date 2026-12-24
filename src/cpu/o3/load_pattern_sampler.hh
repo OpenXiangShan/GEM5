@@ -12,7 +12,7 @@ namespace gem5::o3
 class LoadPatternSampler
 {
   public:
-    explicit LoadPatternSampler(unsigned size);
+    LoadPatternSampler(unsigned size, double threshold);
     ~LoadPatternSampler();
     using Record = valuepred::VPPredictionRecord;
     std::unique_ptr<Record> snapshot(Addr pc) const;
@@ -23,6 +23,7 @@ class LoadPatternSampler
   private:
     struct Entry;
     const unsigned window;
+    const double threshold;
     std::unordered_map<Addr, std::unique_ptr<Entry>> entries;
 };
 

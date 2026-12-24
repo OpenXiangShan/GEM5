@@ -5,6 +5,7 @@
 #include <deque>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -16,9 +17,13 @@ namespace gem5::o3
 namespace
 {
 
-enum Pattern { Constant, Stride, Periodic, Dominant, Context, Top4, Count };
+enum Pattern
+{
+    Constant, Stride, Periodic, Dominant, Context, LowCardinality, Unknown, Count
+};
 constexpr const char *Names[] = {
-    "constant", "stride", "periodic", "dominant", "context", "top4"
+    "constant", "stride", "periodic", "dominant", "context",
+    "low_cardinality", "unknown"
 };
 constexpr unsigned MaxPeriod = 8;
 
@@ -27,8 +32,8 @@ struct Snapshot : valuepred::VPPredictionRecord
     std::array<double, Count> match{};
     std::array<RegVal, Count> candidate{};
     bool hasContext = false;
-    std::array<RegVal, 4> top{};
-    unsigned numTop = 0;
+    std::array<RegVal, 4> distinct{};
+    unsigned numDistinct = 0;
 };
 
 struct Totals
@@ -55,8 +60,9 @@ struct LoadPatternSampler::Entry
     unsigned strides = 0;
     unsigned contextHits = 0;
 
-    // Each predecessor owns its successors in chronological order.
-    std::unordered_map<RegVal, std::deque<RegVal>> successors;
+    // Keep successors of each two-value context in chronological order.
+    using Key = std::pair<RegVal, RegVal>;
+    std::map<Key, std::deque<RegVal>> successors;
     std::unordered_map<RegVal, unsigned> frequency;
     std::set<std::pair<unsigned, RegVal>> ranked;
 
@@ -81,22 +87,22 @@ struct LoadPatternSampler::Entry
             for (unsigned i = 1; i <= MaxPeriod && i < window; ++i)
                 equal[i] -= h.front() == h[i];
             strides -= sameStride(h[0], h[1], h[2]);
-            auto &s = successors.at(h.front());
+            const Key oldest{h[0], h[1]};
+            auto &s = successors.at(oldest);
             if (s.size() > 1)
                 contextHits -= s[0] == s[1];
             s.pop_front();
             if (s.empty())
-                successors.erase(h.front());
+                successors.erase(oldest);
             updateFrequency(h.front(), -1);
             h.pop_front();
         }
         const auto n = h.size();
         for (unsigned i = 1; i <= MaxPeriod && i <= n; ++i)
             equal[i] += h[n - i] == v;
-        if (n >= 2)
+        if (n >= 2) {
             strides += sameStride(h[n - 2], h.back(), v);
-        if (n) {
-            auto &s = successors[h.back()];
+            auto &s = successors[{h[n - 2], h.back()}];
             if (!s.empty())
                 contextHits += s.back() == v;
             s.push_back(v);
@@ -106,8 +112,11 @@ struct LoadPatternSampler::Entry
     }
 };
 
-LoadPatternSampler::LoadPatternSampler(unsigned size) : window(size)
+LoadPatternSampler::LoadPatternSampler(unsigned size, double cutoff)
+    : window(size), threshold(cutoff)
 {
+    fatal_if(!(threshold > 0 && threshold <= 1),
+             "Unknown pattern threshold must be in (0, 1]");
     fatal_if(window < 4, "Load sampling requires at least four values");
 }
 
@@ -137,16 +146,20 @@ LoadPatternSampler::snapshot(Addr pc) const
     auto best = e.ranked.rbegin();
     r->match[Dominant] = double(best->first) / window;
     r->candidate[Dominant] = best->second;
-    for (; best != e.ranked.rend() && r->numTop < r->top.size(); ++best) {
-        r->top[r->numTop++] = best->second;
-        r->match[Top4] += double(best->first) / window;
+    if (e.frequency.size() <= r->distinct.size()) {
+        r->match[LowCardinality] = 1;
+        for (const auto &item : e.frequency)
+            r->distinct[r->numDistinct++] = item.first;
     }
-    r->match[Context] = double(e.contextHits) / (window - 1);
-    auto next = e.successors.find(h.back());
+    r->match[Context] = double(e.contextHits) / (window - 2);
+    auto next = e.successors.find({h[window - 2], h.back()});
     if (next != e.successors.end()) {
         r->hasContext = true;
         r->candidate[Context] = next->second.back();
     }
+    // Classify with Rename-visible history only, before inspecting the value.
+    r->match[Unknown] = *std::max_element(r->match.begin(),
+                                          r->match.begin() + Unknown) < threshold;
     return r;
 }
 
@@ -161,18 +174,24 @@ LoadPatternSampler::commit(Addr pc, RegVal value, const Record *record)
     if (record) {
         const auto &r = static_cast<const Snapshot &>(*record);
         ++t.samples;
-        for (unsigned i = 0; i < Count; ++i) {
+        bool anyHit = false;
+        for (unsigned i = 0; i < Unknown; ++i) {
             t.match[i] += r.match[i];
             bool hit = r.candidate[i] == value;
             if (i == Stride)
                 hit &= r.candidate[Stride] != r.candidate[Constant];
             if (i == Context)
                 hit &= r.hasContext;
-            if (i == Top4) {
-                auto end = r.top.begin() + r.numTop;
-                hit = std::find(r.top.begin(), end, value) != end;
+            if (i == LowCardinality) {
+                auto end = r.distinct.begin() + r.numDistinct;
+                hit = std::find(r.distinct.begin(), end, value) != end;
             }
             t.hits[i] += hit;
+            anyHit |= hit;
+        }
+        if (r.match[Unknown]) {
+            ++t.match[Unknown];
+            t.hits[Unknown] += !anyHit;
         }
     }
     e->append(value, window);
@@ -209,11 +228,14 @@ LoadPatternSampler::dump() const
         out << "0x" << std::hex << pc << std::dec << ',' << t->commits
             << ',' << t->samples;
         for (unsigned i = 0; i < Count; ++i) {
-            if (!t->samples)
-                out << ",,";
-            else
-                out << ',' << 100 * t->match[i] / t->samples
-                    << ',' << 100.0 * t->hits[i] / t->samples;
+            out << ',';
+            if (t->samples)
+                out << 100 * t->match[i] / t->samples;
+            // Binary classes only have a next-value test when selected.
+            const double trials = i >= LowCardinality ? t->match[i] : t->samples;
+            out << ',';
+            if (trials)
+                out << 100.0 * t->hits[i] / trials;
         }
         out << '\n';
     }

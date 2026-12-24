@@ -80,7 +80,8 @@ class OracleNemu final : public NemuProxy
 OracleLVP::OracleLVP(const Params &p) : VPUnit(p), oracleStats(this)
 {
     if (p.sample)
-        sampler = std::make_unique<LoadPatternSampler>(p.windowSize);
+        sampler = std::make_unique<LoadPatternSampler>(
+            p.windowSize, p.unknownThreshold);
     oracleStats.eligibleCoverage = stats.VPcorrected / oracleStats.eligibleLoads;
     fatal_if(numThreads != 1, "OracleLVP requires a single hart");
 }
