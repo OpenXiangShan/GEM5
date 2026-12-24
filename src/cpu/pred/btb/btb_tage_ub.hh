@@ -108,7 +108,13 @@ class BTBTAGEUpperBound : public BTBTAGE
                       const PathHistoryUpdate &update) override;
     void update(const PredictionUpdateContext &context,
                 const PreparedUpdate &update) override;
-    void checkFoldedHist(const bitset &history, const char *when) override;
+    using BTBTAGE::checkFoldedHist;
+    void checkFoldedHist(const bitset &history, ThreadID tid,
+                         const char *when) override;
+    bool usesPathHistory() const override
+    {
+        return historySource == HistorySource::PathHash;
+    }
 
 #ifdef UNIT_TEST
     ExactHistoryKey makeExactKey(Addr branchPC, const bitset &history,
