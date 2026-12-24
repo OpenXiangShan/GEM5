@@ -907,6 +907,7 @@ TLB::L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose, unsigned pte_ind
     }
     if (newEntry) {
         newEntry->pte = entry.pte;
+        newEntry->translateMode = translateMode;
         if (newEntry->vaddr != vpn) {
             Addr newEntryAddr = ((buildKey(newEntry->vaddr, newEntry->asid, translateMode) >> 12) << 12);
             Addr vpnAddr = ((buildKey(entry.vaddr, entry.asid, translateMode) >> 12) << 12);
@@ -943,6 +944,7 @@ TLB::L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose, unsigned pte_ind
     newEntry = &slots[line * ptes_per_entry + pte];
     assert(!newEntry->trieHandle);
     *newEntry = entry;
+    newEntry->translateMode = translateMode;
     newEntry->vaddr = vpn;
     newEntry->trieHandle = bank_trie.insert(key, width, newEntry);
     if (pte == 0)
@@ -1111,6 +1113,169 @@ TLB::demapPageL2(Addr vpn, uint64_t asid)
                     }
                 }
             }
+        }
+    }
+}
+
+void
+TLB::demapFenceLocal(FenceKind kind, Addr addr, uint16_t id,
+                     uint16_t cur_vmid, bool all_addr, bool all_id)
+{
+    const Addr norm_addr = tlbKeyComparableVaddr(addr);
+    for (size_t i = 0; i < size; i++) {
+        const auto &entry = tlb[i];
+        if (!entry.trieHandle)
+            continue;
+
+        bool match = false;
+        switch (kind) {
+          case FenceKind::SfenceHS: {
+            if (entry.translateMode != direct)
+                break;
+            if (!all_id && (entry.pte.g || entry.asid != id))
+                break;
+            if (all_addr) {
+                match = true;
+            } else if (entry.isCompressed) {
+                match = tlbKeyComparablePageBase(addr, entry.logBytes) ==
+                        tlbKeyComparablePageBase(entry.vaddr, entry.logBytes);
+            } else {
+                const Addr mask = ~(entry.size() - 1);
+                match = (norm_addr & mask) ==
+                        (tlbKeyComparableVaddr(entry.vaddr) & mask);
+            }
+            break;
+          }
+          case FenceKind::SfenceVS:
+          case FenceKind::HfenceVVMA: {
+            // Align with XiangShan L1 TLBStorage: match allstage entries of
+            // current VMID; ignore VA in L1 to safely cover VS-large + G-small
+            // merged entries, while preserving global VS entries on specific ASID.
+            if (entry.translateMode != allstage || entry.vmid != cur_vmid)
+                break;
+            if (!all_id && (entry.pteVS.g || entry.asid != id))
+                break;
+            match = true;
+            break;
+          }
+          case FenceKind::HfenceGVMA: {
+            if (entry.translateMode != gstage && entry.translateMode != allstage)
+                break;
+            if (!all_id && entry.vmid != id)
+                break;
+            match = true;
+            break;
+          }
+        }
+
+        if (match)
+            remove(i);
+    }
+    notifyInvalidation();
+}
+
+static bool
+l2LineIsGlobal(const TlbEntry *head, unsigned ptes_per_entry)
+{
+    bool any_valid = false;
+    for (unsigned k = 0; k < ptes_per_entry; ++k) {
+        if (head[k].pte.v) {
+            any_valid = true;
+            if (!head[k].pte.g)
+                return false;
+        }
+    }
+    return any_valid;
+}
+
+void
+TLB::demapFenceL2(FenceKind kind, Addr addr, uint16_t id,
+                  uint16_t cur_vmid, bool all_addr, bool all_id)
+{
+    advanceTranslationGen();
+    if (!(isStage2 || isTheSharedL2))
+        return;
+
+    const Addr norm_addr = tlbKeyComparableVaddr(addr);
+    const Addr l0_line_mask =
+        ~((static_cast<Addr>(1) << (PageShift + L2TLB_BLK_OFFSET)) - 1);
+
+    // Physical L2 banks: L3, L2, L1, L0, and unified SP (L_L2sp3 aliases tlbL2Sp).
+    static constexpr std::array<int, 5> physical_banks = {
+        L_L2L3, L_L2L2, L_L2L1, L_L2L0, L_L2sp3
+    };
+
+    for (const int bank : physical_banks) {
+        // Align with XiangShan PageTableCache: single-address fences only flush
+        // leaf entries (L0/SP) and preserve upper non-leaf pointers (L3/L2/L1).
+        if (!all_addr && (bank == L_L2L3 || bank == L_L2L2 || bank == L_L2L1))
+            continue;
+
+        const int bank_idx = bank - 1;
+        const unsigned ptes_per_entry = l2tlbPtesPerEntry(bank);
+        const size_t total_slots = l2TlbSize[bank_idx] * ptes_per_entry;
+        auto *slots = l2Tlb[bank_idx];
+
+        for (size_t i = 0; i < total_slots; i += ptes_per_entry) {
+            const TlbEntry *head = slots + i;
+            if (!head->trieHandle)
+                continue;
+
+            bool match = false;
+            switch (kind) {
+              case FenceKind::SfenceHS: {
+                if (head->translateMode != direct)
+                    break;
+                if (!all_id &&
+                    (l2LineIsGlobal(head, ptes_per_entry) || head->asid != id))
+                    break;
+                match = true;
+                break;
+              }
+              case FenceKind::SfenceVS:
+              case FenceKind::HfenceVVMA: {
+                // Guest sfence.vma / hfence.vvma only invalidates VS-stage
+                // (onlyStage1) entries of current VMID; never G-stage entries.
+                if (head->translateMode != vsstage || head->vmid != cur_vmid)
+                    break;
+                if (!all_id &&
+                    (l2LineIsGlobal(head, ptes_per_entry) || head->asid != id))
+                    break;
+                match = true;
+                break;
+              }
+              case FenceKind::HfenceGVMA: {
+                if (all_addr) {
+                    if (head->translateMode != gstage &&
+                        head->translateMode != vsstage)
+                        break;
+                } else {
+                    if (head->translateMode != gstage)
+                        break;
+                }
+                if (!all_id && head->vmid != id)
+                    break;
+                match = true;
+                break;
+              }
+            }
+
+            if (!match)
+                continue;
+
+            if (!all_addr) {
+                const Addr entry_norm = tlbKeyComparableVaddr(head->vaddr);
+                if (bank == L_L2L0) {
+                    if ((norm_addr & l0_line_mask) != (entry_norm & l0_line_mask))
+                        continue;
+                } else {
+                    const Addr sp_mask = ~(head->size() - 1);
+                    if ((norm_addr & sp_mask) != (entry_norm & sp_mask))
+                        continue;
+                }
+            }
+
+            l2TLBRemove(i, bank);
         }
     }
 }
