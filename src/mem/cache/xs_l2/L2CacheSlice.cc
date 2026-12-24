@@ -235,6 +235,7 @@ L2CacheSlice::cpuSidePortRecvTimingReq(PacketPtr pkt)
 {
     DPRINTF(L2CacheSlice, "Got req from CPU side for addr: %#x\n", pkt->getAddr());
 
+    // Only the wrapper sends HardPFReq, after checking slice admission.
     bool is_prefetch = pkt->cmd.isHWPrefetch();
 
     // Express snoop packets should bypass any flow control,

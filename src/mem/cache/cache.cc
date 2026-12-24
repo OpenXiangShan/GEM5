@@ -334,6 +334,17 @@ Cache::handleTimingReqHit(PacketPtr pkt, CacheBlk *blk, Tick request_time, bool 
     // lookup
     assert(!pkt->req->isUncacheable());
 
+    // A dirty writeback can install the line before the L2 prefetch
+    // issues. Release the prefetch-only MSHR before another eviction.
+    if (level() == 2 && pkt->cmd == MemCmd::WritebackDirty &&
+        mshrQueue.havePending()) {
+        MSHR *mshr = mshrQueue.findMatch(pkt->getAddr(), pkt->isSecure());
+        if (mshr && !mshr->inService && mshr->hasFromPref() &&
+            mshr->getNumTargets() == 1) {
+            squashPrefetch(mshr);
+        }
+    }
+
     BaseCache::handleTimingReqHit(pkt, blk, request_time, first_acc_after_pf);
 }
 
@@ -1600,6 +1611,18 @@ Cache::isCachedAbove(PacketPtr pkt, bool is_timing)
     }
 }
 
+void
+Cache::squashPrefetch(MSHR *mshr)
+{
+    PacketPtr pf = mshr->getTarget()->pkt;
+    assert(!mshr->inService && pf->cmd == MemCmd::HardPFReq);
+
+    if (mshrQueue.forceDeallocateTarget(mshr) && !hasPartitionedL1IMSHRs()) {
+        clearBlocked(Blocked_NoMSHRs);
+    }
+    delete pf;
+}
+
 bool
 Cache::sendMSHRQueuePacket(MSHR* mshr)
 {
@@ -1611,19 +1634,9 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
     if (tgt_pkt->cmd == MemCmd::HardPFReq && forwardSnoops) {
         DPRINTF(Cache, "%s: MSHR %s\n", __func__, tgt_pkt->print());
 
-        // Only remove the prefetch target. A demand may have merged while
-        // the MSHR was waiting for the downstream port.
-        auto squashPrefetch = [this, mshr, tgt_pkt] {
-            if (mshrQueue.forceDeallocateTarget(mshr) &&
-                !hasPartitionedL1IMSHRs()) {
-                clearBlocked(Blocked_NoMSHRs);
-            }
-            delete tgt_pkt;
-        };
-
         // A dirty writeback can install the line after the S3 lookup.
         if (tags->findBlock(mshr->blkAddr, mshr->isSecure)) {
-            squashPrefetch();
+            squashPrefetch(mshr);
             return false;
         }
 
@@ -1667,7 +1680,7 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
                     "Deallocating mshr target %#x.\n",
                     mshr->blkAddr);
 
-            squashPrefetch();
+            squashPrefetch(mshr);
             return false;
         }
     }
