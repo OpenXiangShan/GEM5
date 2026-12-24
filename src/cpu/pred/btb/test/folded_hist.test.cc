@@ -144,6 +144,28 @@ TEST_F(FoldedHistTest, BasicCheck) {
     EXPECT_NO_THROW(hist.check(ghr));
 }
 
+TEST_F(FoldedHistTest, FoldAcrossBlockBoundaries)
+{
+    struct TestHistory : DirectionFoldedHist
+    {
+        using DirectionFoldedHist::DirectionFoldedHist;
+        using DirectionFoldedHist::fold;
+    };
+
+    // Include bits above each requested prefix and exceed inline storage.
+    boost::dynamic_bitset<> history(1103);
+    for (size_t i = 0; i < history.size(); ++i)
+        history[i] = (i * 37 % 101) < 47;
+
+    for (unsigned len : {1, 31, 32, 63, 64, 65, 109, 397, 970, 1103}) {
+        for (unsigned width : {1, 7, 8, 11, 32, 41, 62}) {
+            TestHistory hist(len, width, 1);
+            EXPECT_EQ(hist.fold(history), foldReference(history, len, width))
+                << "len=" << len << ", width=" << width;
+        }
+    }
+}
+
 // Test check functionality with various XOR patterns
 TEST_F(FoldedHistTest, CheckXORPatterns) {
     // Test 1: Basic alternating pattern
