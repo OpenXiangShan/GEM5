@@ -1932,6 +1932,14 @@ decode QUADRANT {
                     0x2: feq_s({{
                         Rd = f32_eq(f32(freg(Fs1_bits)), f32(freg(Fs2_bits)));
                     }}, FloatCmpOp);
+                    0x4: fleq_s({{
+                        Rd = f32_le_quiet(f32(freg(Fs1_bits)),
+                                          f32(freg(Fs2_bits)));
+                    }}, FloatCmpOp);
+                    0x5: fltq_s({{
+                        Rd = f32_lt_quiet(f32(freg(Fs1_bits)),
+                                          f32(freg(Fs2_bits)));
+                    }}, FloatCmpOp);
                 }
                 0x51: decode ROUND_MODE {
                     0x0: fle_d({{
@@ -1942,6 +1950,14 @@ decode QUADRANT {
                     }}, FloatCmpOp);
                     0x2: feq_d({{
                         Rd = f64_eq(f64(freg(Fs1_bits)), f64(freg(Fs2_bits)));
+                    }}, FloatCmpOp);
+                    0x4: fleq_d({{
+                        Rd = f64_le_quiet(f64(freg(Fs1_bits)),
+                                          f64(freg(Fs2_bits)));
+                    }}, FloatCmpOp);
+                    0x5: fltq_d({{
+                        Rd = f64_lt_quiet(f64(freg(Fs1_bits)),
+                                          f64(freg(Fs2_bits)));
                     }}, FloatCmpOp);
                 }
                 0x52: decode ROUND_MODE {
