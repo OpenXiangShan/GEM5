@@ -521,11 +521,6 @@ def template CSRExecute {{
             if (xc->readMiscReg(MISCREG_VIRMODE)) {
                 effectiveMiscReg = MISCREG_VSSTATUS;
                 visibleMask = NEMU_SSTATUS_RMASK;
-                const HSTATUS hstatus = xc->readMiscReg(MISCREG_HSTATUS);
-                if (hstatus.vsxl == 1) {
-                    // RV32 exposes SD at bit 31 and hides the saved upper bits.
-                    visibleMask = (visibleMask & mask(32)) | (1ULL << 31);
-                }
             }
 #if GEM5_ENABLE_MATRIX
             if (machInst.matrixEnabled)
@@ -537,6 +532,15 @@ def template CSRExecute {{
             visibleMask = SI_MASK;
         } else if (csr == CSR_SIE) {
             visibleMask = SI_MASK & xc->readMiscReg(MISCREG_MIDELEG);
+        }
+
+        // Direct vsstatus and guest sstatus accesses both use VSXLEN.
+        if (effectiveMiscReg == MISCREG_VSSTATUS) {
+            const HSTATUS hstatus = xc->readMiscReg(MISCREG_HSTATUS);
+            if (hstatus.vsxl == 1) {
+                // RV32 exposes SD at bit 31 and hides the saved upper bits.
+                visibleMask = (visibleMask & mask(32)) | (1ULL << 31);
+            }
         }
 
         if (csr == CSR_FCSR) {
