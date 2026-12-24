@@ -38,7 +38,14 @@ make -C ext/mcsim/MCSim verilator-lib
 scons build/RISCV/gem5.opt MCSIM_DIR=ext/mcsim/MCSim
 ```
 
-子模块固定了模型版本。`verilator-lib` 是 MCSim 的库构建目标，这一步不需要编译香山 RTL。
+本 PR 固定使用 MCSim commit：
+
+```text
+838e8183649a2dc880a13907f3e4d519948630de
+```
+
+可以用上面的 `git -C ext/mcsim/MCSim rev-parse HEAD` 检查本地检出的版本是否一致。
+`verilator-lib` 是 MCSim 的库构建目标，这一步不需要编译香山 RTL。
 只有编译 GEM5 时传入 `MCSIM_DIR`，才会把 MCSim 编进去。也可以指向外部 MCSim 目录，
 该目录需要有 `include/mcsim_c_api.h` 和 `build-verilator-lib/libmcsim.a`。
 
