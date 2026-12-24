@@ -82,7 +82,9 @@ For already-authorized local work, continue through inspection, edits, and affec
 
 ## Commit messages and pull requests
 
-Write commits and PRs in English. Use `type(scope): description` for both titles, e.g. `refactor(bpu): Separate prediction from training`.
+Write commits, PR titles, and the main PR text in English. Supplementary
+diagram labels and walkthroughs may be in Chinese.
+Use `type(scope): description` for both titles, e.g. `refactor(bpu): Separate prediction from training`.
 Use an imperative verb, prefer an existing gem5 scope (`bpu`, `cpu-o3`, `mem-cache`, `arch-riscv`), and keep commit subjects within 65 characters.
 
 Types: `feat`, `fix`, `perf`, `refactor`, `ci`, `test`, `build`, `docs`, `chore`, `style`.
@@ -104,3 +106,10 @@ Agent Skills format should discover them there. Other agents may read the
 matching `SKILL.md` explicitly when a task fits its description. Keep a single
 canonical copy under `.agents/skills/`; do not duplicate skills under
 tool-specific directories such as `.codex/skills/`.
+
+- Before requesting review, use [pr-self-review](.agents/skills/pr-self-review/SKILL.md)
+  to check scope, reuse, correctness, and validation.
+- When preparing Design, use [pr-visualize](.agents/skills/pr-visualize/SKILL.md)
+  to illustrate timing, ownership, or other behavior that is hard to follow in a diff.
+- Use [pr-follow-up](.agents/skills/pr-follow-up/SKILL.md) for feedback,
+  PR CI failures, and re-review summaries.
