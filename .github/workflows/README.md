@@ -56,8 +56,8 @@ self-hosted runner，并没有分别验证 Ubuntu 20.04/22.04/24.04；README 中
 ## 层次 1.5：按需性能测试 (Tier 1.5) 🎯
 
 **文件**:
-- `.github/workflows/gem5-ideal-btb-perf.yml`
-- `.github/workflows/gem5-align-btb-0.3c.yml`
+- `.github/workflows/gem5-pr-perf.yml`
+- `.github/workflows/gem5-pr-perf-report.yml`
 - `.github/workflows/on-demand-spec-rvv.yml`
 
 **目标**: 在合入前，按需检查有性能风险的 PR
@@ -69,6 +69,7 @@ self-hosted runner，并没有分别验证 Ubuntu 20.04/22.04/24.04；README 中
 - `perf`: 触发 `idealkmhv3.py` + `spec06-rva23-novec-gcc16-0.3c`
 - `perf-align`: 触发 `kmhv3.py` + `spec06-rva23-novec-gcc16-0.3c`
 - `perf-smt`: 触发 `smt_idealkmhv3.py` + `gcc12-spec06-smt-0.3c`
+- `h-pref-align`: 触发 `kmhv3.py` + `spec06-gcc16-rv64gcb-h-0.3c`
 - `rvv`: 触发 `idealkmhv3.py` + `spec06int-rvv-0.8c`
 
 ### 权限控制
@@ -77,7 +78,7 @@ self-hosted runner，并没有分别验证 Ubuntu 20.04/22.04/24.04；README 中
 
 ### 当前实现
 
-- 添加 `perf` / `perf-align` 标签会在对应性能 workflow 中触发测试，workflow 会记录标签创建时 PR 的 head SHA 确保结果对应正确的 commit
+- `gem5-pr-perf.yml` 在添加 `perf`、`perf-align`、`perf-smt` 或 `h-pref-align` 标签时测试 PR 当时的 head SHA 并发布对比报告
 - `rvv` 标签仍由独立的 RVV on-demand workflow 触发
 - Label 触发只允许同仓库 PR；外部 fork PR 需要先由维护者同步到受信任分支，再通过 label 或 `manual-perf.yml` 触发
 - 需要手动选择配置、benchmark 或 branch/SHA 时，请使用 `manual-perf.yml`
@@ -151,9 +152,10 @@ workflow 的并行 runner 传递。
 
 ### 性能结果
 
-给目标分支为 `xs-dev` 的同仓库 PR 添加 **`perf`**、**`perf-align`** 或 **`perf-smt`**，
-分别对比 Ideal、Align 或 SMT 配置的 PR head 与分叉点（打标签时 PR 和 `xs-dev` 的最近共同祖先）
-的 SPEC06 0.3c 分数。若分叉点没有成功的对应主线 CI，或无法获取基线数据，
+给目标分支为 `xs-dev` 的同仓库 PR 添加 **`perf`**、**`perf-align`**、**`perf-smt`** 或 **`h-pref-align`**，
+分别使用 Ideal、Align、SMT 或 H Align 配置，对比 PR head 与分叉点（打标签时 PR 和 `xs-dev` 的最近共同祖先）
+的 SPEC06 0.3c 分数。H 只使用 `gem5-h-spec06-0.3c.yml` 的主线基线，按文件内容核对不同 runner 上的 DRAMSim3 配置。
+若分叉点没有成功的对应主线 CI，或无法获取基线数据，
 则沿第一父提交向前最多查找 10 个提交。报告会标明回退所用的提交，仍找不到时提示基线缺失并跳过对比。
 提交更新后需重新加标签才能重跑。
 
@@ -207,7 +209,7 @@ workflow 的并行 runner 传递。
 默认跑 `gcc12-spec06-smt-0.3c`，在 `xs-dev` 和 PR `perf-smt` 标签上自动触发并比较结果
 
 #### 5. `gem5-h-spec06-0.3c.yml` - H SPEC06 性能测试
-使用 `kmhv3.py` 跑 `spec06-gcc16-rv64gcb-h-0.3c` 并自动算分。`xs-dev` push、同仓库且目标为 `xs-dev` 的 PR 加 `h-pref-align` 标签，或手动触发。
+使用 `kmhv3.py` 跑 `spec06-gcc16-rv64gcb-h-0.3c` 并自动算分。支持手动触发，`xs-dev` push 时额外导出 checkpoint 指标，供 `h-pref-align` 标签触发的 PR 报告使用。
 
 #### 6. 其他测试
 - `gem5-vector.yml` - RVV 扩展测试
@@ -259,6 +261,7 @@ git push origin xs-dev
 # 场景2: 性能相关改动
 # 在 PR 上添加 perf 标签，运行 Ideal BTB 性能测试（idealkmhv3.py / spec06-rva23-novec-gcc16-0.3c）
 # 在 PR 上添加 perf-align 标签，运行 Align BTB 性能测试（kmhv3.py / spec06-rva23-novec-gcc16-0.3c）
+# 在 PR 上添加 h-pref-align 标签，运行 H 性能测试（kmhv3.py / spec06-gcc16-rv64gcb-h-0.3c）
 
 # 或者把当前分支改名为*-perf, 每次 push 会自动运行 spec06-rva23-novec-gcc16-0.3c。
 # 如果是对齐 RTL 的轻量评估，可使用 *-align, 每次 push 会自动运行 spec06-rva23-novec-gcc16-0.3c。
@@ -267,7 +270,7 @@ git push origin xs-dev
 ### 维护者
 
 1. 检查 Tier 1 快速检查结果
-2. 对于性能敏感的 PR，添加 `perf` 或 `perf-align` 标签
+2. 对于性能敏感的 PR，按配置添加 `perf`、`perf-align`、`perf-smt` 或 `h-pref-align` 标签
 3. 对于可能影响 gem5 功能回归的 PR，添加 `regression` 标签
 4. 审查代码和性能影响
 5. 合入后监控 Tier 2 测试
@@ -307,8 +310,9 @@ python actions_gem5.py --token <github-token> --always-on
 - `.github/workflows/gem5-ideal-btb-perf.yml` - `xs-dev` / `*-perf` / `perf` 标签默认性能测试
 - `.github/workflows/gem5-align-btb-0.3c.yml` - `xs-dev` / `*-align` / `perf-align` 标签默认对齐性能测试
 - `.github/workflows/gem5-smt-spec06-0.3c.yml` - `xs-dev` / `perf-smt` 标签默认 SMT 性能测试
+- `.github/workflows/gem5-h-spec06-0.3c.yml` - `xs-dev` 的 H 性能基线和手动测试
 - `.github/workflows/gem5-pr-perf-report.yml` - 可复用的性能 PR 分数和 checkpoint 计数器对比
-- `.github/workflows/gem5-pr-perf.yml` - 通过 `perf`、`perf-align`、`perf-smt` 标签触发 PR 性能测试和报告
+- `.github/workflows/gem5-pr-perf.yml` - 通过 `perf`、`perf-align`、`perf-smt`、`h-pref-align` 标签触发 PR 性能测试和报告
 - `.github/workflows/on-demand-spec-rvv.yml` - `rvv` 标签 RVV 性能测试
 - `env-scripts/github/actions_gem5.py` - 性能评论机器人
 
@@ -326,7 +330,7 @@ CI 将 PR 的测试合并提交与主线基线对比，展示几何平均 IPC �
 主线每次成功发布 SPEC 基线后，会按目录修改时间保留当前仓库最近的 200 份基线。其余 SHA 目录只有在超过 24 小时后才会被清理。
 
 **Q: 如何触发性能测试？**
-A: 在 PR 上添加 `perf` 或 `perf-align` 标签；需要自定义配置时使用 `manual-perf.yml`。
+A: 在 PR 上按配置添加 `perf`、`perf-align`、`perf-smt` 或 `h-pref-align` 标签。需要自定义配置时使用 `manual-perf.yml`。
 
 **Q: 如何在合入前运行完整的 gem5 功能回归？**
 A: 在目标分支为 `xs-dev` 的同仓库 PR 上添加 `regression` 标签。workflow 会按标签创建时的 PR head commit 运行，外部 fork PR 不会触发。

@@ -13,11 +13,17 @@ jobs:
     if: >-
       github.event.pull_request.base.ref == 'xs-dev' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      contains(fromJSON('["perf","perf-align","perf-smt"]'), github.event.label.name)
+      contains(fromJSON('["perf","perf-align","perf-smt","h-pref-align"]'), github.event.label.name)
     uses: ./.github/workflows/gem5-perf-template.yml
     with:
-      config_path: ${{ github.event.label.name == 'perf-align' && 'configs/example/kmhv3.py' || (github.event.label.name == 'perf-smt' && 'configs/example/smt_idealkmhv3.py' || 'configs/example/idealkmhv3.py') }}
-      benchmark_type: ${{ github.event.label.name == 'perf-smt' && 'gcc12-spec06-smt-0.3c' || 'spec06-rva23-novec-gcc16-0.3c' }}
+      config_path: >-
+        ${{ github.event.label.name == 'perf' && 'configs/example/idealkmhv3.py' ||
+            github.event.label.name == 'perf-smt' && 'configs/example/smt_idealkmhv3.py' ||
+            'configs/example/kmhv3.py' }}
+      benchmark_type: >-
+        ${{ github.event.label.name == 'h-pref-align' && 'spec06-gcc16-rv64gcb-h-0.3c' ||
+            github.event.label.name == 'perf-smt' && 'gcc12-spec06-smt-0.3c' ||
+            'spec06-rva23-novec-gcc16-0.3c' }}
       distributed_servers: ${{ github.event.label.name == 'perf-smt' && 'default' || '' }}
       distributed_jobs_per_server: 32
       pr_sha: ${{ github.event.pull_request.head.sha }}
@@ -30,9 +36,21 @@ jobs:
     uses: ./.github/workflows/gem5-pr-perf-report.yml
     with:
       perf_result: ${{ needs.perf_test.result }}
-      baseline_workflow: ${{ github.event.label.name == 'perf-align' && 'gem5-align-btb-0.3c.yml' || (github.event.label.name == 'perf-smt' && 'gem5-smt-spec06-0.3c.yml' || 'gem5-ideal-btb-perf.yml') }}
-      artifact_name: ${{ github.event.label.name == 'perf-smt' && 'score-smt-ideal-gcc12-spec06-smt-0.3c' || (github.event.label.name == 'perf-align' && 'score-spec06-rva23-novec-gcc16-0.3c' || 'score-ideal-spec06-rva23-novec-gcc16-0.3c') }}
-      report_title: ${{ github.event.label.name == 'perf-smt' && 'SPEC06 GCC12 SMT 0.3c · Ideal (`smt_idealkmhv3.py`)' || (github.event.label.name == 'perf-align' && 'SPEC06 GCC16 0.3c · Align (`kmhv3.py`)' || 'SPEC06 GCC16 0.3c · Ideal (`idealkmhv3.py`)') }}
+      baseline_workflow: >-
+        ${{ github.event.label.name == 'h-pref-align' && 'gem5-h-spec06-0.3c.yml' ||
+            github.event.label.name == 'perf-align' && 'gem5-align-btb-0.3c.yml' ||
+            github.event.label.name == 'perf-smt' && 'gem5-smt-spec06-0.3c.yml' ||
+            'gem5-ideal-btb-perf.yml' }}
+      artifact_name: >-
+        ${{ github.event.label.name == 'h-pref-align' && 'score-spec06-gcc16-rv64gcb-h-0.3c' ||
+            github.event.label.name == 'perf-smt' && 'score-smt-ideal-gcc12-spec06-smt-0.3c' ||
+            github.event.label.name == 'perf-align' && 'score-spec06-rva23-novec-gcc16-0.3c' ||
+            'score-ideal-spec06-rva23-novec-gcc16-0.3c' }}
+      report_title: >-
+        ${{ github.event.label.name == 'h-pref-align' && 'SPEC06 GCC16 H 0.3c · Align (`kmhv3.py`)' ||
+            github.event.label.name == 'perf-smt' && 'SPEC06 GCC12 SMT 0.3c · Ideal (`smt_idealkmhv3.py`)' ||
+            github.event.label.name == 'perf-align' && 'SPEC06 GCC16 0.3c · Align (`kmhv3.py`)' ||
+            'SPEC06 GCC16 0.3c · Ideal (`idealkmhv3.py`)' }}
     permissions:
       actions: read
       contents: read
