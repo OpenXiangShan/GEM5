@@ -106,6 +106,22 @@ jobs:
           "$GEM5_HOME/build/RISCV_CHI/gem5.opt" "$GEM5_HOME/configs/example/kmhv2.py" \
             --ruby --num-cpus=2 --mem-type=DDR4_2400_8x8 --generic-rv-cpt=/nfs/home/share/gem5_ci/checkpoints/multi_core_test.gz --mem-size=16GB
 
+      - name: Run Ruby CHI MemTest regressions
+        shell: bash
+        timeout-minutes: 3
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          repo="$PWD"
+          TMPDIR="$(mktemp -d "$RUNNER_TEMP/chi-memtest.XXXXXXXX")"
+          export TMPDIR
+          cd "$TMPDIR"
+          python3 "$repo/tests/main.py" run --skip-build \
+            --base-dir "$repo" --build-dir "$repo/build" \
+            --isa RISCV --variant opt --host x86_64 -t 2 \
+            "$repo/tests/gem5/memory/chi"
+
   new_sim_script_test_gcbh:
     if: |
       (github.event_name != 'workflow_dispatch' ||
