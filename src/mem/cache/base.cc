@@ -245,10 +245,6 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
         assert(popCount(sliceNum) == 1);
     }
 
-    for (int i = 0; i < getActualSliceNum(); i++) {
-        prevReqCycles.emplace_back(system->maxRequestors(), Cycles{0});
-    }
-
     if (dumpMissPC && cacheLevel) {
         registerExitCallback([this]() {
             if (pcMissCount.empty())
@@ -338,6 +334,11 @@ BaseCache::regenerateBlkAddr(CacheBlk* blk)
 void
 BaseCache::init()
 {
+    // Traffic generators may register requestors after cache construction.
+    for (int i = 0; i < getActualSliceNum(); i++) {
+        prevReqCycles.emplace_back(system->maxRequestors(), Cycles{0});
+    }
+
     if (!cpuSidePort.isConnected() || !memSidePort.isConnected())
         fatal("Cache ports on %s are not connected\n", name());
     cpuSidePort.sendRangeChange();
@@ -747,6 +748,7 @@ BaseCache::calReqInterval(PacketPtr pkt)
 {
     RequestorID reqId = pkt->requestorId();
     size_t sliceId = (getActualSliceNum() == 1) ? 0 : getSliceIdx(pkt->getAddr());
+    assert(reqId < prevReqCycles[sliceId].size());
     auto& prev = prevReqCycles[sliceId][reqId];
     if (prev == 0) {
         // first request
