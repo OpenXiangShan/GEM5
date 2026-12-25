@@ -1279,12 +1279,7 @@ TraceFetch::cleanupTraceMetadata(InstSeqNum seqNum)
 void
 TraceFetch::cleanupTraceMetadataOnCommit(InstSeqNum seqNum)
 {
-    // Sliding-window cleanup: keep a guard window behind the oldest in-flight
-    // instruction and (if active) behind the wrong-path boundary. This avoids
-    // removing metadata that may still be needed by a late-arriving squash.
-    // The anchor/threshold decision lives in TraceMetaGuard.hh (shared with
-    // the anchored unit tests; guards commit e87d6b5db4).
-
+    // Keep a guard window behind all three possible recovery anchors.
     const InstSeqNum oldest_inflight = fetch.cpu->getOldestInFlightSeqNum();
     const InstSeqNum wp_boundary = traceWrongPathActive ? traceWrongPathBranchSeqNum
                                                         : std::numeric_limits<InstSeqNum>::max();
