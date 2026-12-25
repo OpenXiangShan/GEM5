@@ -2621,8 +2621,10 @@ IEW::executeInsts()
                 readyToFinish(inst);
             } else {
                 DPRINTF(IEW, "Execute: Split store data, [sn:%lli]\n", inst->seqNum);
-                // STD is ready, wake up corresponding load if any
-                instQueue.resolveSTLFFailInst(inst->seqNum);
+                // A physical-SQ replay has not supplied any data yet.
+                if (inst->sqIt->dataReady()) {
+                    instQueue.wakeStoreDataWaiters(inst);
+                }
                 if (inst->sqIt->splitStoreFinish()) {
                     readyToFinish(inst->sqIt->instruction());
                 }

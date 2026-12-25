@@ -3562,10 +3562,10 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
         (load_inst->mdpPredStrictWait || !load_inst->mdpProducingStores.empty()) &&
         !request->mainReq()->isLLSC()) {
         if (load_inst->mdpPredStrictWait) {
-            // Strict wait: all prior store addresses must be ready.
-            if (load_inst->sqIt.idx() > storeCompletedIdx + 1) {
-                const size_t required =
-                    load_inst->sqIt.idx() ? (load_inst->sqIt.idx() - 1) : 0;
+            // sqIt saved end() at load insertion, one past the last older
+            // store. Offload can advance head() ahead of storeCompletedIdx.
+            const size_t required = load_inst->sqIt.idx() - 1;
+            if (required >= storeQueue.head() && required > storeCompletedIdx) {
                 DPRINTF(LoadPipeline,
                         "Load[sn:%llu] MDP strict wait, storeCompletedIdx=%lu, required>=%lu\n",
                         load_inst->seqNum, storeCompletedIdx, required);
