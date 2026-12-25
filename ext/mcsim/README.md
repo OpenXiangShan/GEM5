@@ -73,3 +73,9 @@ RTL 的 `MCSIM_CPU_FREQ_MHZ` 要与 GEM5 的 [`cpu_freq_mhz`](../../src/mem/mcsi
 记录模型版本、库哈希、时钟、checkpoint 和测量窗口，方便复现。同一版 MCSim 可以让两边
 使用相同的内存控制器模型，但 GEM5 和 RTL 的 cache、预取和总线仍可能送出不同的请求流，
 所以 IPC 不一定相同。DRAMsim3 还使用独立的 DDR 时序和地址映射配置。
+
+`diagnostic/DRAMsim3-MCSim-primary-aligned.ini` 是性能归因用的 DRAMsim3 对照配置，匹配
+MCSim 的 2 channel、地址字段顺序，以及 tCK/CL/tRCD/tRP 等主要时序。可用
+`--dramsim3-ini=ext/mcsim/diagnostic/DRAMsim3-MCSim-primary-aligned.ini` 运行。它用于区分
+主要配置差异的影响，不会改变 DRAMsim3 默认值；MCSim 与 DRAMsim3 的刷新实现、控制器调度
+和读返回流水线仍不同，因此这不是两个模型的完全等价配置。
