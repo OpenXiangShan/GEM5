@@ -999,6 +999,7 @@ InstructionQueue::rescheduleMemInst(const DynInstPtr &resched_inst)
     // Reset DTB translation state
     resched_inst->translationStarted(false);
     resched_inst->translationCompleted(false);
+    resched_inst->translationReplayReady(false);
 
     resched_inst->clearCanIssue();
     memDepUnit[resched_inst->threadNumber].reschedule(resched_inst);
@@ -1058,14 +1059,16 @@ InstructionQueue::getDeferredMemInstToExecute()
 {
     for (ListIt it = deferredMemInsts.begin(); it != deferredMemInsts.end();
          ++it) {
-        if ((*it)->translationCompleted() || (*it)->isSquashed()) {
+        if ((*it)->translationCompleted() || (*it)->translationReplayReady() ||
+            (*it)->isSquashed()) {
             DPRINTF(IQ, "Deferred mem inst [sn:%llu] PC %s is ready to "
                     "execute\n", (*it)->seqNum, (*it)->pcState());
             DynInstPtr mem_inst = std::move(*it);
             deferredMemInsts.erase(it);
             return mem_inst;
         }
-        if (!(*it)->translationCompleted()) {
+        if (!(*it)->translationCompleted() &&
+            !(*it)->translationReplayReady()) {
             DPRINTF(
                 IQ,
                 "Deferred mem inst [sn:%llu] PC %s has not been translated\n",

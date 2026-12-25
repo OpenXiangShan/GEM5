@@ -13,6 +13,7 @@ namespace gem5
 L2CacheWrapper::L2CacheWrapper(const L2CacheWrapperParams &p)
     : ClockedObject(p),
       sendPrefetchEvent([this]{ processSendPrefetchEvent(); }, "SendPrefetchEvent"),
+      stats(this),
       cpu_side_port(p.name + ".cpu_side", *this),
       sliceMask(p.num_slices - 1),
       setMask((p.cache_size / (1 << p.block_bits) / p.cache_assoc / p.num_slices) - 1),
@@ -40,18 +41,46 @@ L2CacheWrapper::L2CacheWrapper(const L2CacheWrapperParams &p)
     for (int i = 0; i < p.num_slices; ++i) {
         slice_cpuside_ports.emplace_back(p.name + ".slice_cpuside_ports." + std::to_string(i), *this, i);
     }
+    pending_prefetch_by_slice.resize(p.num_slices);
+    prefetch_blocked_by_slice.assign(p.num_slices, false);
+    prefetch_granted_by_slice.assign(p.num_slices, false);
     if (prefetcher) {
         prefetcher->setParentInfo(system, getProbeManager(), &sliced_cache_accessor, 1 << block_bits);
         prefetcher->setPacketReadyCallback(
             [this](Tick ready) { scheduleSendPrefetch(ready); });
+        prefetcher->setPacketAdmissionCallback([this](Addr addr) {
+            return !prefetch_granted_by_slice[getSliceId(addr)];
+        });
     }
+}
+
+L2CacheWrapper::L2CacheWrapperStats::L2CacheWrapperStats(
+    statistics::Group *parent)
+    : statistics::Group(parent),
+      ADD_STAT(prefetchQueueEnqueues, statistics::units::Count::get(),
+               "Prefetch candidates enqueued into per-slice cover queues"),
+      ADD_STAT(prefetchQueueOverwrites, statistics::units::Count::get(),
+               "Oldest prefetch candidates overwritten in full per-slice queues"),
+      ADD_STAT(prefetchSliceBlocked, statistics::units::Count::get(),
+               "Prefetch sends rejected by a slice")
+{
 }
 
 bool
 L2CacheWrapper::needPrefetch()
 {
-    return prefetcher && (prefetcher->nextPrefetchReadyTime() != MaxTick ||
-                          outstanding_prefetch) && !prefetch_blocked;
+    const bool has_sendable_buffered_request = [&] {
+        for (PortID i = 0; i < pending_prefetch_by_slice.size(); ++i) {
+            if (!pending_prefetch_by_slice[i].empty() &&
+                !prefetch_blocked_by_slice[i] &&
+                !upper_req_blocked) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    return has_sendable_buffered_request ||
+        (prefetcher && prefetcher->nextPrefetchReadyTime() != MaxTick);
 }
 
 void
@@ -60,11 +89,25 @@ L2CacheWrapper::scheduleSendPrefetch(Tick ready)
     if (!needPrefetch())
         return;
 
-    Tick nextReady = outstanding_prefetch ? curTick() :
-        prefetcher->nextPrefetchReadyTime();
+    Tick nextReady = prefetcher ? prefetcher->nextPrefetchReadyTime() : MaxTick;
+    for (PortID i = 0; i < pending_prefetch_by_slice.size(); ++i) {
+        if (!pending_prefetch_by_slice[i].empty() &&
+            !prefetch_blocked_by_slice[i] &&
+            !upper_req_blocked) {
+            nextReady = std::min(nextReady, curTick());
+        }
+    }
     if (ready != MaxTick)
         nextReady = std::min(nextReady, ready);
-    const Tick sendTick = std::max(nextCycleLastTick(), nextReady);
+    Tick sendTick = std::max(nextCycleLastTick(), nextReady);
+    if (prefetcher) {
+        const Tick deadline = prefetcher->nextPrefetchDeadline();
+        // Sample clocked prefetch outputs in their current cycle. Repeated
+        // readiness notifications must not postpone this sampling forever.
+        // A losing CDP pulse expires; a BOP request can remain pending.
+        if (deadline > curTick())
+            sendTick = std::min(sendTick, deadline);
+    }
 
     if (!sendPrefetchEvent.scheduled())
         schedule(sendPrefetchEvent, sendTick);
@@ -75,34 +118,53 @@ L2CacheWrapper::scheduleSendPrefetch(Tick ready)
 void
 L2CacheWrapper::processSendPrefetchEvent()
 {
-    if (prefetch_blocked) {
-        return;
+    std::fill(prefetch_granted_by_slice.begin(),
+              prefetch_granted_by_slice.end(), false);
+    // Drain all candidates ready this cycle into bank-local overwrite queues.
+    // A full queue replaces its oldest candidate, matching the RTL cover queue.
+    const size_t max_drain = pending_prefetch_by_slice.size() *
+                             PrefetchQueueCapacity;
+    size_t drained = 0;
+    while (prefetcher && prefetcher->hasPendingPacket() &&
+           prefetcher->nextPrefetchReadyTime() <= curTick() &&
+           drained < max_drain) {
+        PacketPtr pkt = prefetcher->getPacket();
+        if (!pkt) {
+            break;
+        }
+        const auto slice_id = getSliceId(pkt->getAddr());
+        auto &queue = pending_prefetch_by_slice[slice_id];
+        if (queue.size() == PrefetchQueueCapacity) {
+            delete queue.front();
+            queue.pop_front();
+            stats.prefetchQueueOverwrites++;
+        }
+        queue.push_back(pkt);
+        // Receiver/BOP outputs have priority over a simultaneous CDP pulse
+        // targeting this bank, even though the cover queue can overwrite.
+        prefetch_granted_by_slice[slice_id] = true;
+        stats.prefetchQueueEnqueues++;
+        ++drained;
     }
 
-    if (!outstanding_prefetch && prefetcher && prefetcher->hasPendingPacket() &&
-        prefetcher->nextPrefetchReadyTime() <= curTick()) {
-        outstanding_prefetch = prefetcher->getPacket();
+    // Each slice arbitrates its own head independently. A rejected PF stalls
+    // only that slice; other banks can continue to accept prefetches and demand.
+    for (PortID slice_id = 0; slice_id < pending_prefetch_by_slice.size();
+         ++slice_id) {
+        auto &queue = pending_prefetch_by_slice[slice_id];
+        if (queue.empty() || prefetch_blocked_by_slice[slice_id] ||
+            upper_req_blocked) {
+            continue;
+        }
+
+        PacketPtr pkt = queue.front();
+        if (slice_cpuside_ports[slice_id].sendTimingReq(pkt)) {
+            queue.pop_front();
+        } else {
+            prefetch_blocked_by_slice[slice_id] = true;
+            stats.prefetchSliceBlocked++;
+        }
     }
-
-    if (!outstanding_prefetch) {
-        scheduleSendPrefetch();
-        return;
-    }
-
-    auto pkt = outstanding_prefetch;
-
-    auto slice_id = getSliceId(pkt->getAddr());
-
-    if (upper_req_blocked) {
-        DPRINTF(L2CacheWrapper, "Upper req is blocked, dropping prefetch for addr %#x\n", pkt->getAddr());
-        return;
-    }
-
-    prefetch_blocked = !slice_cpuside_ports[slice_id].sendTimingReq(pkt);
-    if (prefetch_blocked) {
-        return;
-    }
-    outstanding_prefetch = nullptr;
     scheduleSendPrefetch();
 }
 
@@ -155,9 +217,12 @@ L2CacheWrapper::CPUSidePort::recvTimingReq(PacketPtr pkt)
     auto slice_id = owner.getSliceId(pkt->getAddr());
     DPRINTF(L2CacheWrapper, "Got timing req for addr %#x, routing to slice %d\n", pkt->getAddr(), slice_id);
 
-    if (owner.prefetch_blocked || !owner.slice_cpuside_ports[slice_id].sendTimingReq(pkt)) {
+    if (owner.upper_req_blocked ||
+        owner.prefetch_blocked_by_slice[slice_id] ||
+        !owner.slice_cpuside_ports[slice_id].sendTimingReq(pkt)) {
         DPRINTF(L2CacheWrapper, "Slice %d is busy, blocking CPU side\n", slice_id);
         owner.upper_req_blocked = true;
+        owner.upper_req_blocked_slice = slice_id;
         return false;
     }
 
@@ -237,14 +302,16 @@ L2CacheWrapper::SliceCPUSidePort::recvTimingResp(PacketPtr pkt)
 void
 L2CacheWrapper::SliceCPUSidePort::recvReqRetry()
 {
-    assert(owner.prefetch_blocked || owner.upper_req_blocked);
+    assert(owner.prefetch_blocked_by_slice[id] ||
+           (owner.upper_req_blocked && owner.upper_req_blocked_slice == id));
     DPRINTF(L2CacheWrapper, "Got retry from slice %d\n", id);
-    if (owner.prefetch_blocked) {
-        owner.prefetch_blocked = false;
+    if (owner.prefetch_blocked_by_slice[id]) {
+        owner.prefetch_blocked_by_slice[id] = false;
         owner.scheduleSendPrefetch();
     }
-    if (owner.upper_req_blocked) {
+    if (owner.upper_req_blocked && owner.upper_req_blocked_slice == id) {
         owner.upper_req_blocked = false;
+        owner.upper_req_blocked_slice = InvalidPortID;
         owner.cpu_side_port.sendRetryReq();
     }
 }

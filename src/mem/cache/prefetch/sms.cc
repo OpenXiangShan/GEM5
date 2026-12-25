@@ -24,6 +24,7 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
       regionSize(p.region_size),
       regionBlks(p.region_size / p.block_size),
       enableTrainFilter(p.enable_train_filter),
+      enableRtlL1Monitor(p.enable_rtl_l1_monitor),
       act(p.act_entries, p.act_entries, p.act_indexing_policy,
           p.act_replacement_policy, ACTEntry(SatCounter8(2, 1))),
       re_act(p.re_act_entries, p.re_act_entries, p.re_act_indexing_policy,
@@ -31,13 +32,16 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
       streamPFAhead(p.stream_pf_ahead),
       pht(p.pht_assoc, p.pht_entries, p.pht_indexing_policy,
           p.pht_replacement_policy,
-          PhtEntry(2 * (regionBlks - 1), SatCounter8(3, 2))),
+          PhtEntry(2 * (regionBlks - 1),
+                   SatCounter8(p.pht_counter_bits,
+                               1U << (p.pht_counter_bits - 1)))),
       phtPFAhead(p.pht_pf_ahead),
       phtPFLevel(std::min(p.pht_pf_level, (int) 3)),
       enableSmsDynamicPrefetchLevel(p.enable_sms_dynamic_prefetch_level),
       smsPhtHighConfThreshold(p.sms_pht_high_conf_threshold),
       smsPhtMediumConfThreshold(p.sms_pht_medium_conf_threshold),
       smsPhtLowConfThreshold(p.sms_pht_low_conf_threshold),
+      smsPhtCounterBits(p.pht_counter_bits),
       stats(this),
       pfBlockLRUFilter(pfFilterSize),
       sms_pfFilter(p.sms_filter_indexing_policy, p.sms_filter_replacement_policy, p.sms_filter_entries,
@@ -91,7 +95,8 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
     assert(isPowerOf2(regionSize));
     assert(regionBlks <= 64);
     assert(phtPFLevel >= 1 && phtPFLevel <= 3);
-    assert(smsPhtHighConfThreshold <= 7);
+    assert(smsPhtCounterBits > 0 && smsPhtCounterBits <= 8);
+    assert(smsPhtHighConfThreshold < (1U << smsPhtCounterBits));
     assert(smsPhtHighConfThreshold >= smsPhtMediumConfThreshold);
     assert(smsPhtMediumConfThreshold >= smsPhtLowConfThreshold);
 
@@ -156,7 +161,8 @@ void
 XSCompositePrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, bool late,
                                  PrefetchSourceType pf_source, bool miss_repeat)
 {
-    bool can_prefetch = !pfi.isWrite() && pfi.hasPC();
+    updateL1MonitorTimers();
+    bool can_prefetch = (!pfi.isWrite() || pfi.isStore()) && pfi.hasPC();
     if (!can_prefetch) {
         return;
     }
@@ -181,12 +187,16 @@ XSCompositePrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<Ad
     Addr pf_tgt_addr = 0;
     bool decr = false;
     bool is_first_64 = false;
+    const bool stream_train = !pfi.isStore() &&
+        (pfi.isCacheMiss() || pfi.isPfFirstHit() ||
+         pfi.isFirstIssueScalarLoad());
+    if (enableXsstream && stream_train) {
+        Xsstream->calculatePrefetch(pfi, addresses, streamlatenum);
+        stats.streamTrainCount++;
+    }
+
     if (pfi.isCacheMiss() || pfi.isPfFirstHit()) {
         assert(!(enableActivepage && enableXsstream));
-        if (enableXsstream) {
-            Xsstream->calculatePrefetch(pfi, addresses, streamlatenum);
-            stats.streamTrainCount++;
-        }
         act_match_entry = actLookup(pfi, is_active_page, enter_new_region, is_first_shot);
         if (enableOpt){
             assert(Opt);
@@ -252,7 +262,8 @@ XSCompositePrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<Ad
 
     Addr stride_pf_addr = 0;
     if (pf_source != PrefetchSourceType::SStream && !is_active_page) {
-        bool use_bop = enableBOP && ((pfi.isPfFirstHit() && (pf_source == PrefetchSourceType::HWP_BOP ||
+        bool use_bop = enableBOP && !pfi.isStore() &&
+                       ((pfi.isPfFirstHit() && (pf_source == PrefetchSourceType::HWP_BOP ||
                                                              pf_source == PrefetchSourceType::IPCP_CPLX ||
                                                              pf_source == PrefetchSourceType::Berti)) ||
                                      pfi.isCacheMiss());
@@ -290,7 +301,7 @@ XSCompositePrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<Ad
                          pf_source == PrefetchSourceType::SPht || pf_source == PrefetchSourceType::IPCP_CPLX ||
                          pf_source == PrefetchSourceType::SPP || pf_source == PrefetchSourceType::Berti));
 
-        use_pht &= (!pfi.isStore()) && enablePht;
+        use_pht &= enablePht;
 
         bool trigger_pht = false;
         stride_pf_addr = phtPFAhead ? stride_pf_addr : 0;  // trigger addr sent to pht
@@ -353,6 +364,205 @@ XSCompositePrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<Ad
             learnedBOP->tryAddOffset(learned_bop_offset);
     }
 
+    applyL1Monitor(addresses);
+
+}
+
+XSCompositePrefetcher::L1MonitorState *
+XSCompositePrefetcher::monitorForSource(PrefetchSourceType source)
+{
+    if (source == PrefetchSourceType::SStream) {
+        return &streamMonitor;
+    }
+    if (source == PrefetchSourceType::SStride) {
+        return &strideMonitor;
+    }
+    return nullptr;
+}
+
+void
+XSCompositePrefetcher::pauseL1Monitor(L1MonitorState &state, bool stream)
+{
+    if (!state.enabled) {
+        return;
+    }
+    state.enabled = false;
+    state.disabledCycle = curCycle();
+    if (stream) {
+        stats.streamMonitorPauses++;
+    } else {
+        stats.strideMonitorPauses++;
+    }
+}
+
+void
+XSCompositePrefetcher::updateL1MonitorTimers()
+{
+    if (!enableRtlL1Monitor) {
+        return;
+    }
+    const auto now = curCycle();
+    const auto update = [this, now](L1MonitorState &state, bool stream) {
+        if (!state.enabled && now - state.disabledCycle >= 100000) {
+            state.enabled = true;
+            if (stream) {
+                stats.streamMonitorResumes++;
+            } else {
+                stats.strideMonitorResumes++;
+            }
+        }
+    };
+    update(streamMonitor, true);
+    update(strideMonitor, false);
+}
+
+void
+XSCompositePrefetcher::updateL1MonitorTimely(L1MonitorState &state,
+                                             bool stream)
+{
+    if (state.totalPrefetch < 1000 && state.lateInCache < 1000) {
+        return;
+    }
+    // RTL gives the late-MSHR branch priority, but only adjusts depth there.
+    // Its current fixed-depth override leaves that branch with no pause.
+    if (state.lateInMshr < 200 && state.lateInCache >= 900) {
+        pauseL1Monitor(state, stream);
+    }
+    state.totalPrefetch = 0;
+    state.lateInCache = 0;
+    state.lateInMshr = 0;
+}
+
+void
+XSCompositePrefetcher::updateL1MonitorValidity(L1MonitorState &state,
+                                               bool stream)
+{
+    const uint64_t interval = stream ? 1000 : 800;
+    const uint64_t disableThreshold = stream ? 900 : 700;
+    if (state.hitInCache + state.useless < interval) {
+        return;
+    }
+    if (state.useless >= disableThreshold) {
+        pauseL1Monitor(state, stream);
+    }
+    state.hitInCache = 0;
+    state.useless = 0;
+}
+
+void
+XSCompositePrefetcher::recordL1MonitorIssue(PrefetchSourceType source)
+{
+    updateL1MonitorTimers();
+    if (!enableRtlL1Monitor) {
+        return;
+    }
+    if (auto *state = monitorForSource(source)) {
+        ++state->totalPrefetch;
+        updateL1MonitorTimely(*state, source == PrefetchSourceType::SStream);
+    }
+}
+
+void
+XSCompositePrefetcher::applyL1Monitor(std::vector<AddrPriority> &addresses)
+{
+    if (!enableRtlL1Monitor) {
+        return;
+    }
+    addresses.erase(std::remove_if(addresses.begin(), addresses.end(),
+        [this](const AddrPriority &candidate) {
+            const bool stream = candidate.pfSource == PrefetchSourceType::SStream;
+            const bool stride = candidate.pfSource == PrefetchSourceType::SStride;
+            if (!stream && !stride) {
+                return false;
+            }
+            const auto &state = stream ? streamMonitor : strideMonitor;
+            if (state.enabled) {
+                return false;
+            }
+            if (stream) {
+                stats.streamMonitorGated++;
+            } else {
+                stats.strideMonitorGated++;
+            }
+            return true;
+        }), addresses.end());
+}
+
+void
+XSCompositePrefetcher::recordIssuedPrefetch(PrefetchSourceType source)
+{
+    Queued::recordIssuedPrefetch(source);
+    recordL1MonitorIssue(source);
+}
+
+void
+XSCompositePrefetcher::recordIssuedPrefetch(const PacketPtr &pkt)
+{
+    Queued::recordIssuedPrefetch(pkt);
+    PrefetchSourceType source = PrefetchSourceType::PF_NONE;
+    if (pkt && pkt->req) {
+        source = pkt->req->hasXsMetadata() ?
+            pkt->req->getXsMetadata().prefetchSource : pkt->getPFSource();
+    }
+    recordL1MonitorIssue(source);
+}
+
+void
+XSCompositePrefetcher::pfHitInCache(PrefetchSourceType source)
+{
+    Queued::pfHitInCache(source);
+    updateL1MonitorTimers();
+    if (enableRtlL1Monitor) {
+        if (auto *state = monitorForSource(source)) {
+            ++state->lateInCache;
+            updateL1MonitorTimely(*state,
+                source == PrefetchSourceType::SStream);
+        }
+    }
+}
+
+void
+XSCompositePrefetcher::pfHitInMSHR(PrefetchSourceType source)
+{
+    Queued::pfHitInMSHR(source);
+    updateL1MonitorTimers();
+    if (enableRtlL1Monitor) {
+        if (auto *state = monitorForSource(source)) {
+            ++state->lateInMshr;
+            updateL1MonitorTimely(*state,
+                source == PrefetchSourceType::SStream);
+        }
+    }
+}
+
+void
+XSCompositePrefetcher::notifyPrefetchUseful(PrefetchSourceType source)
+{
+    Queued::notifyPrefetchUseful(source);
+    updateL1MonitorTimers();
+    if (enableRtlL1Monitor) {
+        if (auto *state = monitorForSource(source)) {
+            ++state->hitInCache;
+            updateL1MonitorValidity(*state,
+                source == PrefetchSourceType::SStream);
+        }
+    }
+}
+
+void
+XSCompositePrefetcher::prefetchUnused(Addr paddr,
+                                      PrefetchSourceType source)
+{
+    Queued::prefetchUnused(source);
+    updateL1MonitorTimers();
+    if (!enableRtlL1Monitor) {
+        return;
+    }
+    if (auto *state = monitorForSource(source)) {
+        ++state->useless;
+        updateL1MonitorValidity(*state,
+            source == PrefetchSourceType::SStream);
+    }
 }
 
 XSCompositePrefetcher::ACTEntry *
@@ -1096,7 +1306,19 @@ XSCompositePrefetcher::XSCompositeStats::XSCompositeStats(statistics::Group *par
       ADD_STAT(smsPhtIssuedL3, statistics::units::Count::get(),
                "SMS PHT candidates classified to L3"),
       ADD_STAT(smsPhtFiltered, statistics::units::Count::get(),
-               "SMS PHT candidates rejected by confidence policy")
+               "SMS PHT candidates rejected by confidence policy"),
+      ADD_STAT(streamMonitorPauses, statistics::units::Count::get(),
+               "RTL-aligned Stream monitor pause events"),
+      ADD_STAT(strideMonitorPauses, statistics::units::Count::get(),
+               "RTL-aligned Stride monitor pause events"),
+      ADD_STAT(streamMonitorResumes, statistics::units::Count::get(),
+               "RTL-aligned Stream monitor resumes"),
+      ADD_STAT(strideMonitorResumes, statistics::units::Count::get(),
+               "RTL-aligned Stride monitor resumes"),
+      ADD_STAT(streamMonitorGated, statistics::units::Count::get(),
+               "Stream requests gated while monitor is paused"),
+      ADD_STAT(strideMonitorGated, statistics::units::Count::get(),
+               "Stride requests gated while monitor is paused")
 {
 }
 

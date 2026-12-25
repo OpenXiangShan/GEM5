@@ -85,6 +85,8 @@ class BOP : public Queued
         const unsigned int delayTicks;
         /** Cross page parameters */
         const bool crossPage;
+        /** Train and generate candidates using the physical address. */
+        const bool usePhysicalAddresses;
         /** Adapt Bop Offset */
         const bool enableAdaptOffset;
 
@@ -302,6 +304,11 @@ class BOP : public Queued
 
         bool sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriority> &addresses, int prio,
                               PrefetchSourceType src);
+
+        Addr trainingAddress(const PrefetchInfo &pfi) const
+        {
+            return usePhysicalAddresses ? pfi.getPaddr() : pfi.getAddr();
+        }
 
         struct BopStats : public statistics::Group
         {

@@ -128,7 +128,8 @@ class Base : public ClockedObject
             if (this != &other) {
                 delete pkt;
                 pkt = other.pkt ? new Packet(other.pkt, false, false) : nullptr;
-                pfi_old = std::make_unique<PrefetchInfo_old>(*(other.pfi_old));
+                pfi_old = other.pfi_old ?
+                    std::make_unique<PrefetchInfo_old>(*other.pfi_old) : nullptr;
                 pfSourceType = other.pfSourceType;
             }
             return *this;
@@ -1065,11 +1066,20 @@ class Base : public ClockedObject
         packetReady = std::move(callback);
     }
 
+    // The sliced wrapper supplies the bank-local admission decision for
+    // prefetchers whose output can lose arbitration and must be replayed.
+    virtual void setPacketAdmissionCallback(std::function<bool(Addr)> callback)
+    {}
+
     virtual PacketPtr getPacket() = 0;
 
     virtual bool hasPendingPacket() = 0;
 
     virtual Tick nextPrefetchReadyTime() const = 0;
+
+    // Most queues hold their output indefinitely. A pulsed hardware output
+    // can instead require the wrapper to arbitrate before the next edge.
+    virtual Tick nextPrefetchDeadline() const { return MaxTick; }
 
     virtual void recvPrefetchFromCache(const PacketPtr &pkt) {}
 

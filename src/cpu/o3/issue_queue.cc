@@ -1748,6 +1748,7 @@ Scheduler::Scheduler(const SchedulerParams& params)
     int maxRdTypePortId = 0;
     int maxWrTypePortId = 0;
     int nextLoadPipeId = 0;
+    int nextStorePipeId = 0;
     for (int i = 0; i < issueQues.size(); i++) {
         issueQues[i]->setIQID(i);
         issueQues[i]->scheduler = this;
@@ -1785,6 +1786,10 @@ Scheduler::Scheduler(const SchedulerParams& params)
                  issueQues[i]->numLoadPipe);
         if (iq_load_ports > 0) {
             issueQues[i]->loadPipeId = nextLoadPipeId++;
+        }
+        if (issueQues[i]->numStorePipe > 0) {
+            issueQues[i]->storePipeId = nextStorePipeId;
+            nextStorePipeId += issueQues[i]->numStorePipe;
         }
         loadPipeCount += iq_load_ports;
         storePipeCount += iq_store_ports;

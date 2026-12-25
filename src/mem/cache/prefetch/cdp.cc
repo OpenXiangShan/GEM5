@@ -40,6 +40,7 @@
 #include "debug/HWPrefetch.hh"
 #include "debug/WorkerPref.hh"
 #include "mem/cache/base.hh"
+#include "mem/cache/prefetch/cdp_rtl.hh"
 #include "mem/packet.hh"
 #include "mem/packet_access.hh"
 #include "params/CDP.hh"
@@ -57,7 +58,7 @@ CDP::CDP(const CDPParams &p)
     : Queued(p),
       enableCoordinate(p.enable_coordinate),
       depth_threshold(1),
-      degree(3),
+      degree(p.degree),
       useDynamicDegree(p.use_dynamic_degree),
       accuracyThreshold(p.accuracy_threshold),
       useAccuracyDependentAlignment(p.use_accuracy_dependent_alignment),
@@ -79,15 +80,49 @@ CDP::CDP(const CDPParams &p)
 {
     fatal_if(accuracyThreshold < 0.0 || accuracyThreshold > 1.0,
              "CDP accuracy_threshold must be in [0, 1]");
+    fatal_if(p.rtl_read_only && !p.rtl_align,
+             "CDP rtl_read_only requires the RTL pipeline");
 
     for (int i = 0; i < NUM_PF_SOURCES; i++) {
         enable_prf_filter.push_back(false);
     }
     prefetchStatsPtr = &prefetchStats;
-    pfLRUFilter = new boost::compute::detail::lru_cache<Addr, Addr>(128);
+    ownedFilter = std::make_unique<
+        boost::compute::detail::lru_cache<Addr, Addr>>(128);
+    pfLRUFilter = ownedFilter.get();
+    if (p.rtl_align)
+        rtl = std::make_unique<CDPRtl>(*this, p);
     // filterEntryGranularity should be power of 2, and greater than cache block size
     assert((p.filter_entry_granularity % 2) == 0 && p.filter_entry_granularity >= 64);
     assert(filterRegionBlks % 2 == 0);
+}
+
+CDP::~CDP() = default;
+
+void
+CDP::observeRtlAccess(const PacketPtr &pkt, bool miss)
+{
+    if (rtl)
+        rtl->access(pkt, miss);
+}
+
+PacketPtr
+CDP::getRtlPacket()
+{
+    return rtl ? rtl->getPacket() : nullptr;
+}
+
+void
+CDP::setPacketAdmissionCallback(std::function<bool(Addr)> callback)
+{
+    if (rtl)
+        rtl->setOutputAdmission(std::move(callback));
+}
+
+Tick
+CDP::rtlReadyTime() const
+{
+    return rtl ? rtl->readyTime() : MaxTick;
 }
 
 bool
@@ -156,6 +191,8 @@ CDP::CDPStats::CDPStats(statistics::Group *parent)
 void
 CDP::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses)
 {
+    if (rtl)
+        return;
     Addr addr = pfi.getAddr();
     bool miss = pfi.isCacheMiss();
     PrefetchSourceType pf_source = pfi.getXsMetadata().prefetchSource;
@@ -223,6 +260,10 @@ CDP::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addre
 void
 CDP::notifyFill(const PacketPtr &pkt, std::vector<AddrPriority> &addresses)
 {
+    if (rtl) {
+        rtl->fill(pkt);
+        return;
+    }
     // on refill
     notifyWithData(pkt, false, addresses);
 }
@@ -355,6 +396,9 @@ void
 CDP::pfHitNotify(float accuracy, PrefetchSourceType pf_source, const PacketPtr &pkt,
                  std::vector<AddrPriority> &addresses)
 {
+    // RTL detects L2 data, rather than L1 hit sideband data.
+    if (rtl)
+        return;
     if (accuracy < 0.1) {
         enable_prf_filter[pf_source] = true;
     } else {
@@ -479,6 +523,10 @@ CDP::recordUsedPrefetch(Addr addr)
 void
 CDP::recordUnusedPrefetch(Addr addr)
 {
+    if (rtl) {
+        rtl->unused(addr);
+        return;
+    }
     // cache evicts a cdp prefetched block
     // decrement the confidence of related region (-1)
     cdpStats.unusefulInsertFilter++;

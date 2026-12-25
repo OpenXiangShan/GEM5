@@ -36,6 +36,7 @@
 #include <string>
 #include <vector>
 
+#include "arch/riscv/data_ptw.hh"
 #include "arch/riscv/faults.hh"
 #include "arch/riscv/mmu.hh"
 #include "arch/riscv/page_size.hh"
@@ -44,6 +45,7 @@
 #include "arch/riscv/pma_checker.hh"
 #include "arch/riscv/pmp.hh"
 #include "arch/riscv/pra_constants.hh"
+#include "arch/riscv/prefetch_ptw.hh"
 #include "arch/riscv/tlb_replacement_policies/base.hh"
 #include "arch/riscv/tlb_replacement_policies/tree_plru_rp.hh"
 #include "arch/riscv/utility.hh"
@@ -254,6 +256,7 @@ TLB::TLB(const Params &p) :
     BaseTLB(p), is_dtlb(p.is_dtlb),is_L1tlb(p.is_L1tlb),isStage2(p.is_stage2),
     isTheSharedL2(p.is_the_sharedL2),
     enableL1DirectCompression(p.enable_l1_direct_compression),
+    l2SectorRefill(p.l2_sector_refill), l2RefillLatency(p.l2_refill_latency),
     size(p.size),sizeBack(32),
     l2TlbL3Size(p.l2tlb_l3_size),
     l2TlbL2Size(p.l2tlb_l2_size),l2TlbL1Size(p.l2tlb_l1_size),
@@ -280,6 +283,14 @@ TLB::TLB(const Params &p) :
     forwardPre(forwardPreSize),backPre(32),
     l1Replacement(p.replacement_policy, is_L1tlb ? size : 0, size, "L1 TLB")
 {
+    fatal_if(!l2RefillLatency, "L2 refill latency must be positive");
+    if (p.rtl_prefetch_filter) {
+        fatal_if(!is_L1tlb || !is_dtlb || !l2SectorRefill ||
+                     !enableL1DirectCompression || l2RefillLatency != 7,
+                 "Prefetch PTW Filter requires a compressed data L1 TLB, "
+                 "sector refill and the seven-cycle RTL profile");
+        prefetchFilter = std::make_unique<PrefetchPTW>(*this);
+    }
     if (is_L1tlb) {
         DPRINTF(TLBVerbose, "tlb11\n");
         walker = p.walker;
@@ -980,6 +991,106 @@ TLB::L2TLBInsert(Addr vpn, const TlbEntry &entry, int level, int choose, unsigne
     return newEntry;
 }
 
+TLB::~TLB() = default;
+
+bool
+TLB::ownsFilteredPtw(BaseMMU::Translation *translation) const
+{
+    return (prefetchFilter && prefetchFilter->owns(translation)) ||
+           ownsDataPtw(translation);
+}
+
+bool
+TLB::ownsDataPtw(BaseMMU::Translation *translation) const
+{
+    return dataFilter && dataFilter->owns(translation);
+}
+
+void
+TLB::attachDataPtw(DataPTW &filter)
+{
+    fatal_if(prefetchFilter || dataFilter || !is_L1tlb || !is_dtlb ||
+                 !l2SectorRefill || !enableL1DirectCompression ||
+                 l2RefillLatency != 7,
+             "Shared data PTW Filter requires separate compressed data L1s, "
+             "sector refill, seven-cycle profile and no private Filter");
+    dataFilter = &filter;
+}
+
+void
+TLB::attachInstructionPtw(DataPTW &filter, Walker &shared_walker)
+{
+    fatal_if(prefetchFilter || dataFilter || !is_L1tlb || is_dtlb ||
+                 !l2SectorRefill || !enableL1DirectCompression ||
+                 l2RefillLatency != 7,
+             "Shared ITLB PTW requires a compressed instruction L1, "
+             "sector refill and the seven-cycle L2 profile");
+    dataFilter = &filter;
+    walker = &shared_walker;
+}
+
+void
+TLB::attachL2Service(DataPTW &service)
+{
+    auto *shared = sharedL2();
+    assert(shared->isTheSharedL2 && !shared->l2Service);
+    shared->l2Service = &service;
+}
+
+void
+TLB::refillL2TLB(Addr vpn, const TlbEntry &entry, int level, int choose,
+                 unsigned pte_index, bool squashed_update,
+                 uint8_t translate_mode)
+{
+    auto *shared = sharedL2();
+    if (shared->l2Service && translate_mode == direct && !squashed_update) {
+        shared->l2Service->enqueueL2Fill(*shared, vpn, entry, level, choose,
+                                        pte_index);
+        return;
+    }
+    L2TLBInsert(vpn, entry, level, choose, pte_index, squashed_update,
+                translate_mode);
+}
+
+unsigned
+TLB::directL2Latency(BaseMMU::Translation *translation) const
+{
+    // Q -> L1 request register +1 -> Filter issue +2 -> raw L2 response
+    // +5 -> Filter response +6 -> L1 refill +7. Do not add Filter stages
+    // to the old aggregate seven-cycle idle-path delay.
+    return ownsFilteredPtw(translation) ? 3 : l2RefillLatency;
+}
+
+bool
+TLB::captureFilteredRefill(BaseMMU::Translation *translation,
+                            const TlbEntry &entry)
+{
+    return (prefetchFilter && prefetchFilter->capture(translation, entry)) ||
+           (dataFilter && dataFilter->capture(translation, entry));
+}
+
+void
+TLB::startFilteredPtw(const RequestPtr &req, ThreadContext *tc,
+                       BaseMMU::Translation *translation, BaseMMU::Mode mode)
+{
+    assert(ownsFilteredPtw(translation));
+    bool delayed = false;
+    const Fault fault = translate(req, tc, translation, mode, delayed);
+    if (!delayed) {
+        if (walker->ownsDataService(translation)) {
+            walker->deferDataFault(*this, tc, translation, req, mode, fault);
+            return;
+        }
+        // Permission failures follow the L2 query pipeline as well. They
+        // must release their Filter entry instead of stranding a callback.
+        auto *event = new EventFunctionWrapper(
+            [translation, req, tc, mode, fault] {
+                translation->finish(fault, req, tc, mode);
+            }, name() + ".prefetchPtwFault", true);
+        schedule(*event, walker->clockEdge(Cycles(3)));
+    }
+}
+
 void
 TLB::demapPage(Addr vpn, uint64_t asid)
 {
@@ -990,6 +1101,10 @@ TLB::demapPage(Addr vpn, uint64_t asid)
 void
 TLB::demapLocal(Addr vpn, uint64_t asid)
 {
+    if (dataFilter)
+        dataFilter->flush();
+    if (prefetchFilter)
+        prefetchFilter->flush();
     asid &= 0xFFFF;
     DPRINTF(TLB, "L1 demap(vpn=%#x, asid=%#x)\n", vpn, asid);
 
@@ -1118,6 +1233,10 @@ TLB::demapPageL2(Addr vpn, uint64_t asid)
 void
 TLB::flushLocal()
 {
+    if (dataFilter)
+        dataFilter->flush();
+    if (prefetchFilter)
+        prefetchFilter->flush();
     for (size_t i = 0; i < size; i++) {
         if (tlb[i].trieHandle)
             remove(i);
@@ -1579,6 +1698,34 @@ TLB::buildL1CompressedEntry(Addr vaddr, const TlbEntry &base_entry,
 }
 
 bool
+TLB::snapshotL2SectorRefill(Addr vaddr, const TlbEntry &entry,
+                           uint8_t translateMode, TlbEntry &refill) const
+{
+    if (!l2SectorRefill || !enableL1DirectCompression ||
+        translateMode != direct || entry.level != 0 || !is_L1tlb)
+        return false;
+
+    auto *shared = static_cast<TLB *>(nextLevel());
+    if (!shared)
+        return false;
+    const Addr base = l1CompressedBlockBase(vaddr);
+    std::array<PTE, l2tlbLineSize> ptes;
+    // Capture the resident SRAM line now, before another request can evict
+    // it. Raw trie reads neither update replacement nor count lookups.
+    for (unsigned i = 0; i < ptes.size(); ++i) {
+        const auto *pte = shared->trieL2L0.lookup(
+            buildKey(base + (Addr(i) << PageShift), entry.asid, direct));
+        if (!pte || pte->level != 0)
+            return false;
+        ptes[i] = pte->pte;
+    }
+    if (!buildL1CompressedEntry(vaddr, entry, ptes, direct, 0, refill))
+        return false;
+    refill.trieHandle = nullptr;
+    return true;
+}
+
+bool
 TLB::buildSingleL1CompressedEntry(Addr vaddr, const TlbEntry &base_entry,
                                   uint8_t translateMode,
                                   TlbEntry &compressed_entry) const
@@ -1850,12 +1997,21 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
         if (fault == NoFault) {
             paddr = e_l2tlb->paddr << PageShift | (vaddr & mask(e_l2tlb->logBytes));
             walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, paddr, *e_l2tlb,
-                                       direct, captureTranslationContext(tc, req, mode), 1);
+                                       direct, captureTranslationContext(tc, req, mode), directL2Latency(translation),
+                                       from_miss_queue);
             delayed = true;
             return std::make_pair(true, fault);
         }
     } else {
-        if (translation != nullptr && !from_miss_queue && !is_prefetch &&
+        if (walker->ownsDataService(translation)) {
+            walker->deferDataMiss(*this, tc, translation, req, mode,
+                                  e_l2tlb->pte.ppn, level, true,
+                                  from_miss_queue);
+            delayed = true;
+            return std::make_pair(true, fault);
+        }
+        if (translation != nullptr && !from_miss_queue &&
+            (!is_prefetch || walker->limitsPrefetchPtw()) &&
             walker->hasPendingPtwMiss()) {
             walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
             delayed = true;
@@ -1888,7 +2044,14 @@ TLB::retryTimingPtwMiss(ThreadContext *tc,
     req->setgPaddr(0);
     req->setPte(0);
     Fault fault = translate(req, tc, translation, mode, delayed, from_miss_queue);
+    if (walker->ownsDataService(translation) && delayed)
+        return false;
     if (!delayed || fault != NoFault) {
+        if (walker->ownsDataService(translation) && !delayed) {
+            walker->deferDataFault(*this, tc, translation, req, mode, fault,
+                                    from_miss_queue);
+            return true;
+        }
         translation->finish(fault, req, tc, mode);
         return true;
     }
@@ -2281,7 +2444,8 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
                 return createPagefault(vaddr, gpaddr_check, mode, true);
             }
         }
-        if (translation != nullptr && !from_miss_queue && !is_prefetch &&
+        if (translation != nullptr && !from_miss_queue &&
+            (!is_prefetch || walker->limitsPrefetchPtw()) &&
             walker->hasPendingPtwMiss()) {
             walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
             delayed = true;
@@ -2339,8 +2503,16 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
     TlbEntry *forward_pre[L_L2SUM] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     TlbEntry *back_pre[L_L2SUM] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     const bool is_prefetch = req->isPrefetch();
-    e[0] = lookup(vaddr, satp.asid, mode, false, true, direct, is_prefetch);
-    if (!is_prefetch) {
+    const bool filtered = ownsFilteredPtw(translation);
+    e[0] = filtered ? nullptr :
+        lookup(vaddr, satp.asid, mode, false, true, direct, is_prefetch);
+    if (!e[0] && !filtered && prefetchFilter && translation &&
+        is_prefetch && PrefetchPTW::port(req)) {
+        prefetchFilter->enqueue(req, tc, translation, mode);
+        delayed = true;
+        return NoFault;
+    }
+    if (!is_prefetch && !filtered) {
         if (e[0]) {
             stats.l1InitialLookupHits++;
             if (e[0]->isCompressed)
@@ -2348,6 +2520,11 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
         } else {
             stats.l1InitialLookupMisses++;
         }
+    }
+    if (!e[0] && !filtered && dataFilter && translation) {
+        dataFilter->enqueue(*this, req, tc, translation, mode);
+        delayed = true;
+        return NoFault;
     }
     Addr paddr = 0;
     Fault fault = NoFault;
@@ -2431,7 +2608,8 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
                     DPRINTF(TLBVerbosel2, "vaddr %#x,paddr %#x,pc %#x\n", vaddr, paddr, req->getPC());
                     walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, paddr,
                                                *e[L_L2L0], direct,
-                                               captureTranslationContext(tc, req, mode), 1);
+                                               captureTranslationContext(tc, req, mode), directL2Latency(translation),
+                                               from_miss_queue);
                     DPRINTF(TLBVerbosel2, "finish Schedule\n");
                     delayed = true;
                     if ((forward_pre_block != vaddr_block) && (!forward_pre[L_L2L0])
@@ -2539,7 +2717,14 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
             if (traceFlag)
                 DPRINTF(TLBtrace, "tlb miss vaddr %#x pc %#x\n", vaddr_trace, req->getPC());
             int walk_level = satp.mode == AddrXlateMode::SV48 ? 3 : 2;
-            if (translation != nullptr && !from_miss_queue && !is_prefetch &&
+            if (walker->ownsDataService(translation)) {
+                walker->deferDataMiss(*this, tc, translation, req, mode, 0,
+                                      walk_level, false, from_miss_queue);
+                delayed = true;
+                return fault;
+            }
+            if (translation != nullptr && !from_miss_queue &&
+                (!is_prefetch || walker->limitsPrefetchPtw()) &&
                 walker->hasPendingPtwMiss()) {
                 walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
                 delayed = true;
@@ -2583,6 +2768,12 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
 
 
     if (fault != NoFault) {
+        if (ownsDataPtw(translation)) {
+            TlbEntry refill;
+            const bool sector = snapshotL2SectorRefill(vaddr, *e[0],
+                                                       direct, refill);
+            captureFilteredRefill(translation, sector ? refill : *e[0]);
+        }
         // if we want to write and it isn't writable, do a page table walk
         // again to update the dirty flag.
         //change update a/d not need to do a pagetable walker
@@ -2849,12 +3040,26 @@ TLB::translateTiming(const RequestPtr &req, ThreadContext *tc,
 {
     bool delayed;
     assert(translation);
+    if (prefetchFilter)
+        prefetchFilter->recordLookup(req);
+    if (dataFilter && !dataFilter->recordLookup(*this, req, tc, translation,
+                                                 mode)) {
+        translation->markDelayed();
+        return;
+    }
     Fault fault = translate(req, tc, translation, mode, delayed);
     if (!delayed){
         translation->finish(fault, req, tc, mode);
     }
     else
         translation->markDelayed();
+}
+
+bool
+TLB::timingRequestReady(const RequestPtr &req)
+{
+    return (!prefetchFilter || prefetchFilter->lookupReady(req)) &&
+           (!dataFilter || dataFilter->lookupReady(*this, req));
 }
 
 void

@@ -35,6 +35,7 @@
 #include <array>
 #include <cstdint>
 #include <list>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -66,6 +67,8 @@ namespace RiscvISA {
 
 class TlbReplacementPolicy;
 class Walker;
+class PrefetchPTW;
+class DataPTW;
 
 class TLB : public BaseTLB
 {
@@ -77,6 +80,8 @@ class TLB : public BaseTLB
     bool isStage2;
     bool isTheSharedL2;
     bool enableL1DirectCompression;
+    const bool l2SectorRefill;
+    const unsigned l2RefillLatency;
     size_t size;
     size_t sizeBack;
     size_t l2TlbL3Size;
@@ -125,6 +130,9 @@ class TLB : public BaseTLB
     Walker *walker;
 
     uint64_t translationGen = 0;
+    std::unique_ptr<PrefetchPTW> prefetchFilter;
+    DataPTW *dataFilter = nullptr;
+    DataPTW *l2Service = nullptr;
 
     struct TlbStats : public statistics::Group
     {
@@ -262,6 +270,7 @@ class TLB : public BaseTLB
   public:
     typedef RiscvTLBParams Params;
     TLB(const Params &p);
+    ~TLB() override;
 
     Walker *getWalker();
 
@@ -325,6 +334,23 @@ class TLB : public BaseTLB
                                       uint8_t translateMode,
                                       TlbEntry &compressed_entry) const;
     bool isL1DirectCompressionEnabled() const { return enableL1DirectCompression; }
+    unsigned directL2Latency(BaseMMU::Translation *translation) const;
+    bool ownsFilteredPtw(BaseMMU::Translation *translation) const;
+    bool ownsDataPtw(BaseMMU::Translation *translation) const;
+    void attachDataPtw(DataPTW &filter);
+    void attachInstructionPtw(DataPTW &filter, Walker &shared_walker);
+    void attachL2Service(DataPTW &service);
+    void refillL2TLB(Addr vpn, const TlbEntry &entry, int level, int choose,
+                     unsigned pte_index, bool squashed_update,
+                     uint8_t translate_mode);
+    bool captureFilteredRefill(BaseMMU::Translation *translation,
+                                const TlbEntry &entry);
+    void startFilteredPtw(const RequestPtr &req, ThreadContext *tc,
+                          BaseMMU::Translation *translation,
+                          BaseMMU::Mode mode);
+    bool snapshotL2SectorRefill(Addr vaddr, const TlbEntry &entry,
+                               uint8_t translateMode,
+                               TlbEntry &refill) const;
     Addr translateWithTLB(Addr vaddr, uint16_t asid, BaseMMU::Mode mode, uint8_t translateMode);
     void recordL1CompressionPotential(Addr vaddr, PTE base_pte,
                                       const std::array<PTE, l2tlbLineSize> &ptes,
@@ -352,6 +378,7 @@ class TLB : public BaseTLB
     void translateTiming(const RequestPtr &req, ThreadContext *tc,
                          BaseMMU::Translation *translation,
                          BaseMMU::Mode mode) override;
+    bool timingRequestReady(const RequestPtr &req) override;
     void configVmodeInTLB(const RequestPtr &req, ThreadContext *tc,
                       BaseMMU::Mode mode);
     void configFunctional(const RequestPtr &req, ThreadContext *tc,

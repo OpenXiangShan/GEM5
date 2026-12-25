@@ -27,7 +27,8 @@ L2CompositeWithWorkerPrefetcher::L2CompositeWithWorkerPrefetcher(const L2Composi
       enableDespacitoStream(p.enable_despacito_stream),
       lldp(dynamic_cast<LLDPrefetcher *>(p.lldp)),
       enableLLDP(p.enable_lldp),
-      offloadLowAccuracy(p.offload_low_accuracy)
+      offloadLowAccuracy(p.offload_low_accuracy),
+      rtlTlbPort(p.rtl_tlb_port), tlbPortStats(this)
 {
     setSharedFilterContextQualified(true);
     cdp->setSharedFilterContextQualified(true);
@@ -42,6 +43,54 @@ L2CompositeWithWorkerPrefetcher::L2CompositeWithWorkerPrefetcher(const L2Composi
     despacitoStream->filter = &pfLRUFilter;
     assert(lldp);
     cdp->parentRid = p.sys->getRequestorId(this);
+    cdp->setRtlTlbArbiter([this] { return grantCdpTranslation(); });
+    if (p.rtl_bop_buffer && cdp->rtlEnabled())
+        bopRtl = std::make_unique<BOPRtl>(*this);
+}
+
+void
+L2CompositeWithWorkerPrefetcher::insert(const PacketPtr &pkt,
+    PrefetchInfo &new_pfi, const AddrPriority &addr_prio)
+{
+    if (bopRtl && addr_prio.pfSource == PrefetchSourceType::HWP_BOP) {
+        bopRtl->insert(pkt, addr_prio.addr);
+        return;
+    }
+    Queued::insert(pkt, new_pfi, addr_prio);
+}
+
+L2CompositeWithWorkerPrefetcher::TlbPortStats::TlbPortStats(
+    statistics::Group *parent)
+    : statistics::Group(parent, "rtlTlbPort"),
+      ADD_STAT(queuedGrants, statistics::units::Count::get(), "Queued L2 TLB grants"),
+      ADD_STAT(cdpGrants, statistics::units::Count::get(), "CDP L2 TLB grants"),
+      ADD_STAT(queuedStalls, statistics::units::Count::get(), "Queued L2 TLB port stalls"),
+      ADD_STAT(cdpStalls, statistics::units::Count::get(), "CDP L2 TLB port stalls")
+{
+}
+
+bool
+L2CompositeWithWorkerPrefetcher::grantQueuedTranslation()
+{
+    if (!rtlTlbPort || !cdp->rtlEnabled())
+        return true;
+    const bool granted = translationPort.grant(uint64_t(curCycle()));
+    (granted ? tlbPortStats.queuedGrants : tlbPortStats.queuedStalls)++;
+    return granted;
+}
+
+bool
+L2CompositeWithWorkerPrefetcher::grantCdpTranslation()
+{
+    if (!rtlTlbPort || !cdp->rtlEnabled())
+        return true;
+    const bool bop_waiting = (bopRtl && bopRtl->wantsTranslation()) ||
+        std::any_of(pfqMissingTranslation.begin(),
+        pfqMissingTranslation.end(),
+        [](const auto &dp) { return !dp.ongoingTranslation; });
+    const bool granted = translationPort.grant(uint64_t(curCycle()), bop_waiting);
+    (granted ? tlbPortStats.cdpGrants : tlbPortStats.cdpStalls)++;
+    return granted;
 }
 
 void
@@ -59,7 +108,8 @@ L2CompositeWithWorkerPrefetcher::addToQueue(std::list<DeferredPacket> &queue, De
     if (&queue == &pfq) {
         // Check whether the cdp prefetch request needs to be filtered out
         if (dpp.pkt->req->getXsMetadata().prefetchSource == PrefetchSourceType::CDP) {
-            if (cdp->needFilter(dpp.pkt->req->getPaddr())) {
+            if (!cdp->rtlEnabled() &&
+                cdp->needFilter(dpp.pkt->req->getPaddr())) {
                 delete dpp.pkt;
                 return;
             }
@@ -79,8 +129,11 @@ L2CompositeWithWorkerPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std:
         cdp->calculatePrefetch(pfi, addresses);
     }
     if (enableBOP) {
-        largeBOP->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::HWP_BOP);
-        smallBOP->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::HWP_BOP);
+        largeBOP->calculatePrefetch(
+            pfi, addresses, late && pf_source == PrefetchSourceType::HWP_BOP);
+        smallBOP->calculatePrefetch(
+            pfi, addresses, late &&
+                pf_source == PrefetchSourceType::HWP_PBOP);
     }
     if (enableDespacitoStream) {
         despacitoStream->calculatePrefetch(pfi, addresses, late && pf_source == PrefetchSourceType::DespacitoStream);
@@ -105,6 +158,14 @@ L2CompositeWithWorkerPrefetcher::rxHint(BaseMMU::Translation *dpp)
     }
     // don't offload or accurate enough
     WorkerPrefetcher::rxHint(dpp);
+}
+
+void
+L2CompositeWithWorkerPrefetcher::probeNotify(const PacketPtr &pkt, bool miss)
+{
+    if (enableCDP && cdp->rtlEnabled())
+        cdp->observeRtlAccess(pkt, miss);
+    CompositeWithWorkerPrefetcher::probeNotify(pkt, miss);
 }
 
 void
@@ -155,6 +216,7 @@ void
 L2CompositeWithWorkerPrefetcher::addTLB(BaseTLB *tlb, bool functional)
 {
     Base::addTLB(tlb, functional);
+    cdp->addTLB(tlb, functional);
     lldp->addTLB(tlb, functional);
 }
 
@@ -167,11 +229,21 @@ L2CompositeWithWorkerPrefetcher::regProbeListeners()
 }
 
 void
+L2CompositeWithWorkerPrefetcher::setPacketAdmissionCallback(
+    std::function<bool(Addr)> callback)
+{
+    bankAdmission = callback;
+    cdp->setPacketAdmissionCallback(std::move(callback));
+}
+
+void
 L2CompositeWithWorkerPrefetcher::setPacketReadyCallback(
     std::function<void(Tick)> callback)
 {
     if (enableLLDP)
         lldp->setPacketReadyCallback(callback);
+    if (enableCDP)
+        cdp->setPacketReadyCallback(callback);
     Base::setPacketReadyCallback(std::move(callback));
 }
 
@@ -179,6 +251,8 @@ bool
 L2CompositeWithWorkerPrefetcher::hasPendingPacket()
 {
     return Queued::hasPendingPacket() ||
+        (bopRtl && bopRtl->readyTime() <= curTick()) ||
+        (enableCDP && cdp->rtlReadyTime() <= curTick()) ||
         (enableLLDP && lldp->hasPendingPacket());
 }
 
@@ -188,22 +262,54 @@ L2CompositeWithWorkerPrefetcher::getPacket()
     const bool lldpReady = enableLLDP &&
         lldp->nextPrefetchReadyTime() <= curTick();
     const bool queuedReady = Queued::nextPrefetchReadyTime() <= curTick();
+    const bool bopReady = bopRtl && bopRtl->readyTime() <= curTick();
+    const bool queuedAdmitted = queuedReady &&
+        (!bopRtl || !bankAdmission ||
+         bankAdmission(pfq.front().pkt->getAddr()));
+    // Receiver hints precede virtual BOP; physical BOP follows it. The
+    // existing queued-source order remains owned by the parent queue.
+    const bool receiverReady = queuedAdmitted &&
+        pfq.front().pkt->req->getPFSource() != PrefetchSourceType::HWP_PBOP;
     if (lldpReady && (!queuedReady || preferLLDP)) {
         preferLLDP = false;
         return lldp->getPacket();
     }
-    if (queuedReady) {
+    if (bopReady && !receiverReady) {
+        if (auto pkt = bopRtl->getPacket())
+            return pkt;
+    }
+    if (queuedAdmitted) {
         preferLLDP = true;
         return Queued::getPacket();
     }
+    if (enableCDP && cdp->rtlReadyTime() <= curTick())
+        return cdp->getRtlPacket();
     return nullptr;
+}
+
+Tick
+L2CompositeWithWorkerPrefetcher::nextPrefetchDeadline() const
+{
+    const auto deadline = [this](Tick ready) {
+        if (ready == MaxTick)
+            return MaxTick;
+        const Tick end = ready + clockPeriod() - 1;
+        // A previous CDP pulse may still be present before its cycle event
+        // clears it. It must not hide a current BOP sampling deadline.
+        return end > curTick() ? end : MaxTick;
+    };
+    return std::min(deadline(enableCDP ? cdp->rtlReadyTime() : MaxTick),
+                    deadline(bopRtl ? bopRtl->readyTime() : MaxTick));
 }
 
 Tick
 L2CompositeWithWorkerPrefetcher::nextPrefetchReadyTime() const
 {
-    const Tick parent = Queued::nextPrefetchReadyTime();
-    return enableLLDP ? std::min(parent, lldp->nextPrefetchReadyTime()) : parent;
+    const Tick parent = std::min(Queued::nextPrefetchReadyTime(),
+        bopRtl ? bopRtl->readyTime() : MaxTick);
+    const Tick cdp_ready = enableCDP ? cdp->rtlReadyTime() : MaxTick;
+    const Tick queued = std::min(parent, cdp_ready);
+    return enableLLDP ? std::min(queued, lldp->nextPrefetchReadyTime()) : queued;
 }
 
 lldp::Hint

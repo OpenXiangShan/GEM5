@@ -76,7 +76,7 @@ Base::PrefetchInfo::PrefetchInfo(PacketPtr pkt, Addr addr, bool miss)
     if (!write && miss) {
         data = nullptr;
         data_ptr = nullptr;
-    } else if (pkt->isStorePFTrain()) {
+    } else if (pkt->isStorePFTrain() || pkt->isMaskedWrite()) {
         data = nullptr;
         data_ptr = nullptr;
     } else {
@@ -104,7 +104,7 @@ Base::PrefetchInfo::PrefetchInfo(
     if (!write && miss) {
         data = nullptr;
         data_ptr = nullptr;
-    } else if (pkt->isStorePFTrain()) {
+    } else if (pkt->isStorePFTrain() || pkt->isMaskedWrite()) {
         data = nullptr;
         data_ptr = nullptr;
     } else {
@@ -543,7 +543,10 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
             squashMark = false;
 
             // TrainFilter: Collect training requests into temporary buffers
-            if (useTrainingBuffer()) {
+            // Store-unit/Sbuffer training packets can lack the XiangShan
+            // metadata that carries the ROB sequence number. They still
+            // train their consumer, but must bypass ROB-order collection.
+            if (useTrainingBuffer() && pkt->req->hasXsMetadata()) {
                 // Extract ROB sequence number from packet metadata
                 InstSeqNum seqNum = getSeqNum(pkt);
                 Addr blockAddr = getBlockAddr(addr);

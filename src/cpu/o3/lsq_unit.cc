@@ -1239,6 +1239,7 @@ LSQUnit::loadSetReplay(DynInstPtr inst, LSQRequest* request, bool dropReqNow)
     // Reset DTB translation state
     inst->translationStarted(false);
     inst->translationCompleted(false);
+    inst->translationReplayReady(false);
     inst->savedRequest = nullptr;
     // clear request in loadQueue
     loadQueue[inst->lqIdx].setRequest(nullptr);
@@ -1255,6 +1256,7 @@ LSQUnit::storeSetReplay(const DynInstPtr& inst, LSQRequest* request)
     inst->effAddrValid(false);
     inst->translationStarted(false);
     inst->translationCompleted(false);
+    inst->translationReplayReady(false);
     inst->savedRequest = nullptr;
     storeQueue[inst->sqIdx].setRequest(nullptr);
     if (inst->memData) {

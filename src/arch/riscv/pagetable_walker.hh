@@ -41,6 +41,8 @@
 
 #include <array>
 #include <deque>
+#include <memory>
+#include <optional>
 #include <vector>
 
 #include "arch/generic/mmu.hh"
@@ -197,6 +199,12 @@ namespace RiscvISA
             TLB::TranslationContext walkContext;
             bool resultStale;
             bool finishing;
+            std::optional<TlbEntry> deferredFilteredRefill;
+            bool dataServiceWalk = false;
+            Tick serviceSendReady = 0;
+            Tick serviceHandoffReady = MaxTick;
+            uint64_t serviceEpoch = 0;
+            int serviceSlot = -1;
 
             Request::Flags tlbflags;
             bool waitingForPtwLevel;
@@ -270,6 +278,7 @@ namespace RiscvISA
             Fault twoStageStepWalk(PacketPtr &write);
             Fault twoStageWalk(PacketPtr &write);
             Fault stepWalk(PacketPtr &write);
+            bool deferFilteredRefill(const TlbEntry &refill);
             void sendPackets();
             void endWalk();
             bool usePtwLevelLimit() const;
@@ -299,6 +308,7 @@ namespace RiscvISA
               BaseMMU::Mode mode;
               Addr paddr;
               TlbEntry entry;
+              bool sectorRefill;
               TLB::TranslationContext context;
         };
         std::list<L2TlbState> L2TLBrequestors;
@@ -310,7 +320,85 @@ namespace RiscvISA
             BaseMMU::Translation *translation;
             RequestPtr req;
             BaseMMU::Mode mode;
+            int serviceLevel = -1;
+            Tick serviceReady = 0;
         };
+
+        struct DataPtwQuery
+        {
+            enum Kind
+            {
+                Hit,
+                Miss,
+                FaultReply
+            };
+            Kind kind;
+            Tick ready;
+            MissQueueEntry request;
+            TLB::TranslationContext context;
+            Fault fault = NoFault;
+            std::optional<TlbEntry> leaf;
+            Addr ppn = 0;
+            int level = -1;
+            bool fromL2 = false;
+            bool replay = false;
+            bool bypassed = false;
+        };
+
+        DataPTW *dataService = nullptr;
+        struct DataServiceStats : public statistics::Group
+        {
+            explicit DataServiceStats(statistics::Group *parent);
+            statistics::Scalar externalRequests;
+            statistics::Scalar cacheQueries;
+            statistics::Scalar cacheHits;
+            statistics::Scalar cacheMisses;
+            statistics::Scalar cacheFaults;
+            statistics::Scalar mqEnqueued;
+            statistics::Scalar mqQueries;
+            statistics::Scalar lowerQueries;
+            statistics::Scalar lowerBlockedCycles;
+            statistics::Scalar internalDropped;
+            statistics::Vector slotAllocations;
+            statistics::Vector sourceReads;
+            statistics::Scalar memoryArbBlockedCycles;
+            statistics::Scalar sourceMaskedCycles;
+            statistics::Scalar responseHolds;
+            statistics::Scalar responseHoldCycles;
+            statistics::Scalar maxHeldResponses;
+            statistics::Scalar mqBlockedCycles;
+            statistics::Scalar arbBlockedCycles;
+            statistics::Scalar pipelineBlockedCycles;
+            statistics::Scalar refillBlockedCycles;
+            statistics::Scalar fullCycles;
+            statistics::Scalar outstandingCycles;
+            statistics::Scalar refills;
+            statistics::Scalar staleQueries;
+            statistics::Scalar maxQueue;
+            statistics::Scalar maxPipeline;
+            statistics::Scalar upperPeak;
+            statistics::Scalar llPeak;
+        };
+        std::unique_ptr<DataServiceStats> dataServiceStats;
+        std::deque<DataPtwQuery> dataQueries;
+        unsigned heldDataResponses = 0;
+        std::array<bool, 6> llSlots{};
+        std::array<Tick, 6> llReleasedAt{{MaxTick, MaxTick, MaxTick,
+                                         MaxTick, MaxTick, MaxTick}};
+        std::array<bool, 7> memorySources{};
+        std::array<Tick, 7> memoryReleasedAt{{MaxTick, MaxTick, MaxTick,
+            MaxTick, MaxTick, MaxTick, MaxTick}};
+        Tick upperReleasedAt = MaxTick;
+        unsigned lastLlMemoryGrant = 0;
+        WalkerState *memoryGrant = nullptr;
+        bool indexedDataSlots() const;
+        int freeDataSlot() const;
+        void releaseDataSlot(int slot);
+        void issueDataMemory();
+        // The three cache stages retain their query snapshots under pressure.
+        bool dataQuerySpace() const { return dataQueries.size() < 3; }
+        bool dataLevelReady(int level) const;
+        void enqueueDataReplay(const DataPtwQuery &query);
 
         friend class WalkerState;
         // State for timing and atomic accesses (need multiple per walker in
@@ -331,6 +419,9 @@ namespace RiscvISA
             statistics::Scalar ptwMemCount;
             statistics::Scalar ptwMemCycle;
             statistics::Formula ptwAvgMemLatency;
+            statistics::Scalar prefetchPtwQueued;
+            statistics::Scalar prefetchPtwLevelBlocked;
+            statistics::Vector ptwLevelPeak;
         } stats;
 
         struct WalkerSenderState : public Packet::SenderState
@@ -338,6 +429,7 @@ namespace RiscvISA
             WalkerState * senderWalk;
             Addr readAddr = 0;
             unsigned readSize = 0;
+            int serviceMemoryId = -1;
             std::vector<std::pair<WalkerState *, PacketPtr>> coalescedReads;
 
             explicit WalkerSenderState(WalkerState *state) : senderWalk(state) {}
@@ -359,7 +451,7 @@ namespace RiscvISA
                                 BaseMMU::Mode mode, Addr paddr,
                                 const TlbEntry &entry, uint8_t translateMode,
                                 const TLB::TranslationContext &context,
-                                int delaytick);
+                                int delaytick, bool replay = false);
 
 
 
@@ -390,6 +482,7 @@ namespace RiscvISA
         bool openNextLine;
         bool autoOpenNextLine;
         bool enablePtwLevelLimit;
+        bool limitPrefetchPtw;
         std::array<unsigned, 4> ptwLevelLimit;
         std::array<unsigned, 4> ptwLevelActive;
         unsigned ptwMissQueueSize;
@@ -407,6 +500,7 @@ namespace RiscvISA
         bool ptwLevelAvailable(WalkerState *state, int level) const;
         bool reservePtwLevel(WalkerState *state, int level);
         void releasePtwLevel(WalkerState *state);
+        bool holdDataResponse(WalkerState *state);
         void retryPtwLevelBlockedStates();
         bool ptwMissQueueHintMatch(const MissQueueEntry &entry,
                                    const TlbEntry &refill_entry,
@@ -449,8 +543,35 @@ namespace RiscvISA
         {
             return !ptwMissQueue.empty() || !ptwMissQueueWaiters.empty();
         }
+        bool limitsPrefetchPtw() const
+        {
+            return enablePtwLevelLimit && limitPrefetchPtw;
+        }
         void notifyTlbRefillHint(const TLB &source, const TlbEntry &entry, uint8_t translateMode);
         void retryPtwMissQueue();
+        void attachDataService(DataPTW &service);
+        bool ownsDataService(BaseMMU::Translation *translation) const;
+        bool internalDataService(BaseMMU::Translation *translation) const;
+        void deferDataMiss(TLB &source, ThreadContext *tc,
+            BaseMMU::Translation *translation, const RequestPtr &req,
+            BaseMMU::Mode mode, Addr ppn, int level, bool from_l2,
+            bool replay);
+        void deferDataFault(TLB &source, ThreadContext *tc,
+            BaseMMU::Translation *translation, const RequestPtr &req,
+            BaseMMU::Mode mode, const Fault &fault, bool replay = false);
+        void advanceDataService();
+        void notifyDataFill(const TlbEntry &entry);
+        bool dataReplayReady() const;
+        void issueDataReplay();
+        bool dataHandoffReady() const;
+        void issueDataHandoff();
+        void releaseDataResponse(int level, int slot = -1);
+        void flushDataSlots();
+        bool dataServiceReady() const { return dataQuerySpace(); }
+        bool dataServicePending() const;
+        void recordDataRequest();
+        void recordDataServiceCycle(unsigned outstanding, bool valid,
+                                    bool refill_busy);
         //bool pre_ptw;
 
       public:
@@ -476,6 +597,7 @@ namespace RiscvISA
             openNextLine(params.open_nextline),
             autoOpenNextLine(true),
             enablePtwLevelLimit(params.enable_ptw_level_limit),
+            limitPrefetchPtw(params.limit_prefetch_ptw),
             ptwLevelLimit({{
                 params.ptw_level0_limit,
                 params.ptw_level1_limit,

@@ -378,7 +378,8 @@ class Queued : public Base
 
     void notify(const PacketPtr &pkt, const PrefetchInfo &pfi) override;
 
-    void insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &addr_prio);
+    virtual void insert(const PacketPtr &pkt, PrefetchInfo &new_pfi,
+                        const AddrPriority &addr_prio);
 
     virtual void calculatePrefetch(const PrefetchInfo &pfi,
                                    std::vector<AddrPriority> &addresses) = 0;
@@ -414,6 +415,7 @@ class Queued : public Base
      * @param max maximum number of translations to perform
      */
     void processMissingTranslations(unsigned max);
+    virtual bool grantQueuedTranslation() { return true; }
 
     virtual bool usePrefetchTlb(PrefetchSourceType source) const;
 

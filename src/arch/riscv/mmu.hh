@@ -39,6 +39,7 @@
 #define __ARCH_RISCV_MMU_HH__
 
 #include "arch/generic/mmu.hh"
+#include "arch/riscv/data_ptw.hh"
 #include "arch/riscv/isa.hh"
 #include "arch/riscv/page_size.hh"
 #include "arch/riscv/pma_checker.hh"
@@ -57,6 +58,7 @@ class MMU : public BaseMMU
     TLB *const stb;
     TLB *const ptb;
     TLB *const sharedL2;
+    std::unique_ptr<DataPTW> dataFilter;
 
     TLB *
     selectL1(const RequestPtr &req, Mode mode) const
@@ -82,7 +84,37 @@ class MMU : public BaseMMU
     MMU(const RiscvMMUParams &p)
       : BaseMMU(p), stb(p.stb), ptb(p.ptb), sharedL2(p.l2_shared),
         pma(p.pma_checker)
-    {}
+    {
+        fatal_if(p.rtl_l2_ptw_service && !p.rtl_data_ptw_filter,
+                 "Shared L2 PTW service requires the data PTW Filters");
+        fatal_if(p.rtl_l2_pte_prefetch && !p.rtl_l2_ptw_service,
+                 "Internal PTE prefetch requires the shared L2 PTW service");
+        fatal_if(p.rtl_l2_ptw_slots && !p.rtl_l2_pte_prefetch,
+                 "Indexed walk slots require the internal PTE service");
+        fatal_if(p.rtl_itlb_ptw_service && !p.rtl_l2_ptw_slots,
+                 "ITLB sharing requires the indexed PTW service");
+        if (p.rtl_data_ptw_filter) {
+            fatal_if(!stb || !ptb,
+                     "Shared data PTW Filter requires separate L1 TLBs");
+            dataFilter = std::make_unique<DataPTW>(
+                *static_cast<TLB *>(dtb), *stb, *ptb,
+                p.rtl_l2_ptw_service, p.rtl_l2_pte_prefetch,
+                p.rtl_l2_ptw_slots,
+                p.rtl_itlb_ptw_service ? static_cast<TLB *>(itb) : nullptr);
+        }
+    }
+
+    void beginInstructionGroup() override
+    {
+        if (dataFilter)
+            dataFilter->beginInstructionGroup();
+    }
+
+    void endInstructionGroup() override
+    {
+        if (dataFilter)
+            dataFilter->endInstructionGroup();
+    }
 
     void demapPage(Addr vaddr, uint64_t asid) override
     {

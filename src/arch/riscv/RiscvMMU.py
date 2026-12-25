@@ -48,6 +48,17 @@ class RiscvMMU(BaseMMU):
     cxx_class = 'gem5::RiscvISA::MMU'
     cxx_header = 'arch/riscv/mmu.hh'
 
+    rtl_data_ptw_filter = Param.Bool(
+        False, "Enable the shared load/store/prefetch PTW Filters and RR")
+    rtl_l2_ptw_service = Param.Bool(
+        False, "Enable finite shared L2 PTW query and replay arbitration")
+    rtl_l2_pte_prefetch = Param.Bool(
+        False, "Enable RTL internal PTE prefetch on the shared L2 service")
+    rtl_l2_ptw_slots = Param.Bool(
+        False, "Enable indexed LL slots and shared PTW memory arbitration")
+    rtl_itlb_ptw_service = Param.Bool(
+        False, "Share the indexed PTW service with ITLB Filter and repeater")
+
     l2_shared = Param.RiscvTLB(RiscvTLBL2(entry_type="unified"),
                                "Shared second-level TLB")
     itb = RiscvTLB(entry_type="instruction",

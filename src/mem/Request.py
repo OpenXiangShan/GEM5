@@ -46,4 +46,5 @@ class PrefetchSourceType(Enum):
         "DespacitoStream",
         "LLDP",
         "FDIP",
+        "HWP_PBOP",
     ]

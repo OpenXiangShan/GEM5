@@ -191,6 +191,13 @@ FDIPPrefetcher::processPendingTranslations()
         if (it == pendingTranslations.end()) {
             break;
         }
+        if (!functionalTLB && !tlb->timingRequestReady(it->req)) {
+            // Keep the bundle pending while the shared ITLB port is busy.
+            // A port conflict is not a translation failure or a stale hint.
+            if (!tlbReqEvent.scheduled())
+                schedule(tlbReqEvent, nextCycle());
+            break;
+        }
         it->ongoing = true;
         if (functionalTLB) {
             tlb->translateFunctional(it->req, it->tc, &(*it),

@@ -155,7 +155,7 @@ void BertiPrefetcher::searchTimelyDeltas(
     DPRINTF(BertiPrefetcher, "latency: %lu, demand_cycle: %lu, history count: %lu\n", search_latency, demand_cycle,
             entry.history.size());
     std::list<int64_t> new_deltas;
-    int delta_thres = useByteAddr ? blkSize : 8;
+    int delta_thres = useByteAddr ? blkSize : 1;
     for (auto it = entry.history.rbegin(); it != entry.history.rend(); it++) {
         int64_t delta = trigger_addr - it->vAddr;
         DPRINTF(BertiPrefetcher, "delta (%x - %x) = %ld\n", trigger_addr, it->vAddr, delta);
@@ -225,9 +225,8 @@ BertiPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPrio
     lastUsedBestDelta = 0;
 
     DPRINTF(BertiPrefetcher,
-            "Train prefetcher, pc: %lx, addr: %lx miss: %d last lat: [%d]\n",
-            pfi.getPC(), blockAddress(pfi.getAddr()),
-            pfi.isCacheMiss(), hitSearchLatency);
+            "Train prefetcher, pc: %lx, addr: %lx miss: %d\n",
+            pfi.getPC(), blockAddress(pfi.getAddr()), pfi.isCacheMiss());
 
     ContextID context_id = pfi.hasContextId() ?
         pfi.contextId() : InvalidContextID;
@@ -235,10 +234,16 @@ BertiPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPrio
         contextKey(blockIndex(pfi.getAddr()), context_id), 0);
 
     if (!pfi.isCacheMiss()) {
+        // RTL carries the line's refill latency into prefetch-hit training.
+        // A new demand's request age measures a different transaction.
+        const Tick refill_ticks = pfi.trigger_info.pkt ?
+            cache->getHitBlkRefillLatency(pfi.trigger_info.pkt) : 0;
+        const Cycles hit_latency =
+            std::max(Cycles(1), ticksToCycles(refill_ticks));
         HistoryTableEntry *hist_entry = historyTable.findEntry(
             contextKey(pcHash(pfi.getPC()), context_id), pfi.isSecure());
         if (hist_entry) {
-            searchTimelyDeltas(*hist_entry, hitSearchLatency, curCycle(),
+            searchTimelyDeltas(*hist_entry, hit_latency, curCycle(),
                                useByteAddr ? pfi.getAddr() : blockIndex(pfi.getAddr()));
             statsBerti.trainOnHit++;
         }
@@ -323,10 +328,6 @@ BertiPrefetcher::notifyFill(const PacketPtr &pkt)
         return;
     }
 
-    // fill latency
-    Cycles miss_refill_search_lat = Cycles(0);
-    hitSearchLatency = Cycles(0);
-
     ContextID context_id = pkt->req->hasContextId() ?
         pkt->req->contextId() : InvalidContextID;
     HistoryTableEntry *entry = historyTable.findEntry(
@@ -338,7 +339,12 @@ BertiPrefetcher::notifyFill(const PacketPtr &pkt)
     }
 
     /** Search history table, find deltas. */
-    Cycles demand_cycle = ticksToCycles(pkt->req->time());
+    // Match RTL's refill-age search: the decision is made now, while the
+    // latency is the time spent from the original demand request to refill.
+    const Cycles demand_cycle = curCycle();
+    const Cycles request_cycle = ticksToCycles(pkt->req->time());
+    const Cycles miss_refill_search_lat = demand_cycle > request_cycle ?
+        demand_cycle - request_cycle : Cycles(1);
 
     DPRINTF(BertiPrefetcher, "Search delta for PC %lx\n", pkt->req->getPC());
     searchTimelyDeltas(*entry, miss_refill_search_lat, demand_cycle,

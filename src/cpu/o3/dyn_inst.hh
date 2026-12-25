@@ -259,6 +259,7 @@ class DynInst : public ExecContext, public RefCounted
         NotAnInst,
         TranslationStarted,
         TranslationCompleted,
+        TranslationReplayReady,
         NormalLd,
         WaitingCacheRefill,
         HasPendingCacheReq,
@@ -675,6 +676,16 @@ class DynInst : public ExecContext, public RefCounted
         return instFlags[TranslationCompleted];
     }
     void translationCompleted(bool f) { instFlags[TranslationCompleted] = f; }
+
+    /** A TLB hint/rejection permits replay without completing translation. */
+    bool translationReplayReady() const
+    {
+        return instFlags[TranslationReplayReady];
+    }
+    void translationReplayReady(bool ready)
+    {
+        instFlags[TranslationReplayReady] = ready;
+    }
 
 
     void setNormalLd(bool t) { instFlags[NormalLd] = t; }

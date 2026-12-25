@@ -2,6 +2,7 @@
 #define __MEM_CACHE_XS_L2_L2_CACHE_WRAPPER_HH__
 
 #include <cstdint>
+#include <deque>
 #include <unordered_set>
 #include <vector>
 
@@ -14,6 +15,7 @@
 #include "params/L2CacheWrapper.hh"
 #include "sim/clocked_object.hh"
 #include "sim/port.hh"
+#include "sim/stats.hh"
 #include "sim/system.hh"
 
 namespace gem5
@@ -58,8 +60,20 @@ class L2CacheWrapper : public ClockedObject
     void processSendPrefetchEvent();
     EventFunctionWrapper sendPrefetchEvent;
 
-    bool prefetch_blocked = false;
-    PacketPtr outstanding_prefetch = nullptr;
+    static constexpr size_t PrefetchQueueCapacity = 32;
+    std::vector<std::deque<PacketPtr>> pending_prefetch_by_slice;
+    std::vector<bool> prefetch_blocked_by_slice;
+    std::vector<bool> prefetch_granted_by_slice;
+
+    struct L2CacheWrapperStats : public statistics::Group
+    {
+        L2CacheWrapperStats(statistics::Group *parent);
+
+        statistics::Scalar prefetchQueueEnqueues;
+        statistics::Scalar prefetchQueueOverwrites;
+        statistics::Scalar prefetchSliceBlocked;
+    };
+    L2CacheWrapperStats stats;
 
     void scheduleSendPrefetch(Tick ready = MaxTick);
     bool needPrefetch();
@@ -172,6 +186,7 @@ class L2CacheWrapper : public ClockedObject
 
     bool upper_resp_blocked = false;
     bool upper_req_blocked = false;
+    PortID upper_req_blocked_slice = InvalidPortID;
     std::unordered_set<PortID> resp_waiting_slice;
 };
 

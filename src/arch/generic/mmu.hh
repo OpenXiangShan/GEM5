@@ -82,6 +82,16 @@ class BaseMMU : public SimObject
          * squashed?
          */
         virtual bool squashed() const { return false; }
+
+        /** A timing hint may wake replay without retiring this callback. */
+        virtual void timingHint(const RequestPtr &req) {}
+
+        /**
+         * Return ownership of a rejected timing query to a replay-capable
+         * client. Like finish(), a successful retry may destroy this object.
+         * It does not report an architectural translation fault.
+         */
+        virtual bool timingRetry(const RequestPtr &req) { return false; }
     };
 
   protected:
@@ -118,6 +128,11 @@ class BaseMMU : public SimObject
     virtual void
     translateTiming(const RequestPtr &req, ThreadContext *tc,
                     Translation *translation, Mode mode);
+
+    // A frontend can split one fetch into several cache-line fragments.
+    // Architectures with a shared page lookup can bind that request group.
+    virtual void beginInstructionGroup() {}
+    virtual void endInstructionGroup() {}
 
     virtual Fault
     translateFunctional(const RequestPtr &req, ThreadContext *tc,

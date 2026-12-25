@@ -299,6 +299,8 @@ class Request
         STORE_PF_TRAIN              = 0x0001000000000000,
         /** A Ruby controller is propagating data already written coherently. */
         RUBY_CACHE_WRITEBACK        = 0x0002000000000000,
+        /** A hardware prefetch requests read permission only. */
+        PREFETCH_READ_ONLY          = 0x0004000000000000,
         /**
          * These flags are *not* cleared when a Request object is
          * reused (assigned a new address).
@@ -596,6 +598,9 @@ class Request
 
     bool _isHInst = false;
 
+    // Physical CPU address-generation port, preserved on Request copies.
+    int _translationPort = -1;
+
   public:
 
     /**
@@ -604,6 +609,9 @@ class Request
      *  constructor.)
      */
     Request() {}
+
+    int translationPort() const { return _translationPort; }
+    void translationPort(int port) { _translationPort = port; }
 
     /**
      * Constructor for physical (e.g. device) requests.  Initializes
@@ -645,6 +653,7 @@ class Request
           _pc(other._pc), _reqInstSeqNum(other._reqInstSeqNum),
           _xsMetadata(other._xsMetadata),
           _localAccessor(other._localAccessor),
+          _translationPort(other._translationPort),
           translateDelta(other.translateDelta),
           accessDelta(other.accessDelta), depth(other.depth)
     {
@@ -735,6 +744,7 @@ class Request
         privateFlags.clear(~STICKY_PRIVATE_FLAGS);
         privateFlags.set(VALID_VADDR|VALID_SIZE|VALID_PC);
         depth = 0;
+        _translationPort = -1;
         accessDelta = 0;
         translateDelta = 0;
         atomicOpFunctor = std::move(amo_op);
@@ -1261,6 +1271,11 @@ class Request
         return (_flags.isSet(PREFETCH | PF_EXCLUSIVE));
     }
     bool isPrefetchEx() const { return _flags.isSet(PF_EXCLUSIVE); }
+    bool
+    isReadOnlyPrefetch() const
+    {
+        return _flags.isSet(PREFETCH_READ_ONLY) && !isPrefetchEx();
+    }
     bool isLLSC() const { return _flags.isSet(LLSC); }
     bool isPriv() const { return _flags.isSet(PRIVILEGED); }
     bool isLockedRMW() const { return _flags.isSet(LOCKED_RMW); }
@@ -1378,7 +1393,11 @@ class Request
     }
     int getPFDepth() const { return pfDepth; }
 
-    bool isFromBOP() const { return pfSource == PrefetchSourceType::HWP_BOP; }
+    bool isFromBOP() const
+    {
+        return pfSource == PrefetchSourceType::HWP_BOP ||
+               pfSource == PrefetchSourceType::HWP_PBOP;
+    }
 
     bool isFirstReqAfterSquash() { return firstReqAfterSquash; }
     void setFirstReqAfterSquash() { firstReqAfterSquash = true; }

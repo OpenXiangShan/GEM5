@@ -592,6 +592,11 @@ class CDP(QueuedPrefetcher):
     type = 'CDP'
     cxx_class = 'gem5::prefetch::CDP'
     cxx_header = "mem/cache/prefetch/cdp.hh"
+    rtl_align = Param.Bool(False, "Use the bounded XSCache CDP pipeline")
+    rtl_banks = Param.Unsigned(4, "L2 banks feeding RTL CDP detect queues")
+    rtl_read_only = Param.Bool(
+        False, "Issue RTL CDP packets with read permission (needT=0)")
+    degree = Param.Unsigned(3, "Number of CDP lines per detected pointer")
     use_virtual_addresses = True
     prefetch_on_access = False
     prefetch_on_pf_hit = True
@@ -845,6 +850,8 @@ class BOPPrefetcher(QueuedPrefetcher):
                               150, 160, 162, 180, 192, 200, 216, 225, 240, 243, 250, 256], "Predefined offsets")
 
     crossPage = Param.Bool(True, "Cross page prefetching")
+    use_physical_addresses = Param.Bool(
+        False, "Train and generate candidates in the physical address domain")
     enable_adaptoffset = Param.Bool(True, "enable adapt offset")
     victimOffsetsListSize = Param.Int(10, "The size of victimOffsetsList")
     restoreCycle = Param.Int(250000, "Cycles which Restore one offset from victimOffsetsList")
@@ -895,6 +902,7 @@ class XSPhysicalSmallBOP(BOPPrefetcher):
     delay_queue_size = 16
     delay_queue_cycles = 300
     crossPage = False
+    use_physical_addresses = True
     enable_student_cover = True
     student_teacher_top_n = 1
     student_pool_size = 8
@@ -1340,6 +1348,8 @@ class XSCompositePrefetcher(QueuedPrefetcher):
         "num of pattern history table entries"
     )
     pht_assoc = Param.Int(4, "Associativity of the pattern history table")
+    pht_counter_bits = Param.Unsigned(
+        3, "Bits in each SMS pattern-history confidence counter")
     pht_indexing_policy = Param.BaseIndexingPolicy(
         SetAssociative(
             entry_size=1,
@@ -1414,6 +1424,8 @@ class XSCompositePrefetcher(QueuedPrefetcher):
 
     enable_activepage = Param.Bool(False,"Enable activepage stream prefetcher")
     enable_xsstream = Param.Bool(False,"Enable xs_stream component")
+    enable_rtl_l1_monitor = Param.Bool(
+        False, "Enable the RTL Stream/Stride L1 feedback pause monitor")
     enable_sstride = Param.Bool(False,"Enable sms stride component")
     sstride_require_first_issue_tlb_hit = Param.Bool(
         False, "Require a first-issue scalar load TLB hit for SStride training; "
@@ -1450,7 +1462,12 @@ class L2CompositeWithWorkerPrefetcher(CompositeWithWorkerPrefetcher):
     cxx_class = 'gem5::prefetch::L2CompositeWithWorkerPrefetcher'
     cxx_header = "mem/cache/prefetch/l2_composite_with_worker.hh"
 
-    cdp = Param.CDP(CDP(is_sub_prefetcher=True), "")
+    cdp = Param.CDP(CDP(is_sub_prefetcher=True,
+                        prefetch_tlb=Parent.prefetch_tlb), "")
+    rtl_tlb_port = Param.Bool(False,
+        "Share one L2 prefetch TLB port, with virtual BOP before RTL CDP")
+    rtl_bop_buffer = Param.Bool(False,
+        "Use the RTL virtual BOP request buffer, pipeline and one-retry policy")
     cmc = Param.CMCPrefetcher(CMCPrefetcher(is_sub_prefetcher=True), "")
     bop_large = Param.BOPPrefetcher(BOPPrefetcher(is_sub_prefetcher=True),
                                      "Large BOP used in composite prefetcher ")

@@ -51,6 +51,28 @@ class XSCompositePrefetcher : public Queued
     const unsigned int regionBlks;
 
     const bool enableTrainFilter;  // Enable TrainFilter for ROB-order training
+    const bool enableRtlL1Monitor;
+
+    struct L1MonitorState
+    {
+        uint64_t totalPrefetch{0};
+        uint64_t lateInCache{0};
+        uint64_t lateInMshr{0};
+        uint64_t hitInCache{0};
+        uint64_t useless{0};
+        uint64_t disabledCycle{0};
+        bool enabled{true};
+    };
+    L1MonitorState streamMonitor;
+    L1MonitorState strideMonitor;
+
+    L1MonitorState *monitorForSource(PrefetchSourceType source);
+    void updateL1MonitorTimers();
+    void updateL1MonitorTimely(L1MonitorState &state, bool stream);
+    void updateL1MonitorValidity(L1MonitorState &state, bool stream);
+    void recordL1MonitorIssue(PrefetchSourceType source);
+    void pauseL1Monitor(L1MonitorState &state, bool stream);
+    void applyL1Monitor(std::vector<AddrPriority> &addresses);
 
     bool useTrainingBuffer() const override { return enableTrainFilter; }
 
@@ -157,6 +179,7 @@ class XSCompositePrefetcher : public Queued
     const unsigned smsPhtHighConfThreshold;
     const unsigned smsPhtMediumConfThreshold;
     const unsigned smsPhtLowConfThreshold;
+    const unsigned smsPhtCounterBits;
 
     Addr pcHash(Addr pc) { return pc >> 1; }
 
@@ -186,6 +209,12 @@ class XSCompositePrefetcher : public Queued
         statistics::Scalar smsPhtIssuedL2;
         statistics::Scalar smsPhtIssuedL3;
         statistics::Scalar smsPhtFiltered;
+        statistics::Scalar streamMonitorPauses;
+        statistics::Scalar strideMonitorPauses;
+        statistics::Scalar streamMonitorResumes;
+        statistics::Scalar strideMonitorResumes;
+        statistics::Scalar streamMonitorGated;
+        statistics::Scalar strideMonitorGated;
     } stats;
 
   public:
@@ -202,6 +231,12 @@ class XSCompositePrefetcher : public Queued
 
     /** Update the RR right table after a prefetch fill */
     void notifyFill(const PacketPtr& pkt) override;
+    void recordIssuedPrefetch(PrefetchSourceType source) override;
+    void recordIssuedPrefetch(const PacketPtr &pkt) override;
+    void pfHitInCache(PrefetchSourceType source) override;
+    void pfHitInMSHR(PrefetchSourceType source) override;
+    void notifyPrefetchUseful(PrefetchSourceType source) override;
+    void prefetchUnused(Addr paddr, PrefetchSourceType source) override;
 
     // LLDP is a side-band component of the composite.  Forwarding these
     // callbacks keeps its hint attached to the original cache request while

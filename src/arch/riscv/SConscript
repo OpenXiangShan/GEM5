@@ -51,6 +51,8 @@ if env['CONF']['GEM5_ENABLE_MATRIX']:
 Source('process.cc', tags='riscv isa')
 Source('pagetable.cc', tags='riscv isa')
 Source('pagetable_walker.cc', tags='riscv isa')
+Source('prefetch_ptw.cc', tags='riscv isa')
+Source('data_ptw.cc', tags='riscv isa')
 Source('pma_checker.cc', tags='riscv isa')
 Source('pmp.cc', tags='riscv isa')
 Source('reg_abi.cc', tags='riscv isa')
