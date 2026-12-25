@@ -56,6 +56,7 @@
 #include <cstring>
 #include <memory>
 #include <numeric>
+#include <tuple>
 
 #include "arch/riscv/faults.hh"
 #include "arch/riscv/page_size.hh"
@@ -68,6 +69,7 @@
 #include "base/types.hh"
 #include "cpu/base.hh"
 #include "cpu/thread_context.hh"
+#include "debug/Drain.hh"
 #include "debug/PageTableWalker.hh"
 #include "debug/PageTableWalker2.hh"
 #include "debug/PageTableWalker3.hh"
@@ -86,6 +88,8 @@ Walker::WalkerStats::WalkerStats(statistics::Group *parent)
                "Number of PTW memory requests sent"),
       ADD_STAT(ptwMemCycle, statistics::units::Cycle::get(),
                "Cycles with at least one PTW memory request in flight"),
+      ADD_STAT(ptwMemArbBlockedCycles, statistics::units::Cycle::get(),
+               "Cycles with ready PTW reads deferred by mem_arb"),
       ADD_STAT(ptwAvgMemLatency,
                statistics::units::Rate<
                    statistics::units::Cycle,
@@ -343,6 +347,15 @@ Walker::resetStats()
 {
     ClockedObject::resetStats();
     lastPtwMemCycleTick = curTick();
+    hasMemArbBlockedCycle = false;
+}
+
+DrainState
+Walker::drain()
+{
+    if (isDrained())
+        return DrainState::Drained;
+    return DrainState::Draining;
 }
 
 std::pair<bool, Fault>
@@ -477,6 +490,82 @@ Walker::WalkerPort::recvTimingResp(PacketPtr pkt)
     return walker->recvTimingResp(pkt);
 }
 
+void
+Walker::enqueueDelayedResp(DelayedResp &&resp)
+{
+    resp.readyTick = curTick() + cyclesToTicks(Cycles(ptwRespCycles));
+    const Tick t = resp.readyTick;
+    auto pos = std::find_if(delayedRespQueue.begin(), delayedRespQueue.end(),
+        [t](const DelayedResp &p) { return p.readyTick > t; });
+    delayedRespQueue.insert(pos, std::move(resp));
+    scheduleEventAt(ptwRespEvent, delayedRespQueue.front().readyTick);
+}
+
+void
+Walker::applyDirectL1Refill(TLB *source, const TlbEntry &e,
+                            Addr lookup_vaddr, uint8_t compress_mode)
+{
+    source->insert(e.vaddr, e, false, direct);
+    if (compress_mode == 1)
+        source->recordL1CompressedEntry(e);
+    else if (compress_mode == 2) {
+        auto *l1 = source->lookup(lookup_vaddr, e.asid, BaseMMU::Read,
+                                  true, false, direct);
+        if (l1 && l1->isCompressed)
+            source->recordL1CompressedEntry(e);
+    }
+}
+
+void
+Walker::handlePtwRespEvent()
+{
+    const Tick now = curTick();
+    std::vector<DelayedResp> due;
+    while (!delayedRespQueue.empty() &&
+           delayedRespQueue.front().readyTick <= now) {
+        due.push_back(std::move(delayedRespQueue.front()));
+        delayedRespQueue.pop_front();
+    }
+    for (auto &r : due) {
+        const bool ctx_ok = r.source->translationContextValid(
+            r.context, r.tc, r.req, r.mode);
+        if (r.directRefill) {
+            if (ctx_ok)
+                applyDirectL1Refill(r.source, r.refillEntry, r.paddr,
+                                    r.compressMode);
+            continue;
+        }
+        if (!ctx_ok) {
+            if (r.translation->squashed())
+                r.translation->finish(NoFault, r.req, r.tc, r.mode);
+            else
+                r.source->retryTimingPtwMiss(
+                    r.tc, r.translation, r.req, r.mode, true);
+            continue;
+        }
+        Fault resp_fault = r.fault;
+        if (r.hasPaddr) {
+            r.req->setPaddr(r.paddr);
+            pma->check(r.req);
+            resp_fault = pmp->pmpCheck(r.req, r.mode, r.pmode, r.tc);
+            if (resp_fault != NoFault && r.warnOverflow)
+                warn("%spaddr overflow vaddr: %lx paddr: %lx\n",
+                     r.preOverflow ? "tlb-req " : "", r.req->getVaddr(),
+                     r.paddr);
+            else if (resp_fault == NoFault && r.twoStageRefilled &&
+                     !*r.twoStageRefilled) {
+                r.source->insert(r.refillEntry.vaddr, r.refillEntry, false,
+                                 r.refillMode);
+                *r.twoStageRefilled = true;
+            }
+        }
+        r.translation->finish(resp_fault, r.req, r.tc, r.mode);
+    }
+    scheduleEventAt(ptwRespEvent, delayedRespQueue.empty() ?
+                    MaxTick : delayedRespQueue.front().readyTick);
+    checkDrainDone();
+}
+
 bool
 Walker::recvTimingResp(PacketPtr pkt)
 {
@@ -551,6 +640,7 @@ Walker::recvTimingResp(PacketPtr pkt)
     delete senderState;
     retryPtwLevelBlockedStates();
     retryPtwMissQueue();
+    checkDrainDone();
     return true;
 }
 
@@ -565,12 +655,108 @@ Walker::recvReqRetry()
 {
     DPRINTF(PageTableWalker, "PTE port retry notification\n");
     portBlocked = false;
+    if (usePtwSendQueue()) {
+        for (auto *state : currStates)
+            state->retrying = false;
+        dispatchPtwPackets();
+        for (auto *state : currStates)
+            if (!portBlocked && !state->read && !state->writes.empty())
+                state->sendPackets();
+        return;
+    }
     for (auto *state : currStates) {
         if (portBlocked)
             break;
         if (state->isRetrying())
             state->retry();
     }
+}
+
+Walker::WalkerSenderState *
+Walker::findL0ReadGroup(const WalkerState *s, const PacketPtr pkt) const
+{
+    if (!pkt || !pkt->isRead() || !pkt->isRequest() || pkt->getSize() != 64 ||
+        (pkt->getAddr() & 63) || s->currentPtwResourceLevel() != 0)
+        return nullptr;
+    for (auto *g : l0ReadGroups) {
+        WalkerState *l = g->senderWalk;
+        if (l != s && g->readAddr == pkt->getAddr() &&
+            g->readSize == pkt->getSize() &&
+            l->walkContext == s->walkContext &&
+            l->translateMode == s->translateMode &&
+            l->inGstage == s->inGstage && l->isVsatp0Mode == s->isVsatp0Mode)
+            return g;
+    }
+    return nullptr;
+}
+
+void
+Walker::dispatchPtwPackets()
+{
+    const Tick now = curTick();
+    auto coalesceReady = [this, now]() {
+        for (auto *s : currStates) {
+            if (!isPendingReadRequest(s) || s->readReadyTick > now)
+                continue;
+            if (auto *g = findL0ReadGroup(s, s->read)) {
+                g->coalescedReads.emplace_back(s, s->read);
+                s->read = nullptr;
+                s->retrying = false;
+                s->inflight++;
+            }
+        }
+    };
+    coalesceReady();
+    auto prio = [](const WalkerState *s) {
+        return std::make_tuple(!s->isUpperPtwRead(), s->readReadyTick,
+                               s->readEnqueueSeq);
+    };
+    while (!portBlocked && !memArbBusy(now)) {
+        WalkerState *best = nullptr;
+        for (auto *s : currStates)
+            if (isPendingReadRequest(s) && s->readReadyTick <= now &&
+                (!best || prio(s) < prio(best)))
+                best = s;
+        if (!best)
+            break;
+        PacketPtr pkt = best->read;
+        best->read = nullptr;
+        best->retrying = false;
+        best->inflight++;
+        if (!sendTiming(best, pkt)) {
+            best->retrying = true;
+            best->read = pkt;
+            best->inflight--;
+            break;
+        }
+        coalesceReady();
+    }
+    bool hasReady = false;
+    Tick nextReady = MaxTick, nextCoalesce = MaxTick;
+    for (auto *s : currStates) {
+        if (!isPendingReadRequest(s))
+            continue;
+        if (s->readReadyTick <= now) {
+            hasReady = true;
+        } else {
+            nextReady = std::min(nextReady, s->readReadyTick);
+            if (!l0ReadGroups.empty() && findL0ReadGroup(s, s->read))
+                nextCoalesce = std::min(nextCoalesce, s->readReadyTick);
+        }
+    }
+    Tick nextWake = portBlocked ? nextCoalesce : nextReady;
+    if (!portBlocked && hasReady) {
+        assert(enablePtwMemArb && memArbBusy(now));
+        const Cycles c = curCycle();
+        if (!hasMemArbBlockedCycle || c != lastMemArbBlockedCycle) {
+            stats.ptwMemArbBlockedCycles++;
+            lastMemArbBlockedCycle = c;
+            hasMemArbBlockedCycle = true;
+        }
+        nextWake = std::min(nextWake, lastMemArbTick + clockPeriod());
+    }
+    scheduleEventAt(ptwSendEvent, nextWake);
+    checkDrainDone();
 }
 
 bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
@@ -580,19 +766,9 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
         sendingState->currentPtwResourceLevel() == 0;
 
     if (l0Read) {
-        for (auto *group : l0ReadGroups) {
-            WalkerState *leader = group->senderWalk;
-            const bool sameContext =
-                group->readAddr == pkt->getAddr() &&
-                group->readSize == pkt->getSize() &&
-                leader->walkContext == sendingState->walkContext &&
-                leader->translateMode == sendingState->translateMode &&
-                leader->inGstage == sendingState->inGstage &&
-                leader->isVsatp0Mode == sendingState->isVsatp0Mode;
-            if (sameContext && leader != sendingState) {
-                group->coalescedReads.emplace_back(sendingState, pkt);
-                return true;
-            }
+        if (auto *group = findL0ReadGroup(sendingState, pkt)) {
+            group->coalescedReads.emplace_back(sendingState, pkt);
+            return true;
         }
     }
 
@@ -612,6 +788,8 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
             updatePtwMemCycleStats();
             outstandingPtwMemReqs++;
             stats.ptwMemCount++;
+            if (enablePtwMemArb)
+                lastMemArbTick = curTick();
         }
         if (l0Read)
             l0ReadGroups.push_back(walker_state);
@@ -973,6 +1151,7 @@ Walker::WalkerState::startWalk(Addr ppn, int f_level, bool from_l2tlb,
         if (!walker->reservePtwLevel(this, resource_level)) {
             waitingForPtwLevel = true;
             blockedPtwLevel = resource_level;
+            blockedPtwIsInitial = true;
             DPRINTF(PageTableWalker,
                     "PTW level%d busy, defer initial read for %#lx\n",
                     resource_level, mainReq->getVaddr());
@@ -1301,6 +1480,7 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
 
             read = new Packet(request, MemCmd::ReadReq);
             read->allocate();
+            armReadReadyTick(walker->ptwLevelStepCycles);
             DPRINTF(PageTableWalker, "Loading level%d PTE from %#x vaddr %#x\n", level, nextRead, entry.vaddr);
         } else {
             panic("wrong in G ptw\n");
@@ -1804,6 +1984,17 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
         if (doTLBInsert) {  //write back L1
             if (!functional) {
                 if (((!entry.fromForwardPreReq) && (!entry.fromBackPreReq)) || (preHitInPtw)) {
+                    auto emitRefill = [&](const TlbEntry &e, uint8_t cmode) {
+                        if (timing && walker->ptwRespCycles > 0)
+                            walker->enqueueDelayedResp(Walker::DelayedResp{
+                                0, source, walkContext, nullptr, mainReq,
+                                requestors.back().tc, mode, pmode, entry.vaddr,
+                                NoFault, false, false, false, true, cmode,
+                                direct, {}, e});
+                        else
+                            walker->applyDirectL1Refill(
+                                source, e, entry.vaddr, cmode);
+                    };
                     if (source->isL1DirectCompressionEnabled()) {
                         std::array<PTE, l2tlbLineSize> l1_compress_ptes;
                         for (int compress_i = 0; compress_i < l2tlbLineSize; compress_i++) {
@@ -1814,18 +2005,13 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                         TlbEntry compressed_entry;
                         if (source->buildL1CompressedEntry(entry.vaddr, entry, l1_compress_ptes, direct, level,
                                                                  compressed_entry)) {
-                            source->insert(compressed_entry.vaddr, compressed_entry, false, direct);
-                            TlbEntry *l1_entry = source->lookup(entry.vaddr, entry.asid, BaseMMU::Read, true,
-                                                                     false, direct);
-                            if (l1_entry && l1_entry->isCompressed)
-                                source->recordL1CompressedEntry(compressed_entry);
+                            emitRefill(compressed_entry, 2);
                         } else if (source->buildSingleL1CompressedEntry(entry.vaddr, entry, direct,
                                                                               compressed_entry)) {
-                            source->insert(compressed_entry.vaddr, compressed_entry, false, direct);
-                            source->recordL1CompressedEntry(compressed_entry);
+                            emitRefill(compressed_entry, 1);
                         }
                     } else {
-                        source->insert(entry.vaddr, entry, false, direct);
+                        emitRefill(entry, 0);
                     }
                 }
                 finishDefaultTranslate = true;
@@ -1915,6 +2101,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                         oldRead = nullptr;
                         read = new Packet(request, MemCmd::ReadReq);
                         read->allocate();
+                        armReadReadyTick(walker->ptwReqFsmCycles);
 
                         DPRINTF(PageTableWalker,
                                 "nextline nextline_vaddr %#x "
@@ -1991,6 +2178,7 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
 
         read = new Packet(request, MemCmd::ReadReq);
         read->allocate();
+        armReadReadyTick(walker->ptwLevelStepCycles);
 
         DPRINTF(PageTableWalker, "Loading level%d PTE from %#x vaddr %#x\n",
                 level, nextRead, entry.vaddr);
@@ -2005,7 +2193,38 @@ Walker::WalkerState::endWalk()
     nextState = Ready;
     delete read;
     read = NULL;
+    readReadyTick = 0;
     walker->releasePtwLevel(this);
+}
+
+void
+Walker::WalkerState::armReadReadyTick(unsigned delay_cycles)
+{
+    readReadyTick = 0;
+    if (!timing)
+        return;
+    readEnqueueSeq = walker->nextPtwReadSeq++;
+    readReadyTick = curTick() + (delay_cycles ?
+        walker->cyclesToTicks(Cycles(delay_cycles)) : 0);
+}
+
+void
+Walker::WalkerState::finishOrDelayResp(
+    RequestorState &r, Fault fault, bool has_paddr, Addr paddr,
+    bool warn_overflow, std::shared_ptr<bool> two_stage_refilled)
+{
+    if (!r.translation)
+        return;
+    if (!walker->ptwRespCycles) {
+        r.translation->finish(fault, r.req, r.tc, mode);
+        return;
+    }
+    walker->enqueueDelayedResp(Walker::DelayedResp{
+        0, source, walkContext, r.translation, r.req, r.tc, mode, pmode, paddr,
+        fault, has_paddr, warn_overflow,
+        entry.fromForwardPreReq || entry.fromBackPreReq, false, 0,
+        static_cast<uint8_t>(isVsatp0Mode ? gstage : allstage),
+        std::move(two_stage_refilled), entry});
 }
 
 bool
@@ -2028,7 +2247,8 @@ Walker::WalkerState::currentPtwResourceLevel() const
 bool
 Walker::WalkerState::waitForPtwLevel(int target_level, Addr next_read,
                                      unsigned read_size,
-                                     Request::Flags flags)
+                                     Request::Flags flags,
+                                     bool is_initial)
 {
     if (!usePtwLevelLimit())
         return false;
@@ -2038,6 +2258,7 @@ Walker::WalkerState::waitForPtwLevel(int target_level, Addr next_read,
     blockedPtwRead = next_read;
     blockedPtwReadSize = read_size;
     blockedPtwFlags = flags;
+    blockedPtwIsInitial = is_initial;
     state = Waiting;
     nextState = Translate;
     DPRINTF(PageTableWalker,
@@ -2050,12 +2271,14 @@ bool
 Walker::WalkerState::deferPtwLevelRead(int target_level, Addr next_read,
                                        unsigned read_size,
                                        Request::Flags flags,
-                                       PacketPtr old_read)
+                                       PacketPtr old_read,
+                                       bool is_initial)
 {
     if (walker->reservePtwLevel(this, target_level))
         return false;
 
-    if (!waitForPtwLevel(target_level, next_read, read_size, flags))
+    if (!waitForPtwLevel(target_level, next_read, read_size, flags,
+                         is_initial))
         return false;
 
     PacketPtr pending_read = old_read;
@@ -2092,6 +2315,9 @@ Walker::WalkerState::retryBlockedPtwLevel()
         read->allocate();
     }
 
+    armReadReadyTick(blockedPtwIsInitial ?
+        walker->ptwReqFsmCycles : walker->ptwLevelStepCycles);
+
     DPRINTF(PageTableWalker,
             "Resume blocked PTW level%d read %#lx for vaddr %#lx\n",
             blockedPtwLevel, read->getAddr(), mainReq->getVaddr());
@@ -2101,6 +2327,7 @@ Walker::WalkerState::retryBlockedPtwLevel()
     blockedPtwRead = 0;
     blockedPtwReadSize = 0;
     blockedPtwFlags = Request::PHYSICAL;
+    blockedPtwIsInitial = false;
     sendPackets();
     return true;
 }
@@ -2147,7 +2374,7 @@ Walker::WalkerState::startTwoStageWalkFromTLBNotInG(Addr ppn, Addr vaddr)
     if (nextRead == 0)
         panic("nextread can't be 0\n");
     Request::Flags flags = Request::PHYSICAL;
-    if (deferPtwLevelRead(level, nextRead, 64, flags, nullptr))
+    if (deferPtwLevelRead(level, nextRead, 64, flags, nullptr, true))
         return NoFault;
 
     RequestPtr request = std::make_shared<Request>(nextRead, 64, flags, walker->requestorId);
@@ -2155,6 +2382,7 @@ Walker::WalkerState::startTwoStageWalkFromTLBNotInG(Addr ppn, Addr vaddr)
             nextRead, entry.vaddr, gPaddr, level, twoStageLevel);
     read = new Packet(request, MemCmd::ReadReq);
     read->allocate();
+    armReadReadyTick(walker->ptwReqFsmCycles);
     DPRINTF(PageTableWalker, "Loading level%d PTE from %#x vaddr %#x\n", level, nextRead, entry.vaddr);
     return NoFault;
 }
@@ -2167,17 +2395,18 @@ Walker::WalkerState::startTwoStageWalkFromTLBInG(Addr ppn, Addr vaddr)
     nextRead = (nextRead >> 6) << 6;
     if (nextRead == 0)
         panic("nextread can't be 0\n");
-    if (deferPtwLevelRead(twoStageLevel, nextRead, 64, flags, nullptr))
+    if (deferPtwLevelRead(twoStageLevel, nextRead, 64, flags, nullptr, true))
         return NoFault;
 
     RequestPtr request = std::make_shared<Request>(nextRead, 64, flags, walker->requestorId);
     read = new Packet(request, MemCmd::ReadReq);
     read->allocate();
+    armReadReadyTick(walker->ptwReqFsmCycles);
     return NoFault;
 }
 
 Fault
-Walker::WalkerState::startTwoStageWalk(Addr ppn, Addr vaddr)
+Walker::WalkerState::startTwoStageWalk(Addr ppn, Addr vaddr, bool is_initial)
 {
     Addr shift = PageShift + LEVEL_BITS * twoStageLevel;
     Addr idx;
@@ -2202,11 +2431,14 @@ Walker::WalkerState::startTwoStageWalk(Addr ppn, Addr vaddr)
             panic("topAddr can't be 0\n");
         // DPRINTF(PageTableWalker, " sv39 size is %d\n", sizeof(PTE));
 
-        if (deferPtwLevelRead(twoStageLevel, TwoLevelTopAddr, 64, flags, nullptr))
+        if (deferPtwLevelRead(twoStageLevel, TwoLevelTopAddr, 64, flags,
+                              nullptr, is_initial))
             return NoFault;
 
         read = new Packet(request, MemCmd::ReadReq);
         read->allocate();
+        armReadReadyTick(is_initial ? walker->ptwReqFsmCycles :
+                                      walker->ptwLevelStepCycles);
 
     } else {
         panic("hgatp.mode != 8 or 9\n");
@@ -2310,10 +2542,8 @@ Walker::WalkerState::setupWalk(Addr ppn, Addr vaddr, int f_level, bool from_l2tl
             fault = startTwoStageWalkFromTLBInG(mainReq->get_ppn(), vaddr);
         } else if ((!isVsatp0Mode) && (!inGstage) && (level != top_level)) {
             fault = startTwoStageWalkFromTLBNotInG(mainReq->get_ppn(), vaddr);
-        } else if ((level == top_level) || (isVsatp0Mode)) {
-            fault = startTwoStageWalk(gPaddr, vaddr);
         } else {
-            fault = startTwoStageWalk(gPaddr, vaddr);
+            fault = startTwoStageWalk(gPaddr, vaddr, true);
         }
         if (fault != NoFault) {
             endWalk();
@@ -2390,6 +2620,7 @@ Walker::WalkerState::setupWalk(Addr ppn, Addr vaddr, int f_level, bool from_l2tl
 
         read = new Packet(request, MemCmd::ReadReq);
         read->allocate();
+        armReadReadyTick(walker->ptwReqFsmCycles);
     }
     return NoFault;
 }
@@ -2426,6 +2657,8 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
             delete write;
         writes.clear();
         waitingForPtwLevel = false;
+        blockedPtwIsInitial = false;
+        readReadyTick = 0;
         return inflight == 0;
     }
     if (pkt->isRead()) {
@@ -2488,10 +2721,18 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
         }
         finishing = true;
         bool refilled = false;
+        std::shared_ptr<bool> delayedRefilled;
+        if (walker->ptwRespCycles > 0 && mainFault == NoFault && !functional)
+            delayedRefilled = std::make_shared<bool>(false);
         for (auto &r : requestors) {
             if (mainFault == NoFault) {
                 Addr vaddr = r.req->getVaddr();
                 Addr paddr = entry.paddr << PageShift | (vaddr & mask(entry.logBytes));
+                if (walker->ptwRespCycles > 0) {
+                    finishOrDelayResp(
+                        r, NoFault, true, paddr, false, delayedRefilled);
+                    continue;
+                }
                 r.req->setPaddr(paddr);
                 walker->pma->check(r.req);
                 Fault requestFault = walker->pmp->pmpCheck(r.req, mode, pmode, r.tc);
@@ -2508,7 +2749,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
             }
             else{
                 r.fault = pageFaultOnRequestor(r, GstageFault);
-                r.translation->finish(r.fault, r.req, r.tc, mode);
+                finishOrDelayResp(r, r.fault);
                 DPRINTF(PageTableWalkerTwoStage, "translate fault vaddr %lx\n", mainReq->getVaddr());
             }
         }
@@ -2545,7 +2786,14 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                         squashed_num++;
                     }
                     request_num++;
-                    Addr paddr = source->translateWithTLB(vaddr, satp.asid, mode, direct);
+                    Addr paddr = walker->ptwRespCycles ?
+                        source->getEntryPaddr(&entry, vaddr) :
+                        source->translateWithTLB(vaddr, satp.asid, mode,
+                                                 direct);
+                    if (r.translation && walker->ptwRespCycles > 0) {
+                        finishOrDelayResp(r, NoFault, true, paddr, true);
+                        continue;
+                    }
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
@@ -2581,7 +2829,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                             r.req->getVaddr(), r.req->getPC());
                     // recreate the fault to ensure that the faulting address matches
                     r.fault = pageFaultOnRequestor(r, false);
-                    r.translation->finish(r.fault, r.req, r.tc, mode);
+                    finishOrDelayResp(r, r.fault);
                 }
 
             } else {
@@ -2622,7 +2870,14 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                         squashed_num++;
                     }
                     request_num++;
-                    Addr paddr = source->translateWithTLB(vaddr, satp.asid, mode, direct);
+                    Addr paddr = walker->ptwRespCycles ?
+                        source->getEntryPaddr(&entry, vaddr) :
+                        source->translateWithTLB(vaddr, satp.asid, mode,
+                                                 direct);
+                    if (r.translation && walker->ptwRespCycles > 0) {
+                        finishOrDelayResp(r, NoFault, true, paddr);
+                        continue;
+                    }
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
@@ -2648,7 +2903,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
 
                     // recreate the fault to ensure that the faulting address matches
                     r.fault = pageFaultOnRequestor(r, false);
-                    r.translation->finish(r.fault, r.req, r.tc, mode);
+                    finishOrDelayResp(r, r.fault);
                 }
             }
         }
@@ -2661,6 +2916,11 @@ Walker::WalkerState::sendPackets()
 {
     if (waitingForPtwLevel)
         return;
+
+    if (walker->usePtwSendQueue() && walker->isPendingReadRequest(this)) {
+        walker->dispatchPtwPackets();
+        return;
+    }
 
     //If we're already waiting for the port to become available, just return.
     if (retrying)
