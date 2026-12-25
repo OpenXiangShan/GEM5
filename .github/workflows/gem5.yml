@@ -92,13 +92,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
+      - name: Verify multi-core NEMU reference
+        id: nemu
+        run: |
+          ref="$(python3 util/nemu_ref/resolve.py multi)"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - name: Build GEM5 opt
         run: |
           CC=clang CXX=clang++ scons build/RISCV_CHI/gem5.opt -j 48 --gold-linker
       - name: XS-GEM5 - Test xiangshan.py simulation scripts
+        env:
+          GCBV_MULTI_CORE_REF_SO: ${{ steps.nemu.outputs.ref }}
         run: |
-          GCBV_MULTI_CORE_REF_SO="$(python3 util/nemu_ref/resolve.py multi)"
-          export GCBV_MULTI_CORE_REF_SO
           export GCB_MULTI_CORE_RESTORER="/nfs/home/share/gem5_ci/tools/gcb-2core-restorer.bin"
           export GEM5_HOME=$(pwd)
           mkdir -p $GEM5_HOME/util/xs_scripts/test_multi_core
@@ -121,13 +126,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
+      - name: Verify RV64GCBH NEMU reference
+        id: nemu
+        run: |
+          ref="$(python3 util/nemu_ref/resolve.py h)"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/build-dramsim
       - name: Build GEM5 fast
         run: CC=gcc CXX=g++ scons build/RISCV/gem5.fast --linker=gold -j64
       - name: XS-GEM5 - Test xiangshan.py simulation scripts
+        env:
+          GCBH_REF_SO: ${{ steps.nemu.outputs.ref }}
         run: |
-          GCBH_REF_SO="$(python3 util/nemu_ref/resolve.py h)"
-          export GCBH_REF_SO
           export GEM5_HOME=$(pwd)
           CHECKPOINT_ROOT=/nfs/home/share/wujiabin/rva23-novec-h-gcc16-20261211/archive/rva23-novec-h-gcc16-rfence-20261211/checkpoint
           CHECKPOINT_LIST=$CHECKPOINT_ROOT/checkpoint.lst
