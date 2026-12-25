@@ -477,6 +477,45 @@ Walker::WalkerPort::recvTimingResp(PacketPtr pkt)
     return walker->recvTimingResp(pkt);
 }
 
+void
+Walker::finishWalkerState(WalkerState *senderWalk, PacketPtr response)
+{
+    bool walkComplete = senderWalk->recvPacket(response);
+    if (!walkComplete)
+        return;
+    std::list<WalkerState::RequestorState> staleRequestors;
+    const bool stale = senderWalk->resultStale;
+    const auto retryMode = senderWalk->mode;
+    TLB *const source = senderWalk->source;
+    // The demand already completed if only the nextline read remains.
+    if (stale && !senderWalk->nextline)
+        staleRequestors.splice(staleRequestors.end(), senderWalk->requestors);
+    for (auto iter = currStates.begin(); iter != currStates.end(); ++iter) {
+        if (*iter == senderWalk) {
+            DPRINTF(PageTableWalker,
+                    "Walk complete for %#lx (pc=%#lx), erase it\n",
+                    senderWalk->mainReq->getVaddr(),
+                    senderWalk->mainReq->getPC());
+            currStates.erase(iter);
+            break;
+        }
+    }
+    releasePtwLevel(senderWalk);
+    delete senderWalk;
+    for (auto &requestor : staleRequestors) {
+        if (!requestor.fromForwardPreReq && !requestor.fromBackPreReq) {
+            if (requestor.translation &&
+                requestor.translation->squashed()) {
+                requestor.translation->finish(
+                    NoFault, requestor.req, requestor.tc, retryMode);
+                continue;
+            }
+            source->retryTimingPtwMiss(requestor.tc, requestor.translation,
+                                       requestor.req, retryMode, true);
+        }
+    }
+}
+
 bool
 Walker::recvTimingResp(PacketPtr pkt)
 {
@@ -508,46 +547,9 @@ Walker::recvTimingResp(PacketPtr pkt)
     }
     l0ReadGroups.remove(senderState);
 
-    auto finishState = [this](WalkerState *senderWalk, PacketPtr response) {
-        bool walkComplete = senderWalk->recvPacket(response);
-        if (!walkComplete)
-            return;
-        std::list<WalkerState::RequestorState> staleRequestors;
-        const bool stale = senderWalk->resultStale;
-        const auto retryMode = senderWalk->mode;
-        TLB *const source = senderWalk->source;
-        // The demand already completed if only the nextline read remains.
-        if (stale && !senderWalk->nextline)
-            staleRequestors.splice(staleRequestors.end(), senderWalk->requestors);
-        for (auto iter = currStates.begin(); iter != currStates.end(); ++iter) {
-            if (*iter == senderWalk) {
-                DPRINTF(PageTableWalker,
-                        "Walk complete for %#lx (pc=%#lx), erase it\n",
-                        senderWalk->mainReq->getVaddr(),
-                        senderWalk->mainReq->getPC());
-                currStates.erase(iter);
-                break;
-            }
-        }
-        releasePtwLevel(senderWalk);
-        delete senderWalk;
-        for (auto &requestor : staleRequestors) {
-            if (!requestor.fromForwardPreReq && !requestor.fromBackPreReq) {
-                if (requestor.translation &&
-                    requestor.translation->squashed()) {
-                    requestor.translation->finish(
-                        NoFault, requestor.req, requestor.tc, retryMode);
-                    continue;
-                }
-                source->retryTimingPtwMiss(requestor.tc, requestor.translation,
-                                           requestor.req, retryMode, true);
-            }
-        }
-    };
-
-    finishState(senderState->senderWalk, pkt);
+    finishWalkerState(senderState->senderWalk, pkt);
     for (size_t i = 0; i < senderState->coalescedReads.size(); ++i)
-        finishState(senderState->coalescedReads[i].first, waiterResponses[i]);
+        finishWalkerState(senderState->coalescedReads[i].first, waiterResponses[i]);
     delete senderState;
     retryPtwLevelBlockedStates();
     retryPtwMissQueue();
@@ -966,6 +968,10 @@ Walker::WalkerState::startWalk(Addr ppn, int f_level, bool from_l2tlb,
         }
     }
     if (timing) {
+        if (waitingForPtwLevel) {
+            mainFault = NoFault;
+            return fault;
+        }
         nextState = state;
         state = Waiting;
         mainFault = NoFault;
@@ -1140,16 +1146,21 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
         } else if (!pte.v || (!pte.r && pte.w)) {
             endWalk();
             return endGstageWalk();
+        } else if (!finishGVA && !isVsatp0Mode &&
+                   !TLB::checkGTableReadPerm(status, pte)) {
+            return endGstageWalk();
         } else if (!pte.u) {
             endWalk();
             return endGstageWalk();
-        } else if (((mode == BaseMMU::Execute) || isHInst) && (!pte.x)) {
+        } else if ((finishGVA || isVsatp0Mode) &&
+                   ((mode == BaseMMU::Execute) || isHInst) && (!pte.x)) {
             endWalk();
             return endGstageWalk();
         } else if ((mode == BaseMMU::Read) && (!pte.r && !(status.mxr && pte.x))) {
             endWalk();
             return endGstageWalk();
-        } else if ((mode == BaseMMU::Write) && !(pte.r && pte.w)) {
+        } else if ((finishGVA || isVsatp0Mode) &&
+                   (mode == BaseMMU::Write) && !(pte.r && pte.w)) {
             endWalk();
             GstageFault = true;
             fault = pageFault(true, true);
@@ -1165,8 +1176,8 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
                 }
                 PgBase = (PgBase & ~pg_mask) | (gPaddr & pg_mask & ~PGMASK);
             }
-            // With VS Bare, this leaf translates the original access.
-            if (isVsatp0Mode && TLB::pteNeedsADUpdate(pte, mode))
+            // Final data G-leaf translates the original access and checks A/D.
+            if ((finishGVA || isVsatp0Mode) && TLB::pteNeedsADUpdate(pte, mode))
                 return endGstageWalk();
 
             inGstage = false;
@@ -1191,7 +1202,7 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
 
             DPRINTF(PageTableWalkerTwoStage, "twoStageStepWalk(G): found the leaf pte.\n");
 
-            if (finishGVA && (!isVsatp0Mode) && (!resultStale)) {
+            if ((!isVsatp0Mode) && (!resultStale)) {
                 int l2_level = twoStageLevel;
                 inl2Entry.gpaddr = entry.gpaddr;
                 inl2Entry.pte = pte;
@@ -1286,7 +1297,7 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
             if (walker->l2tlb == nullptr)
                 panic("walker->l2tlb is none\n");
             
-            if (deferPtwLevelRead(twoStageLevel, nextRead, oldSize, flags, oldRead)) {
+            if (deferPtwLevelRead(currentPtwResourceLevel(), nextRead, oldSize, flags, oldRead)) {
                 read = nullptr;
                 walker->retryPtwLevelBlockedStates();
                 return fault;
@@ -1448,6 +1459,8 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
                         gpaddrMode =3;
                         nextState = Translate;
                         inGstage = true;
+                        if (queueMidGLookup())
+                            return NoFault;
                         twoStageLevel = PTW_TOP_LEVEL(hgatp.mode);
                         tlbHit = false;
                         nextcheck = 0;
@@ -1539,6 +1552,8 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
                     gpaddrMode =2;
                     nextState = Translate;
                     inGstage = true;
+                    if (queueMidGLookup())
+                        return NoFault;
                     twoStageLevel = PTW_TOP_LEVEL(hgatp.mode);
                     tlbHit = false;
 
@@ -2111,6 +2126,69 @@ Walker::WalkerState::endGstageWalk()
     GstageFault = true;
     return pageFault(true, true);
 }
+
+bool
+Walker::WalkerState::queueMidGLookup()
+{
+    auto *l2 = walker->l2tlb;
+    if (!timing || !l2)
+        return false;
+    assert(!midGStagePending && !inflight && read && read->isResponse());
+    delete read;
+    read = nullptr;
+    midGStagePending = true;
+    const Tick ready = l2->reserveMidGLookupTick(curTick(), walker->clockPeriod());
+    walker->schedule(new EventFunctionWrapper([this] {
+        Walker *owner = walker;
+        owner->finishWalkerState(this, nullptr);
+        owner->retryPtwLevelBlockedStates();
+        owner->retryPtwMissQueue();
+    }, walker->name() + ".midGLookup", true), ready);
+    return true;
+}
+
+Fault
+Walker::WalkerState::resumeMidGLookup()
+{
+    auto *e = walker->l2tlb->lookupGStageL2(gPaddr, hgatp.vmid, hgatp.mode);
+    tlbHit = false;
+    if (!e) {
+        twoStageLevel = PTW_TOP_LEVEL(hgatp.mode);
+        return startTwoStageWalk(gPaddr, entry.vaddr);
+    }
+    const PTE pte = e->pte;
+    twoStageLevel = e->level;
+    if (!pte.v || (!pte.r && pte.w))
+        return endGstageWalk();
+    if (!pte.r && !pte.w && !pte.x) {
+        if (twoStageLevel == 0)
+            return endGstageWalk();
+        --twoStageLevel;
+        return startTwoStageWalkFromTLBInG(pte.ppn, entry.vaddr);
+    }
+    if ((pte.ppn & mask(twoStageLevel * LEVEL_BITS)) != 0)
+        return endGstageWalk();
+    if (!finishGVA) {
+        if (!TLB::checkGTableReadPerm(status, pte))
+            return endGstageWalk();
+        return startTwoStageWalkFromTLBNotInG(pte.ppn, entry.vaddr);
+    }
+    const auto g_result = source->checkGPermissions(
+        status, entry.vaddr, gPaddr, mode, pte, isHInst);
+    if (g_result.first || g_result.second != NoFault ||
+        TLB::pteNeedsADUpdate(pte, mode))
+        return endGstageWalk();
+    gLeaf = StageLeaf(pte, twoStageLevel);
+    panic_if(!vsLeaf.valid || stageTranslate(entry.vaddr, vsLeaf) != gPaddr,
+             "mid-walk G hit without matching VS leaf: vaddr %#lx gpa %#lx\n",
+             entry.vaddr, gPaddr);
+    const Addr hpa = stageTranslate(gPaddr, gLeaf);
+    entry = TLB::buildAllStageEntry(entry.vaddr, gPaddr, hpa, vsLeaf, gLeaf,
+                                    vsatp.asid, hgatp.vmid);
+    inGstage = false;
+    endWalk();
+    return NoFault;
+}
 Fault
 Walker::WalkerState::startTwoStageWalkFromTLBNotInG(Addr ppn, Addr vaddr)
 {
@@ -2136,7 +2214,7 @@ Walker::WalkerState::startTwoStageWalkFromTLBNotInG(Addr ppn, Addr vaddr)
     vaddr_choose_flag = (PgBase & 0x3f) / 8;
     nextRead = (PgBase >> 6) << 6;
     gPaddr = nextRead;
-    if ((gPaddr & ~H_VADDR_MASK(vsatp.mode)) != 0) {
+    if ((gPaddr & ~H_VADDR_MASK(hgatp.mode)) != 0) {
         // this is a excep
         panic("address check wrong in from tlb ptw\n");
     }
@@ -2224,6 +2302,8 @@ Walker::WalkerState::setupWalk(Addr ppn, Addr vaddr, int f_level, bool from_l2tl
         // A Bare VS stage is valid for the explicit G-only route below.
         panic_if(vsatp.mode == AddrXlateMode::BARE && !isVsatp0Mode,
                  "Bare VS stage without the G-only walk flag");
+        if (!isVsatp0Mode)
+            vaddr = VADDR_SEXT(vsatp.mode, vaddr);
         top_level = PTW_TOP_LEVEL(vsatp.mode);
     } else {
         top_level = satp.mode == AddrXlateMode::SV48 ? 3: 2;
@@ -2308,7 +2388,7 @@ Walker::WalkerState::setupWalk(Addr ppn, Addr vaddr, int f_level, bool from_l2tl
         if ((!isVsatp0Mode) && inGstage &&
             (twoStageLevel != PTW_TOP_LEVEL(hgatp.mode))) {
             fault = startTwoStageWalkFromTLBInG(mainReq->get_ppn(), vaddr);
-        } else if ((!isVsatp0Mode) && (!inGstage) && (level != top_level)) {
+        } else if ((!isVsatp0Mode) && (!inGstage)) {
             fault = startTwoStageWalkFromTLBNotInG(mainReq->get_ppn(), vaddr);
         } else if ((level == top_level) || (isVsatp0Mode)) {
             fault = startTwoStageWalk(gPaddr, vaddr);
@@ -2397,10 +2477,16 @@ Walker::WalkerState::setupWalk(Addr ppn, Addr vaddr, int f_level, bool from_l2tl
 bool
 Walker::WalkerState::recvPacket(PacketPtr pkt)
 {
-    assert(pkt->isResponse());
-    assert(inflight);
     assert(state == Waiting);
-    inflight--;
+    if (pkt) {
+        assert(pkt->isResponse());
+        assert(inflight);
+        assert(!midGStagePending);
+        inflight--;
+    } else {
+        assert(midGStagePending && !inflight && !read && writes.empty());
+        midGStagePending = false;
+    }
 
     Addr l2vpn_0 = 0;
     int squashed_num = 0;
@@ -2428,7 +2514,14 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
         waitingForPtwLevel = false;
         return inflight == 0;
     }
-    if (pkt->isRead()) {
+    if (!pkt) {
+        state = Translate;
+        nextState = Translate;
+        mainFault = resumeMidGLookup();
+        state = Waiting;
+        assert(mainFault == NoFault || read == NULL);
+        sendPackets();
+    } else if (pkt->isRead()) {
         // should not have a pending read it we also had one outstanding
         assert(!read);
 
@@ -2471,7 +2564,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
 
         sendPackets();
     }
-    if (waitingForPtwLevel)
+    if (midGStagePending || waitingForPtwLevel)
         return false;
 
     if ((inflight == 0 && read == NULL && writes.size() == 0) && (translateMode == twoStageMode)) {
