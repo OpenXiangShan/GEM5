@@ -30,7 +30,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 
 namespace gem5
 {
@@ -56,41 +55,23 @@ namespace TraceMetaGuard
  * violation squash can reference an instruction that committed hundreds
  * of sequence numbers ago (wrong-path supplies inflate the seqNum
  * distance without occupying ROB entries; observed gaps exceed 600).
- * This must equal TraceReader::HISTORY_CAPACITY so retention covers
- * exactly the range the reader can soft-replay; a squash anchored deeper
- * than this cannot be served by history replay anyway. The cross-check
- * against the reader header runs in champsim_trace_reader.test.cc.
+ * The guard counts dynamic sequence numbers. Reader history uses the
+ * same capacity but counts trace records, excluding wrong-path fetches.
  */
 constexpr uint64_t TRACE_META_GUARD = 4096;
 
 /**
- * Compute the guard anchor (keep_min) for commit-side metadata cleanup.
- *
- * The window is anchored behind the oldest in-flight instruction and (if
- * active) behind the wrong-path boundary. When both anchors are empty
- * (oldest_inflight == MAX, i.e. the in-flight list is drained, and no
- * wrong path is active), the anchor falls back to the just-committed
- * instruction's seqNum instead of MAX: the in-flight list can be empty
- * while a backend squash (branch resolution, deferred MDP violation,
- * squash-after serializing commit) has already removed every younger
- * instruction but its frontend squash has not reached Fetch yet. That
- * squash rolls the trace reader back to its anchor instruction, which
- * needs the metadata of the last committed instruction (and possibly the
- * following one for target resolution). Treating the drained pipeline as
- * a license to wipe every entry (the pre-e87d6b5db4 behavior) wiped that
- * metadata, desynchronized trace replay, and tripped the
- * "trace squash target PC ... not in the buffered expected stream" panic.
+ * A pending squash can still need the committed predecessor and the
+ * load to replay after the backend has removed younger instructions.
+ * New wrong-path fetches can put both live anchors more than a guard
+ * window ahead, so always include the commit boundary.
  */
 inline uint64_t
 computeMetaKeepMin(uint64_t oldest_inflight,
                    uint64_t wrong_path_boundary,
                    uint64_t last_committed)
 {
-    uint64_t keep_min = std::min(oldest_inflight, wrong_path_boundary);
-    if (keep_min == std::numeric_limits<uint64_t>::max()) {
-        keep_min = last_committed;
-    }
-    return keep_min;
+    return std::min({oldest_inflight, wrong_path_boundary, last_committed});
 }
 
 /**
