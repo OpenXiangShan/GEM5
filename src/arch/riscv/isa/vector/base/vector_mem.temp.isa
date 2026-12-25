@@ -44,6 +44,15 @@ calc_memsize(uint32_t rs, uint32_t re, uint32_t sew, uint32_t rVl) {
     return mem_size;
 }
 
+inline bool
+loadMaskEmpty(uint64_t *mask, const VectorMicroInfo &vmi, uint32_t vl)
+{
+    // Tail bits can be set even when every in-range element is masked off.
+    const uint32_t start = vmi.rs;
+    const uint32_t end = std::min<uint32_t>(vmi.re, vl);
+    return start >= end || popcount_in_byte(mask, start, end) == 0;
+}
+
 }};
 
 def template VMemCheckGroups {{
@@ -193,11 +202,14 @@ Fault
 
     VM_REQUIRED();
 
-    std::vector<bool> byte_enable(mem_size, true);
-    Fault fault = xc->readMem(EA, Mem.as<uint8_t>(), mem_size, memAccessFlags,
-                              byte_enable);
-    if (fault != NoFault)
-        return fault;
+    const bool vm_zero = %(load_mask_empty)s;
+    if (mem_size && !vm_zero) {
+        const std::vector<bool> byte_enable(mem_size, true);
+        Fault fault = xc->readMem(EA, Mem.as<uint8_t>(), mem_size,
+                                  memAccessFlags, byte_enable);
+        if (fault != NoFault)
+            return fault;
+    }
 
     COPY_OLD_VD();
 
@@ -205,13 +217,14 @@ Fault
     for (size_t i = 0; i < vmi.re - vmi.rs; i++) {
         uint32_t vdElemIdx = (vmi.rs % elem_num_per_vreg) + i;
         ei = i + vmi.rs;
-        %(memacc_code)s;
+        if (%(wb_elem_mask)s) {
+            %(memacc_code)s;
+        }
     }
 
-
-
+    %(agnostic_load_code)s
     %(op_wb)s;
-    return fault;
+    return NoFault;
 }
 
 }};
@@ -239,12 +252,10 @@ Fault
     %(op_src_decl)s;
     %(op_rd)s;
 
-#if %(is_vecWhole)s
-    bool vm_zero = false;
-#else
+#if !%(is_vecWhole)s
     VM_REQUIRED();
-    bool vm_zero = !this->vm && popcount_in_byte(tmp_v0.as<uint64_t>(), vmi.rs, vmi.re) == 0;
 #endif
+    const bool vm_zero = %(load_mask_empty)s;
 
     Fault fault = NoFault;
 
@@ -300,15 +311,11 @@ Fault
     %(op_decl)s;
     %(op_rd)s;
 
-#if %(is_vecWhole)s
-    // VM_REQUIRED();
-    // COPY_OLD_VD();
-    bool vm_zero = false;
-#else
+#if !%(is_vecWhole)s
     VM_REQUIRED();
     COPY_OLD_VD();
-    bool vm_zero = !this->vm && popcount_in_byte(tmp_v0.as<uint64_t>(), vmi.rs, vmi.re) == 0;
 #endif
+    const bool vm_zero = %(load_mask_empty)s;
 
     uint32_t eew_ = eew;
 #if %(is_vecIndex)s
