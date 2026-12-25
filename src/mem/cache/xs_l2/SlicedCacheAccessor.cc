@@ -54,6 +54,12 @@ SlicedCacheAccessor::getHitBlkXsMetadata(PacketPtr pkt)
 }
 
 bool
+SlicedCacheAccessor::prefetchDataReady(const PacketPtr &pkt) const
+{
+    return getSlice(pkt->getAddr())->prefetchDataReady(pkt);
+}
+
+bool
 SlicedCacheAccessor::inMissQueue(Addr addr, bool is_secure) const
 {
     fatal_if(l2_wrapper->cache_accessors.empty(), "No slice accessors available.");

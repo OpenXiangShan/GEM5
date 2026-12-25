@@ -281,6 +281,8 @@ class LLDPrefetcher(QueuedPrefetcher):
     immediate_threshold = Param.Unsigned(3, "Load immediate stability threshold")
     base_threshold = Param.Unsigned(3, "Matching samples required for SHxADD replay")
     max_lldpc_chain_depth = Param.Unsigned(1, "Maximum extra LLDP-family trigger hops")
+    scan_degree = Param.Unsigned(4, "Extra forward fields per L1 refill, 0 disables")
+    scan_queue_size = Param.Unsigned(4, "Pending L1 LLDP refill scans")
 
 
 class XSStridePrefetcher(QueuedPrefetcher):

@@ -54,6 +54,11 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
                   Addr addr_p, const uint8_t *data, unsigned size) override;
     void notifyPrefetchUseful(PrefetchSourceType source,
                               uint64_t candidate_id) override;
+    void notifyPrefetchDemandHit(PrefetchSourceType source, uint64_t id,
+        const PacketPtr &pkt, bool ready, bool miss) override;
+    void notifyPrefetchDemandMerge(PrefetchSourceType source,
+                                   const PacketPtr &pkt) override;
+    void notifyPrefetchSent(const PacketPtr &pkt) override;
     void notifyPrefetchMerged(uint64_t candidate_id) override;
     void notifyCandidateDemand(uint64_t candidate_id,
                                const PacketPtr &demand) override;
@@ -74,6 +79,14 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     void notifyIns(int ins_num) override { cdp->notifyIns(ins_num); }
 
   private:
+    statistics::Scalar lldpScanDownstream;
+    statistics::Scalar lldpScanPrefetchHits;
+    statistics::Scalar lldpScanDemandHits;
+    statistics::Scalar lldpScanReadyHits;
+    statistics::Scalar lldpScanDemandMerges;
+    statistics::Formula lldpScanUsefulRate;
+    statistics::Formula lldpScanReadyRate;
+    statistics::Formula lldpScanHitRate;
     CDP* cdp;
     BOP* largeBOP;
     BOP* smallBOP;

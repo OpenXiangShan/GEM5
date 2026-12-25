@@ -428,16 +428,8 @@ Walker::doL2TLBHitSchedule(const RequestPtr &req, ThreadContext *tc, BaseMMU::Tr
     if (!doL2TLBHitEvent.scheduled()) {
         schedule(doL2TLBHitEvent, hitdelay);
     }
-    L2TlbState l2state;
-    l2state.req = req;
-    l2state.tc = tc;
-    l2state.translation = translation;
-    l2state.mode = mode;
-    l2state.Paddr = Paddr;
-    l2state.entry = entry;
-    l2state.entryVsstage = entryVsstage;
-    l2state.entryGstage = entryGstage;
-    L2TLBrequestors.push_back(l2state);
+    L2TLBrequestors.emplace_back(req, tc, translation, mode, Paddr, entry,
+                                  entryVsstage, entryGstage);
 }
 
 Fault
@@ -708,7 +700,7 @@ Walker::dol2TLBHit()
 {
     DPRINTF(PageTableWalker2, "dol2tlbhit %d\n", curCycle());
     while (!L2TLBrequestors.empty()) {
-        L2TlbState dol2TLBHitrequestors = L2TLBrequestors.front();
+        const auto &dol2TLBHitrequestors = L2TLBrequestors.front();
         Fault l2tlbFault;
         PrivilegeMode pmodel2 = tlb->getMemPriv(dol2TLBHitrequestors.tc,
                                                 dol2TLBHitrequestors.mode);
@@ -720,7 +712,7 @@ Walker::dol2TLBHit()
         //assert(l2tlbFault == NoFault);
         if (l2tlbFault == NoFault) {
             if (enableL1L2replace){ //write back entry from L2 to L1
-                if (dol2TLBHitrequestors.entry != nullptr) {
+                if (dol2TLBHitrequestors.entry) {
                     TlbEntry l1_entry;
                     if (tlb->isL1DirectCompressionEnabled() &&
                         tlb->buildSingleL1CompressedEntry(dol2TLBHitrequestors.req->getVaddr(),
@@ -731,10 +723,10 @@ Walker::dol2TLBHit()
                         tlb->insert(dol2TLBHitrequestors.entry->vaddr, *dol2TLBHitrequestors.entry, false, direct);
                     }
                 }
-                if (dol2TLBHitrequestors.entryVsstage != nullptr)
+                if (dol2TLBHitrequestors.entryVsstage)
                     tlb->insert(dol2TLBHitrequestors.entryVsstage->vaddr, *dol2TLBHitrequestors.entryVsstage, false,
                             vsstage);
-                if (dol2TLBHitrequestors.entryGstage != nullptr)
+                if (dol2TLBHitrequestors.entryGstage)
                     tlb->insert(dol2TLBHitrequestors.entryGstage->gpaddr, *dol2TLBHitrequestors.entryGstage, false,
                             gstage);
             }

@@ -16,6 +16,22 @@ namespace prefetch
 
 L2CompositeWithWorkerPrefetcher::L2CompositeWithWorkerPrefetcher(const L2CompositeWithWorkerPrefetcherParams &p)
     : CompositeWithWorkerPrefetcher(p),
+      ADD_STAT(lldpScanDownstream, statistics::units::Count::get(),
+               "Scan prefetch MSHRs sent from L2 to the memory hierarchy"),
+      ADD_STAT(lldpScanPrefetchHits, statistics::units::Count::get(),
+               "Upper-cache prefetches hitting a scan-prefetched L2 line"),
+      ADD_STAT(lldpScanDemandHits, statistics::units::Count::get(),
+               "First data demand hitting a scan-prefetched L2 line"),
+      ADD_STAT(lldpScanReadyHits, statistics::units::Count::get(),
+               "L2 scan demand hits with data ready at lookup"),
+      ADD_STAT(lldpScanDemandMerges, statistics::units::Count::get(),
+               "First demand merging into an outstanding L2 scan prefetch"),
+      ADD_STAT(lldpScanUsefulRate, statistics::units::Ratio::get(),
+               "LLDP scan demand cache hits / L2 issued scans"),
+      ADD_STAT(lldpScanReadyRate, statistics::units::Ratio::get(),
+               "LLDP scan data-ready demand hits / L2 issued scans"),
+      ADD_STAT(lldpScanHitRate, statistics::units::Ratio::get(),
+               "LLDP scan demand cache hits and MSHR merges / L2 issued scans"),
       cdp(p.cdp),
       largeBOP(p.bop_large),
       smallBOP(p.bop_small),
@@ -28,6 +44,14 @@ L2CompositeWithWorkerPrefetcher::L2CompositeWithWorkerPrefetcher(const L2Composi
       lldp(dynamic_cast<LLDPrefetcher *>(p.lldp)),
       enableLLDP(p.enable_lldp)
 {
+    // Like the RTL L2 sent counter, issue precedes tag and MSHR filtering.
+    const auto issued = prefetchStats.pfIssued_srcs[PrefetchSourceType::LLDPScan];
+    lldpScanUsefulRate.flags(statistics::nonan);
+    lldpScanReadyRate.flags(statistics::nonan);
+    lldpScanHitRate.flags(statistics::nonan);
+    lldpScanUsefulRate = lldpScanDemandHits / issued;
+    lldpScanReadyRate = lldpScanReadyHits / issued;
+    lldpScanHitRate = (lldpScanDemandHits + lldpScanDemandMerges) / issued;
     setSharedFilterContextQualified(true);
     cdp->setSharedFilterContextQualified(true);
     largeBOP->setSharedFilterContextQualified(true);
@@ -89,8 +113,10 @@ L2CompositeWithWorkerPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std:
 void
 L2CompositeWithWorkerPrefetcher::rxHint(BaseMMU::Translation *dpp)
 {
-    if (offloadLowAccuracy) {
-        auto ptr = reinterpret_cast<DeferredPacket *>(dpp);
+    const auto *ptr = static_cast<DeferredPacket *>(dpp);
+    // A scan is terminal at L2, even if the L3 hint link is enabled.
+    if (offloadLowAccuracy &&
+        ptr->pfInfo.getXsMetadata().prefetchSource != PrefetchSourceType::LLDPScan) {
         float cdp_ratio =
             (prefetchStats.pfDequeued_srcs[PrefetchSourceType::CDP].value()) /
             (prefetchStats.pfDequeued.value());
@@ -104,6 +130,46 @@ L2CompositeWithWorkerPrefetcher::rxHint(BaseMMU::Translation *dpp)
     }
     // don't offload or accurate enough
     WorkerPrefetcher::rxHint(dpp);
+}
+
+static bool
+isDataDemand(const PacketPtr &pkt)
+{
+    return pkt->isDemand() && pkt->cmd != MemCmd::StorePFTrain &&
+        !pkt->req->isInstFetch() && !pkt->req->isPrefetch() &&
+        !pkt->req->isUncacheable() && !pkt->req->isCacheMaintenance();
+}
+
+void
+L2CompositeWithWorkerPrefetcher::notifyPrefetchDemandHit(
+    PrefetchSourceType source, uint64_t id, const PacketPtr &pkt,
+    bool ready, bool miss)
+{
+    if (source == PrefetchSourceType::LLDPScan && !miss) {
+        if (isDataDemand(pkt)) {
+            ++lldpScanDemandHits;
+            lldpScanReadyHits += ready;
+        } else if (pkt->req->isPrefetch()) {
+            ++lldpScanPrefetchHits;
+        }
+    }
+    Base::notifyPrefetchDemandHit(source, id, pkt, ready, miss);
+}
+
+void
+L2CompositeWithWorkerPrefetcher::notifyPrefetchDemandMerge(
+    PrefetchSourceType source, const PacketPtr &pkt)
+{
+    if (source == PrefetchSourceType::LLDPScan && isDataDemand(pkt))
+        ++lldpScanDemandMerges;
+}
+
+void
+L2CompositeWithWorkerPrefetcher::notifyPrefetchSent(const PacketPtr &pkt)
+{
+    if (pkt->req->hasXsMetadata() &&
+        pkt->req->getXsMetadata().prefetchSource == PrefetchSourceType::LLDPScan)
+        ++lldpScanDownstream;
 }
 
 void

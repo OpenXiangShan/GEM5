@@ -75,6 +75,9 @@ class PrefetcherForwarder : public Base
     void notifyPrefetchUseful(PrefetchSourceType source,
                               uint64_t candidate_id) override;
     void notifyPrefetchMerged(uint64_t candidate_id) override;
+    void notifyPrefetchDemandMerge(PrefetchSourceType source,
+                                   const PacketPtr &demand) override
+    { if (real_pf) real_pf->notifyPrefetchDemandMerge(source, demand); }
     void notifyPrefetchSent(const PacketPtr &pkt) override;
     void notifyPrefetchRead(uint64_t id, bool hit, bool ready) override;
     void notifyPrefetchResidencyEnd(uint64_t id) override;
