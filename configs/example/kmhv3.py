@@ -265,6 +265,11 @@ def main(set_params=setKmhV3Params):
     args.cdp_accuracy_threshold = 0.05
     args.cdp_use_accuracy_dependent_alignment = False
     args.cdp_use_sv48 = True
+    # Model KMHv3 PTW-to-L2 link latency (2 TLBuffers + 2-beat 512b reassembly)
+    if args.ptw_to_l2_req_cycles is None:
+        args.ptw_to_l2_req_cycles = 2
+    if args.ptw_to_l2_resp_cycles is None:
+        args.ptw_to_l2_resp_cycles = 3
 
     # Match the memories with the CPUs, based on the options for the test system
     TestMemClass = Simulation.setMemClass(args)

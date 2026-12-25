@@ -51,6 +51,13 @@ class MemDelay(ClockedObject):
     slave    = DeprecatedParam(cpu_side_port,
                                 '`slave` is now called `cpu_side_port`')
 
+    ignore_packet_delay = Param.Bool(
+        False, "Clear incoming header/payload delay without charging it")
+    pass_through_functional = Param.Bool(
+        False,
+        "Forward functional requests directly downstream without checking "
+        "internal queues")
+
 class SimpleMemDelay(MemDelay):
     type = 'SimpleMemDelay'
     cxx_header = 'mem/mem_delay.hh'
@@ -58,6 +65,10 @@ class SimpleMemDelay(MemDelay):
 
     read_req = Param.Latency("0t", "Read request delay")
     read_resp = Param.Latency("0t", "Read response delay")
+    read_req_cycles = Param.Cycles(
+        0, "Cycle-based read request delay (added to read_req)")
+    read_resp_cycles = Param.Cycles(
+        0, "Cycle-based read response delay (added to read_resp)")
 
     write_req = Param.Latency("0t", "Write request delay")
     write_resp = Param.Latency("0t", "Write response delay")

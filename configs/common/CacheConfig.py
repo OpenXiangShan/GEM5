@@ -73,6 +73,29 @@ def _get_cache_opts(cpu, level, options):
 
     return opts
 
+
+def _attach_ptw_link_delays(cpu, clk_domain, req_cycles, resp_cycles):
+    walker_ports = cpu.ArchMMU.walkerPorts()
+    if len(walker_ports) != 2:
+        fatal("PTW-to-L2 link delay requires 2 MMU walker ports, "
+              f"got {len(walker_ports)}")
+    delay_args = dict(
+        clk_domain=clk_domain,
+        read_req_cycles=req_cycles,
+        read_resp_cycles=resp_cycles,
+        ignore_packet_delay=True,
+        pass_through_functional=True,
+    )
+    cpu.itb_walker_delay = SimpleMemDelay(**delay_args)
+    cpu.dtb_walker_delay = SimpleMemDelay(**delay_args)
+    cpu.mmu.connectWalkerPorts(cpu.itb_walker_delay.cpu_side_port,
+                               cpu.dtb_walker_delay.cpu_side_port)
+    delay_map = {
+        walker_ports[0]: "itb_walker_delay.mem_side_port",
+        walker_ports[1]: "dtb_walker_delay.mem_side_port",
+    }
+    cpu._cached_ports = [delay_map.get(p, p) for p in cpu._cached_ports]
+
 def config_classic_l2(options, system, l2_cache_class):
     # When using classic L2 cache, The prefetcher is inside the l2cache, instead of l2Wrapper
     # So we need to move the prefetcher from l2Wrapper to l2cache
@@ -302,6 +325,15 @@ def config_cache(options, system):
     if validate_fdip_options(options, require_caches=True):
         options.l1i_hwp_type = 'FDIPPrefetcher'
 
+    ptw_req_cycles = getattr(options, "ptw_to_l2_req_cycles", None) or 0
+    ptw_resp_cycles = getattr(options, "ptw_to_l2_resp_cycles", None) or 0
+    if ptw_req_cycles < 0 or ptw_resp_cycles < 0:
+        fatal("PTW-to-L2 link delay cycles must be non-negative")
+    use_ptw_link_delay = (
+        options.caches and options.l2cache and walk_cache_class is None
+        and (ptw_req_cycles > 0 or ptw_resp_cycles > 0)
+    )
+
     for i in range(options.num_cpus):
         if options.caches:
             icache = icache_class(**_get_cache_opts(system.cpu[i], 'l1i', options))
@@ -371,6 +403,11 @@ def config_cache(options, system):
             # from the CPU in question
             system.cpu[i].addPrivateSplitL1Caches(icache, dcache,
                                                   iwalkcache, dwalkcache)
+
+            if use_ptw_link_delay:
+                _attach_ptw_link_delays(
+                    system.cpu[i], system.cpu_clk_domain,
+                    ptw_req_cycles, ptw_resp_cycles)
 
             if options.memchecker:
                 # The mem_side ports of the caches haven't been connected yet.
