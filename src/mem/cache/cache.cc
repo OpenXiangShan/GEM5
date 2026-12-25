@@ -563,6 +563,7 @@ Cache::createMissPacket(PacketPtr cpu_pkt, CacheBlk *blk,
     }
 
     assert(cpu_pkt->needsResponse());
+    assert(!isReadOnly || !needsWritable);
 
     MemCmd cmd;
     // @TODO make useUpgrades a parameter.
@@ -1002,7 +1003,7 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
             break;
 
           case MSHR::Target::FromPrefetcher:
-            assert(tgt_pkt->cmd == MemCmd::HardPFReq);
+            assert(tgt_pkt->isHWPrefetchReq());
             from_pref = true;
 
             delete tgt_pkt;
@@ -1608,7 +1609,7 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
     // use request from 1st target
     PacketPtr tgt_pkt = mshr->getTarget()->pkt;
 
-    if (tgt_pkt->cmd == MemCmd::HardPFReq && forwardSnoops) {
+    if (tgt_pkt->isHWPrefetchReq() && forwardSnoops && !isReadOnly) {
         DPRINTF(Cache, "%s: MSHR %s\n", __func__, tgt_pkt->print());
 
         // we should never have hardware prefetches to allocated

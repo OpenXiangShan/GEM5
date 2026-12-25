@@ -163,5 +163,85 @@ TEST(MSHRQueueDemandPriorityTest, BoundedDemandBypassPreventsPrefetchStarvation)
     queue.deallocate(pf_mshr);
 }
 
+TEST(HardPFCommandTest, SplitReadOnlyAndExclusiveSemantics)
+{
+    GTestTickHandler tick;
+    auto mk = [](Request::FlagsType f) {
+        auto r = std::make_shared<Request>(0x4000, 64, f, 0);
+        r->setXsMetadata(Request::XsMetadata(PF_NONE));
+        return r;
+    };
+    Packet ro(mk(Request::INST_FETCH | Request::PREFETCH), MemCmd::HardPFReq);
+    Packet ex(mk(Request::PREFETCH), MemCmd::HardPFExReq);
+    Packet resp(ro.req, MemCmd::HardPFResp);
+    EXPECT_TRUE(ro.cmd.isHWPrefetch() && ro.isHWPrefetchReq() &&
+                ro.mustCheckAbove() && !ro.needsWritable() &&
+                !ro.isInvalidate());
+    EXPECT_TRUE(ex.cmd.isHWPrefetch() && ex.isHWPrefetchReq() &&
+                ex.mustCheckAbove() && ex.needsWritable() &&
+                ex.isInvalidate());
+    EXPECT_EQ(ro.cmd.responseCommand(), MemCmd::HardPFResp);
+    EXPECT_EQ(ex.cmd.responseCommand(), MemCmd::HardPFResp);
+    EXPECT_FALSE(resp.isHWPrefetchReq() || resp.mustCheckAbove());
+    MSHR ex_mshr("l1d_ex");
+    ex_mshr.allocate(0x4000, 64, &ex, 0, 0, true);
+    ex_mshr.markInService(false);
+    EXPECT_TRUE(ex_mshr.hasFromPref() && ex_mshr.needsWritable() &&
+                ex_mshr.isPendingModified());
+    while (ex_mshr.hasTargets()) ex_mshr.popTarget();
+    ex_mshr.deallocate();
+}
+
+TEST(MSHRServiceableTargetsTest, ReadRespWithInvalidatePrefetchHead)
+{
+    GTestTickHandler tick;
+    auto mk = [](Request::FlagsType f) {
+        return std::make_shared<Request>(0x5000, 64, f, 0);
+    };
+    for (const bool with_snoop : {false, true}) {
+        MSHR mshr("l1i_rwi");
+        auto pf_req = mk(Request::INST_FETCH | Request::PREFETCH);
+        pf_req->setXsMetadata(Request::XsMetadata(PF_NONE));
+        Packet pf_pkt(pf_req, MemCmd::HardPFReq);
+        Packet demand_pkt(mk(Request::INST_FETCH), MemCmd::ReadReq);
+        Packet rwi(mk(0), MemCmd::ReadRespWithInvalidate);
+        mshr.allocate(0x5000, 64, &pf_pkt, 0, 0, true);
+        mshr.allocateTarget(&demand_pkt, 1, 1, true);
+        mshr.markInService(false);
+        EXPECT_TRUE(mshr.hasFromPref() && !mshr.needsWritable() &&
+                    !mshr.isPendingModified());
+        if (with_snoop) {
+            Packet snoop(mk(0), MemCmd::ReadExReq);
+            EXPECT_FALSE(mshr.handleSnoop(&snoop, 2));
+            ASSERT_TRUE(mshr.hasSnoopTargets());
+        }
+        auto copied = mshr.copyServiceableTargets(&rwi);
+        ASSERT_EQ(copied.size(), with_snoop ? 2U : 1U);
+        EXPECT_TRUE(copied.front().source == MSHR::Target::FromPrefetcher &&
+                    copied.front().pkt == &pf_pkt && copied.hasFromPref &&
+                    !copied.hasFromCPU);
+        if (with_snoop) {
+            EXPECT_TRUE(copied.back().source == MSHR::Target::FromSnoop &&
+                        copied.back().pkt != &pf_pkt &&
+                        copied.back().pkt != &demand_pkt);
+        }
+        EXPECT_EQ(mshr.getNumTargets(), with_snoop ? 3 : 2);
+        auto extracted = mshr.extractServiceableTargets(&rwi);
+        ASSERT_EQ(extracted.size(), with_snoop ? 2U : 1U);
+        EXPECT_TRUE(extracted.front().source == MSHR::Target::FromPrefetcher &&
+                    extracted.front().pkt == &pf_pkt);
+        if (with_snoop) {
+            EXPECT_TRUE(extracted.back().source == MSHR::Target::FromSnoop &&
+                        extracted.back().pkt == copied.back().pkt);
+            delete extracted.back().pkt;
+        }
+        ASSERT_EQ(mshr.getNumTargets(), 1);
+        EXPECT_EQ(mshr.getTarget()->pkt, &demand_pkt);
+        mshr.popTarget();
+        EXPECT_TRUE(mshr.copyServiceableTargets(&rwi).empty());
+        mshr.deallocate();
+    }
+}
+
 } // namespace
 } // namespace gem5

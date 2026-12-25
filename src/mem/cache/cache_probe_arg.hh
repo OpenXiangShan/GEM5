@@ -81,6 +81,9 @@ struct CacheAccessor
      */
     virtual bool canPrefetch() const { return true; }
 
+    /** Determine whether the parent cache is read-only. */
+    virtual bool isReadOnlyCache() const { return false; }
+
     virtual const uint8_t* findBlock(Addr addr, bool is_secure) const = 0;
 };
 

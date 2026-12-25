@@ -605,7 +605,7 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
                 assert(pkt->req->requestorId() < system->maxRequestors());
                 stats.cmdStats(pkt).mshrHits[pkt->req->requestorId()]++;
                 if (!mshr->hasFromCPU() && mshr->hasFromPref() &&  // and from cpu
-                    (pkt->cmd != MemCmd::HardPFReq)) {
+                    !pkt->isHWPrefetchReq()) {
                     pkt->missOnLatePf = true;
                     pkt->pfSource = mshr->getPFSource();
                     pkt->pfDepth = mshr->getPFDepth();
@@ -776,7 +776,7 @@ BaseCache::recvTimingReq(PacketPtr pkt)
         return;
     }
 
-    if (pkt->cmd == MemCmd::HardPFReq) {
+    if (pkt->isHWPrefetchReq()) {
         if (prefetcher) {
             prefetcher->recvPrefetchFromCache(pkt);
             const Tick ready = std::max(prefetcher->nextPrefetchReadyTime(),
@@ -3565,7 +3565,7 @@ BaseCache::CacheStats::regStats()
 // should writebacks be included here?  prior code was inconsistent...
 #define SUM_NON_DEMAND(s)                                       \
     (cmd[MemCmd::SoftPFReq]->s + cmd[MemCmd::HardPFReq]->s +    \
-     cmd[MemCmd::SoftPFExReq]->s)
+     cmd[MemCmd::HardPFExReq]->s + cmd[MemCmd::SoftPFExReq]->s)
 
     demandHits.flags(total | nozero | nonan);
     demandHits = SUM_DEMAND(hits);
