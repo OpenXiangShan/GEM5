@@ -43,6 +43,11 @@ path with the chosen policy directory. All unlisted PCs use W512.
 --oracle-lvp --oracle-lvp-classes=selective_constant --oracle-lvp-window-size=512 --oracle-lvp-pc-windows=/absolute/path/to/strict32
 ```
 
+For a matched warmup, append `--oracle-lvp-pc-after-warmup` to the replay.
+All PCs retain W512 until the statistics reset at `--warmup-insts-no-switch`.
+The committed histories are preserved. In-flight loads keep their original
+Rename decisions. By default the map applies throughout the simulation.
+
 One CSV input and one JSON output file also work for standalone workloads.
 Replay changes timing, so check `wrong` and `broken` again for the selected
 rows. Policies trained on the evaluation slices use hindsight. Their scores

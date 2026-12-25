@@ -6,20 +6,21 @@
 
 #include "base/logging.hh"
 #include "base/output.hh"
+#include "cpu/base.hh"
 
 namespace gem5::o3
 {
 
 ConstantWindowSampler::ConstantWindowSampler(
     unsigned fallback, const std::vector<Addr> &pcs,
-    const std::vector<unsigned> &windows)
-    : defaultWindow(fallback)
+    const std::vector<unsigned> &windows, Counter warmup)
+    : defaultWindow(fallback), warmupUntil(warmup)
 {
     auto valid = [](unsigned w) {
         return std::find(Windows.begin(), Windows.end(), w) != Windows.end();
     };
     fatal_if(!valid(fallback) || pcs.size() != windows.size() ||
-             (!pcs.empty() && fallback != Windows.back()),
+             ((!pcs.empty() || warmup) && fallback != Windows.back()),
              "Invalid selective constant default window or PC map");
     for (size_t i = 0; i < pcs.size(); ++i) {
         fatal_if(!valid(windows[i]), "Invalid constant window %u", windows[i]);
@@ -32,7 +33,10 @@ std::unique_ptr<LoadSampler::Record>
 ConstantWindowSampler::snapshot(Addr pc) const
 {
     const auto it = entries.find(pc);
-    if (it == entries.end() || it->second.run < Windows.front())
+    // A Rename before the ROI must keep its W512 decision even if the
+    // instruction commits after the reset. Do not count it as an extra trial.
+    const unsigned minimum = warmupUntil ? Windows.back() : Windows.front();
+    if (it == entries.end() || it->second.run < minimum)
         return nullptr;
     const auto &e = it->second;
     auto record = std::make_unique<Snapshot>();
@@ -73,6 +77,9 @@ ConstantWindowSampler::commit(Addr pc, RegVal value, const Record *record)
 void
 ConstantWindowSampler::reset()
 {
+    // Single-hart only. Initialization resets must not enable the map early.
+    if (warmupUntil && BaseCPU::numSimulatedInsts() >= warmupUntil)
+        warmupUntil = 0;
     // Keep warmup state and already captured Rename snapshots.
     for (auto &[pc, entry] : entries)
         entry.counts = {};

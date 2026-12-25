@@ -1006,6 +1006,10 @@ def xiangshan_system_init(*, smt=False):
         help="For selective_constant, a JSON PC-to-window map or a directory "
              "of <workload>.json maps. Unlisted PCs retain window 512.",
     )
+    parser.add_argument(
+        "--oracle-lvp-pc-after-warmup", action="store_true",
+        help="Use W512 until the warmup stats reset, then enable the PC map",
+    )
     parser.add_argument("--oracle-lvp-window-size", type=int, default=128,
                         help="Committed history length. For selective_constant use 32, 64, 128, 256 or 512")
     vp_group.add_argument(

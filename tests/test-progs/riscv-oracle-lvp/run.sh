@@ -211,3 +211,37 @@ for mode, expected in (("profile", 961), ("replay", 912)):
     assert int(stats["system.cpu.commit.squashDueToValuePrediction"]) == 0
 print("per-PC constant windows passed with thresholds 32, 64 and 512")
 PY
+
+# No PC has reached W512 by the reset. The PC map may only add predictions
+# for instructions renamed in the measurement interval.
+"$gem5" --outdir="$out/deferred" configs/example/kmhv3.py \
+    --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+    --difftest-ref-so="$ref" --oracle-lvp --oracle-lvp-classes=selective_constant \
+    --oracle-lvp-window-size=512 --oracle-lvp-pc-windows="$out/windows.json" \
+    --oracle-lvp-pc-after-warmup --warmup-insts-no-switch=1024 --raw-cpt \
+    --generic-rv-cpt="$out/windows.bin" --maxinsts=400000 \
+    > "$out/deferred.log" 2>&1 || { tail -40 "$out/deferred.log"; exit 1; }
+grep -q 'because m5_exit instruction encountered' "$out/deferred.log"
+python3 - "$out/deferred" <<'PY'
+import csv
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+_, warmup, roi = (root / "stats.txt").read_text().split("Begin Simulation Statistics")
+
+
+def read(block, name):
+    return next(int(p[1]) for line in block.splitlines()
+                if (p := line.split()) and p[0] == "system.cpu.valuePred." + name)
+
+
+assert read(warmup, "VPpredicted") == 0
+with (root / "oracle_lvp_windows.csv").open() as stream:
+    rows = [r for r in csv.DictReader(stream) if int(r["selected"])]
+assert {int(r["window"]) for r in rows} == {32, 64, 512}
+assert sum(int(r["trials"]) for r in rows if r["window"] == "512") == 8
+assert sum(int(r["trials"]) for r in rows) == read(roi, "VPcorrected")
+assert 8 < read(roi, "VPpredicted") == read(roi, "VPcorrected") < 912
+print("W512 warmup and deferred PC windows passed")
+PY

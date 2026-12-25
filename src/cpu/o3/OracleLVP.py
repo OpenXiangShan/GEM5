@@ -15,3 +15,4 @@ class OracleLVP(ValuePredictor):
     patternThreshold = Param.Float(0.95, "Minimum score for a known pattern")
     windowPCs = VectorParam.Addr([], "PCs with a fixed constant-window override")
     pcWindows = VectorParam.Unsigned([], "Strict constant windows for windowPCs")
+    pcWindowWarmup = Param.Counter(0, "Keep W512 through the warmup stats reset")

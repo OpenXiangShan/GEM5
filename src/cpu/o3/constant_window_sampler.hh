@@ -16,7 +16,7 @@ class ConstantWindowSampler final : public LoadSampler
 {
   public:
     ConstantWindowSampler(unsigned fallback, const std::vector<Addr> &pcs,
-                          const std::vector<unsigned> &windows);
+                          const std::vector<unsigned> &windows, Counter warmup);
     std::unique_ptr<Record> snapshot(Addr pc) const override;
     bool selected(const Record *record) const override;
     void commit(Addr pc, RegVal value, const Record *record) override;
@@ -50,6 +50,7 @@ class ConstantWindowSampler final : public LoadSampler
     };
 
     const unsigned defaultWindow;
+    Counter warmupUntil;
     std::unordered_map<Addr, Entry> entries;
 };
 

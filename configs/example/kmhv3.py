@@ -138,6 +138,10 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         pc_windows = getattr(args, "oracle_lvp_pc_windows", None)
         if pc_windows and (classes != "selective_constant" or args.oracle_lvp_window_size != 512):
             m5.util.fatal("--oracle-lvp-pc-windows requires selective_constant and window size 512")
+        deferred = getattr(args, "oracle_lvp_pc_after_warmup", False)
+        if deferred and (not pc_windows or not args.warmup_insts_no_switch
+                         or args.warmup_insts_no_switch < 0):
+            m5.util.fatal("Deferred PC windows need a PC map and positive warmup length")
         if getattr(args, "oracle_lvp_sample", False):
             if (args.num_cpus != 1 or args.smt or args.enable_spmt or
                     args.enable_h_gcpt or args.oracle_lvp_window_size < 4):
@@ -154,6 +158,7 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             cpu.valuePred = OracleLVP(
                 classes=classes or "", windowSize=args.oracle_lvp_window_size,
                 windowPCs=pcs, pcWindows=windows,
+                pcWindowWarmup=args.warmup_insts_no_switch if deferred else 0,
                 patternThreshold=args.oracle_lvp_threshold,
             )
         elif args.enable_value_prediction:
