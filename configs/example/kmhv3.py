@@ -244,7 +244,8 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         system.l3.mshrs = 64
         system.l3.do_fast_writeline = True
         system.l3.prefetch_can_offload = False
-        system.l3.num_slices = 4
+        if not args.openllc:
+            system.l3.num_slices = 4
 
 
 def main(set_params=setKmhV3Params):

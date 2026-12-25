@@ -199,7 +199,29 @@ def config_aligned_l2(options, system, l2_cache_class):
         # Connect the wrapper to the L1-L2 bus
         l2_wrapper.cpu_side = system.tol2bus_list[i].mem_side_ports
 
+def connect_openllc(system, cpu_port, mem_port):
+    """Keep a single Classic tag store with slice bits below the local set."""
+    cache = system.l3
+    if (int(cache.size) != 32 * 1024**2 or int(cache.assoc) != 16
+            or int(system.cache_line_size) != 64):
+        fatal("OpenLLC requires 32 MiB, 16 ways and 64-byte lines")
+    cache.num_slices = -1
+    cache.tag_latency = 4
+    cache.data_latency = 4
+    cache.response_latency = 4
+    cache.replacement_policy = TreePLRURP(num_leaves=16, first_invalid=True)
+    system.openllc = OpenLLC(clk_domain=cache.clk_domain)
+    system.openllc.cpu_side = cpu_port
+    system.openllc.inner_cpu_port = cache.cpu_side
+    system.openllc.inner_mem_port = cache.mem_side
+    system.openllc.mem_side = mem_port
+
+
 def config_cache(options, system):
+    openllc = getattr(options, "openllc", False)
+    if openllc and (not options.l3cache or not options.l2cache
+                    or options.num_cpus != 1 or options.no_l3cache):
+        fatal("--openllc requires one CPU, L2 and L3")
     if options.external_memory_system and (options.caches or options.l2cache):
         print("External caches and internal caches are exclusive options.\n")
         sys.exit(1)
@@ -278,8 +300,12 @@ def config_cache(options, system):
                 assert int(system.tol3bus.response_latency) >= 4
                 system.tol3bus.response_latency -= 4
             system.tol3bus.snoop_filter.max_capacity = "32MB"
-            system.l3.cpu_side = system.tol3bus.mem_side_ports
-            system.l3.mem_side = system.membus.cpu_side_ports
+            if openllc:
+                connect_openllc(system, system.tol3bus.mem_side_ports,
+                                system.membus.cpu_side_ports)
+            else:
+                system.l3.cpu_side = system.tol3bus.mem_side_ports
+                system.l3.mem_side = system.membus.cpu_side_ports
 
             system.l3.do_fast_writeline = not options.kmh_align
 

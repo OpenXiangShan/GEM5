@@ -148,6 +148,7 @@ class TreePLRURP(BaseReplacementPolicy):
     cxx_class = 'gem5::replacement_policy::TreePLRU'
     cxx_header = "mem/cache/replacement_policies/tree_plru_rp.hh"
     num_leaves = Param.Int(Parent.assoc, "Number of leaves in each tree")
+    first_invalid = Param.Bool(False, "Use lowest invalid way before PLRU")
 
 class WeightedLRURP(LRURP):
     type = "WeightedLRURP"
