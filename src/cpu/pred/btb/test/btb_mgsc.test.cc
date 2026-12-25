@@ -19,6 +19,22 @@ namespace test
 namespace
 {
 
+TEST(BTBGSCIndexTest, BiasXorLaneHashChangesOnlyLaneSelection)
+{
+    BTBMGSC mgsc;
+    constexpr Addr pc = 0x123456;
+    constexpr unsigned table_idx = 17;
+    const auto normal = BTBMGSC::TestAccess::posHash(mgsc, pc, table_idx);
+    const auto xor_lane = BTBMGSC::TestAccess::posHash(mgsc, pc, table_idx, true);
+    const unsigned expected_lane = ((pc >> 1) ^ (pc >> 4)) & 7;
+
+    EXPECT_EQ(std::get<0>(normal), table_idx);
+    EXPECT_EQ(std::get<1>(normal), (pc >> 2) & 7);
+    EXPECT_EQ(std::get<0>(xor_lane), std::get<0>(normal));
+    EXPECT_EQ(std::get<1>(xor_lane), expected_lane);
+    EXPECT_NE(std::get<1>(xor_lane), std::get<1>(normal));
+}
+
 BTBEntry
 makeCondBTBEntry(Addr pc)
 {
