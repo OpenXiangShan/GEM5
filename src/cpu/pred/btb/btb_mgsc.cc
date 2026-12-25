@@ -186,6 +186,7 @@ BTBMGSC::BTBMGSC()
       enableGTable(true),
       enablePTable(true),
       enableBiasTable(true),
+      enableBiasXorLaneHash(false),
       enablePCThreshold(false),
       focusBranchPC(0),
       mgscStats()
@@ -231,6 +232,7 @@ BTBMGSC::BTBMGSC(const Params &p)
       enableGTable(p.enableGTable),
       enablePTable(p.enablePTable),
       enableBiasTable(p.enableBiasTable),
+      enableBiasXorLaneHash(p.enableBiasXorLaneHash),
       enablePCThreshold(p.enablePCThreshold),
       focusBranchPC(p.focusBranchPC),
       mgscStats(this)
@@ -334,11 +336,13 @@ BTBMGSC::tickStart()
  */
 int
 BTBMGSC::calculatePercsum(const std::vector<std::vector<std::vector<int16_t>>> &table,
-                          const std::vector<unsigned> &tableIndices, unsigned numTables, Addr pc)
+                          const std::vector<unsigned> &tableIndices,
+                          unsigned numTables, Addr pc, bool bias)
 {
     int percsum = 0;
     for (unsigned int i = 0; i < numTables; ++i) {
-        auto [idx1, idx2] = posHash(pc, tableIndices[i]);
+        auto [idx1, idx2] = posHash(pc, tableIndices[i],
+                                    bias && enableBiasXorLaneHash);
         auto &entry = table[i][idx1][idx2];
         percsum += (2 * entry + 1);  // transform to odd numbers, avoid zero
     }
@@ -464,7 +468,9 @@ BTBMGSC::generateSinglePrediction(const BranchPrediction &btb_entry, const Addr 
     int p_weight = findWeight(pWeightTable, startPC);
     int p_scaled_percsum = calculateScaledPercsum(p_weight, p_percsum);
 
-    int bias_percsum = enableBiasTable ? calculatePercsum(biasTable, biasIndex, biasTableNum, btb_entry.branch.pc) : 0;
+    int bias_percsum = enableBiasTable ?
+        calculatePercsum(biasTable, biasIndex, biasTableNum,
+                         btb_entry.branch.pc, true) : 0;
     int bias_weight = findWeight(biasWeightTable, startPC);
     int bias_scaled_percsum = calculateScaledPercsum(bias_weight, bias_percsum);
 
@@ -670,10 +676,12 @@ BTBMGSC::refreshPredictionMeta(Addr startAddr,
  */
 void
 BTBMGSC::updatePredTable(std::vector<std::vector<std::vector<int16_t>>> &table,
-                         const PredictionIndices &tableIndices, unsigned numTables, Addr pc, bool actual_taken)
+                         const PredictionIndices &tableIndices, unsigned numTables,
+                         Addr pc, bool actual_taken, bool bias)
 {
     for (unsigned int i = 0; i < numTables; ++i) {
-        auto [idx1, idx2] = posHash(pc, tableIndices[i]);
+        auto [idx1, idx2] = posHash(pc, tableIndices[i],
+                                    bias && enableBiasXorLaneHash);
         auto &entry = table[i][idx1][idx2];
         updateCounter(actual_taken, scCountersWidth, entry);
     }
@@ -933,7 +941,8 @@ BTBMGSC::updateSinglePredictor(
                           (pred.p_percsum >= 0) == actual_taken);
 
         // Update bias tables
-        updatePredTable(biasTable, pred.biasIndex, biasTableNum, pc, actual_taken);
+        updatePredTable(biasTable, pred.biasIndex, biasTableNum, pc,
+                        actual_taken, true);
         updateWeightTable(biasWeightTable, startPC, pred.bias_weight_scale_diff,
                           (pred.bias_percsum >= 0) == actual_taken);
 

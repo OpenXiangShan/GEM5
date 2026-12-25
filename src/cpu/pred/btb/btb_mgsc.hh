@@ -232,7 +232,8 @@ class BTBMGSC : public TimedBaseBTBPredictor
      * Calculate percsum from a table for a given PC
      */
     int calculatePercsum(const std::vector<std::vector<std::vector<int16_t>>> &table,
-                         const std::vector<unsigned> &tableIndices, unsigned numTables, Addr pc);
+                         const std::vector<unsigned> &tableIndices,
+                         unsigned numTables, Addr pc, bool bias = false);
 
     /**
      * Find weight in a weight table for a given PC
@@ -258,7 +259,8 @@ class BTBMGSC : public TimedBaseBTBPredictor
      * Update a prediction table and allocate new entry if needed
      */
     void updatePredTable(std::vector<std::vector<std::vector<int16_t>>> &table,
-                         const PredictionIndices &tableIndices, unsigned numTables, Addr pc, bool actual_taken);
+                         const PredictionIndices &tableIndices, unsigned numTables,
+                         Addr pc, bool actual_taken, bool bias = false);
 
     /**
      * Update a weight table and allocate new entry if needed
@@ -302,9 +304,13 @@ class BTBMGSC : public TimedBaseBTBPredictor
      * @param tableIdx the table index
      * @return a tuple of two unsigned integers representing the two indexes
      */
-    std::tuple<unsigned, unsigned> posHash(Addr pc, unsigned tableIdx)
+    std::tuple<unsigned, unsigned> posHash(Addr pc, unsigned tableIdx,
+                                           bool xorLane = false)
     {
-        return {tableIdx, (pc >> (instShiftAmt + 1)) & (numCtrsPerLine - 1)};
+        const unsigned lane = xorLane ?
+            ((pc >> 1) ^ (pc >> 4)) & (numCtrsPerLine - 1) :
+            (pc >> (instShiftAmt + 1)) & (numCtrsPerLine - 1);
+        return {tableIdx, lane};
     }
 
     // Helper method to generate prediction for a single BTB entry
@@ -384,6 +390,7 @@ class BTBMGSC : public TimedBaseBTBPredictor
     bool enableGTable;
     bool enablePTable;
     bool enableBiasTable;
+    bool enableBiasXorLaneHash;
     bool enablePCThreshold;
     Addr focusBranchPC;
 
@@ -597,10 +604,14 @@ class BTBMGSC : public TimedBaseBTBPredictor
             return mgsc.getBiasIndex(pc, tableIndexBits, lowbit0, lowbit1);
         }
 
-        static std::tuple<unsigned, unsigned> posHash(BTBMGSC &mgsc, Addr pc, unsigned tableIdx)
+        static std::tuple<unsigned, unsigned> posHash(BTBMGSC &mgsc, Addr pc,
+                                                       unsigned tableIdx,
+                                                       bool xorLane = false)
         {
-            return mgsc.posHash(pc, tableIdx);
+            return mgsc.posHash(pc, tableIdx, xorLane);
         }
+        static bool &enableBiasXorLaneHash(BTBMGSC &mgsc)
+        { return mgsc.enableBiasXorLaneHash; }
 
         static const std::unordered_map<Addr, MgscPrediction> &preds(const BTBMGSC &mgsc, ThreadID tid = 0)
         {
