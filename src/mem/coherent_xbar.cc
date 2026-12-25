@@ -64,6 +64,7 @@ CoherentXBar::CoherentXBar(const CoherentXBarParams &p)
       maxRoutingTableSizeCheck(p.max_routing_table_size),
       pointOfCoherency(p.point_of_coherency),
       pointOfUnification(p.point_of_unification),
+      forwardCachedWritebackClean(p.forward_cached_writeback_clean),
       hintWakeUpAheadCycles(p.hint_wakeup_ahead_cycles),
 
       ADD_STAT(snoops, statistics::units::Count::get(), "Total snoops"),
@@ -213,6 +214,9 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
 
     // store the old header delay so we can restore it if needed
     Tick old_header_delay = pkt->headerDelay;
+    // On entry BLOCK_CACHED describes the sending port's subtree.
+    // The lookup below may also set it for a peer on another port.
+    const bool was_block_cached = pkt->isBlockCached();
 
     // a request sees the frontend and forward latency
     Tick xbar_delay = (frontendLatency + forwardLatency) * clockPeriod();
@@ -349,6 +353,13 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
 
         // restore the header delay
         pkt->headerDelay = old_header_delay;
+
+        // finishRequest() rolls back the filter, but the sender retries
+        // the same packet. If only a peer held the line, carrying its bit
+        // into lookupRequest() would keep the sending port as a holder.
+        // Preserve any bit that was already set by an upstream cache.
+        if (!was_block_cached && pkt->isEviction())
+            pkt->clearBlockCached();
 
         DPRINTF(CoherentXBar, "%s: src %s packet %s RETRY\n", __func__,
                 src_port->name(), pkt->print());
@@ -1146,8 +1157,8 @@ CoherentXBar::sinkPacket(const PacketPtr pkt) const
     // 2) the crossbar is the point of coherency, and the packet is a
     //    coherency packet (not a read or a write) that does not
     //    require a response
-    // 3) this is a clean evict or clean writeback, but the packet is
-    //    found in a cache above this crossbar
+    // 3) a cached clean eviction can stop here unless the downstream
+    //    cache wants clean victim data
     // 4) a cache is responding after being snooped, and the packet
     //    either does not need the block to be writable, or the cache
     //    that has promised to respond (setting the cache responding
@@ -1164,10 +1175,12 @@ CoherentXBar::sinkPacket(const PacketPtr pkt) const
             pkt->isBlockCached(), pkt->needsWritable(),
             pkt->responderHadWritable());
 
+    const bool sink_clean = pkt->cmd == MemCmd::CleanEvict ||
+        (pkt->cmd == MemCmd::WritebackClean && !forwardCachedWritebackClean);
     return (pointOfCoherency && pkt->cacheResponding()) ||
         (pointOfCoherency && !(pkt->isRead() || pkt->isWrite()) &&
          !pkt->needsResponse()) ||
-        (pkt->isCleanEviction() && pkt->isBlockCached()) ||
+        (pkt->isBlockCached() && sink_clean) ||
         (pkt->cacheResponding() &&
          (!pkt->needsWritable() || pkt->responderHadWritable()));
 }

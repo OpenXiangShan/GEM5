@@ -314,6 +314,8 @@ class CoherentXBar : public BaseXBar
     /** Is this crossbar the point of unification? **/
     const bool pointOfUnification;
 
+    const bool forwardCachedWritebackClean;
+
     /** How many Cycles to send Hint in advance with TimingResp.*/
     const Cycles hintWakeUpAheadCycles;
 
