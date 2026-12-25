@@ -137,7 +137,7 @@ def set_enable_dynamic_pf(enabled):
 
 
 def _get_hwp(hwp_option):
-    if hwp_option is None:
+    if hwp_option in (None, 'None'):
         return NULL
     hwpClass = ObjectList.hwp_list.get(hwp_option)
     return hwpClass()
@@ -421,15 +421,36 @@ def _apply_pf_adaptive(prefetcher, cache_level, config):
         adaptive, 'max_source_step', 10, "adaptive.max_source_step")
 
 
+def apply_default_fdip_policy(options, default_enable=True):
+    """Enable FDIP by default for a preset unless explicitly overridden."""
+    if not default_enable:
+        return False
+    if getattr(options, 'enable_fdip', None) is not None:
+        return bool(options.enable_fdip)
+    if getattr(options, 'no_pf', False):
+        return False
+    if getattr(options, 'l1i_hwp_type', None) is not None:
+        return False
+    if getattr(options, 'ruby', False):
+        return False
+    options.enable_fdip = True
+    return True
+
+
 def validate_fdip_options(options, error_fn=fatal, require_caches=False,
                           is_ruby=False):
-    enable_fdip = getattr(options, 'enable_fdip', False)
+    enable_fdip = getattr(options, 'enable_fdip', None)
     l1i_hwp = getattr(options, 'l1i_hwp_type', None)
-    fdip_requested = enable_fdip or l1i_hwp == 'FDIPPrefetcher'
+    fdip_requested = bool(enable_fdip) or l1i_hwp == 'FDIPPrefetcher'
 
     lookahead = getattr(options, 'fdip_lookahead_entries', 32)
     if lookahead < 0:
         error_fn(f"--fdip-lookahead-entries must be >= 0 (got {lookahead})")
+
+    if enable_fdip is False and l1i_hwp == 'FDIPPrefetcher':
+        error_fn(
+            "--disable-fdip conflicts with --l1i-hwp-type=FDIPPrefetcher"
+        )
 
     if not fdip_requested:
         return False
