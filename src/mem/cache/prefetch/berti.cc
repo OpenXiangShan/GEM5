@@ -25,7 +25,8 @@ BertiPrefetcher::BertiStats::BertiStats(statistics::Group *parent)
 {
 }
 
-BertiPrefetcher::BertiPrefetcher(const BertiPrefetcherParams &p)
+BertiPrefetcher::BertiPrefetcher(const BertiPrefetcherParams &p,
+                                 uint8_t min_coverage)
     : Queued(p),
       maxAddrListSize(p.addrlist_size),
       maxDeltaListSize(p.deltalist_size),
@@ -34,6 +35,7 @@ BertiPrefetcher::BertiPrefetcher(const BertiPrefetcherParams &p)
                    p.history_table_indexing_policy,
                    p.history_table_replacement_policy,
                    HistoryTableEntry(maxDeltaListSize)),
+      minCoverage(min_coverage),
       aggressivePF(p.aggressive_pf),
       useByteAddr(p.use_byte_addr),
       triggerPht(p.trigger_pht),
@@ -262,7 +264,8 @@ BertiPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPrio
                 }
             }
         } else {
-            if (entry->bestDelta.status != NO_PREF) {
+            if (entry->bestDelta.status != NO_PREF &&
+                entry->bestDelta.coverageCounter >= minCoverage) {
                 DPRINTF(BertiPrefetcher, "Using best delta %d to prefetch\n", entry->bestDelta.delta);
                 Addr pf_addr = useByteAddr ? pfi.getAddr() + entry->bestDelta.delta
                                            : (blockIndex(pfi.getAddr()) + entry->bestDelta.delta) << lBlkSize;

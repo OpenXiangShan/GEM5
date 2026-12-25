@@ -316,6 +316,9 @@ def addCommonOptions(parser, configure_xiangshan=False):
     parser.add_argument("--l1d-enable-cplx", action="store_true", default=False,
                         help="""
                         Enable complex stride component for L1 data prefetcher""")
+    parser.add_argument("--l1d-berti-min-coverage", type=int, metavar="N",
+                        help="Replace SStride with Berti in the L1D composite "
+                             "prefetcher and require best-delta coverage >= N")
     parser.add_argument("--l1d-enable-lldp", action="store_true", default=False,
                         help="Enable LLDP inside the L1 composite prefetcher")
     parser.add_argument("--l2-enable-lldp", action="store_true", default=False,
