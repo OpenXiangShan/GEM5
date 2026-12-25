@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+from pathlib import Path
+
+from SCons.Errors import UserError
+
+Import("*")
+
+root = ARGUMENTS.get("MCSIM_DIR")
+if not root:
+    Return()
+
+root = Path(Dir("#").abspath) / root
+include = root / "include"
+library = root / "build-verilator-lib/libmcsim.a"
+
+if not (include / "mcsim_c_api.h").is_file():
+    raise UserError(f"MCSIM_DIR has no include/mcsim_c_api.h: {root}")
+if not library.is_file():
+    raise UserError(f"Missing {library}; run make -C {root} verilator-lib")
+
+env.Append(LIBS=[File(str(library))])
+SimObject("MCSim.py", sim_objects=["MCSim"])
+Source("mcsim.cc", append={"CPPPATH": [str(include)]})
