@@ -57,6 +57,7 @@ struct TraceStaticInstKey
     uint8_t memAccessBytes = 0;
     uint8_t numSrc = 0;
     uint8_t numDst = 0;
+    uint8_t storeAddrSrcs = 0;
     std::array<uint8_t, TraceInstruction::MAX_SRC_REGS> srcRegs{};
     std::array<uint8_t, TraceInstruction::MAX_DST_REGS> dstRegs{};
 
@@ -67,6 +68,7 @@ struct TraceStaticInstKey
                memAccessBytes == o.memAccessBytes &&
                numSrc == o.numSrc &&
                numDst == o.numDst &&
+               storeAddrSrcs == o.storeAddrSrcs &&
                srcRegs == o.srcRegs &&
                dstRegs == o.dstRegs;
     }
@@ -86,6 +88,7 @@ struct TraceStaticInstKeyHash
         mix(k.memAccessBytes);
         mix(k.numSrc);
         mix(k.numDst);
+        mix(k.storeAddrSrcs);
         for (uint8_t i = 0; i < k.numSrc; ++i) {
             mix(k.srcRegs[i]);
         }
@@ -116,6 +119,7 @@ class TraceStaticInst : public RiscvISA::RiscvStaticInst
     TraceInstruction::InstType traceInstType;
     uint8_t instSizeBytes;
     uint8_t memAccessBytes;
+    uint8_t storeAddrSrcs;
 
   public:
     static constexpr uint8_t DEFAULT_MEM_ACCESS_BYTES = 8;
@@ -128,6 +132,11 @@ class TraceStaticInst : public RiscvISA::RiscvStaticInst
 
     uint8_t getInstSizeBytes() const { return instSizeBytes; }
     uint8_t getMemAccessBytes() const { return memAccessBytes; }
+    uint8_t splitStoreAddrSrcCount() const override { return storeAddrSrcs; }
+    uint8_t splitStoreDataBytes() const override
+    {
+        return memAccessBytes ? memAccessBytes : DEFAULT_MEM_ACCESS_BYTES;
+    }
 
     Fault execute(ExecContext *xc,
                   Trace::InstRecord *traceData) const override;

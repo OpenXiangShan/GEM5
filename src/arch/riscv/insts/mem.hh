@@ -77,7 +77,11 @@ class Store : public MemInst
 
 class StoreData : public RiscvStaticInst
 {
-    RegId srcRegIdxArr[1];
+  public:
+    static constexpr uint8_t MAX_SRC_REGS = 6;
+
+  private:
+    RegId srcRegIdxArr[MAX_SRC_REGS];
     RegId destRegIdxArr[0];
 
   public:
@@ -88,13 +92,15 @@ class StoreData : public RiscvStaticInst
         setRegIdxArrays(reinterpret_cast<RegIdArrayPtr>(&std::remove_pointer_t<decltype(this)>::srcRegIdxArr),
                         reinterpret_cast<RegIdArrayPtr>(&std::remove_pointer_t<decltype(this)>::destRegIdxArr));
 
-        // RISC-V stores print as "store data, offset(base)": src0 is the
-        // address base and src1 is the store data value.  The split STD uop
-        // keeps only the data source.
-        setSrcRegIdx(_numSrcRegs++, inst->srcRegIdx(1));
+        const uint8_t first_data = inst->splitStoreAddrSrcCount();
+        assert(first_data > 0 && first_data < inst->numSrcRegs());
+        assert(inst->numSrcRegs() - first_data <= MAX_SRC_REGS);
+        for (uint8_t i = first_data; i < inst->numSrcRegs(); ++i)
+            setSrcRegIdx(_numSrcRegs++, inst->srcRegIdx(i));
         flags[IsInteger] = true;
         assert(inst->operWid() > 7);
-        memsize = inst->operWid() / 8;
+        memsize = inst->splitStoreDataBytes();
+        assert(memsize > 0);
     }
 
     Fault execute(ExecContext *, Trace::InstRecord *) const override;

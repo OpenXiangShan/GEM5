@@ -1147,3 +1147,77 @@ TEST(ChampSimTraceReaderTest, InfersThreeByteFallthroughAcrossMappedWindow)
     EXPECT_EQ(next.getInstSizeBytes(), 1u);
     EXPECT_FALSE(next.isCtrlFlowChange());
 }
+
+TEST(CBP2025TraceReaderTest, StoreRecordSetsAddrSrcCountFromHasRegOffset)
+{
+    const std::string path = "cbp2025_reader_test_store_hro.bin";
+    TraceFileGuard guard(path);
+
+    std::ofstream ofs(path, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open());
+
+    auto writeVal = [&](const auto &v) {
+        ofs.write(reinterpret_cast<const char *>(&v), sizeof(v));
+    };
+    auto writeAlu = [&](uint64_t pc) {
+        writeVal(pc);
+        writeVal(uint8_t{0}); // ALU
+        writeVal(uint8_t{0}); // numInRegs
+        writeVal(uint8_t{0}); // numOutRegs
+    };
+    auto writeStore = [&](uint64_t pc, uint64_t eff_addr, uint8_t mem_size,
+                          uint8_t base_upd, uint8_t has_reg_offset,
+                          std::initializer_list<uint8_t> in_regs,
+                          std::initializer_list<uint8_t> out_regs) {
+        writeVal(pc);
+        writeVal(uint8_t{2}); // STORE
+        writeVal(eff_addr);
+        writeVal(mem_size);
+        writeVal(base_upd);
+        writeVal(has_reg_offset);
+        writeVal(static_cast<uint8_t>(in_regs.size()));
+        for (uint8_t r : in_regs) writeVal(r);
+        writeVal(static_cast<uint8_t>(out_regs.size()));
+        for (uint8_t r : out_regs) writeVal(r);
+        for (uint8_t r : out_regs) {
+            writeVal(uint64_t{0});
+            if (r >= 32 && r < 64) {
+                writeVal(uint64_t{0});
+            }
+        }
+    };
+
+    writeAlu(0x80001000ULL);
+    writeStore(0x80001004ULL, 0x800084e0ULL, 16, 1, 0, {31, 19, 30}, {31});
+    writeStore(0x80001008ULL, 0x80008500ULL, 4, 0, 1, {3, 1, 5}, {});
+    // Pad past validateTraceFile()'s minimum file size (sizeof(CBPInstr)).
+    for (int i = 0; i < 16; ++i) {
+        writeAlu(0x8000100cULL + static_cast<uint64_t>(i) * 4ULL);
+    }
+    ofs.close();
+    ASSERT_TRUE(ofs.good());
+
+    CBP2025TraceReader reader(path, "unit.cbp.reader.store_hro");
+    ASSERT_TRUE(reader.init());
+
+    const auto alu = reader.getNextInstruction();
+    ASSERT_TRUE(alu.isValid());
+    EXPECT_EQ(alu.getStoreAddrSrcCount(), 0u);
+
+    const auto stp = reader.getNextInstruction();
+    ASSERT_TRUE(stp.isValid());
+    EXPECT_TRUE(stp.getStore());
+    EXPECT_EQ(stp.getStoreAddrSrcCount(), 1u);
+    ASSERT_EQ(stp.getMemSizes().size(), 1u);
+    EXPECT_EQ(stp.getMemSizes()[0], 16u);
+    ASSERT_EQ(stp.getRawSrcRegs().size(), 3u);
+    ASSERT_EQ(stp.getRawDstRegs().size(), 1u);
+
+    const auto indexed = reader.getNextInstruction();
+    ASSERT_TRUE(indexed.isValid());
+    EXPECT_TRUE(indexed.getStore());
+    EXPECT_EQ(indexed.getStoreAddrSrcCount(), 2u);
+    ASSERT_EQ(indexed.getMemSizes().size(), 1u);
+    EXPECT_EQ(indexed.getMemSizes()[0], 4u);
+    ASSERT_EQ(indexed.getRawSrcRegs().size(), 3u);
+}
