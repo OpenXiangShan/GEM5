@@ -105,8 +105,15 @@ Walker::ptwLevelAvailable(WalkerState *state, int level) const
              "Invalid PTW level %d\n", level);
     panic_if(ptwLevelLimit[level] == 0,
              "PTW level %d limit must be positive when enabled\n", level);
-    return state->reservedPtwLevel == level ||
-           ptwLevelActive[level] < ptwLevelLimit[level];
+    const bool need_hptw =
+        (state->translateMode == twoStageMode && state->inGstage);
+    const bool level_ok =
+        (state->reservedPtwLevel == level ||
+         ptwLevelActive[level] < ptwLevelLimit[level]);
+    const bool hptw_ok =
+        (!need_hptw || hptwLimit == 0 ||
+         state->reservedHptw || hptwActive < hptwLimit);
+    return level_ok && hptw_ok;
 }
 
 bool
@@ -120,31 +127,52 @@ Walker::reservePtwLevel(WalkerState *state, int level)
     panic_if(ptwLevelLimit[level] == 0,
              "PTW level %d limit must be positive when enabled\n", level);
 
-    if (state->reservedPtwLevel == level)
+    const bool need_hptw =
+        (state->translateMode == twoStageMode && state->inGstage);
+    if (!need_hptw && state->reservedHptw) {
+        panic_if(hptwActive == 0, "HPTW active counter underflow\n");
+        hptwActive--;
+        state->reservedHptw = false;
+    }
+
+    if (state->reservedPtwLevel == level &&
+        (!need_hptw || hptwLimit == 0 || state->reservedHptw))
         return true;
 
     releasePtwLevel(state);
-    if (ptwLevelActive[level] >= ptwLevelLimit[level])
+    if (ptwLevelActive[level] >= ptwLevelLimit[level] ||
+        (need_hptw && hptwLimit > 0 && hptwActive >= hptwLimit))
         return false;
 
     ptwLevelActive[level]++;
     state->reservedPtwLevel = level;
+    if (need_hptw && hptwLimit > 0) {
+        hptwActive++;
+        state->reservedHptw = true;
+    }
     return true;
 }
 
 void
 Walker::releasePtwLevel(WalkerState *state)
 {
-    if (!enablePtwLevelLimit || state->reservedPtwLevel < 0)
+    if (!enablePtwLevelLimit)
         return;
 
-    const int level = state->reservedPtwLevel;
-    panic_if(level >= static_cast<int>(ptwLevelActive.size()),
-             "Invalid reserved PTW level %d\n", level);
-    panic_if(ptwLevelActive[level] == 0,
-             "PTW level %d active counter underflow\n", level);
-    ptwLevelActive[level]--;
-    state->reservedPtwLevel = -1;
+    if (state->reservedPtwLevel >= 0) {
+        const int level = state->reservedPtwLevel;
+        panic_if(level >= static_cast<int>(ptwLevelActive.size()),
+                 "Invalid reserved PTW level %d\n", level);
+        panic_if(ptwLevelActive[level] == 0,
+                 "PTW level %d active counter underflow\n", level);
+        ptwLevelActive[level]--;
+        state->reservedPtwLevel = -1;
+    }
+    if (state->reservedHptw) {
+        panic_if(hptwActive == 0, "HPTW active counter underflow\n");
+        hptwActive--;
+        state->reservedHptw = false;
+    }
 }
 
 void
@@ -154,36 +182,53 @@ Walker::retryPtwLevelBlockedStates()
         return;
 
     for (auto *walker_state : currStates) {
-        if (walker_state->retryBlockedPtwLevel())
-            break;
+        walker_state->retryBlockedPtwLevel();
     }
 }
 
 bool
 Walker::usePtwLevelLimitForStart(bool from_forward_pre_req,
-                                 bool from_back_pre_req,
-                                 bool is_prefetch) const
+                                 bool from_back_pre_req) const
 {
-    return enablePtwLevelLimit && !from_forward_pre_req &&
-           !from_back_pre_req && !is_prefetch;
+    return enablePtwLevelLimit && !from_forward_pre_req && !from_back_pre_req;
+}
+
+bool
+Walker::hasPendingDemandPtwMiss() const
+{
+    // Both queues maintain strict [demands..., prefetches...] ordering.
+    return (!ptwMissQueue.empty() && ptwMissQueue.front().req &&
+            !ptwMissQueue.front().req->isPrefetch()) ||
+           (!ptwMissQueueWaiters.empty() &&
+            ptwMissQueueWaiters.front().req &&
+            !ptwMissQueueWaiters.front().req->isPrefetch());
+}
+
+bool
+Walker::shouldQueueBeforeStart(bool is_prefetch) const
+{
+    if (!enablePtwLevelLimit)
+        return false;
+    return is_prefetch ? hasPendingPtwMiss() : hasPendingDemandPtwMiss();
 }
 
 bool
 Walker::canStartPtwLevel(int level, bool from_forward_pre_req,
-                         bool from_back_pre_req, bool is_prefetch)
+                         bool from_back_pre_req, bool need_hptw)
 {
-    if (!usePtwLevelLimitForStart(from_forward_pre_req, from_back_pre_req,
-                                  is_prefetch))
+    if (!usePtwLevelLimitForStart(from_forward_pre_req, from_back_pre_req))
         return true;
 
     panic_if(level < 0 || level >= static_cast<int>(ptwLevelLimit.size()),
              "Invalid PTW level %d\n", level);
     panic_if(ptwLevelLimit[level] == 0,
              "PTW level %d limit must be positive when enabled\n", level);
-    if (ptwLevelActive[level] < ptwLevelLimit[level])
-        return true;
+    if (ptwLevelActive[level] >= ptwLevelLimit[level])
+        return false;
+    if (need_hptw && hptwLimit > 0 && hptwActive >= hptwLimit)
+        return false;
 
-    return false;
+    return true;
 }
 
 bool
@@ -208,21 +253,6 @@ Walker::notifyTlbRefillHint(const TLB &source, const TlbEntry &entry, uint8_t tr
     if (!enablePtwLevelLimit || retryingPtwMissQueue ||
         processingPtwMissQueueHint || ptwMissQueue.empty())
         return;
-
-    if (translateMode == allstage) {
-        MissQueueEntry mq_entry = ptwMissQueue.front();
-        if (mq_entry.source != &source ||
-            !ptwMissQueueHintMatch(mq_entry, entry, translateMode))
-            return;
-
-        ptwMissQueue.pop_front();
-
-        processingPtwMissQueueHint = true;
-        mq_entry.source->retryTimingPtwMiss(mq_entry.tc, mq_entry.translation,
-                                mq_entry.req, mq_entry.mode, true);
-        processingPtwMissQueueHint = false;
-        return;
-    }
 
     std::deque<MissQueueEntry> remaining;
     std::deque<MissQueueEntry> matched;
@@ -251,6 +281,34 @@ Walker::notifyTlbRefillHint(const TLB &source, const TlbEntry &entry, uint8_t tr
     processingPtwMissQueueHint = false;
 }
 
+void
+Walker::insertMissQueueWithDemandPrio(std::deque<MissQueueEntry> &q,
+                                      const MissQueueEntry &entry, bool front)
+{
+    const bool is_prefetch = entry.req && entry.req->isPrefetch();
+    if (!is_prefetch) {
+        if (front) {
+            q.push_front(entry);
+            return;
+        }
+        auto it = std::find_if(q.begin(), q.end(),
+            [](const MissQueueEntry &m) {
+                return m.req && m.req->isPrefetch();
+            });
+        q.insert(it, entry);
+        return;
+    }
+    if (front) {
+        auto it = std::find_if(q.begin(), q.end(),
+            [](const MissQueueEntry &m) {
+                return m.req && m.req->isPrefetch();
+            });
+        q.insert(it, entry);
+        return;
+    }
+    q.push_back(entry);
+}
+
 bool
 Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *translation,
                        const RequestPtr &req, BaseMMU::Mode mode, bool front)
@@ -265,7 +323,41 @@ Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *tra
     entry.req = req;
     entry.mode = mode;
 
-    if (!front && ptwMissQueue.size() >= ptwMissQueueSize) {
+    const bool entry_is_prefetch = req && req->isPrefetch();
+
+    if (!front &&
+        (ptwMissQueue.size() >= ptwMissQueueSize ||
+         (entry_is_prefetch && !ptwMissQueueWaiters.empty()))) {
+        if (entry_is_prefetch) {
+            // Speculative hardware prefetches must never spill into the
+            // unbounded waiter queue, where demand saturation would starve
+            // them and grow prefetcher squash lists without bound.
+            DPRINTF(PageTableWalker,
+                    "PTW MissQueue full, drop prefetch vaddr %#lx "
+                    "(queue=%u waiters=%u)\n",
+                    req->getVaddr(), ptwMissQueue.size(),
+                    ptwMissQueueWaiters.size());
+            return false;
+        }
+        if (!ptwMissQueue.empty() &&
+            ptwMissQueue.back().req && ptwMissQueue.back().req->isPrefetch()) {
+            // Keep demand misses ahead of queued prefetches; drop the evicted
+            // speculative prefetch immediately instead of spilling it to
+            // ptwMissQueueWaiters.
+            MissQueueEntry evicted = ptwMissQueue.back();
+            ptwMissQueue.pop_back();
+            insertMissQueueWithDemandPrio(ptwMissQueue, entry, false);
+            DPRINTF(PageTableWalker,
+                    "PTW MissQueue full, evict prefetch vaddr %#lx for demand %#lx\n",
+                    evicted.req->getVaddr(), req->getVaddr());
+            if (evicted.translation) {
+                evicted.translation->finish(
+                    std::make_shared<GenericPageTableFault>(
+                        evicted.req->getVaddr()),
+                    evicted.req, evicted.tc, evicted.mode);
+            }
+            return true;
+        }
         ptwMissQueueWaiters.push_back(entry);
         DPRINTF(PageTableWalker,
                 "PTW MissQueue full, hold vaddr %#lx waiter size %u\n",
@@ -273,12 +365,9 @@ Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *tra
         return true;
     }
 
-    if (front) {
-        ptwMissQueue.push_front(entry);
+    insertMissQueueWithDemandPrio(ptwMissQueue, entry, front);
+    if (front && retryingPtwMissQueue)
         ptwMissQueueHeadRequeued = true;
-    } else {
-        ptwMissQueue.push_back(entry);
-    }
     DPRINTF(PageTableWalker,
             "Enqueue PTW miss vaddr %#lx queue size %u\n",
             req->getVaddr(), ptwMissQueue.size());
@@ -293,7 +382,8 @@ Walker::retryPtwMissQueue()
 
     while (!ptwMissQueueWaiters.empty() &&
            ptwMissQueue.size() < ptwMissQueueSize) {
-        ptwMissQueue.push_back(ptwMissQueueWaiters.front());
+        insertMissQueueWithDemandPrio(ptwMissQueue,
+                                      ptwMissQueueWaiters.front(), false);
         ptwMissQueueWaiters.pop_front();
     }
     if (ptwMissQueue.empty())
@@ -314,7 +404,8 @@ Walker::retryPtwMissQueue()
             break;
         while (!ptwMissQueueWaiters.empty() &&
                ptwMissQueue.size() < ptwMissQueueSize) {
-            ptwMissQueue.push_back(ptwMissQueueWaiters.front());
+            insertMissQueueWithDemandPrio(ptwMissQueue,
+                                          ptwMissQueueWaiters.front(), false);
             ptwMissQueueWaiters.pop_front();
         }
     }
@@ -353,10 +444,8 @@ Walker::tryCoalesce(TLB &source, ThreadContext *_tc, BaseMMU::Translation *trans
     assert(currStates.size());
     for (auto it: currStates) {
         auto &ws = *it;
-        if (ws.source != &source)
-            continue;
         auto [coalesced, fault] =
-            ws.tryCoalesce(_tc, translation, req, mode, from_l2tlb, asid, from_forward_pre_req, from_back_pre_req);
+            ws.tryCoalesce(source, _tc, translation, req, mode, from_l2tlb, asid, from_forward_pre_req, from_back_pre_req);
         if (coalesced) {
             return std::make_pair(true, fault);
         }
@@ -364,6 +453,19 @@ Walker::tryCoalesce(TLB &source, ThreadContext *_tc, BaseMMU::Translation *trans
     DPRINTF(PageTableWalker, "Coalescing failed on Addr %#lx (pc=%#lx)\n",
             req->getVaddr(), req->getPC());
     return std::make_pair(false, NoFault);
+}
+
+std::pair<bool, Fault>
+Walker::tryCoalesceIfActive(TLB &source, ThreadContext *_tc,
+                            BaseMMU::Translation *translation,
+                            const RequestPtr &req, BaseMMU::Mode mode,
+                            bool from_l2tlb, Addr asid,
+                            bool from_forward_pre_req, bool from_back_pre_req)
+{
+    if (currStates.empty())
+        return std::make_pair(false, NoFault);
+    return tryCoalesce(source, _tc, translation, req, mode, from_l2tlb, asid,
+                       from_forward_pre_req, from_back_pre_req);
 }
 
 Fault
@@ -539,8 +641,9 @@ Walker::recvTimingResp(PacketPtr pkt)
                         NoFault, requestor.req, requestor.tc, retryMode);
                     continue;
                 }
-                source->retryTimingPtwMiss(requestor.tc, requestor.translation,
-                                           requestor.req, retryMode, true);
+                TLB *retry_src = requestor.source ? requestor.source : source;
+                retry_src->retryTimingPtwMiss(requestor.tc, requestor.translation,
+                                              requestor.req, retryMode, true);
             }
         }
     };
@@ -640,6 +743,8 @@ Walker::WalkerState::initState(TLB &origin, ThreadContext *_tc, const RequestPtr
 {
     assert(functional || _req != nullptr);
     source = &origin;
+    if (!requestors.empty())
+        requestors.back().source = source;
     if (_req)
         walkContext = source->captureTranslationContext(_tc, _req, _mode);
     if (_req && _req->get_two_stage_state()) {
@@ -711,12 +816,12 @@ Walker::WalkerState::initState(TLB &origin, ThreadContext *_tc, const RequestPtr
 
 
 std::pair<bool, Fault>
-Walker::WalkerState::tryCoalesce(ThreadContext *_tc, BaseMMU::Translation *translation, const RequestPtr &req,
+Walker::WalkerState::tryCoalesce(TLB &incoming_source, ThreadContext *_tc, BaseMMU::Translation *translation, const RequestPtr &req,
                                  BaseMMU::Mode _mode, bool from_l2tlb, Addr asid, bool from_forward_pre_req,
                                  bool from_back_pre_req)
 {
     if (finishing || resultStale || requestors.empty() || mode != _mode ||
-        !source->translationContextValid(walkContext, _tc, req, _mode)) {
+        !incoming_source.translationContextValid(walkContext, _tc, req, _mode)) {
         return std::make_pair(false, NoFault);
     }
     const bool isExistingTwoStage = (translateMode == twoStageMode); // same with "mainReq->get_two_stage_state()"
@@ -726,14 +831,11 @@ Walker::WalkerState::tryCoalesce(ThreadContext *_tc, BaseMMU::Translation *trans
         return std::make_pair(false, NoFault);
     }
 
-    const bool two_stage_resume_match =
-        !isExistingTwoStage ||
-        ((mainReq->get_h_gstage() == req->get_h_gstage()) &&
-         (mainReq->get_finish_gva() == req->get_finish_gva()));
-
-    if (!two_stage_resume_match) {
-        return std::make_pair(false, NoFault);
-    }
+    // Do not require matching launch-time L2TLB hit-depth hints
+    // (get_h_gstage() / get_finish_gva()): once an active walk populates
+    // VS-stage L2TLB mid-walk, a subsequent same-page request sees a deeper
+    // hint yet shares the exact architectural translation identity enforced
+    // by translationContextValid, priv_match, model_match, and addr_match.
 
     bool priv_match;
     if (isExistingTwoStage) {
@@ -801,7 +903,7 @@ Walker::WalkerState::tryCoalesce(ThreadContext *_tc, BaseMMU::Translation *trans
             DPRINTF(PageTableWalker, "Coalescing walk for %#lx(pc=%#lx) into %#lx(pc=%#lx)\n", req->getVaddr(),
                     req->getPC(), mainReq->getVaddr(), mainReq->getPC());
             // add to list of requestors
-            requestors.emplace_back(_tc, req, translation);
+            requestors.emplace_back(_tc, req, translation, &incoming_source);
             requestors.back().fromForwardPreReq = from_forward_pre_req;
             requestors.back().fromBackPreReq = from_back_pre_req;
             auto &r = requestors.back();
@@ -966,6 +1068,10 @@ Walker::WalkerState::startWalk(Addr ppn, int f_level, bool from_l2tlb,
         }
     }
     if (timing) {
+        if (waitingForPtwLevel) {
+            mainFault = NoFault;
+            return fault;
+        }
         nextState = state;
         state = Waiting;
         mainFault = NoFault;
@@ -1804,28 +1910,48 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
         if (doTLBInsert) {  //write back L1
             if (!functional) {
                 if (((!entry.fromForwardPreReq) && (!entry.fromBackPreReq)) || (preHitInPtw)) {
-                    if (source->isL1DirectCompressionEnabled()) {
-                        std::array<PTE, l2tlbLineSize> l1_compress_ptes;
-                        for (int compress_i = 0; compress_i < l2tlbLineSize; compress_i++) {
-                            l1_compress_ptes[compress_i] = read->getLE_l2tlb<uint64_t>(compress_i);
+                    std::vector<TLB *> l1_targets;
+                    auto add_target = [&](TLB *dst) {
+                        if (!dst)
+                            return;
+                        for (auto *existing : l1_targets) {
+                            if (existing == dst)
+                                return;
                         }
-                        source->recordL1CompressionPotential(entry.vaddr, entry.pte, l1_compress_ptes, direct,
-                                                                    level);
-                        TlbEntry compressed_entry;
-                        if (source->buildL1CompressedEntry(entry.vaddr, entry, l1_compress_ptes, direct, level,
-                                                                 compressed_entry)) {
-                            source->insert(compressed_entry.vaddr, compressed_entry, false, direct);
-                            TlbEntry *l1_entry = source->lookup(entry.vaddr, entry.asid, BaseMMU::Read, true,
-                                                                     false, direct);
-                            if (l1_entry && l1_entry->isCompressed)
-                                source->recordL1CompressedEntry(compressed_entry);
-                        } else if (source->buildSingleL1CompressedEntry(entry.vaddr, entry, direct,
-                                                                              compressed_entry)) {
-                            source->insert(compressed_entry.vaddr, compressed_entry, false, direct);
-                            source->recordL1CompressedEntry(compressed_entry);
+                        l1_targets.push_back(dst);
+                    };
+                    add_target(source);
+                    for (const auto &r : requestors)
+                        add_target(r.source);
+
+                    std::array<PTE, l2tlbLineSize> l1_compress_ptes;
+                    bool loaded_compress_ptes = false;
+                    for (TLB *dst : l1_targets) {
+                        if (dst->isL1DirectCompressionEnabled()) {
+                            if (!loaded_compress_ptes) {
+                                for (int compress_i = 0; compress_i < l2tlbLineSize; compress_i++) {
+                                    l1_compress_ptes[compress_i] = read->getLE_l2tlb<uint64_t>(compress_i);
+                                }
+                                loaded_compress_ptes = true;
+                            }
+                            dst->recordL1CompressionPotential(entry.vaddr, entry.pte, l1_compress_ptes, direct,
+                                                              level);
+                            TlbEntry compressed_entry;
+                            if (dst->buildL1CompressedEntry(entry.vaddr, entry, l1_compress_ptes, direct, level,
+                                                            compressed_entry)) {
+                                dst->insert(compressed_entry.vaddr, compressed_entry, false, direct);
+                                TlbEntry *l1_entry = dst->lookup(entry.vaddr, entry.asid, BaseMMU::Read, true,
+                                                                 false, direct);
+                                if (l1_entry && l1_entry->isCompressed)
+                                    dst->recordL1CompressedEntry(compressed_entry);
+                            } else if (dst->buildSingleL1CompressedEntry(entry.vaddr, entry, direct,
+                                                                         compressed_entry)) {
+                                dst->insert(compressed_entry.vaddr, compressed_entry, false, direct);
+                                dst->recordL1CompressedEntry(compressed_entry);
+                            }
+                        } else {
+                            dst->insert(entry.vaddr, entry, false, direct);
                         }
-                    } else {
-                        source->insert(entry.vaddr, entry, false, direct);
                     }
                 }
                 finishDefaultTranslate = true;
@@ -2013,8 +2139,7 @@ Walker::WalkerState::usePtwLevelLimit() const
 {
     return timing && (translateMode == defaultmode ||
                       translateMode == twoStageMode) &&
-           !fromPre && !fromBackPre &&
-           mainReq && !mainReq->isPrefetch();
+           !fromPre && !fromBackPre && mainReq != nullptr;
 }
 
 int
@@ -2487,7 +2612,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
             }
         }
         finishing = true;
-        bool refilled = false;
+        std::vector<TLB *> refilled_sources;
         for (auto &r : requestors) {
             if (mainFault == NoFault) {
                 Addr vaddr = r.req->getVaddr();
@@ -2499,10 +2624,20 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                     r.translation->finish(requestFault, r.req, r.tc, mode);
                     continue;
                 }
-                if (!refilled && !functional) {
-                    source->insert(entry.vaddr, entry, false,
-                                        isVsatp0Mode ? gstage : allstage);
-                    refilled = true;
+                TLB *refill_src = r.source ? r.source : source;
+                if (!functional) {
+                    bool already = false;
+                    for (auto *done_src : refilled_sources) {
+                        if (done_src == refill_src) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (!already) {
+                        refill_src->insert(entry.vaddr, entry, false,
+                                           isVsatp0Mode ? gstage : allstage);
+                        refilled_sources.push_back(refill_src);
+                    }
                 }
                 r.translation->finish(mainFault, r.req, r.tc, mode);
             }
@@ -2545,7 +2680,8 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                         squashed_num++;
                     }
                     request_num++;
-                    Addr paddr = source->translateWithTLB(vaddr, satp.asid, mode, direct);
+                    TLB *req_src = r.source ? r.source : source;
+                    Addr paddr = req_src->translateWithTLB(vaddr, satp.asid, mode, direct);
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
@@ -2622,7 +2758,8 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                         squashed_num++;
                     }
                     request_num++;
-                    Addr paddr = source->translateWithTLB(vaddr, satp.asid, mode, direct);
+                    TLB *req_src = r.source ? r.source : source;
+                    Addr paddr = req_src->translateWithTLB(vaddr, satp.asid, mode, direct);
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
@@ -2747,18 +2884,19 @@ Walker::WalkerState::pageFaultOnRequestor(RequestorState &r, bool G)
         gpaddr = (gpaddr & ~page_offset_mask) |
                  (vaddr & page_offset_mask);
     }
+    TLB *req_src = r.source ? r.source : source;
     if (r.req->isInstFetch()) {
         if (r.req->getPC() < page_start) {
             // expected: instruction crosses the page boundary
             if (!r.req->getPC() + 4 >= entry.vaddr) {
                 warn("Unexepected fetch page fault: PC: %#x, Page: %#x\n", r.req->getPC(), entry.vaddr);
             }
-            return source->createPagefault(page_start, gpaddr, mode, G);
+            return req_src->createPagefault(page_start, gpaddr, mode, G);
         } else {
-            return source->createPagefault(r.req->getPC(), gpaddr, mode, G);
+            return req_src->createPagefault(r.req->getPC(), gpaddr, mode, G);
         }
     } else {
-        return source->createPagefault(r.req->getVaddr(), gpaddr, mode, G);
+        return req_src->createPagefault(r.req->getVaddr(), gpaddr, mode, G);
     }
 }
 

@@ -30,6 +30,7 @@ def setPtwLevelLimitParams(args, tlb):
     tlb.walker.ptw_level2_limit = args.ptw_level2_limit
     tlb.walker.ptw_level3_limit = args.ptw_level3_limit
     tlb.walker.ptw_miss_queue_size = args.ptw_miss_queue_size
+    tlb.walker.hptw_limit = args.hptw_limit
 
 
 def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):

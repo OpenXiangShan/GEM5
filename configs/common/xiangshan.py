@@ -1051,6 +1051,12 @@ def xiangshan_system_init(*, smt=False):
         help="PTW MissQueue size",
     )
     parser.add_argument(
+        "--hptw-limit",
+        type=int,
+        default=1,
+        help="Max concurrent G-stage HPTW walks (0=unlimited, 1=KMHv3 RTL, 4=h-perf-opt)",
+    )
+    parser.add_argument(
         "--smt-rob-donor-entry",
         type=int,
         default=64,
@@ -1351,6 +1357,9 @@ def xiangshan_system_init(*, smt=False):
         if _val < 2 or (_val & (_val - 1)) != 0:
             parser.error(f"{_name} must be a power of two >= 2, "
                           f"got {_val}")
+
+    if args.hptw_limit < 0:
+        parser.error(f"--hptw-limit must be >= 0, got {args.hptw_limit}")
 
     # Match the memories with the CPUs, based on the options for the test system
     TestMemClass = Simulation.setMemClass(args)
