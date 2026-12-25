@@ -119,16 +119,18 @@ CoherentXBar::CoherentXBar(const CoherentXBarParams &p)
     for (auto config : p.layer_bandwidth_configs) {
         if (config->direction == "req") {
             if (config->portIndex < reqLayers.size()) {
-                reqLayers[config->portIndex]->setMaxRequestsPerCycle(
-                    config->maxPerCycle);
+                reqLayers[config->portIndex]->setBandwidth(
+                    config->maxPerCycle, config->channelBit,
+                    config->channelSource);
             } else {
                 warn("LayerBandwidthConfig: req port index %d out of range "
                      "(max %d)", config->portIndex, reqLayers.size() - 1);
             }
         } else if (config->direction == "resp") {
             if (config->portIndex < respLayers.size()) {
-                respLayers[config->portIndex]->setMaxRequestsPerCycle(
-                    config->maxPerCycle);
+                respLayers[config->portIndex]->setBandwidth(
+                    config->maxPerCycle, config->channelBit,
+                    config->channelSource);
             } else {
                 warn("LayerBandwidthConfig: resp port index %d out of range "
                      "(max %d)", config->portIndex, respLayers.size() - 1);
@@ -196,7 +198,7 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     // test if the crossbar should be considered occupied for the current
     // port, and exclude express snoops from the check
     if (!is_express_snoop &&
-        !reqLayers[mem_side_port_id]->tryTiming(src_port)) {
+        !reqLayers[mem_side_port_id]->tryTiming(src_port, pkt->getAddr())) {
         DPRINTF(CoherentXBar, "%s: src %s packet %s BUSY\n", __func__,
                 src_port->name(), pkt->print());
         blockedReqCountByCmd[pkt->cmdToIndex()]++;
@@ -510,7 +512,7 @@ CoherentXBar::recvTimingResp(PacketPtr pkt, PortID mem_side_port_id)
 
     // test if the crossbar should be considered occupied for the
     // current port
-    if (!respLayers[cpu_side_port_id]->tryTiming(src_port)) {
+    if (!respLayers[cpu_side_port_id]->tryTiming(src_port, pkt->getAddr())) {
         DPRINTF(CoherentXBar, "%s: src %s packet %s BUSY\n", __func__,
                 src_port->name(), pkt->print());
         blockedRespCountByCmd[pkt->cmdToIndex()]++;
@@ -660,7 +662,7 @@ CoherentXBar::recvTimingSnoopResp(PacketPtr pkt, PortID cpu_side_port_id)
         // get the memory-side port that mirrors this CPU-side port internally
         RequestPort* snoop_port = snoopRespPorts[cpu_side_port_id];
         assert(dest_port_id < respLayers.size());
-        if (!respLayers[dest_port_id]->tryTiming(snoop_port)) {
+        if (!respLayers[dest_port_id]->tryTiming(snoop_port, pkt->getAddr())) {
             DPRINTF(CoherentXBar, "%s: src %s packet %s BUSY\n", __func__,
                     snoop_port->name(), pkt->print());
             return false;

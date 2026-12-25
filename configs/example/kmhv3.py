@@ -231,12 +231,17 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             system.tol2bus_list[i].response_latency = 1
             system.tol2bus_list[i].hint_wakeup_ahead_cycles = 1
 
-            # Enable dual-port for DCache → L2 communication
-            # ReqLayer[0]: ICache+DCache+ITB+DTB → L2, allow 2 requests per cycle
-            # RespLayer[1]: L2 → DCache, allow 2 responses per cycle
+            # DCache (CPU-side port 1) shares each lane across slices
+            # 0/2 or 1/3. ICache and walkers only use the aggregate budget.
             system.tol2bus_list[i].layer_bandwidth_configs = [
-                LayerBandwidthConfig(direction="req", port_index=0, max_per_cycle=2),
-                LayerBandwidthConfig(direction="resp", port_index=1, max_per_cycle=2),
+                LayerBandwidthConfig(
+                    direction="req", port_index=0, max_per_cycle=2,
+                    channel_bit=6, channel_source=1,
+                ),
+                LayerBandwidthConfig(
+                    direction="resp", port_index=1, max_per_cycle=2,
+                    channel_bit=6,
+                ),
             ]
 
     # l3 cache

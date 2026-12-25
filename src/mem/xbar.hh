@@ -124,11 +124,12 @@ class BaseXBar : public ClockedObject
          * retry list. In either case the state of the layer is
          * updated accordingly.
          *
-         * @param port Source port presenting the packet
+         * @param src_port Source port presenting the packet
+         * @param addr Packet address for channel selection
          *
          * @return True if the layer accepts the packet
          */
-        bool tryTiming(SrcType* src_port);
+        bool tryTiming(SrcType* src_port, Addr addr = 0);
 
         /**
          * Deal with a destination port accepting a packet by potentially
@@ -222,6 +223,9 @@ class BaseXBar : public ClockedObject
          * to allow multiple concurrent transactions up to maxRequestsPerCycle
          */
         unsigned maxRequestsPerCycle;      // Max requests per cycle for this layer
+        int channelBit = -1;
+        int channelSource = -1;
+        unsigned usedChannels = 0;
         unsigned currentCycleReqCount;     // Current cycle request count
 
         /**
@@ -237,13 +241,23 @@ class BaseXBar : public ClockedObject
          * Set the maximum requests per cycle for this layer.
          * Used by XBar to configure layer bandwidth after construction.
          */
-        void setMaxRequestsPerCycle(unsigned max) { maxRequestsPerCycle = max; }
+        void
+        setBandwidth(unsigned max, int bit, int source)
+        {
+            fatal_if(bit < -1 || bit >= 64 || source < -1 ||
+                         (bit >= 0 && max != 2),
+                     "Invalid dual-channel configuration on %s", name());
+            maxRequestsPerCycle = max;
+            channelBit = bit;
+            channelSource = source;
+        }
 
         /**
          * Stats for occupancy and utilization. These stats capture
          * the time the layer spends in the busy state and are thus only
          * relevant when the memory system is in timing mode.
          */
+        statistics::Scalar channelConflicts;
         statistics::Scalar occupancy;
         statistics::Formula utilization;
 
