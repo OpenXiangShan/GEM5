@@ -146,7 +146,10 @@ inline Operation decodeOperation(std::string name, int64_t imm)
     return result;
 }
 
-inline bool apply(const Operation &op, uint64_t &value)
+// Both the IQ and the stored rule execute the same RV64 operation. Training
+// uses rs2 = 0 for the terminal SHxADD to isolate the known contribution.
+template <typename Step>
+inline bool apply(const Step &op, uint64_t &value, uint64_t base = 0)
 {
     if (!op.replayable)
         return false;
@@ -158,6 +161,7 @@ inline bool apply(const Operation &op, uint64_t &value)
       case Op::Add: value += uint64_t(op.imm); break;
       case Op::Sub: value -= uint64_t(op.imm); break;
       case Op::Shl: value <<= shift; break;
+      case Op::ShAdd: value = (value << shift) + base; break;
       case Op::Shr: value >>= shift; break;
       case Op::Sar:
         if (shift) {
@@ -176,6 +180,29 @@ inline bool apply(const Operation &op, uint64_t &value)
         value = uint32_t(value);
         if (value & (uint64_t(1) << 31))
             value |= 0xffffffff00000000ULL;
+    }
+    return true;
+}
+
+template <typename Step>
+inline bool
+hasScaledTail(const std::array<Step, 2> &ops, unsigned length)
+{
+    // Length includes the producer load. SHxADD may only be the final step.
+    return (length == 2 && ops[0].op == Op::ShAdd) ||
+        (length == 3 && ops[0].op != Op::ShAdd && ops[1].op == Op::ShAdd);
+}
+
+template <typename Step>
+inline bool
+applySteps(const std::array<Step, 2> &ops, unsigned length, uint64_t &value,
+           uint64_t base)
+{
+    if (length < 1 || length > ops.size() + 1)
+        return false;
+    for (unsigned i = 0; i + 1 < length; ++i) {
+        if (!apply(ops[i], value, base))
+            return false;
     }
     return true;
 }
@@ -238,13 +265,16 @@ struct Chain
 
     bool needsBase() const
     {
-        return length == 2 && ops[0].op == Op::ShAdd;
+        return hasScaledTail(ops, length);
     }
 
     bool shiftedIndex() const
     {
-        return trainable() && length == 2 && ops[0].op == Op::Shl &&
-            !ops[0].word && ops[0].imm >= 1 && ops[0].imm <= 3;
+        if (!trainable() || length < 2)
+            return false;
+        const auto &last = ops[length - 2];
+        return last.op == Op::Shl && !last.word &&
+            last.imm >= 1 && last.imm <= 3;
     }
 
     // The selected dependency can be the base. Check both actual sources
@@ -255,30 +285,30 @@ struct Chain
         unsigned shift = (name == "sh1add" || name == "sll1add") ? 1 :
             (name == "sh2add" || name == "sll2add") ? 2 :
             (name == "sh3add" || name == "sll3add") ? 3 : 0;
-        const Chain *index = nullptr;
-        if (shift && rs1.trainable() && rs1.length == 1) {
-            index = &rs1;
+        Chain c;
+        if (shift && rs1.trainable() && rs1.length <= 2 && !rs1.needsBase()) {
+            c = rs1;
+            ++c.length;
+            ++c.categories[category(Op::ShAdd)];
         } else if ((name == "add" || name == "c_add") &&
                    rs1.shiftedIndex() != rs2.shiftedIndex()) {
-            index = rs1.shiftedIndex() ? &rs1 : &rs2;
-            shift = index->ops[0].imm;
-        }
-        if (!index)
+            // Replace the trailing SLLI in place, keeping any prefix intact.
+            c = rs1.shiftedIndex() ? rs1 : rs2;
+            shift = c.ops[c.length - 2].imm;
+        } else {
             return extendDependencyOnly(SourceForm::DualRegister);
+        }
 
-        Chain c = *index;
-        c.length = 2;
-        c.ops[0] = {Op::ShAdd, int64_t(shift), false, true};
+        c.ops[c.length - 2] = {Op::ShAdd, int64_t(shift), false, true};
         ++c.dualSrcRegisterOps;
-        if (index->length == 1)
-            ++c.categories[category(Op::ShAdd)];
         return c;
     }
 
     bool trainable() const
     {
         return valid && replayable && !producerFloating &&
-            (dualSrcRegisterOps == 0 || needsBase()) &&
+            (dualSrcRegisterOps == 0 ||
+             (dualSrcRegisterOps == 1 && needsBase())) &&
             length >= 1 && length <= 3;
     }
 };
@@ -327,8 +357,10 @@ class ProducerValues
             return std::nullopt;
         // RTL receives src(0). gem5's effective address includes the load
         // displacement, which must be removed exactly once before training.
-        return effective - uint64_t(displacement) -
-            (slot.value << chain.ops[0].imm);
+        uint64_t known = slot.value;
+        if (!applySteps(chain.ops, chain.length, known, 0))
+            return std::nullopt;
+        return effective - uint64_t(displacement) - known;
     }
 };
 
@@ -360,11 +392,6 @@ struct ReplayOperation
           word(source.word), replayable(source.replayable)
     {}
 };
-
-inline bool apply(const ReplayOperation &op, uint64_t &value)
-{
-    return apply(Operation{op.op, op.imm, op.word, op.replayable}, value);
-}
 
 // Persistent replay state excludes IQ propagation and address snapshots.
 // Exact length remains an observer; only replayLength controls value replay.
@@ -399,7 +426,7 @@ struct ReplayDescriptor
 
     bool trainable() const { return replayLength != 0; }
     bool needsBase() const
-    { return replayLength == 2 && ops[0].op == Op::ShAdd; }
+    { return hasScaledTail(ops, replayLength); }
 };
 
 // One inferred rs2 per LLDT consumer rule. Zero is a valid base.
@@ -424,18 +451,9 @@ struct ScaledBase
     bool replay(const ReplayDescriptor &rule, uint8_t threshold,
                 uint64_t &address) const
     {
-        if (!rule.trainable())
+        if (!rule.trainable() || (rule.needsBase() && confidence < threshold))
             return false;
-        if (rule.needsBase()) {
-            if (confidence < threshold)
-                return false;
-            address = value + (address << rule.ops[0].imm);
-            return true;
-        }
-        for (unsigned i = 0; i + 1 < rule.replayLength; ++i)
-            if (!apply(rule.ops[i], address))
-                return false;
-        return true;
+        return applySteps(rule.ops, rule.replayLength, address, value);
     }
 };
 

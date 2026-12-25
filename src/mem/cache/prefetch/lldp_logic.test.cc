@@ -225,6 +225,82 @@ TEST(LldpScaled, NativeFusedAndUnfusedAddressChains)
     EXPECT_FALSE(root.extendRegister("add", root, other).trainable());
 }
 
+TEST(LldpScaled, OnlyTerminalScaledAddsAndAllImmediatePrefixes)
+{
+    const auto root = Chain::start(0x100);
+    const auto other = Chain::start(0x200);
+    const Operation prefixes[] = {
+        decodeOperation("addi", -9), decodeOperation("addiw", -9),
+        decodeOperation("slli", 2), decodeOperation("slliw", 2),
+        decodeOperation("srli", 6), decodeOperation("srliw", 6),
+        decodeOperation("srai", 6), decodeOperation("sraiw", 6),
+        decodeOperation("andi", -64), decodeOperation("ori", 8),
+        decodeOperation("xori", -8)
+    };
+    ProducerValues values(1);
+    values.allocate(0, 0);
+    const uint64_t input = 0x180000045ULL;
+    const uint64_t next = uint64_t(-130);
+    const uint64_t base = 0xfffffffe80000000ULL;
+    const int64_t offset = -12;
+    values.write(0, 0, input);
+
+    for (const auto &op : prefixes) {
+        const auto first = root.extend(op);
+        for (const auto &second : prefixes)
+            EXPECT_TRUE(ReplayDescriptor(first.extend(second)).trainable());
+
+        uint64_t train = input, replay = next;
+        ASSERT_TRUE(apply(op, train));
+        ASSERT_TRUE(apply(op, replay));
+        for (int k = 1; k <= 3; ++k) {
+            const auto name = "sh" + std::to_string(k) + "add";
+            const auto fused = "sll" + std::to_string(k) + "add";
+            const auto direct = first.extendRegister(name, first, other);
+            const auto shift = first.extend(decodeOperation("c_slli", k));
+            for (const auto &chain : {
+                     direct, other.extendRegister(fused, first, other),
+                     shift.extendRegister("c_add", shift, other),
+                     other.extendRegister("add", other, shift)}) {
+                ASSERT_TRUE(chain.needsBase());
+                EXPECT_EQ(chain.producerPC, root.producerPC);
+                EXPECT_EQ(chain.ops, direct.ops);
+                EXPECT_EQ(chain.ops[0], op);
+                EXPECT_EQ(chain.ops[1].op, Op::ShAdd);
+                EXPECT_EQ(chain.ops[1].imm, k);
+                const ReplayDescriptor rule(chain);
+                ASSERT_EQ(rule.replayLength, 3);
+                ASSERT_TRUE(rule.needsBase());
+                const auto sample = values.infer(
+                    chain, base + (train << k) + offset, offset);
+                ASSERT_EQ(sample, base);
+                ScaledBase state;
+                uint64_t address = next;
+                state.observe(sample, 3);
+                state.observe(sample, 3);
+                ASSERT_FALSE(state.replay(rule, 3, address));
+                EXPECT_EQ(address, next);
+                state.observe(sample, 3);
+                ASSERT_TRUE(state.replay(rule, 3, address));
+                EXPECT_EQ(address, base + (replay << k));
+            }
+            const auto reversed = root.extendRegister(name, root, other);
+            EXPECT_FALSE(ReplayDescriptor(reversed.extend(op)).trainable());
+            EXPECT_FALSE(direct.extend(op).trainable());
+            EXPECT_FALSE(shift.extendRegister(name, shift, {}).trainable());
+            EXPECT_FALSE(shift.extendRegister("add", shift, shift).trainable());
+        }
+    }
+    for (const auto *a : {"sh1add", "sh2add", "sh3add"}) {
+        const auto first = root.extendRegister(a, root, {});
+        for (const auto *b : {"sh1add", "sh2add", "sh3add"}) {
+            const auto pair = first.extendRegister(b, first, {});
+            EXPECT_FALSE(pair.needsBase());
+            EXPECT_FALSE(ReplayDescriptor(pair).trainable());
+        }
+    }
+}
+
 TEST(LldpScaled, DynamicPairingAndConsumerBaseLifetime)
 {
     auto root = Chain::start(0x100);

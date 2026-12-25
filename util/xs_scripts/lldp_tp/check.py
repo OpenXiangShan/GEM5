@@ -54,17 +54,29 @@ def simulate(name, source, insts, defines=(), params=()):
     return out, stats, config
 
 
-def check_addresses(reverse):
+def check_addresses(reverse=False, prefixed=False):
     name = "sfence" if reverse else "shadd"
-    out, stats, _ = simulate(name, "shadd.S", 34800,
-                             ["-DREVERSE"] if reverse else [])
+    defines = ["-DREVERSE"] if reverse else []
+    if prefixed:
+        name = "prefixed"
+        defines.append("-DWITH_PREFIX")
+    out, stats, _ = simulate(name, "shadd.S", 46800 if prefixed else 34800,
+                             defines)
     symbols = subprocess.check_output([PREFIX + "nm", out / "test.elf"],
                                       text=True)
     addr = {s: int(a, 16) for a, _, s in
             (line.split() for line in symbols.splitlines())}
+    last_shift = 3 if prefixed else 2
     rules = {addr[f"index{i}"]: (k, offset, addr[f"data{i}"])
              for i, (k, offset) in enumerate(
-                 [(1, 8), (2, -12), (3, 16), (2, -4)], 1)}
+                 [(1, 8), (2, -12), (3, 16), (last_shift, -4)], 1)}
+    # The test loads positive 32-bit values, all greater than four.
+    prefixes = {
+        addr["index1"]: lambda x: x & -64,
+        addr["index2"]: lambda x: x - 4,
+        addr["index3"]: lambda x: x >> 6,
+        addr["index4"]: lambda x: x >> 6,
+    }
     bases = {}
     replayed = set()
     flushed = 0
@@ -93,10 +105,12 @@ def check_addresses(reverse):
             else:
                 base, conf = bases[pc]
                 assert conf >= 3, line
-                assert f["va"] == base + (f["value"] << shift) + offset, line
+                value = f["value"]
+                index = prefixes[pc](value) if prefixed else value
+                assert f["va"] == base + (index << shift) + offset, line
                 replayed.add(pc)
     key = "system.cpu.dcache.prefetcher.lldp.lldp.shAdd"
-    assert stats["system.cpu.decode.fusedInsts::sll2add"] > 0
+    assert stats[f"system.cpu.decode.fusedInsts::sll{last_shift}add"] > 0
     assert replayed == rules.keys() and stats[key + "Issued"] > 0
     assert bases[addr["index2"]] == (addr["changed"], 3)
     if reverse:
@@ -150,6 +164,7 @@ if __name__ == "__main__":
         sys.exit("Usage: python3 util/xs_scripts/lldp_tp/check.py OUTDIR")
     check_addresses(False)
     check_addresses(True)
+    check_addresses(prefixed=True)
     check_monitor(True)
     check_monitor(False)
     check_monitor(True, joint=True)
