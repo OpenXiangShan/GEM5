@@ -253,6 +253,11 @@ def main(set_params=setKmhV3Params):
 
     args = xiangshan_system_init()
 
+    # Other presets also call main() and retain their own L3 defaults.
+    if args.openllc is None:
+        args.openllc = (set_params is setKmhV3Params and args.num_cpus == 1
+                        and not args.no_l3cache and not args.ruby)
+
     assert not args.external_memory_system
 
     # Set default bp_type based on ideal_kmhv3 flag

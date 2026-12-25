@@ -144,8 +144,11 @@ def addNoISAOptions(parser, configure_xiangshan=False):
     parser.add_argument("--caches", action="store_true")
     parser.add_argument("--l2cache", action="store_true")
     parser.add_argument("--l3cache", action="store_true")
-    parser.add_argument("--openllc", action="store_true",
-                        help="Enable the single-core KMHv3 OpenLLC read pipeline")
+    l3_model = parser.add_mutually_exclusive_group()
+    l3_model.add_argument("--openllc", action="store_true", default=None,
+                          help="Use OpenLLC (default for single-core kmhv3.py)")
+    l3_model.add_argument("--classic-l3", dest="openllc", action="store_false",
+                          help="Use the legacy Classic L3 slice timing")
     parser.add_argument("--no-l3cache", action="store_true")
     parser.add_argument("--l1-to-l2-pf-hint", action="store_true")
     parser.add_argument("--l2-to-l3-pf-hint", action="store_true")
