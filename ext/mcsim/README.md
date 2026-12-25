@@ -2,8 +2,7 @@
 
 [MCSim](https://github.com/OpenXiangShan/MCSim) 是一个内存时序模型：它决定一笔请求
 什么时候能接收、什么时候完成。原来 XS-GEM5 默认在 Classic 内存总线后面接 DRAMsim3；
-现在也可以选择 MCSim，和[香山 RTL 仿真](https://github.com/OpenXiangShan/XiangShan/pull/6807)
-使用同一版模型做性能对照。默认仍是 DRAMsim3。
+现在也可以选择 MCSim，并复用香山 RTL 使用的 C API。默认仍是 DRAMsim3。
 
 ## 一笔内存请求怎么走
 
@@ -38,14 +37,25 @@ make -C ext/mcsim/MCSim verilator-lib
 scons build/RISCV/gem5.opt MCSIM_DIR=ext/mcsim/MCSim
 ```
 
-本接入使用与香山推荐的 [`xs-env` 环境](https://github.com/OpenXiangShan/xs-env/tree/e2d15fb3adca195396e2796b776e318602a1ffa5)
-相同的 MCSim commit：
+本 PR 固定到经过 GEM5 构建和测试的 MCSim commit：
 
 ```text
-2e6d30b6cfcb3ea77e069ae2dbeccaa915c419e4
+b26b9bbb4e1b80e773432ac84d048ca955ec028f
 ```
 
-可以用上面的 `git -C ext/mcsim/MCSim rev-parse HEAD` 检查本地检出的版本是否一致。
+版本关系是：MCSim 项目版本 `2e6d30b6cfcb3ea77e069ae2dbeccaa915c419e4`
+→ 地址映射更新 `838e8183649a2dc880a13907f3e4d519948630de`
+→ 本 PR 的空队列保护 `b26b9bbb4e1b80e773432ac84d048ca955ec028f`。
+因此本 PR 保留 `b26b9bbb`：它包含项目版本之后的地址映射提交，并额外修复了空读写队列访问。
+运行上面的 `git submodule update` 后，可用 `git -C ext/mcsim/MCSim rev-parse HEAD`
+确认检出的精确版本。
+
+XiangShan 源码树也通过 YuQuan 子模块记录了一个 MCSim gitlink；此外，RTL 构建支持用
+`MCSIM_HOME` 指向外部副本。当前记录的 XiangShan → YuQuan → MCSim 提交链为
+`54f29110` → `82ae34ec` → `99bd60f3`。已有 RTL 性能归档的构建日志则记录实际使用
+外部目录 `vendor/MCSim`，其 SHA 是 `838e8183`，不是本 PR 的 `b26b9bbb`。
+因此源码 gitlink 与某次 RTL 构建实际使用的版本要分别核实；严格比较两端性能时，
+应让 RTL 和 GEM5 使用同一个精确 commit，并在日志中记录 `MCSIM_HOME` 对应的 SHA。
 `verilator-lib` 是 MCSim 的库构建目标，这一步不需要编译香山 RTL。
 只有编译 GEM5 时传入 `MCSIM_DIR`，才会把 MCSim 编进去。也可以指向外部 MCSim 目录，
 该目录需要有 `include/mcsim_c_api.h` 和 `build-verilator-lib/libmcsim.a`。
