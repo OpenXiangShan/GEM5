@@ -210,7 +210,7 @@ def connect_openllc(system, cpu_port, mem_port):
     cache.data_latency = 4
     cache.response_latency = 4
     cache.replacement_policy = TreePLRURP(num_leaves=16, first_invalid=True)
-    system.openllc = OpenLLC(clk_domain=cache.clk_domain)
+    system.openllc = OpenLLC(clk_domain=cache.clk_domain, cache=cache)
     system.openllc.cpu_side = cpu_port
     system.openllc.inner_cpu_port = cache.cpu_side
     system.openllc.inner_mem_port = cache.mem_side
@@ -301,6 +301,7 @@ def config_cache(options, system):
                 system.tol3bus.response_latency -= 4
             system.tol3bus.snoop_filter.max_capacity = "32MB"
             if openllc:
+                system.tol3bus.separate_writeback_data = True
                 connect_openllc(system, system.tol3bus.mem_side_ports,
                                 system.membus.cpu_side_ports)
             else:
