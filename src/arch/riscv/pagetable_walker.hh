@@ -107,6 +107,9 @@ namespace RiscvISA
                 bool fromForwardPreReq;
                 bool fromBackPreReq;
                 Fault fault;
+                bool pmpChecked;
+                Addr pmpCheckedPaddr;
+                BaseMMU::Mode pmpCheckedMode;
                 bool squashed;
 
                 RequestorState()
@@ -117,6 +120,9 @@ namespace RiscvISA
                     fromForwardPreReq = false;
                     fromBackPreReq = false;
                     fault = NoFault;
+                    pmpChecked = false;
+                    pmpCheckedPaddr = 0;
+                    pmpCheckedMode = BaseMMU::Read;
                     squashed = false;
                 }
                 RequestorState(ThreadContext *tc, RequestPtr req, BaseMMU::Translation *translation)
@@ -126,6 +132,9 @@ namespace RiscvISA
                       fromForwardPreReq(false),
                       fromBackPreReq(false),
                       fault(NoFault),
+                      pmpChecked(false),
+                      pmpCheckedPaddr(0),
+                      pmpCheckedMode(BaseMMU::Read),
                       squashed(false)
                 {}
 
@@ -134,6 +143,7 @@ namespace RiscvISA
 
 
             std::list<RequestorState> requestors;
+            std::list<RequestorState> staleRetries;
 
 
           protected:
@@ -195,8 +205,10 @@ namespace RiscvISA
             StageLeaf vsLeaf;
             StageLeaf gLeaf;
             TLB::TranslationContext walkContext;
+            uint64_t startGen;
             bool resultStale;
             bool finishing;
+            bool leafInsertedToL1;
 
             Request::Flags tlbflags;
             bool waitingForPtwLevel;
@@ -212,6 +224,7 @@ namespace RiscvISA
                         const RequestPtr &_req, bool _isFunctional = false) :
                 walker(_walker), mainReq(_req), state(Ready),
                 nextState(Ready), level(0), twoStageLevel(2),inflight(0),
+                read(nullptr),
                 functional(_isFunctional), timing(false),
                 retrying(false), started(false), squashed(false), nextline(false),
                 nextlineRead(0), nextlineLevel(0), nextlineVaddr(0),
@@ -222,7 +235,8 @@ namespace RiscvISA
                 fromBackPre(false),virt(0),translateMode(0),inGstage(false),finishGVA(false),
                 gpaddrMode(0),finishGPA(false),GstageFault(false),
                 tlbHit(false),tlbHitPte(0),
-                vsLeaf(), gLeaf(), walkContext(), resultStale(false), finishing(false),
+                vsLeaf(), gLeaf(), walkContext(), startGen(0), resultStale(false), finishing(false),
+                leafInsertedToL1(false),
                 tlbflags(Request::PHYSICAL),
                 waitingForPtwLevel(false), reservedPtwLevel(-1),
                 blockedPtwLevel(-1), blockedPtwRead(0), blockedPtwReadSize(0),
