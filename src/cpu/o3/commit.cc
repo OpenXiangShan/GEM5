@@ -158,7 +158,6 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
       aggregateRenameWidth(renameWidth * numPreDispatchThreads),
       commitWidth(params.commitWidth),
       numThreads(params.numThreads),
-      smtBorrowDonorHoldCycles(params.smtBorrowDonorHoldCycles),
       mlpLongLatencyCacheDepth(params.mlpLongLatencyCacheDepth),
       drainPending(false),
       drainImminent(false),
@@ -196,7 +195,6 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         commitStatus[tid] = Idle;
         changedROBNumEntries[tid] = false;
-        borrowingDonorCycles[tid] = 0;
         trapSquash[tid] = false;
         tcSquash[tid] = false;
         curSquashCause[tid] = SquashCause::None;
@@ -684,7 +682,6 @@ Commit::takeOverFrom()
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         commitStatus[tid] = Idle;
         changedROBNumEntries[tid] = false;
-        borrowingDonorCycles[tid] = 0;
         trapSquash[tid] = false;
         tcSquash[tid] = false;
         curSquashCause[tid] = SquashCause::None;
@@ -2581,23 +2578,19 @@ Commit::moveInstsToBuffer()
         }
     }
 
-    for (int i = 0; i < numThreads; ++i) {
-        bool has_buffered_rename = !fixedbuffer[i].empty();
-        bool donor = false;
-
-        if (has_buffered_rename) {
-            borrowingDonorCycles[i] = 0;
-        } else {
-            donor = smtHasBorrowThrottleStall(robInfoFromIEW->iewInfo[i]);
-            if (donor) {
-                borrowingDonorCycles[i] = smtBorrowDonorHoldCycles;
-            } else if (borrowingDonorCycles[i] > 0) {
-                --borrowingDonorCycles[i];
-            }
-            donor = borrowingDonorCycles[i] > 0;
+    // The incoming Rename bundle already participates in the ROB gate.
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        const bool gated = !fixedbuffer[tid].empty();
+        const bool stalled = !gated &&
+            smtHasBorrowThrottleStall(robInfoFromIEW->iewInfo[tid]);
+        const auto change = rob->updateBorrowing(tid, gated, stalled);
+        if (change) {
+            const unsigned index = 2 * change->oldDonor;
+            stats.smtStateHoldCycle[change->oldDonor].sample(change->duration);
+            stats.smtROBEntriesWhileStateChange[index].sample(change->used);
+            stats.smtROBEntriesWhileStateChange[index + 1].sample(change->free);
+            stats.ROBBorrowingStateChange[tid]++;
         }
-
-        rob->setBorrowingDonor(i, donor, this);
     }
 
     const auto &rab = cpu->getRename()->getRAB();
@@ -3068,22 +3061,6 @@ Commit::dumpTicks(const DynInstPtr &inst)
     assert(archDBer);
     archDBer->memTraceWrite(curTick(), inst->isLoad(), inst->pcState().instAddr(), inst->effAddr, inst->physEffAddr,
                             inst->firstIssue, inst->translatedTick, inst->completionTick, curTick(), 0, inst->pf_source);
-}
-
-
-void
-Commit::recordROBBorrowingStateChangeStats(
-    ThreadID tid, bool old_donor,
-    unsigned state_hold_cycle,
-    unsigned rob_entries_used,
-    unsigned rob_entries_free)
-{
-    stats.smtStateHoldCycle[old_donor].sample(state_hold_cycle);
-    stats.smtROBEntriesWhileStateChange[(int)(old_donor) * 2]
-        .sample(rob_entries_used);
-    stats.smtROBEntriesWhileStateChange[(int)(old_donor) * 2 + 1]
-        .sample(rob_entries_free);
-    stats.ROBBorrowingStateChange[tid]++;
 }
 
 } // namespace o3

@@ -116,6 +116,8 @@ if env['CONF']['TARGET_ISA'] != 'null':
     SimObject('BaseO3Checker.py', sim_objects=['BaseO3Checker'])
     Source('checker.cc')
 
+GTest('smt_borrowing.test', 'smt_borrowing.test.cc')
+
 # Unit tests for trace reader (ChampSim)
 # Keep this outside the ISA guard so it can build under NULL for unittests
 if env['CONF']['TARGET_ISA'] == 'null':
