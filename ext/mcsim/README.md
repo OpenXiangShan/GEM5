@@ -38,10 +38,11 @@ make -C ext/mcsim/MCSim verilator-lib
 scons build/RISCV/gem5.opt MCSIM_DIR=ext/mcsim/MCSim
 ```
 
-本 PR 固定使用 MCSim commit：
+本接入使用与香山推荐的 [`xs-env` 环境](https://github.com/OpenXiangShan/xs-env/tree/e2d15fb3adca195396e2796b776e318602a1ffa5)
+相同的 MCSim commit：
 
 ```text
-b26b9bbb4e1b80e773432ac84d048ca955ec028f
+2e6d30b6cfcb3ea77e069ae2dbeccaa915c419e4
 ```
 
 可以用上面的 `git -C ext/mcsim/MCSim rev-parse HEAD` 检查本地检出的版本是否一致。
@@ -64,7 +65,9 @@ timing 模式的 AMO 或 LL/SC 请求。MCSim 配置要求系统带 cache hierar
 
 ## 和香山 RTL 做对照
 
-RTL 侧用 `WITH_MCSIM=1`，并让 `MCSIM_HOME` 指向与 GEM5 `MCSIM_DIR` 相同版本的模型。
+香山主仓库通过 `MCSIM_HOME` 指定模型目录。`xs-env` 的 `env.sh` 默认把它指向
+`xs-env` 的 MCSim 子模块。RTL 侧用 `WITH_MCSIM=1`；做配对实验时，建议让 RTL 的
+`MCSIM_HOME` 和 GEM5 的 `MCSIM_DIR` 指向同一个已构建的目录。
 RTL 的 `MCSIM_CPU_FREQ_MHZ` 要与 GEM5 的 [`cpu_freq_mhz`](../../src/mem/mcsim/MCSim.py)
 一致，默认都是 3000 MHz。GEM5 的这个参数不会自动跟随 `--cpu-clock`。模型内部的
 800 MHz 控制器时钟和 DDR 时序由 MCSim 的 `include/config.h` 配置；地址映射由
@@ -74,8 +77,12 @@ RTL 的 `MCSIM_CPU_FREQ_MHZ` 要与 GEM5 的 [`cpu_freq_mhz`](../../src/mem/mcsi
 使用相同的内存控制器模型，但 GEM5 和 RTL 的 cache、预取和总线仍可能送出不同的请求流，
 所以 IPC 不一定相同。DRAMsim3 还使用独立的 DDR 时序和地址映射配置。
 
+这个版本仍有已知的空队列访问问题：只收到读或写请求时，MCSim 可能访问另一侧空队列的队首，
+开启 `_GLIBCXX_ASSERTIONS` 的库可能因此中止仿真。修复应在 MCSim 合入后，由 RTL 和 GEM5
+同步更新版本。
+
 `diagnostic/DRAMsim3-MCSim-primary-aligned.ini` 是性能归因用的 DRAMsim3 对照配置，匹配
-MCSim 的 2 channel、地址字段顺序，以及 tCK/CL/tRCD/tRP 等主要时序。可用
+当前 MCSim 的 2 channel、地址字段顺序（rank 在 row 上方），并近似匹配 tCK/CL/tRCD/tRP 等主要时序。可用
 `--dramsim3-ini=ext/mcsim/diagnostic/DRAMsim3-MCSim-primary-aligned.ini` 运行。它用于区分
 主要配置差异的影响，不会改变 DRAMsim3 默认值；MCSim 与 DRAMsim3 的刷新实现、控制器调度
 和读返回流水线仍不同，因此这不是两个模型的完全等价配置。
