@@ -32,8 +32,27 @@ echo $gem5_home
 export GEM5_PGO_CPT=/nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin
 checkForVariable GEM5_PGO_CPT
 
+# This diagnostic branch runs every backend on a binary with MCSim linked.
+# Keep the standard CoreMark PGO training run and default memory selection.
+model="$gem5_home/ext/mcsim/MCSim"
+pin=b26b9bbb4e1b80e773432ac84d048ca955ec028f
+git -C "$gem5_home" submodule update --init -- ext/mcsim/MCSim
+check $?
+actual_pin=$(git -C "$model" rev-parse HEAD)
+check $?
+if [[ "$actual_pin" != "$pin" ]]; then
+    printf 'Expected MCSim %s, got %s\n' "$pin" "$actual_pin" >&2
+    exit 1
+fi
+printf 'MCSim commit: %s\n' "$actual_pin"
+make -C "$model" -j "$build_threads" CXX=clang++ verilator-lib
+check $?
+sha256sum "$model/build-verilator-lib/libmcsim.a" \
+    "$gem5_home/ext/mcsim/diagnostic/DRAMsim3-MCSim-primary-aligned.ini"
+check $?
+
 # build gem5 with pgo instrumentation
-CC=clang CXX=clang++ scons build/RISCV/gem5.fast -j $build_threads --gold-linker --pgo-prof
+CC=clang CXX=clang++ scons build/RISCV/gem5.fast -j $build_threads --gold-linker MCSIM_DIR="$model" --pgo-prof
 check $?
 
 # run gem5 with pgo instrumentation
@@ -56,7 +75,10 @@ check $?
 cd ..
 
 # build gem5 with pgo instrumentation
-CC=clang CXX=clang++ scons build/RISCV/gem5.fast -j $build_threads --gold-linker --pgo-use=llvm-pgo/gem5_single.profdata
+CC=clang CXX=clang++ scons build/RISCV/gem5.fast -j $build_threads --gold-linker MCSIM_DIR="$model" --pgo-use=llvm-pgo/gem5_single.profdata
+check $?
+
+sha256sum "$gem5_home/build/RISCV/gem5.fast"
 check $?
 
 printf "PGO build is done!\n"
