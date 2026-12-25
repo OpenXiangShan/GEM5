@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from math import ceil
 import os
 from pathlib import Path
+import random
 import shlex
 import signal
 import socket
@@ -22,6 +23,7 @@ DEFAULT_DISTRIBUTED_SERVERS = (
     "node003-node008,node020-node029,node034,node036-node042"
 )
 MEMORY_RETRY_DELAY = 60
+EXPANSION_INTERVAL = (300, 450)
 CHECKPOINT_ENV = (
     "GCBV_REF_SO",
     "GCBV_MULTI_CORE_REF_SO",
@@ -209,6 +211,7 @@ def run_jobs(
     parallelism,
     *,
     fallback_to_local=0,
+    expand_single_host=False,
     deadline=None,
     cancelled=lambda: False,
     log=print,
@@ -230,6 +233,8 @@ def run_jobs(
     retry_after = {}
     memory_retry_after = {}
     next_probe = next_launch = 0
+    next_expansion = 0
+    alternates = deque()
     total = len(queue)
 
     def probe(node):
@@ -252,8 +257,8 @@ def run_jobs(
         capacity = occupied[node] + idle
         return min(limit, capacity) if capacity >= minimum else 0
 
-    def select_node():
-        nonlocal now
+    def candidates():
+        nonlocal now, next_expansion
         for node in sorted(
             nodes, key=lambda n: capacities[n] - occupied[n], reverse=True
         ):
@@ -262,6 +267,40 @@ def run_jobs(
                 or now < memory_retry_after.get(node, 0)
             ):
                 continue
+            yield node, capacities[node]
+
+        # A full or memory-blocked perf host can strand hours of work.
+        # Try one alternate at a time, without refreshing the whole pool.
+        if (
+            expand_single_host
+            and now >= max(next_expansion, next_launch)
+            and len(queue) > slots
+            and len(capacities) > 1
+            and "local" not in nodes
+            and sum(cap > 0 for cap in capacities.values()) == 1
+        ):
+            if not alternates:
+                alternates.extend(
+                    n for n, cap in capacities.items() if not cap
+                )
+                random.shuffle(alternates)
+            node = alternates[0]
+            alternates.rotate(-1)
+            capacity = 0
+            if not occupied[node] and now >= memory_retry_after.get(node, 0):
+                capacity = probe(node)
+                now = time.monotonic()
+            next_expansion = now + random.uniform(*EXPANSION_INTERVAL)
+            if (
+                capacity
+                and not cancelled()
+                and (deadline is None or now < deadline)
+            ):
+                yield node, capacity
+
+    def select_node():
+        nonlocal now
+        for node, capacity in candidates():
             if node == "local":
                 return node
             if now < next_launch:
@@ -276,10 +315,18 @@ def run_jobs(
             if cancelled() or (deadline is not None and now >= deadline):
                 return None
             if enough:
+                # Admit the alternate only after its first memory check.
+                if not capacities[node]:
+                    capacities[node] = capacity
+                    alternates.clear()
+                    log(f"Expanded single-host pool with {node}")
                 return node
             # Keep CPU capacity so memory rejection cannot trigger fallback.
             memory_retry_after[node] = now + MEMORY_RETRY_DELAY
-            log(f"{node}: {detail}; retrying memory probe in 60s")
+            log(
+                f"{node}: {detail}; memory probe cooldown of at least "
+                f"{MEMORY_RETRY_DELAY}s"
+            )
         return None
 
     def finish(job, node, started, code, status, detail=""):
@@ -377,6 +424,9 @@ def run_jobs(
                 next_probe = time.monotonic() + (
                     config.probe_interval or config.retry_delay
                 )
+                if expand_single_host:
+                    alternates.clear()
+                    next_expansion = now + random.uniform(*EXPANSION_INTERVAL)
             for _ in range(len(queue)):
                 if len(active) >= parallelism:
                     break
