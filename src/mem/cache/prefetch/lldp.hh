@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "cpu/o3/dyn_inst_xsmeta.hh"
+#include "mem/cache/prefetch/hint_feedback.hh"
 #include "mem/cache/prefetch/queued.hh"
 
 namespace gem5
@@ -18,7 +19,7 @@ class BaseCPU;
 struct LLDPrefetcherParams;
 namespace prefetch
 {
-class LLDPrefetcher : public Queued
+class LLDPrefetcher : public Queued, public HintFeedbackSink
 {
     friend class LldpTpCooperation;
     LldpTpCooperation *cooperation = nullptr;
@@ -131,14 +132,22 @@ class LLDPrefetcher : public Queued
         RequestPtr request;
         lldp::Hint hint;
         unsigned row;
+        Addr consumerPC;
         uint64_t aliasGeneration;
         lldp::ReplayDescriptor chain;
         lldp::ScaledBase base;
         int16_t loadImm;
+        uint8_t consumerLoadSizeLog2;
+        bool consumerLoadSigned;
+        bool consumerLoadReplayable;
         std::vector<uint8_t> bytes;
         std::vector<Addr> seen;
         unsigned cursor{0};
     };
+    static constexpr unsigned ScanFeedbackSlots = 256;
+    BoundedHintFeedback<ScanFeedbackSlots> scanFeedback;
+    HintFieldGateTable scanGates;
+    const char *scanCancelReason = nullptr;
     std::deque<ScanBatch> scans;
     EventFunctionWrapper scanEvent;
     const unsigned scanDegree;
@@ -146,8 +155,12 @@ class LLDPrefetcher : public Queued
     Tick lastReplay = MaxTick;
     void startScan(const PacketPtr &pkt, const lldp::Hint &hint,
                    const uint8_t *data, unsigned row, Addr primary);
+    bool scanRuleCurrent(const ScanBatch &batch) const;
     void scanTick();
-    void queueScan(const ScanBatch &batch, Addr address);
+    void queueScan(const ScanBatch &batch, Addr address, unsigned field);
+    uint64_t allocateCandidateId();
+    HintFieldGateTable::Key scanGateKey(const ScanBatch &batch,
+                                        unsigned field) const;
     const unsigned dependenceQueueSize;
     const uint8_t maxConf;
     const uint8_t initialConf;
@@ -205,6 +218,14 @@ class LLDPrefetcher : public Queued
         statistics::Scalar scanBatches, scanFull, scanStale, scanBusy,
             scanFields, scanDuplicates, scanFiltered, scanQueued,
             scanDropped, scanToL2;
+        statistics::Scalar scanGateOutcomes, scanGateUseful, scanGateSkipped,
+            scanGateProbes, scanGateDisabled, scanGateRecovered;
+        statistics::Scalar scanFeedbackFull, scanFeedbackStale;
+        statistics::Scalar scanFeedbackReceived, scanFeedbackQueued,
+            scanFeedbackSent, scanFeedbackDemand, scanFeedbackTimely,
+            scanFeedbackNotReady, scanFeedbackLate, scanFeedbackUpper,
+            scanFeedbackUnused, scanFeedbackDropped, scanFeedbackDuplicate,
+            scanFeedbackCancelled;
         statistics::Scalar candidateGenerated, candidateQueued, candidateIssued,
             candidateDropped, candidateMerged, candidateUseful, candidateUnused,
             candidateLate;
@@ -269,6 +290,8 @@ class LLDPrefetcher : public Queued
     void prefetchUnused(Addr paddr, PrefetchSourceType source,
                         uint64_t candidate_id) override;
     void notifyPrefetchMerged(uint64_t candidate_id) override;
+    void onHintFeedback(unsigned source, uint64_t candidate_id,
+                        HintFeedbackEvent event) override;
     void notifyCandidateDemand(uint64_t candidate_id,
                                const PacketPtr &demand) override;
     void pfHitInCache(PrefetchSourceType source) override;

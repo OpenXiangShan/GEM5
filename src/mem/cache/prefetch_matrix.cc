@@ -3,6 +3,8 @@
 #include "mem/cache/prefetch_matrix.hh"
 
 #include "base/logging.hh"
+#include "base/trace.hh"
+#include "debug/TPReplay.hh"
 #include "mem/cache/cache_blk.hh"
 #include "mem/cache/replacement_policies/base.hh"
 #include "mem/cache/replacement_policies/replaceable_entry.hh"
@@ -15,6 +17,13 @@ namespace gem5
 {
 
 using Count = statistics::units::Count;
+
+static bool
+traceTemporalSource(unsigned source)
+{
+    return source == PrefetchSourceType::TP ||
+        source == PrefetchSourceType::TPL2;
+}
 
 static void
 labelSources(std::initializer_list<statistics::Vector *> fields)
@@ -202,24 +211,47 @@ PrefetchMatrix::replay(PacketPtr pkt, int source)
 void
 PrefetchMatrix::allocate(MSHR *mshr, PacketPtr pkt)
 {
-    const unsigned s = pkt->req->getXsMetadata().prefetchSource;
+    const auto &metadata = pkt->req->getXsMetadata();
+    const unsigned s = metadata.prefetchSource;
     panic_if(s >= NUM_PF_SOURCES || pending.count(mshr),
              "Invalid prefetch MSHR reuse or source");
-    pending.emplace(mshr, Life{s});
+    Life life;
+    life.source = s;
+    life.candidateId = metadata.prefetchCandidateId;
+    pending.emplace(mshr, life);
     allocated[s]++;
     candidates[s]++;
+    if (traceTemporalSource(s)) {
+        DPRINTFR(TPReplay,
+                "ev=matrix_alloc tick=%llu src=%s cid=%llu line=%llu "
+                "addr=%#llx\n",
+                (unsigned long long)curTick(), prefetchSourceTypeName(s),
+                (unsigned long long)life.candidateId,
+                (unsigned long long)(pkt->getAddr() / blockSize),
+                (unsigned long long)pkt->getAddr());
+    }
 }
 
 void
-PrefetchMatrix::duplicate(unsigned s, Duplicate reason)
+PrefetchMatrix::duplicate(unsigned s, Duplicate reason, uint64_t candidateId)
 {
     candidates[s]++;
-    if (reason == CacheHit)
+    const char *reasonName = "wb";
+    if (reason == CacheHit) {
         redundantCache[s]++;
-    else if (reason == MshrHit)
+        reasonName = "cache";
+    } else if (reason == MshrHit) {
         redundantMshr[s]++;
-    else
+        reasonName = "mshr";
+    } else {
         redundantWb[s]++;
+    }
+    if (traceTemporalSource(s)) {
+        DPRINTFR(TPReplay,
+                "ev=matrix_dup tick=%llu src=%s cid=%llu reason=%s\n",
+                (unsigned long long)curTick(), prefetchSourceTypeName(s),
+                (unsigned long long)candidateId, reasonName);
+    }
 }
 
 void
@@ -236,6 +268,13 @@ PrefetchMatrix::sent(MSHR *mshr, bool via_snoop)
     }
     x.sent = true;
     issued[x.source]++;
+    if (traceTemporalSource(x.source)) {
+        DPRINTFR(TPReplay,
+                "ev=matrix_send tick=%llu src=%s cid=%llu consumed=%u\n",
+                (unsigned long long)curTick(),
+                prefetchSourceTypeName(x.source),
+                (unsigned long long)x.candidateId, unsigned(x.consumed));
+    }
     if (x.consumed)
         roi.other[x.source]++; // Demand already present before send.
 }
@@ -245,6 +284,14 @@ PrefetchMatrix::squash(MSHR *mshr)
 {
     auto it = pending.find(mshr);
     if (it != pending.end()) {
+        if (traceTemporalSource(it->second.source)) {
+            DPRINTFR(TPReplay,
+                    "ev=matrix_cancel tick=%llu src=%s cid=%llu sent=%u\n",
+                    (unsigned long long)curTick(),
+                    prefetchSourceTypeName(it->second.source),
+                    (unsigned long long)it->second.candidateId,
+                    unsigned(it->second.sent));
+        }
         cancelled[it->second.source]++;
         pending.erase(it);
     }
@@ -259,6 +306,16 @@ PrefetchMatrix::complete(MSHR *mshr, PacketPtr pkt, CacheBlk *blk, bool pure)
     const Life x = it->second;
     pending.erase(it);
     panic_if(!x.sent, "Prefetch response before successful send");
+    if (traceTemporalSource(x.source)) {
+        DPRINTFR(TPReplay,
+                "ev=matrix_fill tick=%llu src=%s cid=%llu ok=%u merged=%u "
+                "consumed=%u line=%llu\n",
+                (unsigned long long)curTick(),
+                prefetchSourceTypeName(x.source),
+                (unsigned long long)x.candidateId, unsigned(bool(blk)),
+                unsigned(bool(blk) && !pure), unsigned(x.consumed),
+                (unsigned long long)(pkt ? pkt->getAddr() / blockSize : 0));
+    }
     auto &stats = cohort(x);
     if (!blk) {
         stats.failed[x.source]++;
@@ -303,6 +360,19 @@ PrefetchMatrix::demand(PacketPtr pkt, CacheBlk *blk, MSHR *mshr, bool hit)
             else
                 cohort(x).writeFirst[x.source]++;
         }
+        if (traceTemporalSource(x.source)) {
+            const char *reason = x.sent ?
+                (pkt->isRead() ? "late_merged" : "write_first") :
+                (pkt->isRead() ? "pre_send_read" : "pre_send_write");
+            DPRINTFR(TPReplay,
+                    "ev=matrix_demand tick=%llu src=%s cid=%llu class=%s "
+                    "hit=0 ready=0 line=%llu addr=%#llx\n",
+                    (unsigned long long)curTick(),
+                    prefetchSourceTypeName(x.source),
+                    (unsigned long long)x.candidateId, reason,
+                    (unsigned long long)(pkt->getAddr() / blockSize),
+                    (unsigned long long)pkt->getAddr());
+        }
         return;
     }
     auto line = resident.find(blk);
@@ -311,14 +381,31 @@ PrefetchMatrix::demand(PacketPtr pkt, CacheBlk *blk, MSHR *mshr, bool hit)
     const auto x = line->second;
     resident.erase(line);
     auto &stats = cohort(x);
-    if (!pkt->isRead())
+    const char *reason;
+    if (!pkt->isRead()) {
         stats.writeFirst[x.source]++;
-    else if (!hit)
+        reason = "write_first";
+    } else if (!hit) {
         stats.permission[x.source]++;
-    else if (blk->getWhenReady() > curTick())
+        reason = "permission";
+    } else if (blk->getWhenReady() > curTick()) {
         stats.lateNotReady[x.source]++;
-    else
+        reason = "late_not_ready";
+    } else {
         stats.timely[x.source]++;
+        reason = "timely";
+    }
+    if (traceTemporalSource(x.source)) {
+        DPRINTFR(TPReplay,
+                "ev=matrix_demand tick=%llu src=%s cid=%llu class=%s hit=%u "
+                "ready=%u line=%llu addr=%#llx\n",
+                (unsigned long long)curTick(),
+                prefetchSourceTypeName(x.source),
+                (unsigned long long)x.candidateId, reason, unsigned(hit),
+                unsigned(blk->getWhenReady() <= curTick()),
+                (unsigned long long)(pkt->getAddr() / blockSize),
+                (unsigned long long)pkt->getAddr());
+    }
 }
 
 void
@@ -343,6 +430,17 @@ PrefetchMatrix::invalidate(CacheBlk *blk, Addr addr)
             cohort(x).unusedEvicted[x.source]++;
         else
             cohort(x).unusedInvalidated[x.source]++;
+        if (traceTemporalSource(x.source)) {
+            DPRINTFR(TPReplay,
+                    "ev=matrix_unused tick=%llu src=%s cid=%llu class=%s "
+                    "line=%llu addr=%#llx\n",
+                    (unsigned long long)curTick(),
+                    prefetchSourceTypeName(x.source),
+                    (unsigned long long)x.candidateId,
+                    replacement ? "unused_evicted" : "unused_invalidated",
+                    (unsigned long long)(addr / blockSize),
+                    (unsigned long long)addr);
+        }
         resident.erase(it);
     }
 }

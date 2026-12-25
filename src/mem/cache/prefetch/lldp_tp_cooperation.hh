@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "base/statistics.hh"
+#include "mem/cache/prefetch/hint_control.hh"
 #include "mem/packet.hh"
 
 namespace gem5::prefetch
@@ -41,6 +42,7 @@ class LldpTpCooperation
 
     static constexpr Addr LineLimit = Addr(1) << 42;
     static constexpr unsigned RuleRows = 64;
+    static_assert(RuleRows == HintControl::Rows);
 
     enum Kind : unsigned { Hint, Field, Edge, Shortcut, Training, Kinds };
     enum Event : unsigned
@@ -48,7 +50,9 @@ class LldpTpCooperation
         Eligible, Allowed, Suppressed, Probe, Queued, Sent, Filled, Timely,
         Late, Unused, Duplicate, Dropped, OwnerFull, LostTraining, Stale,
         Collisions, Train, Deferred, PortConflict, RangeSkip, WrongReader,
-        NoRule, ReplayFull, EventCount
+        NoRule, ReplayFull, ScoreWrite, FeedbackPortReject,
+        DuplicateSettlement, SharedConflictInvalidate, RelationInvalidate,
+        DomainClear, EventCount
     };
     enum Bank : unsigned
     {
@@ -120,7 +124,8 @@ class LldpTpCooperation
         unsigned direction = 0;
         bool sent = false;
         bool filled = false;
-        bool settled = false;
+        bool hintSettled = false; // Hint feedback has been attempted once.
+        bool settled = false; // Late feedback keeps an unfilled owner alive.
         bool waiting = false;
     };
 
@@ -155,6 +160,7 @@ class LldpTpCooperation
 
     LLDPrefetcher &lldp;
     TemporalPrefetcher &tp;
+    HintControl hintControl;
     std::array<Control, 8> controls{};
     std::array<History, 4> history{};
     std::array<Visit, 4> visits{};
@@ -186,10 +192,34 @@ class LldpTpCooperation
         statistics::Scalar hintHits;
         statistics::Scalar edgeWindows;
         statistics::Scalar edgeSampleWindows;
+        statistics::Scalar hintCandidates;
+        statistics::Scalar hintSettlements;
+        statistics::Scalar hintScoreWrites;
+        statistics::Scalar hintPositiveWrites;
+        statistics::Scalar hintNegativeWrites;
+        statistics::Scalar hintSaturatedWrites;
+        statistics::Scalar hintProbes;
+        statistics::Scalar hintProbePortRejections;
+        statistics::Scalar hintFeedbackPortRejections;
+        statistics::Scalar hintStaleFeedback;
+        statistics::Scalar hintDuplicateSettlements;
+        statistics::Scalar hintRelationInvalidations;
+        statistics::Scalar hintDomainClears;
+        statistics::Scalar sharedConflictInvalidations;
+        statistics::Scalar sharedConflictReferenceInvalidations;
+        statistics::Scalar relationInvalidations;
+        statistics::Scalar relationReferenceInvalidations;
+        statistics::Scalar domainClears;
+        statistics::Scalar domainReferenceInvalidations;
+        statistics::Scalar scoreWrites;
+        statistics::Scalar feedbackPortRejections;
+        statistics::Scalar duplicateSettlements;
     } stats;
     unsigned occupancy = 0;
 
     void count(Kind kind, Event event, unsigned lane = 0);
+    void recordHintSettlement(const HintControl::SettlementResult &result,
+                              int reward, unsigned lane);
     bool allowEdge();
     std::optional<Relation> readRelation(unsigned row) const;
     std::optional<Relation> findRelation(Addr pc, bool consumer) const;
@@ -208,7 +238,8 @@ class LldpTpCooperation
     bool writePort(Bank bank, uint64_t cycle, Kind kind);
     void advanceTime(uint64_t cycle);
     void release(Owner &request);
-    void invalidateControl(unsigned ref);
+    unsigned invalidateControl(unsigned ref);
+    unsigned invalidateRow(unsigned row, bool domainClear);
     void invalidate(unsigned row);
     void clearDomain();
     unsigned controlIndex(unsigned row, Kind kind, unsigned direction) const;

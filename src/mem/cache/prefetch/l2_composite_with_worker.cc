@@ -5,7 +5,9 @@
 
 #include "debug/CDPFilter.hh"
 #include "debug/HWPrefetch.hh"
+#include "debug/TPReplay.hh"
 #include "mem/cache/prefetch/composite_with_worker.hh"
+#include "mem/cache/prefetch/hint_feedback.hh"
 #include "mem/cache/prefetch/lldp.hh"
 
 namespace gem5
@@ -13,6 +15,16 @@ namespace gem5
 GEM5_DEPRECATED_NAMESPACE(Prefetcher, prefetch);
 namespace prefetch
 {
+
+namespace
+{
+bool
+isL2FeedbackSource(PrefetchSourceType source)
+{
+    return source == PrefetchSourceType::LLDPScan ||
+        source == PrefetchSourceType::TPL2;
+}
+} // namespace
 
 L2CompositeWithWorkerPrefetcher::L2CompositeWithWorkerPrefetcher(const L2CompositeWithWorkerPrefetcherParams &p)
     : CompositeWithWorkerPrefetcher(p),
@@ -77,6 +89,77 @@ L2CompositeWithWorkerPrefetcher::prefetchUnused(Addr paddr, PrefetchSourceType p
 }
 
 void
+L2CompositeWithWorkerPrefetcher::traceHintFeedback(
+    unsigned source, uint64_t candidate_id, const char *phase, Addr addr,
+    bool has_addr)
+{
+    if (!candidate_id ||
+        !isL2FeedbackSource(static_cast<PrefetchSourceType>(source)))
+        return;
+    if (has_addr) {
+        DPRINTF(TPReplay,
+                "ev=l2_hint_feedback tick=%llu src=%s cid=%llu line=%llu "
+                "addr=%#llx phase=%s\n",
+                (unsigned long long)curTick(),
+                prefetchSourceTypeName(source),
+                (unsigned long long)candidate_id,
+                (unsigned long long)(addr / blkSize),
+                (unsigned long long)addr, phase);
+    } else {
+        DPRINTF(TPReplay,
+                "ev=l2_hint_feedback tick=%llu src=%s cid=%llu phase=%s\n",
+                (unsigned long long)curTick(),
+                prefetchSourceTypeName(source),
+                (unsigned long long)candidate_id, phase);
+    }
+}
+
+void
+L2CompositeWithWorkerPrefetcher::registerHintFeedback(const DeferredPacket &dpp)
+{
+    const auto &metadata = dpp.pfInfo.getXsMetadata();
+    const uint64_t candidate_id = metadata.prefetchCandidateId;
+    if (!candidate_id || !isL2FeedbackSource(metadata.prefetchSource))
+        return;
+
+    auto *sink = dynamic_cast<HintFeedbackSink *>(dpp.owner);
+    if (!sink)
+        return;
+    const unsigned source = unsigned(metadata.prefetchSource);
+    if (!hintFeedbackRoutes.remember(source, candidate_id, sink, curTick()))
+        return;
+    traceHintFeedback(source, candidate_id, "received",
+                      dpp.pfInfo.getAddr(), true);
+    sink->onHintFeedback(source, candidate_id, HintFeedbackEvent::Received);
+}
+
+void
+L2CompositeWithWorkerPrefetcher::forwardHintFeedback(
+    unsigned source, uint64_t candidate_id, HintFeedbackEvent event)
+{
+    if (!candidate_id ||
+        !isL2FeedbackSource(static_cast<PrefetchSourceType>(source)))
+        return;
+    auto *sink = hintFeedbackRoutes.lookup(source, candidate_id, curTick());
+    if (sink)
+        sink->onHintFeedback(source, candidate_id, event);
+}
+
+void
+L2CompositeWithWorkerPrefetcher::prefetchDropped(const DeferredPacket &dpp)
+{
+    const auto &metadata = dpp.pfInfo.getXsMetadata();
+    const unsigned source = unsigned(metadata.prefetchSource);
+    const uint64_t candidate_id = metadata.prefetchCandidateId;
+    if (isL2FeedbackSource(metadata.prefetchSource)) {
+        traceHintFeedback(source, candidate_id, "dropped",
+                          dpp.pfInfo.getAddr(), true);
+        forwardHintFeedback(source, candidate_id,
+                            HintFeedbackEvent::Dropped);
+    }
+}
+
+void
 L2CompositeWithWorkerPrefetcher::addToQueue(std::list<DeferredPacket> &queue, DeferredPacket &dpp)
 {
     if (&queue == &pfq) {
@@ -87,6 +170,16 @@ L2CompositeWithWorkerPrefetcher::addToQueue(std::list<DeferredPacket> &queue, De
                 return;
             }
         }
+        const auto &metadata = dpp.pfInfo.getXsMetadata();
+        Queued::addToQueue(queue, dpp);
+        if (isL2FeedbackSource(metadata.prefetchSource)) {
+            traceHintFeedback(unsigned(metadata.prefetchSource),
+                metadata.prefetchCandidateId, "queued",
+                dpp.pfInfo.getAddr(), true);
+            forwardHintFeedback(unsigned(metadata.prefetchSource),
+                metadata.prefetchCandidateId, HintFeedbackEvent::Queued);
+        }
+        return;
     }
     Queued::addToQueue(queue, dpp);
 }
@@ -114,9 +207,11 @@ void
 L2CompositeWithWorkerPrefetcher::rxHint(BaseMMU::Translation *dpp)
 {
     const auto *ptr = static_cast<DeferredPacket *>(dpp);
+    registerHintFeedback(*ptr);
     // A scan is terminal at L2, even if the L3 hint link is enabled.
     if (offloadLowAccuracy &&
-        ptr->pfInfo.getXsMetadata().prefetchSource != PrefetchSourceType::LLDPScan) {
+        ptr->pfInfo.getXsMetadata().prefetchSource != PrefetchSourceType::LLDPScan &&
+        ptr->pfInfo.getXsMetadata().prefetchSource != PrefetchSourceType::TPL2) {
         float cdp_ratio =
             (prefetchStats.pfDequeued_srcs[PrefetchSourceType::CDP].value()) /
             (prefetchStats.pfDequeued.value());
@@ -135,9 +230,27 @@ L2CompositeWithWorkerPrefetcher::rxHint(BaseMMU::Translation *dpp)
 static bool
 isDataDemand(const PacketPtr &pkt)
 {
-    return pkt->isDemand() && pkt->cmd != MemCmd::StorePFTrain &&
+    return pkt && pkt->req && pkt->isDemand() &&
+        pkt->cmd != MemCmd::StorePFTrain &&
         !pkt->req->isInstFetch() && !pkt->req->isPrefetch() &&
         !pkt->req->isUncacheable() && !pkt->req->isCacheMaintenance();
+}
+
+static bool
+isUpperPrefetch(const PacketPtr &pkt)
+{
+    return pkt && pkt->req &&
+        (pkt->cmd.isPrefetch() || pkt->req->isPrefetch());
+}
+
+static const char *
+l2HitClass(const PacketPtr &pkt)
+{
+    if (isDataDemand(pkt))
+        return "demand";
+    if (isUpperPrefetch(pkt))
+        return "prefetch";
+    return "other";
 }
 
 void
@@ -145,12 +258,54 @@ L2CompositeWithWorkerPrefetcher::notifyPrefetchDemandHit(
     PrefetchSourceType source, uint64_t id, const PacketPtr &pkt,
     bool ready, bool miss)
 {
+    const bool data_demand = isDataDemand(pkt);
+    if (source == PrefetchSourceType::TPL2 && !miss) {
+        DPRINTF(TPReplay,
+                "ev=l2_hit tick=%llu src=TPL2 cid=%llu class=%s\n",
+                (unsigned long long)curTick(), (unsigned long long)id,
+                l2HitClass(pkt));
+    }
     if (source == PrefetchSourceType::LLDPScan && !miss) {
-        if (isDataDemand(pkt)) {
+        if (data_demand) {
             ++lldpScanDemandHits;
             lldpScanReadyHits += ready;
         } else if (pkt->req->isPrefetch()) {
             ++lldpScanPrefetchHits;
+        }
+    }
+    if (id && isL2FeedbackSource(source)) {
+        if (data_demand) {
+            forwardHintFeedback(unsigned(source), id,
+                                HintFeedbackEvent::Demand);
+            if (!pkt->isRead()) {
+                traceHintFeedback(unsigned(source), id, "write_demand");
+                forwardHintFeedback(unsigned(source), id,
+                                    HintFeedbackEvent::Neutral);
+            } else if (miss) {
+                traceHintFeedback(unsigned(source), id, "permission_miss");
+                forwardHintFeedback(unsigned(source), id,
+                                    HintFeedbackEvent::Neutral);
+            } else if (ready) {
+                traceHintFeedback(unsigned(source), id, "timely");
+                forwardHintFeedback(unsigned(source), id,
+                                    HintFeedbackEvent::Timely);
+            } else {
+                traceHintFeedback(unsigned(source), id, "not_ready");
+                forwardHintFeedback(unsigned(source), id,
+                                    HintFeedbackEvent::NotReady);
+            }
+        } else if (pkt && pkt->req && pkt->req->isPriv()) {
+            traceHintFeedback(unsigned(source), id, "privileged");
+            forwardHintFeedback(unsigned(source), id,
+                                HintFeedbackEvent::Neutral);
+        } else if (!miss && isUpperPrefetch(pkt)) {
+            traceHintFeedback(unsigned(source), id, "upper_prefetch");
+            forwardHintFeedback(unsigned(source), id,
+                                HintFeedbackEvent::UpperPrefetch);
+        } else if (!miss) {
+            traceHintFeedback(unsigned(source), id, "other_hit");
+            forwardHintFeedback(unsigned(source), id,
+                                HintFeedbackEvent::Neutral);
         }
     }
     Base::notifyPrefetchDemandHit(source, id, pkt, ready, miss);
@@ -158,18 +313,55 @@ L2CompositeWithWorkerPrefetcher::notifyPrefetchDemandHit(
 
 void
 L2CompositeWithWorkerPrefetcher::notifyPrefetchDemandMerge(
-    PrefetchSourceType source, const PacketPtr &pkt)
+    PrefetchSourceType source, uint64_t id, const PacketPtr &pkt)
 {
-    if (source == PrefetchSourceType::LLDPScan && isDataDemand(pkt))
+    if (!isL2FeedbackSource(source) || !pkt)
+        return;
+
+    const bool data_demand = isDataDemand(pkt);
+    if (id && data_demand) {
+        forwardHintFeedback(unsigned(source), id, HintFeedbackEvent::Demand);
+    }
+    if (!data_demand) {
+        if (id && pkt->req && pkt->req->isPriv()) {
+            traceHintFeedback(unsigned(source), id, "privileged_merge");
+            forwardHintFeedback(unsigned(source), id,
+                                HintFeedbackEvent::Neutral);
+        }
+        return;
+    }
+    if (!pkt->isRead()) {
+        traceHintFeedback(unsigned(source), id, "write_demand_merge");
+        if (id)
+            forwardHintFeedback(unsigned(source), id,
+                                HintFeedbackEvent::Neutral);
+        return;
+    }
+    if (source == PrefetchSourceType::LLDPScan)
         ++lldpScanDemandMerges;
+    if (id) {
+        traceHintFeedback(unsigned(source), id, "late");
+        forwardHintFeedback(unsigned(source), id, HintFeedbackEvent::Late);
+    }
 }
 
 void
 L2CompositeWithWorkerPrefetcher::notifyPrefetchSent(const PacketPtr &pkt)
 {
-    if (pkt->req->hasXsMetadata() &&
-        pkt->req->getXsMetadata().prefetchSource == PrefetchSourceType::LLDPScan)
-        ++lldpScanDownstream;
+    if (pkt->req->hasXsMetadata()) {
+        const auto &metadata = pkt->req->getXsMetadata();
+        if (metadata.prefetchSource == PrefetchSourceType::LLDPScan)
+            ++lldpScanDownstream;
+        if (isL2FeedbackSource(metadata.prefetchSource)) {
+            traceHintFeedback(unsigned(metadata.prefetchSource),
+                metadata.prefetchCandidateId, "sent",
+                pkt->req->hasPaddr() ? pkt->req->getPaddr() : 0,
+                pkt->req->hasPaddr());
+            forwardHintFeedback(unsigned(metadata.prefetchSource),
+                                metadata.prefetchCandidateId,
+                                HintFeedbackEvent::Sent);
+        }
+    }
 }
 
 void
@@ -305,6 +497,11 @@ L2CompositeWithWorkerPrefetcher::pfHitInCache(
     PrefetchSourceType source, uint64_t candidate_id)
 {
     CompositeWithWorkerPrefetcher::pfHitInCache(source);
+    if (isL2FeedbackSource(source)) {
+        traceHintFeedback(unsigned(source), candidate_id, "dup_cache");
+        forwardHintFeedback(unsigned(source), candidate_id,
+                            HintFeedbackEvent::DuplicateCache);
+    }
     if (enableLLDP)
         lldp->pfHitInCache(source, candidate_id);
 }
@@ -314,6 +511,11 @@ L2CompositeWithWorkerPrefetcher::pfHitInMSHR(
     PrefetchSourceType source, uint64_t candidate_id)
 {
     CompositeWithWorkerPrefetcher::pfHitInMSHR(source);
+    if (isL2FeedbackSource(source)) {
+        traceHintFeedback(unsigned(source), candidate_id, "dup_mshr");
+        forwardHintFeedback(unsigned(source), candidate_id,
+                            HintFeedbackEvent::DuplicateMshr);
+    }
     if (enableLLDP)
         lldp->pfHitInMSHR(source, candidate_id);
 }
@@ -323,6 +525,11 @@ L2CompositeWithWorkerPrefetcher::pfHitInWB(
     PrefetchSourceType source, uint64_t candidate_id)
 {
     CompositeWithWorkerPrefetcher::pfHitInWB(source);
+    if (isL2FeedbackSource(source)) {
+        traceHintFeedback(unsigned(source), candidate_id, "dup_wb");
+        forwardHintFeedback(unsigned(source), candidate_id,
+                            HintFeedbackEvent::DuplicateWb);
+    }
     if (enableLLDP)
         lldp->pfHitInWB(source, candidate_id);
 }
@@ -332,6 +539,12 @@ L2CompositeWithWorkerPrefetcher::prefetchUnused(
     Addr paddr, PrefetchSourceType source, uint64_t candidate_id)
 {
     L2CompositeWithWorkerPrefetcher::prefetchUnused(paddr, source);
+    if (isL2FeedbackSource(source)) {
+        traceHintFeedback(unsigned(source), candidate_id, "unused",
+                          paddr, true);
+        forwardHintFeedback(unsigned(source), candidate_id,
+                            HintFeedbackEvent::Unused);
+    }
     if (enableLLDP)
         lldp->prefetchUnused(paddr, source, candidate_id);
 }

@@ -25,7 +25,54 @@ LldpTpCooperation::CooperationStats::CooperationStats(statistics::Group *parent)
       ADD_STAT(edgeWindows, statistics::units::Count::get(),
                "Completed cross-PC proposal windows"),
       ADD_STAT(edgeSampleWindows, statistics::units::Count::get(),
-               "Windows with reduced cross-PC proposals")
+               "Windows with reduced cross-PC proposals"),
+      ADD_STAT(hintCandidates, statistics::units::Count::get(),
+               "Hint candidate decisions across both lanes"),
+      ADD_STAT(hintSettlements, statistics::units::Count::get(),
+               "First Hint feedback settlement attempts"),
+      ADD_STAT(hintScoreWrites, statistics::units::Count::get(),
+               "Hint score writes accepted by the independent update port"),
+      ADD_STAT(hintPositiveWrites, statistics::units::Count::get(),
+               "Hint positive score writes"),
+      ADD_STAT(hintNegativeWrites, statistics::units::Count::get(),
+               "Hint negative score writes"),
+      ADD_STAT(hintSaturatedWrites, statistics::units::Count::get(),
+               "Hint writes clamped to the 3-bit score limits"),
+      ADD_STAT(hintProbes, statistics::units::Count::get(),
+               "Hint recovery probes allowed after 16 suppressions"),
+      ADD_STAT(hintProbePortRejections, statistics::units::Count::get(),
+               "Hint probe updates rejected by its single write port"),
+      ADD_STAT(hintFeedbackPortRejections, statistics::units::Count::get(),
+               "Hint feedback updates rejected by its single write port"),
+      ADD_STAT(hintStaleFeedback, statistics::units::Count::get(),
+               "Hint feedback rejected by a stale row reference"),
+      ADD_STAT(hintDuplicateSettlements, statistics::units::Count::get(),
+               "Repeated Hint feedback ignored after the first settlement"),
+      ADD_STAT(hintRelationInvalidations, statistics::units::Count::get(),
+               "Hint rows cleared by LLDT relation invalidation"),
+      ADD_STAT(hintDomainClears, statistics::units::Count::get(),
+               "Hint table clears caused by an address-domain change"),
+      ADD_STAT(sharedConflictInvalidations, statistics::units::Count::get(),
+               "Shared control entries replaced by index collisions"),
+      ADD_STAT(sharedConflictReferenceInvalidations,
+               statistics::units::Count::get(),
+               "Requests invalidated by shared control collisions"),
+      ADD_STAT(relationInvalidations, statistics::units::Count::get(),
+               "Shared control invalidations from relation changes"),
+      ADD_STAT(relationReferenceInvalidations,
+               statistics::units::Count::get(),
+               "Requests invalidated by relation changes"),
+      ADD_STAT(domainClears, statistics::units::Count::get(),
+               "Shared control clears caused by address-domain changes"),
+      ADD_STAT(domainReferenceInvalidations,
+               statistics::units::Count::get(),
+               "Requests invalidated by address-domain clears"),
+      ADD_STAT(scoreWrites, statistics::units::Count::get(),
+               "All cooperative score writes accepted by their update port"),
+      ADD_STAT(feedbackPortRejections, statistics::units::Count::get(),
+               "All feedback score writes rejected by their update port"),
+      ADD_STAT(duplicateSettlements, statistics::units::Count::get(),
+               "All repeated feedback settlements ignored after the first")
 {
     constexpr std::array<const char *, Kinds> kinds{
         "hint", "field", "edge", "shortcut", "training"
@@ -35,7 +82,9 @@ LldpTpCooperation::CooperationStats::CooperationStats(statistics::Group *parent)
         "filled", "timely", "late", "unused", "duplicate", "dropped",
         "ownerFull", "lostTraining", "stale", "collision", "train",
         "scheduled", "portConflict", "rangeSkip", "wrongReader", "noRule",
-        "replayFull"
+        "replayFull", "scoreWrite", "feedbackPortReject",
+        "duplicateSettlement", "sharedConflictInvalidate",
+        "relationInvalidate", "domainClear"
     };
     events.init(Kinds * EventCount * 2).flags(statistics::nozero);
     for (unsigned kind = 0; kind < Kinds; ++kind) {
@@ -64,6 +113,42 @@ void
 LldpTpCooperation::count(Kind kind, Event event, unsigned lane)
 {
     ++stats.events[(kind * EventCount + event) * 2 + lane];
+}
+
+void
+LldpTpCooperation::recordHintSettlement(
+    const HintControl::SettlementResult &result, int reward, unsigned lane)
+{
+    if (result.status != HintControl::Settlement::Duplicate)
+        ++stats.hintSettlements;
+    switch (result.status) {
+      case HintControl::Settlement::Written:
+        ++stats.hintScoreWrites;
+        ++stats.scoreWrites;
+        if (reward > 0)
+            ++stats.hintPositiveWrites;
+        else
+            ++stats.hintNegativeWrites;
+        if (result.saturated)
+            ++stats.hintSaturatedWrites;
+        count(Hint, ScoreWrite, lane);
+        break;
+      case HintControl::Settlement::PortRejected:
+        ++stats.hintFeedbackPortRejections;
+        ++stats.feedbackPortRejections;
+        count(Hint, FeedbackPortReject, lane);
+        count(Hint, PortConflict, lane);
+        break;
+      case HintControl::Settlement::Stale:
+        ++stats.hintStaleFeedback;
+        count(Hint, Stale, lane);
+        break;
+      case HintControl::Settlement::Duplicate:
+        ++stats.hintDuplicateSettlements;
+        ++stats.duplicateSettlements;
+        count(Hint, DuplicateSettlement, lane);
+        break;
+    }
 }
 
 bool
@@ -146,24 +231,36 @@ LldpTpCooperation::release(Owner &request)
     }
 }
 
-void
+unsigned
 LldpTpCooperation::invalidateControl(unsigned ref)
 {
+    if (!ref || ref > controls.size() || HintControl::isReference(ref))
+        return 0;
+    unsigned cleared = 0;
     for (auto &request : owners)
-        if (request.id && request.kind != Training && request.ref == ref)
+        if (request.id && request.kind != Training && request.ref == ref) {
             request.ref = 0;
+            ++cleared;
+        }
     for (auto &entry : pending)
-        if (entry.occupied && entry.ref == ref)
+        if (entry.occupied && entry.valid && entry.ref == ref) {
             entry.valid = false;
+            ++cleared;
+        }
+    return cleared;
 }
 
-void
-LldpTpCooperation::invalidate(unsigned row)
+unsigned
+LldpTpCooperation::invalidateRow(unsigned row, bool domainClear)
 {
+    unsigned cleared = 0;
     for (unsigned i = 0; i < controls.size(); ++i) {
         auto &entry = controls[i];
         if (entry.valid && entry.row == row) {
-            invalidateControl(i + 1);
+            count(entry.kind,
+                  domainClear ? DomainClear : RelationInvalidate,
+                  entry.direction);
+            cleared += invalidateControl(i + 1);
             entry.valid = false;
         }
     }
@@ -179,22 +276,52 @@ LldpTpCooperation::invalidate(unsigned row)
         if (request.kind == Training) {
             count(Training, LostTraining);
             release(request);
-        } else {
+        } else if (request.ref) {
             request.ref = 0;
+            ++cleared;
         }
     }
     for (auto &entry : pending)
-        if (entry.occupied && entry.row == row)
+        if (entry.occupied && entry.valid && entry.row == row) {
             entry.valid = false;
+            ++cleared;
+        }
+    return cleared;
+}
+
+void
+LldpTpCooperation::invalidate(unsigned row)
+{
+    stats.relationReferenceInvalidations += invalidateRow(row, false);
+    hintControl.invalidateRow(row);
+    ++stats.hintRelationInvalidations;
+    count(Hint, RelationInvalidate);
+    ++stats.relationInvalidations;
 }
 
 void
 LldpTpCooperation::clearDomain()
 {
+    unsigned cleared = 0;
     for (unsigned row = 0; row < lldp.table.size(); ++row)
-        invalidate(row);
-    for (auto &entry : owners)
+        cleared += invalidateRow(row, true);
+    hintControl.clearDomain();
+    ++stats.hintDomainClears;
+    count(Hint, DomainClear);
+    ++stats.domainClears;
+    for (auto &entry : owners) {
+        if (entry.id && entry.kind != Training && entry.ref) {
+            entry.ref = 0;
+            ++cleared;
+        }
         release(entry);
+    }
+    for (auto &entry : pending)
+        if (entry.occupied && entry.valid) {
+            entry.valid = false;
+            ++cleared;
+        }
+    stats.domainReferenceInvalidations += cleared;
     for (auto &entry : recent)
         entry.valid = false;
     nextAdmission = 0;
@@ -204,6 +331,8 @@ unsigned
 LldpTpCooperation::controlIndex(unsigned row, Kind kind,
                                 unsigned direction) const
 {
+    if (kind == Hint)
+        return 0;
     const auto key = kind == Shortcut ? Field : kind;
     return rowHash(row, key, direction) % controls.size();
 }
@@ -211,6 +340,8 @@ LldpTpCooperation::controlIndex(unsigned row, Kind kind,
 LldpTpCooperation::Control *
 LldpTpCooperation::controlFor(unsigned row, Kind kind, unsigned direction)
 {
+    if (kind == Hint)
+        return nullptr;
     const auto key = kind == Shortcut ? Field : kind;
     auto &entry = controls[controlIndex(row, key, direction)];
     return entry.valid && entry.row == row && entry.kind == key &&
@@ -221,6 +352,8 @@ unsigned
 LldpTpCooperation::access(unsigned row, Kind kind, unsigned direction,
                           uint64_t cycle)
 {
+    if (kind == Hint)
+        return 0;
     const auto index = controlIndex(row, kind, direction);
     auto &entry = controls[index];
     if (!controlFor(row, kind, direction)) {
@@ -228,7 +361,10 @@ LldpTpCooperation::access(unsigned row, Kind kind, unsigned direction,
             return 0;
         if (entry.valid) {
             count(kind, Collisions);
-            invalidateControl(index + 1);
+            count(entry.kind, SharedConflictInvalidate, entry.direction);
+            ++stats.sharedConflictInvalidations;
+            stats.sharedConflictReferenceInvalidations +=
+                invalidateControl(index + 1);
         }
         entry = {};
         entry.valid = true;
@@ -242,6 +378,8 @@ LldpTpCooperation::access(unsigned row, Kind kind, unsigned direction,
 bool
 LldpTpCooperation::validRef(unsigned ref, unsigned row) const
 {
+    if (HintControl::isReference(ref))
+        return hintControl.validReference(row, ref);
     return ref && ref <= controls.size() && controls[ref - 1].valid &&
         controls[ref - 1].row == row;
 }
@@ -277,7 +415,10 @@ LldpTpCooperation::observeField(unsigned row, unsigned field, uint64_t cycle)
         entry->relaxed = entry->strict && (entry->field >> 6) == (field >> 6) ?
             entry->relaxed : 0;
         // Field-specific feedback may no longer name the observed descriptor.
-        invalidateControl(controlIndex(row, Field, 0) + 1);
+        count(Field, RelationInvalidate);
+        ++stats.relationInvalidations;
+        stats.relationReferenceInvalidations +=
+            invalidateControl(controlIndex(row, Field, 0) + 1);
         entry->score[0] = entry->score[2] = entry->score[3] = 0;
         entry->probe[0] = entry->probe[2] = entry->probe[3] = 0;
         entry->field = field;
@@ -292,6 +433,20 @@ LldpTpCooperation::choose(unsigned row, Kind kind, unsigned lane,
                           uint64_t cycle)
 {
     count(kind, Eligible, lane);
+    if (kind == Hint) {
+        const auto hint = hintControl.choose(row, lane, cycle);
+        ++stats.hintCandidates;
+        if (hint.portRejected) {
+            ++stats.hintProbePortRejections;
+            count(Hint, PortConflict, lane);
+        }
+        if (hint.probe) {
+            ++stats.hintProbes;
+            count(Hint, Probe, lane);
+        }
+        count(Hint, hint.allowed ? Allowed : Suppressed, lane);
+        return {hint.allowed, hint.ref, hint.tier};
+    }
     const auto ref = access(row, kind, 0, cycle);
     if (!ref) {
         count(kind, Suppressed, lane);
@@ -471,9 +626,13 @@ bool
 LldpTpCooperation::canQueue(Kind kind, unsigned lane, unsigned ref,
                             uint64_t cycle)
 {
-    if (!ref || ref > controls.size() ||
-        !controls[ref - 1].valid)
-        return false;
+    if (kind == Hint) {
+        if (!hintControl.validReference(ref))
+            return false;
+    } else {
+        if (!ref || ref > controls.size() || !controls[ref - 1].valid)
+            return false;
+    }
     if (!freeOwner()) {
         count(kind, OwnerFull, lane);
         return false;
@@ -486,12 +645,21 @@ LldpTpCooperation::queued(uint64_t id, Kind kind, unsigned ref,
                           unsigned lane, unsigned direction)
 {
     auto *entry = freeOwner();
-    assert(entry && id && !owner(id) && ref && controls[ref - 1].valid);
+    unsigned row = 0;
+    if (kind == Hint) {
+        assert(entry && id && !owner(id) &&
+               hintControl.validReference(ref));
+        row = hintControl.rowOf(ref);
+    } else {
+        assert(entry && id && !owner(id) && ref && ref <= controls.size() &&
+               controls[ref - 1].valid);
+        row = controls[ref - 1].row;
+    }
     *entry = {};
     entry->id = id;
     entry->kind = kind;
     entry->ref = ref;
-    entry->row = controls[ref - 1].row;
+    entry->row = row;
     entry->lane = lane;
     entry->direction = direction;
     stats.ownerPeak = std::max<unsigned>(stats.ownerPeak.value(), ++occupancy);
@@ -535,6 +703,12 @@ LldpTpCooperation::finish(uint64_t id, Event event, Addr reader, uint64_t cycle)
         return;
     }
     if (request->settled) {
+        if (event != Dropped) {
+            if (request->kind == Hint)
+                ++stats.hintDuplicateSettlements;
+            ++stats.duplicateSettlements;
+            count(request->kind, DuplicateSettlement, request->lane);
+        }
         if (event == Dropped || event == Unused)
             release(*request);
         return;
@@ -556,15 +730,31 @@ LldpTpCooperation::finish(uint64_t id, Event event, Addr reader, uint64_t cycle)
             edgeReady = std::min(edgeReady + 1, 255u);
     }
     count(request->kind, event, request->lane);
-    const auto reward = event == Timely ? 2 :
-        (event == Late || event == Unused || event == Duplicate) ? -1 : 0;
-    if (!validRef(request->ref, request->row)) {
+    const int reward = event == Timely ? HintControl::TimelyReward :
+        (event == Late || event == Unused || event == Duplicate) ?
+            HintControl::NegativeReward : 0;
+    if (request->kind == Hint) {
+        if (reward) {
+            const auto result = hintControl.settleOnce(request->hintSettled,
+                request->ref, request->row, request->lane, reward, cycle);
+            recordHintSettlement(result, reward, request->lane);
+        } else if (!validRef(request->ref, request->row)) {
+            count(Hint, Stale, request->lane);
+        }
+    } else if (!validRef(request->ref, request->row)) {
         count(request->kind, Stale, request->lane);
-    } else if (reward && writePort(ControlBank, cycle, request->kind)) {
-        const unsigned lane = request->kind == Edge ? 0 :
-            request->lane + (request->kind == Shortcut ? 2 : 0);
-        auto &score = controls[request->ref - 1].score[lane];
-        score = std::clamp(int(score) + reward, -4, 3);
+    } else if (reward) {
+        if (writePort(ControlBank, cycle, request->kind)) {
+            const unsigned lane = request->kind == Edge ? 0 :
+                request->lane + (request->kind == Shortcut ? 2 : 0);
+            auto &score = controls[request->ref - 1].score[lane];
+            score = std::clamp(int(score) + reward, -4, 3);
+            ++stats.scoreWrites;
+            count(request->kind, ScoreWrite, request->lane);
+        } else {
+            ++stats.feedbackPortRejections;
+            count(request->kind, FeedbackPortReject, request->lane);
+        }
     }
     if (event == Late && !request->filled)
         request->settled = true;

@@ -49,4 +49,5 @@ class PrefetchSourceType(Enum):
         "LLDPC",
         "TP",
         "LLDPScan",
+        "TPL2",
     ]

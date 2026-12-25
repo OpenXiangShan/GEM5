@@ -46,6 +46,40 @@ replaceRecord(Engine &engine, uint64_t trigger, uint64_t start)
     for (unsigned i = 0; i < 12; ++i)
         engine.observe(TestPC, 0, start + i);
 }
+
+template <class Mutator>
+void
+mutateConfidence(Engine &engine, uint64_t pc, int context, Mutator mutate)
+{
+    const auto set = Engine::confidenceSet(pc);
+    bool found = false;
+    engine.visitTables([&](unsigned, auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        if constexpr (std::is_same_v<Entry, Confidence>) {
+            for (auto &entry : table.data[set])
+                if (entry.valid &&
+                    entry.pcTag == indexTag<Engine::CONF_SETS>(pc) &&
+                    entry.context == context) {
+                    mutate(entry);
+                    found = true;
+                    return;
+                }
+        }
+    });
+    ASSERT_TRUE(found);
+}
+
+uint64_t
+tableAccessSum(Engine &engine, unsigned wanted)
+{
+    uint64_t total = 0;
+    engine.visitTables([&](unsigned index, const auto &table) {
+        if (index == wanted)
+            for (const auto accesses : table.setAccesses)
+                total += accesses;
+    });
+    return total;
+}
 } // anonymous namespace
 
 TEST(TemporalFeedback, LifecycleKeepsSendAfterEarlyDemandAndDeduplicates)
@@ -733,6 +767,433 @@ TEST(TemporalOutcome, EvictionBeforeSendRetainsPendingOutcome)
     EXPECT_EQ(outcome.advance(OutcomeEvent::HitReady), 0);
 }
 
+TEST(TemporalDegree, ConfidenceBoundariesAndGates)
+{
+    Confidence confidence;
+    confidence.sentEvidence = 0;
+    confidence.usefulness = 63;
+    EXPECT_EQ(dynamicReplayDegree(confidence), 4);
+    confidence.sentEvidence = 3;
+    EXPECT_EQ(dynamicReplayDegree(confidence), 4);
+
+    confidence.sentEvidence = 4;
+    confidence.usefulness = 0;
+    EXPECT_EQ(dynamicReplayDegree(confidence), 2);
+    confidence.usefulness = 23;
+    EXPECT_EQ(dynamicReplayDegree(confidence), 2);
+    confidence.usefulness = 24;
+    EXPECT_EQ(dynamicReplayDegree(confidence), 4);
+    confidence.usefulness = 39;
+    EXPECT_EQ(dynamicReplayDegree(confidence), 4);
+    confidence.usefulness = 40;
+    EXPECT_EQ(dynamicReplayDegree(confidence), 8);
+    confidence.usefulness = 51;
+    EXPECT_EQ(dynamicReplayDegree(confidence), 8);
+    confidence.usefulness = 52;
+    EXPECT_EQ(dynamicReplayDegree(confidence), 8);
+    confidence.sentEvidence = 7;
+    EXPECT_EQ(dynamicReplayDegree(confidence), 8);
+    confidence.sentEvidence = 8;
+    EXPECT_EQ(dynamicReplayDegree(confidence), 12);
+
+    EXPECT_EQ(replayDegree(confidence, ReplayGate::Allowed, 6), 6);
+    EXPECT_EQ(replayDegree(confidence, ReplayGate::IssueProbe, 6), 1);
+    EXPECT_EQ(replayDegree(confidence, ReplayGate::IssueBlocked), 0);
+    EXPECT_EQ(replayDegree(confidence, ReplayGate::Paused), 0);
+    EXPECT_EQ(replayDegree(confidence, ReplayGate::Allowed, 0), 0);
+    EXPECT_EQ(replayDegree(confidence, ReplayGate::IssueProbe, 0), 0);
+    EXPECT_EQ(replayDegree(confidence, ReplayGate::Allowed), 12);
+}
+
+TEST(TemporalReplayPlan, StableFilteringAndFixedDegrees)
+{
+    const std::vector<uint64_t> lines = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    for (const unsigned degree : {2u, 4u, 6u, 8u, 12u}) {
+        std::vector<ReplayDecision> decisions;
+        unsigned visibleCalls = 0;
+        unsigned admitCalls = 0;
+        const unsigned accepted = planReplay(lines, 0, degree, 4, 8,
+            [&](const ReplayDecision &) {
+                ++visibleCalls;
+                return true;
+            },
+            [&](const ReplayDecision &) {
+                ++admitCalls;
+                return true;
+            },
+            [&](const ReplayDecision &decision) {
+                decisions.push_back(decision);
+            });
+        ASSERT_EQ(decisions.size(), lines.size());
+        EXPECT_EQ(accepted, degree);
+        EXPECT_EQ(visibleCalls, degree);
+        EXPECT_EQ(admitCalls, degree);
+        unsigned l1d = 0;
+        unsigned l2 = 0;
+        for (unsigned i = 0; i < decisions.size(); ++i) {
+            const auto &decision = decisions[i];
+            EXPECT_EQ(decision.originalPosition, i + 1);
+            if (i < degree) {
+                EXPECT_EQ(decision.disposition,
+                          ReplayDisposition::Admitted);
+                EXPECT_EQ(decision.untriggeredPosition, i + 1);
+                EXPECT_EQ(decision.filteredPosition, i + 1);
+                EXPECT_EQ(decision.admissionPosition, i + 1);
+                const auto expected = i < 4 ? ReplayTarget::L1D :
+                                              ReplayTarget::L2;
+                EXPECT_EQ(decision.target, expected);
+                ++(i < 4 ? l1d : l2);
+            } else {
+                EXPECT_EQ(decision.disposition,
+                          ReplayDisposition::NotChecked);
+                EXPECT_EQ(decision.admissionPosition, 0);
+                EXPECT_EQ(decision.target, ReplayTarget::None);
+            }
+        }
+        EXPECT_EQ(l1d, std::min(degree, 4u));
+        EXPECT_EQ(l2, degree > 4 ? degree - 4 : 0);
+    }
+}
+
+TEST(TemporalReplayPlan, RetainedCountBoundaries)
+{
+    const std::vector<uint64_t> lines = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    EXPECT_EQ(planReplay(std::vector<uint64_t>{}, 0, 12, 4, 8,
+        [](const ReplayDecision &) { return true; },
+        [](const ReplayDecision &) { return true; },
+        [](const ReplayDecision &) {}), 0);
+    for (const unsigned retained : {0u, 1u, 4u, 8u, 12u}) {
+        std::vector<ReplayDecision> decisions;
+        const unsigned accepted = planReplay(lines, 0, 12, 4, 8,
+            [&](const ReplayDecision &decision) {
+                return decision.line <= retained;
+            },
+            [](const ReplayDecision &) { return true; },
+            [&](const ReplayDecision &decision) {
+                decisions.push_back(decision);
+            });
+        ASSERT_EQ(decisions.size(), lines.size());
+        EXPECT_EQ(accepted, retained);
+        unsigned l1d = 0;
+        unsigned l2 = 0;
+        for (const auto &decision : decisions) {
+            if (decision.disposition != ReplayDisposition::Admitted)
+                continue;
+            ++(decision.target == ReplayTarget::L1D ? l1d : l2);
+        }
+        EXPECT_EQ(l1d, std::min(retained, 4u));
+        EXPECT_EQ(l2, retained > 4 ? retained - 4 : 0);
+    }
+}
+
+TEST(TemporalReplayPlan, StableFilteringPreservesRawPositions)
+{
+    const std::vector<uint64_t> lines = {
+        999, 10, 10, 20, 30, 40, 50, 60, 70, 80};
+    std::vector<ReplayDecision> decisions;
+    unsigned visibleCalls = 0;
+    unsigned admitCalls = 0;
+    const unsigned accepted = planReplay(lines, 999, 6, 4, 8,
+        [&](const ReplayDecision &decision) {
+            ++visibleCalls;
+            return decision.line != 20;
+        },
+        [&](const ReplayDecision &) {
+            ++admitCalls;
+            return true;
+        },
+        [&](const ReplayDecision &decision) {
+            decisions.push_back(decision);
+        });
+    ASSERT_EQ(decisions.size(), lines.size());
+    EXPECT_EQ(accepted, 6);
+    EXPECT_EQ(visibleCalls, 7);
+    EXPECT_EQ(admitCalls, 6);
+
+    EXPECT_EQ(decisions[0].disposition, ReplayDisposition::Trigger);
+    EXPECT_EQ(decisions[1].originalPosition, 2);
+    EXPECT_EQ(decisions[1].untriggeredPosition, 1);
+    EXPECT_EQ(decisions[1].filteredPosition, 1);
+    EXPECT_EQ(decisions[1].admissionPosition, 1);
+    EXPECT_EQ(decisions[1].target, ReplayTarget::L1D);
+    EXPECT_EQ(decisions[2].disposition, ReplayDisposition::Duplicate);
+    EXPECT_EQ(decisions[2].untriggeredPosition, 2);
+    EXPECT_EQ(decisions[2].filteredPosition, 0);
+    EXPECT_EQ(decisions[3].disposition, ReplayDisposition::Filtered);
+    EXPECT_EQ(decisions[3].originalPosition, 4);
+    for (unsigned i = 4; i <= 8; ++i) {
+        EXPECT_EQ(decisions[i].disposition, ReplayDisposition::Admitted);
+        EXPECT_EQ(decisions[i].admissionPosition, i - 2);
+        EXPECT_EQ(decisions[i].originalPosition, i + 1);
+        EXPECT_EQ(decisions[i].target,
+                  i <= 6 ? ReplayTarget::L1D : ReplayTarget::L2);
+    }
+    EXPECT_EQ(decisions[9].disposition, ReplayDisposition::NotChecked);
+    EXPECT_EQ(decisions[9].originalPosition, 10);
+}
+
+TEST(TemporalReplayPlan, FilteredPrefixKeepsLateAdmissionsOnL1D)
+{
+    const std::vector<uint64_t> lines = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    std::vector<ReplayDecision> decisions;
+    const unsigned accepted = planReplay(lines, 0, 12, 4, 8,
+        [](const ReplayDecision &decision) {
+            return decision.line > 8;
+        },
+        [](const ReplayDecision &) { return true; },
+        [&](const ReplayDecision &decision) {
+            decisions.push_back(decision);
+        });
+    EXPECT_EQ(accepted, 4);
+    for (unsigned i = 0; i < 8; ++i)
+        EXPECT_EQ(decisions[i].disposition, ReplayDisposition::Filtered);
+    for (unsigned i = 8; i < 12; ++i) {
+        EXPECT_EQ(decisions[i].disposition, ReplayDisposition::Admitted);
+        EXPECT_EQ(decisions[i].originalPosition, i + 1);
+        EXPECT_EQ(decisions[i].untriggeredPosition, i + 1);
+        EXPECT_EQ(decisions[i].filteredPosition, i - 7);
+        EXPECT_EQ(decisions[i].admissionPosition, i - 7);
+        EXPECT_EQ(decisions[i].target, ReplayTarget::L1D);
+    }
+}
+
+TEST(TemporalReplayPlan, LateFourEntriesRespectD2)
+{
+    const std::vector<uint64_t> lines = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    std::vector<ReplayDecision> decisions;
+    unsigned visibleCalls = 0;
+    const unsigned accepted = planReplay(lines, 0, 2, 4, 8,
+        [&](const ReplayDecision &decision) {
+            ++visibleCalls;
+            return decision.line >= 9;
+        },
+        [](const ReplayDecision &) { return true; },
+        [&](const ReplayDecision &decision) {
+            decisions.push_back(decision);
+        });
+    EXPECT_EQ(accepted, 2);
+    EXPECT_EQ(visibleCalls, 10);
+    for (unsigned i = 0; i < 8; ++i)
+        EXPECT_EQ(decisions[i].disposition, ReplayDisposition::Filtered);
+    for (unsigned i = 8; i < 10; ++i) {
+        EXPECT_EQ(decisions[i].disposition, ReplayDisposition::Admitted);
+        EXPECT_EQ(decisions[i].originalPosition, i + 1);
+        EXPECT_EQ(decisions[i].admissionPosition, i - 7);
+        EXPECT_EQ(decisions[i].target, ReplayTarget::L1D);
+    }
+    for (unsigned i = 10; i < 12; ++i)
+        EXPECT_EQ(decisions[i].disposition, ReplayDisposition::NotChecked);
+}
+
+TEST(TemporalReplayPlan, NonContiguousTwoFiveSevenNineTwelve)
+{
+    const std::vector<uint64_t> lines = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::vector<uint64_t> retained = {2, 5, 7, 9, 12};
+    std::vector<ReplayDecision> decisions;
+    const unsigned accepted = planReplay(lines, 0, 12, 4, 8,
+        [&](const ReplayDecision &decision) {
+            return std::find(retained.begin(), retained.end(),
+                             decision.line) != retained.end();
+        },
+        [](const ReplayDecision &) { return true; },
+        [&](const ReplayDecision &decision) {
+            decisions.push_back(decision);
+        });
+    EXPECT_EQ(accepted, retained.size());
+    for (unsigned i = 0; i < decisions.size(); ++i) {
+        const auto expected = std::find(retained.begin(), retained.end(),
+                                        decisions[i].line);
+        if (expected == retained.end()) {
+            EXPECT_EQ(decisions[i].disposition,
+                      ReplayDisposition::Filtered);
+            continue;
+        }
+        const unsigned index = expected - retained.begin();
+        EXPECT_EQ(decisions[i].disposition, ReplayDisposition::Admitted);
+        EXPECT_EQ(decisions[i].originalPosition, i + 1);
+        EXPECT_EQ(decisions[i].filteredPosition, index + 1);
+        EXPECT_EQ(decisions[i].admissionPosition, index + 1);
+        EXPECT_EQ(decisions[i].target, index < 4 ? ReplayTarget::L1D :
+                                                    ReplayTarget::L2);
+    }
+}
+
+TEST(TemporalReplayPlan, FourthRejectionLetsNextCandidateInheritL1D)
+{
+    const std::vector<uint64_t> lines = {1, 2, 3, 4, 5, 6, 7};
+    std::vector<ReplayDecision> decisions;
+    const unsigned accepted = planReplay(lines, 0, 5, 4, 8,
+        [](const ReplayDecision &) { return true; },
+        [](const ReplayDecision &decision) { return decision.line != 4; },
+        [&](const ReplayDecision &decision) {
+            decisions.push_back(decision);
+        });
+    EXPECT_EQ(accepted, 5);
+    EXPECT_EQ(decisions[3].disposition, ReplayDisposition::Rejected);
+    EXPECT_EQ(decisions[3].target, ReplayTarget::L1D);
+    EXPECT_EQ(decisions[4].disposition, ReplayDisposition::Admitted);
+    EXPECT_EQ(decisions[4].admissionPosition, 4);
+    EXPECT_EQ(decisions[4].target, ReplayTarget::L1D);
+    EXPECT_EQ(decisions[5].disposition, ReplayDisposition::Admitted);
+    EXPECT_EQ(decisions[5].admissionPosition, 5);
+    EXPECT_EQ(decisions[5].target, ReplayTarget::L2);
+    EXPECT_EQ(decisions[6].disposition, ReplayDisposition::NotChecked);
+}
+
+TEST(TemporalReplayPlan, RejectionDoesNotConsumeDegree)
+{
+    const std::vector<uint64_t> lines = {1, 2, 3, 4, 5, 6, 7, 8};
+    std::vector<ReplayDecision> decisions;
+    const unsigned accepted = planReplay(lines, 0, 6, 4, 8,
+        [](const ReplayDecision &) { return true; },
+        [](const ReplayDecision &decision) { return decision.line != 1; },
+        [&](const ReplayDecision &decision) {
+            decisions.push_back(decision);
+        });
+    EXPECT_EQ(accepted, 6);
+    EXPECT_EQ(decisions[0].disposition, ReplayDisposition::Rejected);
+    EXPECT_EQ(decisions[0].admissionPosition, 0);
+    EXPECT_EQ(decisions[0].target, ReplayTarget::L1D);
+    for (unsigned i = 1; i <= 4; ++i) {
+        EXPECT_EQ(decisions[i].disposition, ReplayDisposition::Admitted);
+        EXPECT_EQ(decisions[i].admissionPosition, i);
+        EXPECT_EQ(decisions[i].target, ReplayTarget::L1D);
+    }
+    for (unsigned i = 5; i <= 6; ++i) {
+        EXPECT_EQ(decisions[i].disposition, ReplayDisposition::Admitted);
+        EXPECT_EQ(decisions[i].admissionPosition, i);
+        EXPECT_EQ(decisions[i].target, ReplayTarget::L2);
+    }
+    EXPECT_EQ(decisions[7].disposition, ReplayDisposition::NotChecked);
+}
+
+TEST(TemporalReplayPlan, LegacyTwelvePlusZeroRemainsL1D)
+{
+    const std::vector<uint64_t> lines = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    std::vector<ReplayDecision> decisions;
+    const unsigned accepted = planReplay(lines, 0, 12, 12, 0,
+        [](const ReplayDecision &) { return true; },
+        [](const ReplayDecision &) { return true; },
+        [&](const ReplayDecision &decision) {
+            decisions.push_back(decision);
+        });
+    EXPECT_EQ(accepted, 12);
+    for (const auto &decision : decisions) {
+        EXPECT_EQ(decision.disposition, ReplayDisposition::Admitted);
+        EXPECT_EQ(decision.target, ReplayTarget::L1D);
+    }
+}
+
+TEST(TemporalQuery, SnapshotDynamicDegreeAndIssueProbe)
+{
+    auto engine = std::make_unique<Engine>();
+    const auto record = learnRecord(*engine);
+    const auto pc = hashPC(TestPC);
+    mutateConfidence(*engine, pc, 0, [](Confidence &confidence) {
+        confidence.issue = 32;
+        confidence.dependent = true;
+        confidence.usefulness = 24;
+        confidence.timeliness = 40;
+        confidence.sentEvidence = 4;
+    });
+
+    const auto metaBefore = tableAccessSum(*engine, 4);
+    const auto confidenceBefore = tableAccessSum(*engine, 5);
+    const auto queried = engine->query(TestPC, 0, record.trigger);
+    ASSERT_TRUE(queried);
+    EXPECT_EQ(queried->degree, 4);
+    EXPECT_EQ(queried->confidence.issue, 32);
+    EXPECT_TRUE(queried->confidence.dependent);
+    EXPECT_EQ(queried->confidence.usefulness, 24);
+    EXPECT_EQ(queried->confidence.timeliness, 40);
+    EXPECT_EQ(queried->confidence.sentEvidence, 4);
+    EXPECT_EQ(tableAccessSum(*engine, 4) - metaBefore, 1);
+    EXPECT_EQ(tableAccessSum(*engine, 5) - confidenceBefore, 1);
+
+    mutateConfidence(*engine, pc, 0, [](Confidence &confidence) {
+        confidence.usefulness = 63;
+        confidence.sentEvidence = 8;
+    });
+    EXPECT_EQ(queried->confidence.usefulness, 24);
+    const auto recovered = engine->query(TestPC, 0, record.trigger);
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->degree, 12);
+    EXPECT_EQ(recovered->confidence.usefulness, 63);
+    EXPECT_EQ(recovered->confidence.sentEvidence, 8);
+
+    mutateConfidence(*engine, pc, 0, [](Confidence &confidence) {
+        confidence.issue = 31;
+    });
+    const auto blockedBefore = engine->counters.issueBlocked;
+    const auto probesBefore = engine->counters.issueProbes;
+    for (unsigned i = 0; i < 63; ++i)
+        EXPECT_FALSE(engine->query(TestPC, 0, record.trigger));
+    EXPECT_EQ(engine->counters.issueBlocked - blockedBefore, 63);
+    EXPECT_EQ(engine->counters.issueProbes - probesBefore, 0);
+    const auto probe = engine->query(TestPC, 0, record.trigger);
+    ASSERT_TRUE(probe);
+    EXPECT_EQ(probe->degree, 1);
+    EXPECT_EQ(probe->confidence.issue, 31);
+    EXPECT_EQ(engine->counters.issueBlocked - blockedBefore, 63);
+    EXPECT_EQ(engine->counters.issueProbes - probesBefore, 1);
+
+    mutateConfidence(*engine, pc, 0, [](Confidence &confidence) {
+        confidence.issue = 32;
+    });
+    const auto issueRecovered = engine->query(TestPC, 0, record.trigger);
+    ASSERT_TRUE(issueRecovered);
+    EXPECT_EQ(issueRecovered->degree, 12);
+}
+
+TEST(TemporalBilling, RoundedChargesMatchSuccessfulAdmissions)
+{
+    struct ChargeCase
+    {
+        unsigned count;
+        unsigned issue;
+        unsigned meta;
+    };
+    for (const auto &test : {ChargeCase{0, 0, 0}, ChargeCase{1, 1, 1},
+                             ChargeCase{2, 1, 1}, ChargeCase{4, 1, 2},
+                             ChargeCase{8, 2, 4}, ChargeCase{12, 3, 5}}) {
+        EXPECT_EQ(issueCharge(test.count), test.issue);
+        EXPECT_EQ(metaCharge(test.count), test.meta);
+    }
+
+    auto engine = std::make_unique<Engine>();
+    engine->mark(TestPC, 0, 1);
+    const auto pc = hashPC(TestPC);
+    mutateConfidence(*engine, pc, 0, [](Confidence &confidence) {
+        confidence.issue = 63;
+        confidence.meta = 63;
+    });
+    engine->issued(TestPC, 0, 4);
+    auto confidence = engine->confidenceForHash(pc, 0, false);
+    ASSERT_TRUE(confidence);
+    EXPECT_EQ(confidence->issue, 62);
+    EXPECT_EQ(confidence->meta, 61);
+    engine->issued(TestPC, 0, 12);
+    confidence = engine->confidenceForHash(pc, 0, false);
+    ASSERT_TRUE(confidence);
+    EXPECT_EQ(confidence->issue, 59);
+    EXPECT_EQ(confidence->meta, 56);
+    mutateConfidence(*engine, pc, 0, [](Confidence &confidence) {
+        confidence.issue = 1;
+        confidence.meta = 2;
+    });
+    engine->issued(TestPC, 0, 1);
+    confidence = engine->confidenceForHash(pc, 0, false);
+    ASSERT_TRUE(confidence);
+    EXPECT_EQ(confidence->issue, 0);
+    EXPECT_EQ(confidence->meta, 1);
+}
+
 TEST(TemporalConfidence, DependenceIsStickyPerEntryAndContextSpecific)
 {
     auto engine = std::make_unique<Engine>();
@@ -1232,6 +1693,40 @@ TEST(TemporalConfidence, SeparateNearbyGapLoadsAndKeepFeedbackLocal)
         EXPECT_EQ(entry->issue, i == 0 ? 32 : 31);
         EXPECT_FALSE(engine.confidenceForHash(hash, 1));
     }
+}
+
+TEST(TemporalAccuracy, G0ThresholdAndRecovery)
+{
+    constexpr unsigned window = 1000;
+    constexpr unsigned threshold = 800;
+    constexpr uint64_t backoff = 100000;
+    AccuracyMonitor monitor(true, window, threshold, backoff);
+    for (unsigned i = 0; i < window; ++i) {
+        const auto result = monitor.observe(i, i >= 799);
+        EXPECT_EQ(result, i + 1 == window ?
+                          AccuracyMonitor::Healthy : AccuracyMonitor::None);
+    }
+    EXPECT_FALSE(monitor.paused(window));
+
+    const uint64_t trigger = 2 * window - 1;
+    for (unsigned i = 0; i < window; ++i) {
+        const auto result = monitor.observe(window + i, i >= 800);
+        EXPECT_EQ(result, i + 1 == window ?
+                          AccuracyMonitor::Disable : AccuracyMonitor::None);
+    }
+    EXPECT_TRUE(monitor.paused(trigger));
+    EXPECT_TRUE(monitor.paused(trigger + backoff - 1));
+    EXPECT_EQ(monitor.observe(trigger + backoff - 1, false),
+              AccuracyMonitor::None);
+    EXPECT_FALSE(monitor.paused(trigger + backoff));
+
+    const uint64_t resumed = trigger + backoff;
+    for (unsigned i = 0; i < window; ++i) {
+        const auto result = monitor.observe(resumed + i, i >= 799);
+        EXPECT_EQ(result, i + 1 == window ?
+                          AccuracyMonitor::Healthy : AccuracyMonitor::None);
+    }
+    EXPECT_FALSE(monitor.paused(resumed + window));
 }
 
 TEST(TemporalAccuracy, ExactBoundaryAndCooldown)

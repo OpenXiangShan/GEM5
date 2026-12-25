@@ -30,6 +30,7 @@ PF_SOURCE_NAMES = [
     "LLDPC",
     "TP",
     "LLDPScan",
+    "TPL2",
 ]
 
 

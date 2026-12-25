@@ -1178,6 +1178,7 @@ class Base : public ClockedObject
     // First demand accepted by an in-service prefetch MSHR, including
     // sources without a candidate ID. Excludes retries and deferred targets.
     virtual void notifyPrefetchDemandMerge(PrefetchSourceType source,
+                                           uint64_t candidate_id,
                                            const PacketPtr &demand) {}
     virtual void notifyPrefetchSent(const PacketPtr &pkt) {}
     virtual void notifyPrefetchRead(uint64_t id, bool hit, bool ready) {}

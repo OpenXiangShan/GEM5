@@ -8,6 +8,7 @@
 #include "mem/cache/prefetch/cmc.hh"
 #include "mem/cache/prefetch/composite_with_worker.hh"
 #include "mem/cache/prefetch/despacito_stream.hh"
+#include "mem/cache/prefetch/hint_feedback.hh"
 #include "params/L2CompositeWithWorkerPrefetcher.hh"
 
 namespace gem5
@@ -57,6 +58,7 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     void notifyPrefetchDemandHit(PrefetchSourceType source, uint64_t id,
         const PacketPtr &pkt, bool ready, bool miss) override;
     void notifyPrefetchDemandMerge(PrefetchSourceType source,
+                                   uint64_t id,
                                    const PacketPtr &pkt) override;
     void notifyPrefetchSent(const PacketPtr &pkt) override;
     void notifyPrefetchMerged(uint64_t candidate_id) override;
@@ -71,6 +73,8 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     void prefetchUnused(Addr paddr, PrefetchSourceType source,
                         uint64_t candidate_id) override;
 
+    void prefetchDropped(const DeferredPacket &dpp) override;
+
     void notify(const PacketPtr &pkt, const PrefetchInfo &pfi) override;
 
     void recvCustomInfoFrmUpStream(CustomPfInfo& info) override;
@@ -79,6 +83,14 @@ class L2CompositeWithWorkerPrefetcher : public CompositeWithWorkerPrefetcher
     void notifyIns(int ins_num) override { cdp->notifyIns(ins_num); }
 
   private:
+    HintFeedbackRouteTable<> hintFeedbackRoutes;
+    void registerHintFeedback(const DeferredPacket &dpp);
+    void forwardHintFeedback(unsigned source, uint64_t candidate_id,
+                             HintFeedbackEvent event);
+    void traceHintFeedback(unsigned source, uint64_t candidate_id,
+                           const char *phase, Addr addr = 0,
+                           bool has_addr = false);
+
     statistics::Scalar lldpScanDownstream;
     statistics::Scalar lldpScanPrefetchHits;
     statistics::Scalar lldpScanDemandHits;

@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <array>
+#include <vector>
+
 #include "mem/lldp.hh"
 
 using namespace gem5::lldp;
@@ -31,6 +34,54 @@ TEST(LldpScan, ExtraWholeFieldsOnlyOnTheFirstRefillHint)
     hint.cooperativeReplay = false;
     hint.floating = true;
     EXPECT_EQ(hint.forwardFields(64, 4), 0u);
+}
+
+TEST(LldpScan, MixedValuesConsecutivePointersDuplicatesAndLineTail)
+{
+    constexpr unsigned block_size = 64;
+    Hint hint;
+    hint.valueReplayable = true;
+    hint.scanRefill = true;
+    hint.size = 8;
+    hint.offset = 24;
+    ASSERT_EQ(hint.forwardFields(block_size, 4), 4u);
+
+    std::array<uint8_t, block_size> data{};
+    auto put = [&](unsigned offset, uint64_t value) {
+        for (unsigned byte = 0; byte < hint.size; ++byte)
+            data[offset + byte] = (value >> (8 * byte)) & 0xff;
+    };
+    put(hint.offset, 0x4000);                    // primary target
+    put(hint.offset + hint.size, 0x7);           // mixed numeric field
+    put(hint.offset + 2 * hint.size, 0x5000);    // pointer field
+    put(hint.offset + 3 * hint.size, 0x6000);    // adjacent pointer field
+    put(hint.offset + 4 * hint.size, 0x6008);    // duplicate target line
+
+    Chain chain = Chain::start(0x1000);
+    ReplayDescriptor replay(chain);
+    ScaledBase base;
+    std::vector<uint64_t> seen{0x4000 / block_size};
+    std::vector<uint64_t> forwarded;
+    unsigned duplicates = 0;
+    for (unsigned field = 0; field < 4; ++field) {
+        const auto *bytes = data.data() + hint.offset + hint.size +
+            field * hint.size;
+        uint64_t address = loadValue(bytes, hint.size, hint.signExtend);
+        EXPECT_TRUE(base.replay(replay, 1, address));
+        const uint64_t line = address / block_size;
+        if (markDistinctLine(seen, line))
+            forwarded.push_back(line);
+        else
+            ++duplicates;
+    }
+
+    EXPECT_EQ(hint.offset + hint.size + 4 * hint.size, block_size);
+    ASSERT_EQ(3u, forwarded.size());
+    EXPECT_EQ(0u, forwarded[0]);
+    EXPECT_EQ(0x5000u / block_size, forwarded[1]);
+    EXPECT_EQ(0x6000u / block_size, forwarded[2]);
+    EXPECT_EQ(1u, duplicates);
+    EXPECT_EQ(4u, seen.size());
 }
 
 TEST(LldpLoad, CompressedIntegerWidthsAndSignedness)

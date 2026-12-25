@@ -638,10 +638,19 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
                 }
                 const bool in_flight_pf = prefetcher && pkt->isDemand() &&
                     mshr->inService && mshr->hasFromPref() && !mshr->hasFromCPU();
+                uint64_t in_flight_candidate_id = 0;
+                if (in_flight_pf && mshr->hasTargets() &&
+                    mshr->getTarget()->pkt &&
+                    mshr->getTarget()->pkt->req->hasXsMetadata()) {
+                    in_flight_candidate_id = mshr->getTarget()->pkt->req->
+                        getXsMetadata().prefetchCandidateId;
+                }
                 mshr->allocateTarget(pkt, forward_time, order++,
                                      allocOnFill(pkt->cmd));
-                if (in_flight_pf && mshr->hasFromCPU())
-                    prefetcher->notifyPrefetchDemandMerge(mshr->getPFSource(), pkt);
+                if (in_flight_pf && mshr->hasFromCPU()) {
+                    prefetcher->notifyPrefetchDemandMerge(
+                        mshr->getPFSource(), in_flight_candidate_id, pkt);
+                }
                 if (pfMatrix)
                     pfMatrix->demand(pkt, blk, mshr, false);
                 if (mshr->getNumTargets() >= numTarget) {
@@ -1670,7 +1679,8 @@ BaseCache::getNextQueueEntry()
                     prefetcher->streamPflate();
                 // free the request and packet
                 if (pfMatrix)
-                    pfMatrix->duplicate(pf_type, PrefetchMatrix::CacheHit);
+                    pfMatrix->duplicate(pf_type, PrefetchMatrix::CacheHit,
+                                        candidate_id);
                 delete pkt;
             } else if (mshrQueue.findMatch(pf_addr, pkt->isSecure())) {
                 DPRINTF(HWPrefetch, "Prefetch %#x has hit in a MSHR, "
@@ -1685,7 +1695,8 @@ BaseCache::getNextQueueEntry()
                     prefetcher->streamPflate();
                 // free the request and packet
                 if (pfMatrix)
-                    pfMatrix->duplicate(pf_type, PrefetchMatrix::MshrHit);
+                    pfMatrix->duplicate(pf_type, PrefetchMatrix::MshrHit,
+                                        candidate_id);
                 delete pkt;
             } else if (writeBuffer.findMatch(pf_addr, pkt->isSecure())) {
                 DPRINTF(HWPrefetch, "Prefetch %#x has hit in the "
@@ -1700,7 +1711,8 @@ BaseCache::getNextQueueEntry()
                     prefetcher->streamPflate();
                 // free the request and packet
                 if (pfMatrix)
-                    pfMatrix->duplicate(pf_type, PrefetchMatrix::WbHit);
+                    pfMatrix->duplicate(pf_type, PrefetchMatrix::WbHit,
+                                        candidate_id);
                 delete pkt;
             } else {
                 pkt->lldpHint = prefetcher->loadTrain(pkt, true);

@@ -41,6 +41,7 @@
 
 #include "mem/cache/prefetch/lldp.hh"
 #include "mem/cache/prefetch/sms.hh"
+#include "mem/cache/prefetch/temporal.hh"
 #include "params/MultiPrefetcher.hh"
 
 namespace gem5
@@ -63,7 +64,8 @@ Multi::addHintDownStream(Base *downstream)
     Base::addHintDownStream(downstream);
     for (auto *pf : prefetchers) {
         if (dynamic_cast<LLDPrefetcher *>(pf) ||
-            dynamic_cast<XSCompositePrefetcher *>(pf))
+            dynamic_cast<XSCompositePrefetcher *>(pf) ||
+            dynamic_cast<TemporalPrefetcher *>(pf))
             pf->addHintDownStream(downstream);
     }
 }

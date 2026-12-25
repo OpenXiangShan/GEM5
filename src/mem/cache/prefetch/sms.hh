@@ -193,6 +193,8 @@ class XSCompositePrefetcher : public Queued
         Base::addHintDownStream(downstream);
         if (enableLLDP)
             lldp->addHintDownStream(downstream);
+        if (enableTP)
+            tp->addHintDownStream(downstream);
     }
     lldp::Hint loadTrain(const PacketPtr &pkt, bool miss) override;
     void hintData(const lldp::Hint &hint, const PacketPtr &demand,

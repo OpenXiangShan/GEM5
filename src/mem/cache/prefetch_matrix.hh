@@ -27,7 +27,7 @@ class PrefetchMatrix : public statistics::Group
                    unsigned block_size);
     ~PrefetchMatrix() override;
     void allocate(MSHR *mshr, PacketPtr pkt);
-    void duplicate(unsigned src, Duplicate reason);
+    void duplicate(unsigned src, Duplicate reason, uint64_t candidateId);
     void sent(MSHR *mshr, bool snoop);
     void squash(MSHR *mshr);
     void complete(MSHR *mshr, PacketPtr pkt, CacheBlk *blk, bool pure);
@@ -54,6 +54,7 @@ class PrefetchMatrix : public statistics::Group
         bool sent = false;
         bool carry = false;
         bool consumed = false;
+        uint64_t candidateId = 0;
     };
     statistics::Vector candidates, allocated, issued, snoop, cancelled,
         redundantCache, redundantMshr, redundantWb, waiting;

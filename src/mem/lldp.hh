@@ -469,6 +469,18 @@ inline uint8_t immediateOffset(int64_t immediate)
     return uint8_t(uint64_t(immediate) & 63);
 }
 
+// Record a scan target once per cache line, including the primary target.
+inline bool
+markDistinctLine(std::vector<uint64_t> &seen, uint64_t line)
+{
+    for (const auto previous : seen) {
+        if (previous == line)
+            return false;
+    }
+    seen.push_back(line);
+    return true;
+}
+
 struct Hint
 {
     bool valid{false};

@@ -69,6 +69,9 @@ class WorkerPrefetcher : public Queued
 
         statistics::Scalar hintsReceived;
         statistics::Scalar hintsOffloaded;
+        statistics::Scalar tpl2Received;
+        statistics::Scalar tpl2Queued;
+        statistics::Scalar tpl2Dropped;
 
     } workerStats;
 

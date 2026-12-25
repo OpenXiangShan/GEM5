@@ -180,10 +180,166 @@ struct Record : PCEntry
     uint64_t trigger{0};
     std::vector<uint64_t> lines;
 };
+struct Confidence
+{
+    bool valid{false};
+    uint32_t pcTag{0};
+    int context{-1};
+    uint8_t issue{32}, meta{32};
+    bool dependent{false};
+    uint8_t usefulness{32}, timeliness{32}, sentEvidence{0};
+};
+
+constexpr unsigned MAX_REPLAY_DEGREE = 12;
+constexpr unsigned L1D_REPLAY_LIMIT = 4;
+constexpr unsigned L2_REPLAY_LIMIT = 8;
+
+enum class ReplayGate : uint8_t
+{
+    Allowed,
+    IssueProbe,
+    IssueBlocked,
+    Paused,
+};
+
+constexpr unsigned
+dynamicReplayDegree(const Confidence &confidence)
+{
+    if (confidence.sentEvidence < 4)
+        return 4;
+    if (confidence.usefulness < 24)
+        return 2;
+    if (confidence.usefulness < 40)
+        return 4;
+    if (confidence.usefulness < 52)
+        return 8;
+    return confidence.sentEvidence < 8 ? 8 : 12;
+}
+
+constexpr unsigned
+replayDegree(const Confidence &confidence,
+             ReplayGate gate = ReplayGate::Allowed,
+             unsigned globalLimit = MAX_REPLAY_DEGREE)
+{
+    if (gate == ReplayGate::Paused || gate == ReplayGate::IssueBlocked)
+        return 0;
+    const unsigned local = gate == ReplayGate::IssueProbe ?
+        1 : dynamicReplayDegree(confidence);
+    return std::min(local, globalLimit);
+}
+
+constexpr unsigned
+issueCharge(unsigned count)
+{
+    return (count * 25 + 99) / 100;
+}
+
+constexpr unsigned
+metaCharge(unsigned count)
+{
+    return (count * 40 + 99) / 100;
+}
+
 struct Replay : Record
 {
     RecordRef reference;
+    Confidence confidence;
+    uint8_t degree{0};
 };
+
+enum class ReplayTarget : uint8_t { None, L1D, L2 };
+
+constexpr ReplayTarget
+replayTarget(unsigned admitted, unsigned degree,
+             unsigned l1dLimit = L1D_REPLAY_LIMIT,
+             unsigned l2Limit = L2_REPLAY_LIMIT)
+{
+    const unsigned limit = std::min(degree, l1dLimit + l2Limit);
+    if (admitted >= limit)
+        return ReplayTarget::None;
+    return admitted < l1dLimit ? ReplayTarget::L1D : ReplayTarget::L2;
+}
+
+enum class ReplayDisposition : uint8_t
+{
+    NotChecked,
+    Trigger,
+    Duplicate,
+    Filtered,
+    Rejected,
+    Admitted,
+};
+
+struct ReplayDecision
+{
+    uint64_t line{0};
+    uint8_t originalPosition{0};
+    uint8_t untriggeredPosition{0};
+    uint8_t filteredPosition{0};
+    uint8_t admissionPosition{0};
+    ReplayDisposition disposition{ReplayDisposition::NotChecked};
+    ReplayTarget target{ReplayTarget::None};
+};
+
+// Process one record in original order. Locally known duplicates are removed
+// before visible() can inspect cache state, and only successful admission
+// consumes Degree or changes the L1D/L2 target.
+template <class Visible, class Admit, class Observe>
+unsigned
+planReplay(const std::vector<uint64_t> &lines, uint64_t trigger,
+           unsigned degree, unsigned l1dLimit, unsigned l2Limit,
+           Visible visible, Admit admit, Observe observe)
+{
+    const unsigned limit = std::min(degree, l1dLimit + l2Limit);
+    unsigned untriggered = 0;
+    unsigned filtered = 0;
+    unsigned admitted = 0;
+    for (std::size_t position = 0; position < lines.size(); ++position) {
+        ReplayDecision decision;
+        decision.line = lines[position];
+        decision.originalPosition = position + 1;
+        if (admitted >= limit) {
+            observe(decision);
+            continue;
+        }
+        if (decision.line == trigger) {
+            decision.disposition = ReplayDisposition::Trigger;
+            observe(decision);
+            continue;
+        }
+        decision.untriggeredPosition = ++untriggered;
+        bool duplicate = false;
+        for (std::size_t earlier = 0; earlier < position; ++earlier)
+            if (lines[earlier] != trigger &&
+                lines[earlier] == decision.line) {
+                duplicate = true;
+                break;
+            }
+        if (duplicate) {
+            decision.disposition = ReplayDisposition::Duplicate;
+            observe(decision);
+            continue;
+        }
+        if (!visible(decision)) {
+            decision.disposition = ReplayDisposition::Filtered;
+            observe(decision);
+            continue;
+        }
+        decision.filteredPosition = ++filtered;
+        decision.target = replayTarget(admitted, degree, l1dLimit, l2Limit);
+        decision.admissionPosition = admitted + 1;
+        if (!admit(decision)) {
+            decision.admissionPosition = 0;
+            decision.disposition = ReplayDisposition::Rejected;
+            observe(decision);
+            continue;
+        }
+        ++admitted;
+        decision.disposition = ReplayDisposition::Admitted;
+        observe(decision);
+    }
+    return admitted;
+}
 
 struct MetaEntry
 {
@@ -214,15 +370,6 @@ template <unsigned Ways> struct MetaTable
     {}
 };
 
-struct Confidence
-{
-    bool valid{false};
-    uint32_t pcTag{0};
-    int context{-1};
-    uint8_t issue{32}, meta{32};
-    bool dependent{false};
-    uint8_t usefulness{32}, timeliness{32}, sentEvidence{0};
-};
 struct Counters
 {
     uint64_t trains{0}, filterHits{0}, samplerHits{0}, pairs{0};
@@ -642,14 +789,18 @@ class Engine
         if (hit) {
             ++counters.metaHits;
             auto &c = conf(pc, context);
+            const Confidence snapshot = c;
             const auto index = slot(metaSet(pc, line), m);
             const auto &s = m.recordState;
-            const bool low = c.issue < 32;
+            const bool low = snapshot.issue < 32;
             const bool probe = low && !(++issueProbe & 63);
             if (!low || probe) {
                 output.emplace();
                 static_cast<Record &>(*output) = completedRecord(m, line);
                 output->reference = RecordRef(index, s.generation());
+                output->confidence = snapshot;
+                output->degree = replayDegree(snapshot,
+                    low ? ReplayGate::IssueProbe : ReplayGate::Allowed);
                 output->roles |= role;
                 if (low)
                     ++counters.issueProbes;
@@ -770,8 +921,8 @@ class Engine
     void issued(uint64_t actualPC, int context, unsigned count)
     {
         auto &c = conf(hashPC(actualPC), context);
-        const unsigned issuePenalty = (count * 25 + 99) / 100;
-        const unsigned metaPenalty = (count * 40 + 99) / 100;
+        const unsigned issuePenalty = issueCharge(count);
+        const unsigned metaPenalty = metaCharge(count);
         c.issue = c.issue > issuePenalty ? c.issue - issuePenalty : 0;
         c.meta = c.meta > metaPenalty ? c.meta - metaPenalty : 0;
     }

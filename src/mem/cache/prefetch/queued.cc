@@ -50,6 +50,7 @@
 #include "debug/HWPrefetch.hh"
 #include "debug/HWPrefetchOther.hh"
 #include "debug/HWPrefetchQueue.hh"
+#include "debug/TPReplay.hh"
 #include "mem/cache/base.hh"
 #include "mem/request.hh"
 #include "params/QueuedPrefetcher.hh"
@@ -146,7 +147,8 @@ Queued::DeferredPacket::createPkt(Addr paddr, unsigned blk_size, RequestorID req
     metadata.prefetchSource = safe_pf_src;
     metadata.prefetchDepth = prf_depth;
     if (!metadata.prefetchProducerPC && pfInfo.hasPC() &&
-        safe_pf_src != PrefetchSourceType::TP)
+        safe_pf_src != PrefetchSourceType::TP &&
+        safe_pf_src != PrefetchSourceType::TPL2)
         metadata.prefetchProducerPC = pfInfo.getPC();
     if (!isLldpPrefetchSource(safe_pf_src)) {
         metadata.prefetchDataOffset = pfInfo.getPaddr() & (blk_size - 1);
@@ -176,7 +178,8 @@ Queued::DeferredPacket::createPkt(Addr paddr, unsigned blk_size, RequestorID req
     if (pfInfo.hasPC()) {
         // Preserve the load PC which triggered this spatial prefetch.  LLDP
         // uses it as the producer lookup key even when tag_prefetch is off.
-        if (safe_pf_src == PrefetchSourceType::TP)
+        if (safe_pf_src == PrefetchSourceType::TP ||
+            safe_pf_src == PrefetchSourceType::TPL2)
             pkt->req->setPC(metadata.prefetchProducerPC);
         else
             pkt->req->setPC(isLldpPrefetchSource(safe_pf_src) ?
@@ -191,6 +194,18 @@ Queued::DeferredPacket::startTranslation(BaseTLB *tlb)
     assert(translationRequest != nullptr);
     if (!ongoingTranslation) {
         ongoingTranslation = true;
+        const auto &metadata = pfInfo.getXsMetadata();
+        if (metadata.prefetchSource == PrefetchSourceType::LLDPScan) {
+            DPRINTFR(TPReplay,
+                     "ev=scan_translate tick=%llu pcp=%#x ctx=%u "
+                     "gen=%llu cid=%llu vaddr=%#llx\n",
+                     (unsigned long long)curTick(),
+                     (unsigned long long)metadata.prefetchProducerPC,
+                     pfInfo.contextId(),
+                     (unsigned long long)metadata.prefetchGeneration,
+                     (unsigned long long)metadata.prefetchCandidateId,
+                     (unsigned long long)translationRequest->getVaddr());
+        }
         // Prefetchers only operate in Timing mode
         if (owner->functionalTLB) {
             tlb->translateFunctional(translationRequest, tc, this, BaseMMU::Read);
@@ -1422,6 +1437,18 @@ Queued::translationComplete(DeferredPacket *dp, bool failed)
         assert(it != pfqSquashed.end());
     }
     if (!in_squash){
+        const auto &metadata = it->pfInfo.getXsMetadata();
+        if (metadata.prefetchSource == PrefetchSourceType::LLDPScan) {
+            DPRINTF(TPReplay,
+                    "ev=scan_translate_done tick=%llu pcp=%#x ctx=%u "
+                    "gen=%llu cid=%llu ok=%d\n",
+                    (unsigned long long)curTick(),
+                    (unsigned long long)metadata.prefetchProducerPC,
+                    it->pfInfo.contextId(),
+                    (unsigned long long)metadata.prefetchGeneration,
+                    (unsigned long long)metadata.prefetchCandidateId,
+                    !failed);
+        }
         if (!failed) {
             DPRINTF(HWPrefetch, "%s Translation of vaddr %#x succeeded: "
                     "paddr %#x \n", tlb->name(),
@@ -1543,15 +1570,51 @@ Queued::createPrefetchRequest(Addr addr, PrefetchInfo const &pfi, PacketPtr pkt,
 bool
 Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &addr_prio)
 {
+    const auto &traceMeta = new_pfi.getXsMetadata();
+    const PrefetchSourceType traceSource = traceMeta.prefetchSource;
+    const uint64_t traceId = traceMeta.prefetchCandidateId;
+    const bool traceTemporal = traceId &&
+        (traceSource == PrefetchSourceType::TP ||
+         traceSource == PrefetchSourceType::TPL2 ||
+         traceSource == PrefetchSourceType::LLDPScan);
+    const Addr traceAddr = new_pfi.getAddr();
+    const Addr traceLine = traceAddr / blkSize;
+    auto traceReject = [&](const char *reason) {
+        if (!traceTemporal)
+            return;
+        DPRINTF(TPReplay,
+                "ev=reject tick=%llu src=%s cid=%llu line=%llu addr=%#llx "
+                "reason=%s\n",
+                (unsigned long long)curTick(),
+                prefetchSourceTypeName(traceSource),
+                (unsigned long long)traceId,
+                (unsigned long long)traceLine,
+                (unsigned long long)traceAddr, reason);
+    };
+    auto traceAccept = [&](const char *reason) {
+        if (!traceTemporal)
+            return;
+        DPRINTF(TPReplay,
+                "ev=accept tick=%llu src=%s cid=%llu line=%llu addr=%#llx "
+                "reason=%s\n",
+                (unsigned long long)curTick(),
+                prefetchSourceTypeName(traceSource),
+                (unsigned long long)traceId,
+                (unsigned long long)traceLine,
+                (unsigned long long)traceAddr, reason);
+    };
     int32_t priority = addr_prio.priority;
     if (rejectPrefetchCandidate(new_pfi, addr_prio)) {
+        traceReject("policy");
         return false;
     }
     if (queueFilter) {
         if (alreadyInQueue(pfq, new_pfi, priority)) {
+            traceReject("pfq");
             return false;
         }
         if (alreadyInQueue(pfqMissingTranslation, new_pfi, priority)) {
+            traceReject("pfq");
             return false;
         }
     }
@@ -1581,8 +1644,10 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
         target_paddr = new_pfi.getAddr();
         has_target_pa = true;
     } else if (addr_prio.forceTranslation) {
-        if (!tlb || !pkt->req->hasContextId())
+        if (!tlb || !pkt->req->hasContextId()) {
+            traceReject("invalid");
             return false;
+        }
         translation_req = createPrefetchRequest(new_pfi.getAddr(), new_pfi,
             pkt, addr_prio.pfSource, addr_prio.depth);
     } else if (samePage(orig_addr, new_pfi.getAddr())) {
@@ -1601,6 +1666,7 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
 
         // ContextID is needed for translation
         if (!pkt->req->hasContextId()) {
+            traceReject("invalid");
             return false;
         }
         if (useVirtualAddresses) {
@@ -1616,18 +1682,26 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
         } else {
             // Using PA for training but the request does not have a VA,
             // unable to process this page crossing prefetch.
+            traceReject("invalid");
             return false;
         }
     }
-    if (has_target_pa && cacheSnoop && queueFilter &&
-            (inCache(target_paddr, new_pfi.isSecure()) ||
-            inMissQueue(target_paddr, new_pfi.isSecure()))) {
+    bool rejectedCache = false;
+    bool rejectedMshr = false;
+    if (has_target_pa && cacheSnoop && queueFilter) {
+        rejectedCache = inCache(target_paddr, new_pfi.isSecure());
+        if (!rejectedCache)
+            rejectedMshr = inMissQueue(target_paddr, new_pfi.isSecure());
+    }
+    if (rejectedCache || rejectedMshr) {
         statsQueued.pfInCache++;
+        traceReject(rejectedCache ? "cache" : "mshr");
         DPRINTF(HWPrefetch, "Dropping redundant in "
                 "cache/MSHR prefetch addr:%#x\n", target_paddr);
         return false;
     }
     if (has_target_pa && !system->isMemAddr(target_paddr)) {
+        traceReject("invalid");
         DPRINTF(HWPrefetch, "wrong paddr of prefetch:%#x\n", target_paddr);
         return false;
     }
@@ -1665,6 +1739,7 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
                 "addr:%#x priority: %3d tick:%lld.\n",
                 new_pfi.getAddr(), priority, pf_time);
         addToQueue(pfq, dpp);
+        traceAccept("pfq");
     } else {
         // Add the translation request and try to resolve it later
         dpp.setTranslationRequest(translation_req);
@@ -1672,6 +1747,7 @@ Queued::insert(const PacketPtr &pkt, PrefetchInfo &new_pfi, const AddrPriority &
         DPRINTF(HWPrefetch, "Prefetch queued with no translation. "
                 "addr:%#x priority: %3d\n", new_pfi.getAddr(), priority);
         addToQueue(pfqMissingTranslation, dpp);
+        traceAccept("translation");
         if (!tlbReqEvent.scheduled()) {
             schedule(tlbReqEvent, nextCycle());
         }
@@ -1801,6 +1877,7 @@ Queued::offloadToDownStream()
     while (offloaded < offloadBandwidth && dpp_it != pfq.end()) {
         const auto source = dpp_it->pfInfo.getXsMetadata().prefetchSource;
         if (source != PrefetchSourceType::CDP &&
+            source != PrefetchSourceType::TPL2 &&
             source != PrefetchSourceType::LLDPScan) {
             prefetchStats.pfOffloaded++;
             assert(dpp_it->pkt != nullptr);

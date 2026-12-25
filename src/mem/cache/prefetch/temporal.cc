@@ -1,12 +1,69 @@
 #include "mem/cache/prefetch/temporal.hh"
 
 #include "cpu/base.hh"
+#include "debug/TPReplay.hh"
 #include "debug/TemporalPrefetcher.hh"
 #include "mem/cache/prefetch/lldp_tp_cooperation.hh"
 #include "params/TemporalPrefetcher.hh"
 
 namespace gem5::prefetch
 {
+namespace
+{
+constexpr unsigned TailControlMetrics = 32;
+constexpr std::array<const char *, TailControlMetrics> tailControlNames = {
+    "received", "queued", "dropped", "sent", "demand", "timely",
+    "notReady", "late", "upperPrefetch", "unused", "neutral", "cancelled",
+    "duplicateCache", "duplicateMshr", "duplicateWb", "duplicateWindows",
+    "pressuredReceipts", "qualityWindows", "downgrades", "upgrades", "probes",
+    "qualitySkipped", "receiveSkipped", "expired", "receiveExpired",
+    "staleEpoch", "lostFeedback", "unusedAfterUpper", "unsentTimely",
+    "unsentUnused", "unresolved", "receiveUnresolved"};
+
+std::array<uint64_t, TailControlMetrics>
+tailControlCounters(const temporal_tail::Stats &stats)
+{
+    return {stats.received, stats.queued, stats.dropped, stats.sent,
+            stats.demand, stats.timely, stats.notReady, stats.late,
+            stats.upperPrefetch, stats.unused, stats.neutral, stats.cancelled,
+            stats.duplicateCache, stats.duplicateMshr, stats.duplicateWb,
+            stats.duplicateWindows, stats.pressuredReceipts,
+            stats.qualityWindows, stats.downgrades, stats.upgrades,
+            stats.probes, stats.qualitySkipped, stats.receiveSkipped,
+            stats.expired, stats.receiveExpired, stats.staleEpoch,
+            stats.lostFeedback, stats.unusedAfterUpper, stats.unsentTimely,
+            stats.unsentUnused, stats.unresolved, stats.receiveUnresolved};
+}
+
+temporal_tail::Event
+tailFeedbackEvent(HintFeedbackEvent event)
+{
+    switch (event) {
+      case HintFeedbackEvent::Received: return temporal_tail::Event::Received;
+      case HintFeedbackEvent::Queued: return temporal_tail::Event::Queued;
+      case HintFeedbackEvent::Dropped: return temporal_tail::Event::Dropped;
+      case HintFeedbackEvent::DuplicateCache:
+        return temporal_tail::Event::DuplicateCache;
+      case HintFeedbackEvent::DuplicateMshr:
+        return temporal_tail::Event::DuplicateMshr;
+      case HintFeedbackEvent::DuplicateWb:
+        return temporal_tail::Event::DuplicateWb;
+      case HintFeedbackEvent::Sent: return temporal_tail::Event::Sent;
+      case HintFeedbackEvent::Demand: return temporal_tail::Event::Demand;
+      case HintFeedbackEvent::Timely: return temporal_tail::Event::Timely;
+      case HintFeedbackEvent::NotReady: return temporal_tail::Event::NotReady;
+      case HintFeedbackEvent::Late: return temporal_tail::Event::Late;
+      case HintFeedbackEvent::UpperPrefetch:
+        return temporal_tail::Event::UpperPrefetch;
+      case HintFeedbackEvent::Unused: return temporal_tail::Event::Unused;
+      case HintFeedbackEvent::Cancelled:
+        return temporal_tail::Event::Cancelled;
+      case HintFeedbackEvent::Neutral: return temporal_tail::Event::Neutral;
+    }
+    return temporal_tail::Event::Neutral;
+}
+} // namespace
+
 TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
     unsigned metaSetsCount, unsigned samplerSetsCount)
     : statistics::Group(parent, "tp"),
@@ -27,6 +84,22 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
       ADD_STAT(late, statistics::units::Count::get(), "TP late feedback"),
       ADD_STAT(dropped, statistics::units::Count::get(), "TP queue drops"),
       ADD_STAT(ownerExpired, statistics::units::Count::get(), "Bounded feedback owners evicted"),
+      ADD_STAT(l1dAccepted, statistics::units::Count::get(),
+               "TP candidates admitted to L1D"),
+      ADD_STAT(l2Accepted, statistics::units::Count::get(),
+               "TPL2 candidates admitted to L2"),
+      ADD_STAT(tailGroups, statistics::units::Count::get(),
+               "Replay groups reaching a real fifth candidate"),
+      ADD_STAT(tailCuts, statistics::units::Count::get(),
+               "TPL2 candidates truncated by the tail limit"),
+      ADD_STAT(tailProbeAccepted, statistics::units::Count::get(),
+               "T=0 tail probes admitted to TPL2"),
+      ADD_STAT(tailQueuePressure, statistics::units::Count::get(),
+               "TPL2 transfers with the shared TP queue at least half full"),
+      ADD_STAT(routeRejected, statistics::units::Count::get(),
+               "TP candidates rejected by policy or queue admission"),
+      ADD_STAT(routeUnchecked, statistics::units::Count::get(),
+               "TP candidates unchecked after reaching Degree or tail limit"),
       ADD_STAT(monitorHits, statistics::units::Count::get(), "First TP line hits"),
       ADD_STAT(monitorUnused, statistics::units::Count::get(), "Unused TP evictions"),
       ADD_STAT(accuracyWindows, statistics::units::Count::get(), "Completed TP accuracy windows"),
@@ -37,6 +110,8 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
       ADD_STAT(pausedCooperative, statistics::units::Count::get(), "Cooperative TP targets suppressed"),
       ADD_STAT(trainRoles, statistics::units::Count::get(), "LLDP roles on training PCs"),
       ADD_STAT(recordRoles, statistics::units::Count::get(), "LLDP roles on replay records"),
+      ADD_STAT(degreeDistribution, statistics::units::Count::get(),
+               "Replay records by dynamic Degree"),
       ADD_STAT(roleSets, statistics::units::Count::get(), "Role table set access/eviction/occupancy"),
       ADD_STAT(filterSets, statistics::units::Count::get(), "Filter set access/eviction/occupancy"),
       ADD_STAT(samplerSets, statistics::units::Count::get(), "Sampler set access/eviction/occupancy"),
@@ -64,6 +139,8 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
                "TP retention and feedback-guided training activity"),
       ADD_STAT(effectFeedback, statistics::units::Count::get(),
                "Actual sends and independent load/residency outcomes"),
+      ADD_STAT(tailControl, statistics::units::Count::get(),
+               "ROI tail feedback, quality, and lifecycle counters"),
       ADD_STAT(trainingKinds, statistics::units::Count::get(),
                "Training observations by scalar type and LLDP roles"),
       ADD_STAT(lifecycleKinds, statistics::units::Count::get(),
@@ -128,6 +205,9 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
                 std::string(group ? "dependent_" : "ordinary_") + effects[i]);
     effectFeedback.subname(10, "unresolvedOwnerExpired");
     effectFeedback.subname(11, "unownedEvent");
+    tailControl.init(tailControlNames.size());
+    for (unsigned i = 0; i < tailControlNames.size(); ++i)
+        tailControl.subname(i, tailControlNames[i]);
     const std::array<const char *, 3> kinds = {"integer", "fp", "unknown"};
     const std::array<const char *, 4> roles = {
         "ordinary", "producer", "consumer", "both"};
@@ -177,20 +257,35 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
         vector->subname(2, "consumer");
         vector->subname(3, "both");
     }
+    degreeDistribution.init(temporal::MAX_REPLAY_DEGREE + 1);
+    for (unsigned degree = 0; degree <= temporal::MAX_REPLAY_DEGREE; ++degree)
+        degreeDistribution.subname(degree, "d" + std::to_string(degree));
 }
 
 TemporalPrefetcher::TemporalPrefetcher(const TemporalPrefetcherParams &p)
     : Queued(p), engine(p.record_length),
       trainingCPU(p.training_cpu), throttleCycles(p.throttle_cycles),
+      accuracyBackoffCycles(p.backoff_cycles),
       monitor(p.enable_accuracy_monitor, p.accuracy_window,
               p.unused_threshold, p.backoff_cycles),
-      stats(this, temporal::Engine::META_SETS, engine.samplerSets())
+      stats(this, temporal::Engine::META_SETS, engine.samplerSets()),
+      l2IssueEvent([this] { processL2Issue(); }, name())
 {
     fatal_if(p.record_length < 9 || p.record_length > 16 || !throttleCycles,
              "TP requires record_length in [9,16] and a positive throttle");
     engine.setInvalidationHandler([this](unsigned slot) {
         invalidateRecord(slot);
     });
+}
+
+void
+TemporalPrefetcher::startup()
+{
+    Queued::startup();
+    fatal_if(cache && cache->level() == 1 && !hasHintDownStream(),
+             "TemporalPrefetcher requires an L2 downstream prefetcher for "
+             "4+8 routing; enable --l1-to-l2-pf-hint and configure an L2 "
+             "prefetcher");
 }
 
 bool
@@ -238,6 +333,14 @@ TemporalPrefetcher::finish(uint64_t id, FeedbackEvent kind,
         return;
     }
     auto &owner = it->second;
+    if (owner.window != feedbackWindow) {
+        DPRINTF(TPReplay,
+                "ev=g0_cross tick=%llu cid=%llu owner_roi=%llu roi=%llu "
+                "feedback=%u\n",
+                (unsigned long long)curTick(), (unsigned long long)id,
+                (unsigned long long)owner.window,
+                (unsigned long long)feedbackWindow, unsigned(kind));
+    }
     if (owner.record.settled()) {
         event(FeedbackEvent::DuplicateTerminal, &owner);
         return;
@@ -331,10 +434,37 @@ TemporalPrefetcher::trainLoad(const PacketPtr &pkt, bool miss)
     const bool joint = cooperation && LldpTpCooperation::eligible(pkt);
     const auto record = engine.observe(pc, context, line, kind, joint && !miss);
     if (record) {
-        if (monitor.paused(curCycle()))
+        traceG0State();
+        const uint64_t gid = ++traceGroupId;
+        const bool paused = monitor.paused(curCycle());
+        const unsigned degree = paused ? 0 :
+            record->degree <= temporal::MAX_REPLAY_DEGREE ?
+                record->degree : temporal::MAX_REPLAY_DEGREE;
+        ++stats.degreeDistribution[degree];
+        DPRINTF(TPReplay,
+                "ev=group gid=%llu tick=%llu origin=native state=%s pc=%#llx "
+                "ctx=%d trigger=%#llx trigger_line=%llu slot=%u gen=%u "
+                "roles=%u kind=%u issue=%u meta=%u useful=%u timely=%u "
+                "sent=%u dep=%u D=%u len=%llu roi=%llu\n",
+                (unsigned long long)gid,
+                (unsigned long long)curTick(),
+                paused ? "paused" : "run",
+                (unsigned long long)pc, int(context),
+                (unsigned long long)(line * blkSize),
+                (unsigned long long)line,
+                record->reference.slot(), record->reference.generation(),
+                record->roles, record->kind,
+                record->confidence.issue, record->confidence.meta,
+                record->confidence.usefulness, record->confidence.timeliness,
+                record->confidence.sentEvidence, record->confidence.dependent,
+                degree, (unsigned long long)record->lines.size(),
+                (unsigned long long)feedbackWindow);
+        if (paused) {
             stats.pausedGroups++;
-        else
-            replay(pkt, pc, context, line, kind, *record, miss);
+            ++g0Blocked;
+        } else {
+            replay(pkt, pc, context, line, kind, *record, miss, gid);
+        }
     }
     if (joint)
         cooperation->observeEdge(pkt, pc, line, miss,
@@ -346,8 +476,34 @@ uint64_t
 TemporalPrefetcher::queueCooperativeTarget(const PacketPtr &pkt, Addr pc,
                                           Addr target)
 {
-    if (monitor.paused(curCycle())) {
+    traceG0State();
+    const int context = pkt->req->hasContextId() ?
+        int(pkt->req->contextId()) : -1;
+    const uint64_t gid = ++traceGroupId;
+    const auto confidence = engine.confidenceForHash(
+        temporal::hashPC(pc), context, false);
+    const uint8_t roles = engine.roles(pc, context);
+    const bool paused = monitor.paused(curCycle());
+    DPRINTF(TPReplay,
+            "ev=group gid=%llu tick=%llu origin=coop state=%s pc=%#llx "
+            "ctx=%d trigger=%#llx slot=0 gen=0 roles=%u kind=1 conf_ok=%u "
+            "issue=%u meta=%u useful=%u timely=%u sent=%u dep=%u D=%u len=1 "
+            "roi=%llu\n",
+            (unsigned long long)gid, (unsigned long long)curTick(),
+            paused ? "paused" : "run", (unsigned long long)pc, context,
+            (unsigned long long)(target * blkSize), roles,
+            unsigned(bool(confidence)),
+            confidence ? confidence->issue : 0,
+            confidence ? confidence->meta : 0,
+            confidence ? confidence->usefulness : 0,
+            confidence ? confidence->timeliness : 0,
+            confidence ? confidence->sentEvidence : 0,
+            confidence ? confidence->dependent : 0,
+            paused ? 0 : 1,
+            (unsigned long long)feedbackWindow);
+    if (paused) {
         stats.pausedCooperative++;
+        ++g0Blocked;
         return 0;
     }
     PrefetchInfo origin(pkt, pkt->getAddr(), true,
@@ -362,24 +518,86 @@ TemporalPrefetcher::queueCooperativeTarget(const PacketPtr &pkt, Addr pc,
     AddrPriority command(target * blkSize, 0, PrefetchSourceType::TP);
     command.isVA = false;
     command.depth = 1;
-    return admitPfControlCandidate(PrefetchSourceType::TP) &&
-        insert(pkt, candidate, command) ? id : 0;
+    if (!admitPfControlCandidate(PrefetchSourceType::TP)) {
+        ++stats.routeRejected;
+        DPRINTF(TPReplay,
+                "ev=cand gid=%llu tick=%llu origin=coop orig=1 apos=0 "
+                "cid=%llu layer=L1D line=%llu addr=%#llx obs=rejected "
+                "reason=policy\n",
+                (unsigned long long)gid, (unsigned long long)curTick(),
+                (unsigned long long)id, (unsigned long long)target,
+                (unsigned long long)(target * blkSize));
+        return 0;
+    }
+    const bool admitted = insert(pkt, candidate, command);
+    if (admitted) {
+        ++stats.l1dAccepted;
+    } else {
+        ++stats.routeRejected;
+    }
+    DPRINTF(TPReplay,
+            "ev=cand gid=%llu tick=%llu origin=coop orig=1 apos=%u cid=%llu "
+            "layer=L1D line=%llu addr=%#llx obs=%s reason=%s\n",
+            (unsigned long long)gid, (unsigned long long)curTick(),
+            admitted ? 1 : 0, (unsigned long long)id,
+            (unsigned long long)target,
+            (unsigned long long)(target * blkSize),
+            admitted ? "admitted" : "rejected",
+            admitted ? "ok" : "insert");
+    return admitted ? id : 0;
 }
 
 unsigned
 TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
-    Addr line, uint8_t kind, const temporal::Replay &record, bool miss)
+    Addr line, uint8_t kind, const temporal::Replay &record, bool miss,
+    uint64_t gid)
 {
-    DPRINTF(TemporalPrefetcher, "replay pc=%#x trigger=%#x length=%u roles=%u\n",
-            pc, line * blkSize, record.lines.size(), record.roles);
+    DPRINTF(TemporalPrefetcher,
+            "replay pc=%#x trigger=%#x length=%u roles=%u degree=%u\n",
+            pc, line * blkSize, record.lines.size(), record.roles,
+            record.degree);
     stats.recordRoles[record.roles]++;
-    unsigned accepted = 0;
-    for (const auto target : record.lines) {
-        if (target == line)
-            continue;
+    unsigned l1dAccepted = 0;
+    temporal_tail::Controller::Group tailGroup{};
+    bool tailGroupReady = false;
+    unsigned tailAdmitted = 0;
+    auto admitCandidate = [&](const temporal::ReplayDecision &decision) {
+        const auto target = decision.line;
+        const bool tailCandidate =
+            decision.target == temporal::ReplayTarget::L2;
+        if (tailCandidate && !tailGroupReady) {
+            tailGroup = tailController.beginGroup(record.pc,
+                static_cast<uint32_t>(context), true);
+            tailGroupReady = true;
+            ++stats.tailGroups;
+            DPRINTF(TPReplay,
+                    "ev=tail_group gid=%llu tick=%llu pc=%#llx ctx=%d "
+                    "slot=%u epoch=%u T=%u probe=%u roi=%llu\n",
+                    (unsigned long long)gid, (unsigned long long)curTick(),
+                    (unsigned long long)record.pc, int(context),
+                    tailGroup.slot, tailGroup.epoch, tailGroup.limit,
+                    unsigned(tailGroup.probe),
+                    (unsigned long long)feedbackWindow);
+        }
+        if (tailCandidate && tailAdmitted >= tailGroup.limit) {
+            ++stats.tailCuts;
+            ++stats.routeUnchecked;
+            DPRINTF(TPReplay,
+                    "ev=cand gid=%llu tick=%llu origin=native orig=%u apos=0 "
+                    "cid=0 layer=none line=%llu addr=%#llx obs=unchecked "
+                    "reason=tail_limit T=%u probe=%u used=%u roi=%llu\n",
+                    (unsigned long long)gid, (unsigned long long)curTick(),
+                    decision.originalPosition, (unsigned long long)target,
+                    (unsigned long long)(target * blkSize), tailGroup.limit,
+                    unsigned(tailGroup.probe), tailAdmitted,
+                    (unsigned long long)feedbackWindow);
+            return false;
+        }
         stats.candidates++;
+        const auto source = tailCandidate ?
+            PrefetchSourceType::TPL2 : PrefetchSourceType::TP;
         PrefetchInfo origin(pkt, pkt->req->getPaddr(), miss,
-                            Request::XsMetadata(PrefetchSourceType::TP));
+                            Request::XsMetadata(source));
         PrefetchInfo candidate(origin, target * blkSize);
         candidateId = (candidateId + 1) & ((1ULL << 48) - 1);
         if (!candidateId)
@@ -387,15 +605,45 @@ TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
         const uint64_t id = (uint64_t(requestorId) << 48) | candidateId;
         // Record.pc is already the trigger's 22-bit hash; never hash it twice.
         auto metadata = Request::XsMetadata(
-            PrefetchSourceType::TP, 0, record.pc, 0, id);
+            source, 0, record.pc, 0, id);
         candidate.setXsMetadata(metadata);
-        AddrPriority command(target * blkSize, 0, PrefetchSourceType::TP);
+        AddrPriority command(target * blkSize, 0, source);
         command.isVA = false;
         statsQueued.pfIdentified++;
-        if (admitPfControlCandidate(PrefetchSourceType::TP) &&
-            insert(pkt, candidate, command)) {
+        const char *layer = source == PrefetchSourceType::TP ? "L1D" : "L2";
+        if (!admitPfControlCandidate(source)) {
+            ++stats.routeRejected;
+            DPRINTF(TPReplay,
+                    "ev=cand gid=%llu tick=%llu origin=native orig=%u apos=0 "
+                    "cid=%llu layer=%s line=%llu addr=%#llx obs=rejected "
+                    "reason=policy\n",
+                    (unsigned long long)gid,
+                    (unsigned long long)curTick(),
+                    decision.originalPosition, (unsigned long long)id, layer,
+                    (unsigned long long)target,
+                    (unsigned long long)(target * blkSize));
+            return false;
+        }
+        if (!insert(pkt, candidate, command)) {
+            ++stats.routeRejected;
+            DPRINTF(TPReplay,
+                    "ev=cand gid=%llu tick=%llu origin=native orig=%u apos=0 "
+                    "cid=%llu layer=%s line=%llu addr=%#llx obs=rejected "
+                    "reason=insert\n",
+                    (unsigned long long)gid,
+                    (unsigned long long)curTick(),
+                    decision.originalPosition, (unsigned long long)id, layer,
+                    (unsigned long long)target,
+                    (unsigned long long)(target * blkSize));
+            return false;
+        }
+        if (source == PrefetchSourceType::TP) {
+            ++l1dAccepted;
+            ++stats.l1dAccepted;
             owners[id] = {pc, context, record.reference, feedbackWindow,
-                          uint8_t(kind * 4 + record.roles), {}, false};
+                          uint8_t(kind * 4 + record.roles), {}, false,
+                          decision.originalPosition,
+                          decision.admissionPosition};
             ownerOrder.push_back(id);
             event(FeedbackEvent::Queued, &owners.at(id));
             if (ownerOrder.size() > 1024) {
@@ -412,28 +660,206 @@ TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
                 }
                 ownerOrder.pop_front();
             }
-            ++accepted;
-            stats.queued++;
+        } else {
+            ++stats.l2Accepted;
+            ++tailAdmitted;
+            if (tailGroup.probe)
+                ++stats.tailProbeAccepted;
+            tailController.associate(id, tailGroup, curCycle());
         }
-    }
-    if (accepted)
-        engine.issued(pc, context, accepted);
+        ++stats.queued;
+        DPRINTF(TPReplay,
+                "ev=cand gid=%llu tick=%llu origin=native orig=%u apos=%u "
+                "cid=%llu layer=%s line=%llu addr=%#llx obs=admitted "
+                "reason=ok tailT=%u tail_probe=%u roi=%llu\n",
+                (unsigned long long)gid, (unsigned long long)curTick(),
+                decision.originalPosition, decision.admissionPosition,
+                (unsigned long long)id, layer,
+                (unsigned long long)target,
+                (unsigned long long)(target * blkSize),
+                tailCandidate ? tailGroup.limit : 0,
+                unsigned(tailCandidate && tailGroup.probe),
+                (unsigned long long)feedbackWindow);
+        return true;
+    };
+    const unsigned accepted = temporal::planReplay(
+        record.lines, line, record.degree, temporal::L1D_REPLAY_LIMIT,
+        temporal::L2_REPLAY_LIMIT,
+        [](const temporal::ReplayDecision &) { return true; },
+        admitCandidate,
+        [&](const temporal::ReplayDecision &decision) {
+            if (decision.disposition == temporal::ReplayDisposition::Admitted ||
+                decision.disposition == temporal::ReplayDisposition::Rejected)
+                return;
+            const char *obs = "filtered";
+            const char *reason = "visible";
+            if (decision.disposition ==
+                temporal::ReplayDisposition::Trigger) {
+                obs = "filtered";
+                reason = "trigger";
+            } else if (decision.disposition ==
+                temporal::ReplayDisposition::Duplicate) {
+                obs = "filtered";
+                reason = "duplicate";
+            } else if (decision.disposition ==
+                temporal::ReplayDisposition::NotChecked) {
+                obs = "unchecked";
+                reason = "degree";
+                ++stats.routeUnchecked;
+            }
+            DPRINTF(TPReplay,
+                    "ev=cand gid=%llu tick=%llu origin=native orig=%u apos=0 "
+                    "cid=0 layer=none line=%llu addr=%#llx obs=%s reason=%s\n",
+                    (unsigned long long)gid,
+                    (unsigned long long)curTick(),
+                    decision.originalPosition,
+                    (unsigned long long)decision.line,
+                    (unsigned long long)(decision.line * blkSize),
+                    obs, reason);
+        });
+    if (l1dAccepted)
+        engine.issued(pc, context, l1dAccepted);
     return accepted;
 }
 
 void
 TemporalPrefetcher::addToQueue(std::list<DeferredPacket> &queue, DeferredPacket &dpp)
 {
-    dpp.tick = std::max(dpp.tick, nextSend);
-    nextSend = dpp.tick + throttleCycles * clockPeriod();
+    const bool isPfq = &queue == &pfq;
+    const uint64_t oldHeadId = isPfq && !pfq.empty() ?
+        pfq.front().pfInfo.getXsMetadata().prefetchCandidateId : 0;
+    if (isPfq) {
+        const auto source = dpp.pfInfo.getXsMetadata().prefetchSource;
+        dpp.pfahead = false;
+        dpp.pfahead_host = 0;
+        // TPL2 keeps the original latency and waits only on nextIssue.
+        if (source != PrefetchSourceType::TPL2) {
+            dpp.tick = std::max(dpp.tick, nextSend);
+            nextSend = dpp.tick + throttleCycles * clockPeriod();
+        }
+    } else {
+        dpp.tick = std::max(dpp.tick, nextSend);
+        nextSend = dpp.tick + throttleCycles * clockPeriod();
+    }
+    const DropReason savedReason = dropReason;
+    dropReason = DropReason::Full;
     Queued::addToQueue(queue, dpp);
-    if (packetReady)
-        packetReady(dpp.tick);
+    dropReason = savedReason;
+    if (isPfq) {
+        const uint64_t newHeadId = pfq.empty() ? 0 :
+            pfq.front().pfInfo.getXsMetadata().prefetchCandidateId;
+        if (oldHeadId != newHeadId)
+            refreshIssueSchedule();
+    }
+}
+
+void
+TemporalPrefetcher::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
+{
+    const uint64_t oldHeadId = pfq.empty() ? 0 :
+        pfq.front().pfInfo.getXsMetadata().prefetchCandidateId;
+    const DropReason savedReason = dropReason;
+    dropReason = DropReason::Demand;
+    Queued::notify(pkt, pfi);
+    dropReason = savedReason;
+    const uint64_t newHeadId = pfq.empty() ? 0 :
+        pfq.front().pfInfo.getXsMetadata().prefetchCandidateId;
+    if (oldHeadId != newHeadId)
+        refreshIssueSchedule();
+}
+
+void
+TemporalPrefetcher::refreshIssueSchedule()
+{
+    if (pfq.empty()) {
+        if (l2IssueEvent.scheduled())
+            deschedule(l2IssueEvent);
+        return;
+    }
+    const auto source = pfq.front().pfInfo.getXsMetadata().prefetchSource;
+    if (source == PrefetchSourceType::TPL2) {
+        const Tick ready = std::max({curTick(), pfq.front().tick, nextIssue});
+        if (l2IssueEvent.scheduled() && l2IssueEvent.when() == ready)
+            return;
+        if (l2IssueEvent.scheduled())
+            deschedule(l2IssueEvent);
+        schedule(l2IssueEvent, ready);
+        return;
+    }
+    if (l2IssueEvent.scheduled())
+        deschedule(l2IssueEvent);
+    if (packetReady) {
+        const Tick ready = nextPrefetchReadyTime();
+        if (ready != MaxTick)
+            packetReady(ready);
+    }
+}
+
+void
+TemporalPrefetcher::processL2Issue()
+{
+    traceG0State();
+    if (pfq.empty() ||
+        pfq.front().pfInfo.getXsMetadata().prefetchSource !=
+            PrefetchSourceType::TPL2) {
+        refreshIssueSchedule();
+        return;
+    }
+    const Tick ready = std::max({curTick(), pfq.front().tick, nextIssue});
+    if (ready > curTick()) {
+        schedule(l2IssueEvent, ready);
+        return;
+    }
+    fatal_if(!hasHintDownStream(),
+             "TemporalPrefetcher has an L2 candidate but no downstream "
+             "prefetcher");
+    const unsigned queueBefore = pfq.size();
+    DeferredPacket dpp = pfq.front();
+    pfq.pop_front();
+    dpp.pfahead = true;
+    dpp.pfahead_host = 2;
+    prefetchStats.pfaheadOffloaded++;
+    prefetchStats.pfOffloaded++;
+    const auto &metadata = dpp.pfInfo.getXsMetadata();
+    const uint64_t id = metadata.prefetchCandidateId;
+    const Addr addr = dpp.pkt ? dpp.pkt->getAddr() : dpp.pfInfo.getAddr();
+    const Addr line = addr / blkSize;
+    const Tick next = curTick() + throttleCycles * clockPeriod();
+    // Snapshot the shared TP queue before rxHint synchronously reports
+    // Received.  Half full is roughly 64 cycles of backlog at 32 entries.
+    const bool pressured = queueBefore >= (queueSize + 1) / 2;
+    tailController.setPressure(id, pressured, curCycle());
+    if (pressured)
+        ++stats.tailQueuePressure;
+    hintDownStream->rxHint(&dpp);
+    nextIssue = next;
+    DPRINTF(TPReplay,
+            "ev=l2_transfer tick=%llu origin=native src=TPL2 cid=%llu "
+                "line=%llu addr=%#llx host=2 next_issue=%llu "
+                "queue_after=%llu queue_before=%llu pressure=%u roi=%llu\n",
+            (unsigned long long)curTick(), (unsigned long long)id,
+            (unsigned long long)line, (unsigned long long)addr,
+                (unsigned long long)nextIssue,
+                (unsigned long long)pfq.size(),
+                (unsigned long long)queueBefore, unsigned(pressured),
+                (unsigned long long)feedbackWindow);
+    if (g0RecoveryPending) {
+        DPRINTF(TPReplay,
+                "ev=g0_recovery_release tick=%llu where=l2_transfer "
+                "src=TPL2 cid=%llu local_release=1 actual_send=0\n",
+                (unsigned long long)curTick(), (unsigned long long)id);
+        g0RecoveryPending = false;
+    }
+    refreshIssueSchedule();
 }
 
 Tick
 TemporalPrefetcher::nextPrefetchReadyTime() const
 {
+    if (!pfq.empty() &&
+        pfq.front().pfInfo.getXsMetadata().prefetchSource ==
+            PrefetchSourceType::TPL2)
+        return MaxTick;
     return std::max(Queued::nextPrefetchReadyTime(), nextIssue);
 }
 
@@ -446,16 +872,43 @@ TemporalPrefetcher::hasPendingPacket()
 PacketPtr
 TemporalPrefetcher::getPacket()
 {
-    if (!hasPendingPacket())
+    if (pfq.empty() ||
+        pfq.front().pfInfo.getXsMetadata().prefetchSource ==
+            PrefetchSourceType::TPL2 ||
+        !hasPendingPacket())
         return nullptr;
+    traceG0State();
     PacketPtr pkt = Queued::getPacket();
     if (pkt) {
         nextIssue = curTick() + throttleCycles * clockPeriod();
+        const auto &metadata = pkt->req->getXsMetadata();
+        const uint64_t id = metadata.prefetchCandidateId;
+        const char *origin = cooperation && metadata.prefetchDepth == 1 ?
+            "coop" : "native";
         DPRINTF(TemporalPrefetcher, "issue pc=%#x pa=%#x id=%llu\n",
-                pkt->req->getPC(), pkt->getAddr(),
-                pkt->req->getXsMetadata().prefetchCandidateId);
-        if (!pfq.empty() && packetReady)
-            packetReady(nextPrefetchReadyTime());
+                pkt->req->getPC(), pkt->getAddr(), id);
+        DPRINTF(TPReplay,
+                "ev=l1_dequeue tick=%llu origin=%s src=%s cid=%llu "
+                "line=%llu addr=%#llx pc=%#llx next_issue=%llu "
+                "queue_after=%llu\n",
+                (unsigned long long)curTick(), origin,
+                prefetchSourceTypeName(metadata.prefetchSource),
+                (unsigned long long)id,
+                (unsigned long long)(pkt->getAddr() / blkSize),
+                (unsigned long long)pkt->getAddr(),
+                (unsigned long long)pkt->req->getPC(),
+                (unsigned long long)nextIssue,
+                (unsigned long long)pfq.size());
+        if (g0RecoveryPending) {
+            DPRINTF(TPReplay,
+                    "ev=g0_recovery_release tick=%llu where=l1_dequeue "
+                    "src=%s cid=%llu local_release=1 actual_send=0\n",
+                    (unsigned long long)curTick(),
+                    prefetchSourceTypeName(metadata.prefetchSource),
+                    (unsigned long long)id);
+            g0RecoveryPending = false;
+        }
+        refreshIssueSchedule();
     }
     return pkt;
 }
@@ -463,7 +916,31 @@ TemporalPrefetcher::getPacket()
 void
 TemporalPrefetcher::prefetchDropped(const DeferredPacket &dpp)
 {
-    const auto id = dpp.pfInfo.getXsMetadata().prefetchCandidateId;
+    const auto &metadata = dpp.pfInfo.getXsMetadata();
+    const auto source = metadata.prefetchSource;
+    const auto id = metadata.prefetchCandidateId;
+    if (source == PrefetchSourceType::TP ||
+        source == PrefetchSourceType::TPL2) {
+        const Addr addr = dpp.pkt ? dpp.pkt->getAddr() : dpp.pfInfo.getAddr();
+        const char *reason = dropReason == DropReason::Demand ? "demand" :
+            dropReason == DropReason::Full ? "full" :
+            dropReason == DropReason::Pause ? "pause" : "other";
+        DPRINTF(TPReplay,
+                "ev=cancel tick=%llu origin=%s src=%s cid=%llu line=%llu "
+                "addr=%#llx reason=%s\n",
+                (unsigned long long)curTick(),
+                metadata.prefetchDepth == 1 ? "coop" : "native",
+                prefetchSourceTypeName(source), (unsigned long long)id,
+                (unsigned long long)(addr / blkSize),
+                (unsigned long long)addr, reason);
+    }
+    if (source == PrefetchSourceType::TPL2) {
+        if (id)
+            tailController.onFeedback(id, temporal_tail::Event::Cancelled,
+                                      curCycle());
+        stats.dropped++;
+        return;
+    }
     if (cooperation)
         cooperation->onDrop(id);
     finish(id, FeedbackEvent::Dropped);
@@ -471,25 +948,117 @@ TemporalPrefetcher::prefetchDropped(const DeferredPacket &dpp)
 }
 
 void
-TemporalPrefetcher::resolveLine(bool useful)
+TemporalPrefetcher::onHintFeedback(unsigned source, uint64_t candidate_id,
+                                   HintFeedbackEvent event)
 {
+    if (source == unsigned(PrefetchSourceType::TPL2))
+        tailController.onFeedback(candidate_id, tailFeedbackEvent(event),
+                                  curCycle());
+}
+
+void
+TemporalPrefetcher::resolveLine(bool useful, uint64_t id)
+{
+    const uint64_t cycle = curCycle();
+    const bool paused = monitor.paused(cycle);
     if (useful)
         stats.monitorHits++;
     else
         stats.monitorUnused++;
-    const auto result = monitor.observe(curCycle(), useful);
+    const auto result = monitor.observe(cycle, useful);
+    if (paused) {
+        DPRINTF(TPReplay,
+                "ev=g0_sample cyc=%llu cid=%llu outcome=ignored "
+                "reason=paused roi=%llu\n",
+                (unsigned long long)cycle,
+                (unsigned long long)id,
+                (unsigned long long)feedbackWindow);
+        return;
+    }
+    if (!g0WindowOpen) {
+        g0WindowOpen = true;
+        g0StartCycle = cycle;
+        g0StartWindow = feedbackWindow;
+        g0Hits = 0;
+        g0Unused = 0;
+    }
+    if (useful)
+        ++g0Hits;
+    else
+        ++g0Unused;
+    DPRINTF(TPReplay,
+            "ev=g0_sample cyc=%llu cid=%llu outcome=%s active=%u "
+            "active_unused=%u start=%llu roi=%llu result=%u\n",
+            (unsigned long long)cycle, (unsigned long long)id,
+            useful ? "hit" : "unused",
+            g0Hits + g0Unused, g0Unused,
+            (unsigned long long)g0StartCycle,
+            (unsigned long long)feedbackWindow, unsigned(result));
     if (result == temporal::AccuracyMonitor::None)
         return;
+    const bool crossRoi = g0StartWindow != feedbackWindow;
+    const uint64_t start = g0StartCycle;
+    const unsigned hits = g0Hits;
+    const unsigned unused = g0Unused;
+    g0WindowOpen = false;
+    g0Hits = 0;
+    g0Unused = 0;
     stats.accuracyWindows++;
     if (result == temporal::AccuracyMonitor::Disable) {
         stats.backoffs++;
+        const size_t queueAtTrigger =
+            pfq.size() + pfqMissingTranslation.size();
         // Only TP requests live in this child. Use normal drop callbacks
         // so a cancelled cooperative owner is released exactly once.
+        const DropReason savedReason = dropReason;
+        dropReason = DropReason::Pause;
         const auto dropped = cancelPending([](const auto &) { return true; });
+        dropReason = savedReason;
         stats.backoffDrops += dropped;
+        g0Paused = true;
+        g0RecoveryPending = false;
+        g0PauseUntil = cycle + accuracyBackoffCycles;
+        g0Blocked = 0;
+        DPRINTF(TPReplay,
+                "ev=g0_window cyc=%llu start=%llu end=%llu hit=%u "
+                "unused=%u result=pause cross_roi=%u queue=%llu cancels=%u "
+                "blocked=0 pause_until=%llu roi=%llu\n",
+                (unsigned long long)cycle, (unsigned long long)start,
+                (unsigned long long)cycle, hits, unused, crossRoi,
+                (unsigned long long)queueAtTrigger, dropped,
+                (unsigned long long)g0PauseUntil,
+                (unsigned long long)feedbackWindow);
+        refreshIssueSchedule();
         DPRINTF(TemporalPrefetcher, "TP accuracy backoff, dropped %u\n",
                 dropped);
+    } else {
+        DPRINTF(TPReplay,
+                "ev=g0_window cyc=%llu start=%llu end=%llu hit=%u "
+                "unused=%u result=healthy cross_roi=%u queue=%llu "
+                "cancels=0 blocked=0 roi=%llu\n",
+                (unsigned long long)cycle, (unsigned long long)start,
+                (unsigned long long)cycle, hits, unused, crossRoi,
+                (unsigned long long)(pfq.size() +
+                                     pfqMissingTranslation.size()),
+                (unsigned long long)feedbackWindow);
     }
+}
+
+void
+TemporalPrefetcher::traceG0State()
+{
+    const uint64_t cycle = curCycle();
+    if (!g0Paused || monitor.paused(cycle))
+        return;
+    DPRINTF(TPReplay,
+            "ev=g0_resume tick=%llu cyc=%llu resume_at=%llu blocked=%u "
+            "roi=%llu\n",
+            (unsigned long long)curTick(), (unsigned long long)cycle,
+            (unsigned long long)g0PauseUntil, g0Blocked,
+            (unsigned long long)feedbackWindow);
+    g0Paused = false;
+    g0RecoveryPending = true;
+    g0Blocked = 0;
 }
 
 void
@@ -508,7 +1077,7 @@ TemporalPrefetcher::notifyPrefetchDemandHit(PrefetchSourceType source,
     // Only a satisfied demand clears the cache line's prefetched bit.
     // Cooperative sends have no native record owner but still count here.
     if (!miss)
-        resolveLine(true);
+        resolveLine(true, id);
     const auto it = owners.find(id);
     const bool first = it != owners.end() && !it->second.record.settled();
     if (first && ready)
@@ -612,7 +1181,7 @@ TemporalPrefetcher::prefetchUnused(PrefetchSourceType source, uint64_t id)
 {
     Queued::prefetchUnused(source);
     if (source == PrefetchSourceType::TP) {
-        resolveLine(false);
+        resolveLine(false, id);
         finish(id, FeedbackEvent::Unused, temporal::FeedbackKind::Unused);
     }
 }
@@ -633,6 +1202,15 @@ TemporalPrefetcher::resetStats()
     Queued::resetStats();
     pausedBaseline = monitor.pausedCycles(curCycle());
     ++feedbackWindow;
+    lastTailControl = tailControlCounters(tailController.getStats());
+    DPRINTF(TPReplay,
+            "ev=roi_reset tick=%llu roi=%llu queue=%llu paused=%u "
+            "g0_open=%u g0_start_roi=%llu\n",
+            (unsigned long long)curTick(),
+            (unsigned long long)feedbackWindow,
+            (unsigned long long)(pfq.size() + pfqMissingTranslation.size()),
+            unsigned(g0Paused), unsigned(g0WindowOpen),
+            (unsigned long long)g0StartWindow);
     // Reset the reporting baseline, preserving the learned state and the
     // engine's lifetime counters (which also drive its aging epochs).
     lastDumpCounters = engine.counters;
@@ -649,6 +1227,7 @@ void
 TemporalPrefetcher::preDumpStats()
 {
     Queued::preDumpStats();
+    traceG0State();
     stats.pausedCycles = monitor.pausedCycles(curCycle()) - pausedBaseline;
     const auto &c = engine.counters;
     const auto &pool = engine.recordPools();
@@ -721,6 +1300,15 @@ TemporalPrefetcher::preDumpStats()
         c.rolelessSkipped - lastDumpCounters.rolelessSkipped};
     for (unsigned i = 0; i < roleless.size(); ++i)
         stats.rolelessTraining[i] += roleless[i];
+    const auto tailCounters = tailControlCounters(tailController.getStats());
+    for (unsigned i = 0; i < TailControlMetrics - 2; ++i)
+        stats.tailControl[i] += tailCounters[i] - lastTailControl[i];
+    // The last two entries are current gauges, not per-ROI event counts.
+    stats.tailControl[TailControlMetrics - 2] =
+        tailCounters[TailControlMetrics - 2];
+    stats.tailControl[TailControlMetrics - 1] =
+        tailCounters[TailControlMetrics - 1];
+    lastTailControl = tailCounters;
     lastDumpCounters = c;
     const std::array<statistics::Vector *, 6> vectors = {
         &stats.roleSets, &stats.filterSets, &stats.samplerSets,
