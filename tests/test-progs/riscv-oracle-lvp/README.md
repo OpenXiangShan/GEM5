@@ -1,0 +1,53 @@
+# Per-PC constant Oracle LVP
+
+Use KMHV3 with single-core NEMU DiffTest. For the profiling run, add the
+following options to a normal checkpoint command.
+
+```sh
+--oracle-lvp --oracle-lvp-classes=selective_constant --oracle-lvp-window-size=32
+```
+
+This is also the uniform W32 Oracle control. Strict constant windows at
+32, 64, 128, 256 and 512 use the length of the committed equal-value run
+visible at Rename. These windows always require all values to agree.
+NEMU supplies the correct prediction on every selected instruction.
+
+The separate `m5out/oracle_lvp_windows.csv` includes only retired scalar
+loads. The W512 row counts the baseline. Each smaller row counts only extra
+opportunities with a run length in `[window, 512)`. Sum `trials` only where
+`selected=1` to reproduce `VPpredicted`. Rows for smaller windows overlap.
+`wrong` counts a stale Rename value differing from the committed value.
+`broken` counts windows that no longer qualify just after Commit. These two
+counts can differ when multiple instances of one PC are in flight. A stats
+reset clears counts and preserves committed history and in-flight snapshots.
+
+Generate fixed policies from a completed SPEC06 CI archive. The script pools
+all inputs and slices of each benchmark and writes a JSON map per workload.
+
+```sh
+python3 util/xs_scripts/select_constant_windows.py "$archive" strict32
+python3 util/xs_scripts/select_constant_windows.py "$archive" strict128 --min-window 128
+python3 util/xs_scripts/select_constant_windows.py "$archive" budget32 --match-512
+```
+
+The default policy takes the smallest allowed window with added trials and
+zero failures on both measures. The optional `--match-512` policy needs
+`scipy.optimize.milp`. It maximizes the added dynamic count subject to each
+benchmark's W512 error and break rates on the profiling trace. A benchmark
+without W512 trials uses the zero-failure policy.
+
+To replay, add the following to a normal checkpoint command, replacing the
+path with the chosen policy directory. All unlisted PCs use W512.
+
+```sh
+--oracle-lvp --oracle-lvp-classes=selective_constant --oracle-lvp-window-size=512 --oracle-lvp-pc-windows=/absolute/path/to/strict32
+```
+
+One CSV input and one JSON output file also work for standalone workloads.
+Replay changes timing, so check `wrong` and `broken` again for the selected
+rows. Policies trained on the evaluation slices use hindsight. Their scores
+measure an ideal value supply with a fixed PC gate. They do not include
+learning costs, table conflicts or recovery from wrong constant predictions.
+
+Run the selector checks with `python3 tests/test-progs/riscv-oracle-lvp/test_windows.py`.
+Run the full RISC-V regression with `bash tests/test-progs/riscv-oracle-lvp/run.sh`.
