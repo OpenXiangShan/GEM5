@@ -1099,7 +1099,8 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
                 DPRINTF(PageTableWalkerTwoStage, "twoStageStepWalk(G): need to continue PTW for "
                         "twoStagelevel %d nextRead %#x (base %#x, idx %#x).\n",
                         twoStageLevel, nextRead, PgBase, PgIdx);
-                if ((!isVsatp0Mode) && (!tlbHit)) {
+                // Do not pollute L2TLB during functional walks.
+                if (!functional && !isVsatp0Mode && !tlbHit) {
                     DPRINTF(PageTableWalkerTwoStage, "twoStageStepWalk(G): insert l2tlb\n");
                     int l2_level = twoStageLevel + 1;
                     inl2Entry.gpaddr = gPaddr;
@@ -1191,7 +1192,8 @@ Walker::WalkerState::twoStageStepWalk(PacketPtr &write)
 
             DPRINTF(PageTableWalkerTwoStage, "twoStageStepWalk(G): found the leaf pte.\n");
 
-            if (finishGVA && (!isVsatp0Mode) && (!resultStale)) {
+            // Do not pollute L2TLB during functional walks.
+            if (!functional && finishGVA && !isVsatp0Mode && !resultStale) {
                 int l2_level = twoStageLevel;
                 inl2Entry.gpaddr = entry.gpaddr;
                 inl2Entry.pte = pte;
@@ -1397,7 +1399,8 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
                         gPaddr = gPaddr | (entry.vaddr & PGMASK);
 
                         entry.paddr = (gPaddr >> 12) << 12;
-                        if (!tlbHit) {
+                        // Do not pollute L2TLB during functional walks.
+                        if (!functional && !tlbHit) {
                             int l2_level = level;
                             inl2Entry.gpaddr = gPaddr;
                             inl2Entry.pte = pte;
@@ -1455,7 +1458,7 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
                         idx = ((gPaddr >> shift) & TWO_STAGE_L2_LEVEL_MASK);
                         nextcheck = gPaddr;
 
-                        
+
                         if (!tlbHit) {
                             delete oldRead;
                             oldRead = nullptr;
@@ -1492,7 +1495,8 @@ Walker::WalkerState::twoStageWalk(PacketPtr &write)
                     DPRINTF(PageTableWalkerTwoStage,
                             "twoStageWalk(VS) continue PTW for: gPddr %#x, level: %d (idx_f %d)\n",
                             gPaddr, level, idx_f);
-                    if (!tlbHit) {
+                    // Do not pollute L2TLB during functional walks.
+                    if (!functional && !tlbHit) {
                         int l2_level = level + 1;
                         inl2Entry.gpaddr = gPaddr;
                         inl2Entry.pte = pte;
@@ -1706,52 +1710,74 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                     doEndWalk = true;
                     fault = pageFault(true,false);
                 } else {
-                    inl2Entry.logBytes =
-                        PageShift + ((level + 1) * LEVEL_BITS);
+                    // Do not pollute L2TLB during functional walks.
+                    if (!functional) {
+                        inl2Entry.logBytes =
+                            PageShift + ((level + 1) * LEVEL_BITS);
 
-                    l2_level = level + 1;
-                    inl2Entry.level = l2_level;
+                        l2_level = level + 1;
+                        inl2Entry.level = l2_level;
 
-                    bool has_valid_pte = false;
-                    const int l2_type = L_L2L3 + L2L3CheckLevel - l2_level;
-                    const int ptesPerEntry = l2tlbPtesPerEntry(l2_type);
-                    const int firstPte = ptesPerEntry == 1 ?
-                        (entry.vaddr >> inl2Entry.logBytes) & VADDR_CHOOSE_MASK : 0;
-                    for (l2_i = firstPte; l2_i < firstPte + ptesPerEntry; l2_i++) {
-                        inl2Entry.vaddr = (((entry.vaddr >> ((l2_level * LEVEL_BITS + PageShift + L2TLB_BLK_OFFSET)))
-                                            << L2TLB_BLK_OFFSET) +
-                                           l2_i)
-                                          << ((l2_level * LEVEL_BITS + PageShift));
-                        DPRINTF(PageTableWalker3, "inl2Entry.vaddr %#x entry.vaddr %#x pre %d\n", inl2Entry.vaddr,
-                                entry.vaddr, entry.fromForwardPreReq);
+                        bool has_valid_pte = false;
+                        const int l2_type =
+                            L_L2L3 + L2L3CheckLevel - l2_level;
+                        const int ptesPerEntry = l2tlbPtesPerEntry(l2_type);
+                        const int firstPte = ptesPerEntry == 1 ?
+                            (entry.vaddr >> inl2Entry.logBytes) &
+                                VADDR_CHOOSE_MASK : 0;
+                        for (l2_i = firstPte;
+                             l2_i < firstPte + ptesPerEntry; l2_i++) {
+                            inl2Entry.vaddr =
+                                (((entry.vaddr >> ((l2_level * LEVEL_BITS +
+                                                    PageShift +
+                                                    L2TLB_BLK_OFFSET)))
+                                  << L2TLB_BLK_OFFSET) + l2_i)
+                                << ((l2_level * LEVEL_BITS + PageShift));
+                            DPRINTF(PageTableWalker3,
+                                    "inl2Entry.vaddr %#x entry.vaddr %#x "
+                                    "pre %d\n",
+                                    inl2Entry.vaddr, entry.vaddr,
+                                    entry.fromForwardPreReq);
 
-                        DPRINTF(PageTableWalker3, "no final insert vaddr %#x ppn %#x pte %#x\n", inl2Entry.vaddr,
-                                l2pte.ppn, l2pte);
-                        DPRINTF(PageTableWalker3, "level %d l2_level %d\n", level, l2_level);
+                            DPRINTF(PageTableWalker3,
+                                    "no final insert vaddr %#x ppn %#x "
+                                    "pte %#x\n",
+                                    inl2Entry.vaddr, l2pte.ppn, l2pte);
+                            DPRINTF(PageTableWalker3,
+                                    "level %d l2_level %d\n",
+                                    level, l2_level);
 
-                        l2pte = read->getLE_l2tlb<uint64_t>(l2_i);
-                        inl2Entry.paddr = l2pte.ppn;
-                        inl2Entry.pte = l2pte;
-                        if (l2pte.v) has_valid_pte = true;
+                            l2pte = read->getLE_l2tlb<uint64_t>(l2_i);
+                            inl2Entry.paddr = l2pte.ppn;
+                            inl2Entry.pte = l2pte;
+                            if (l2pte.v)
+                                has_valid_pte = true;
 
-                        if (satp.mode == AddrXlateMode::SV48 && l2_level == 3) {
-                            walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L3, l2_i, false,
-                                                     direct);
-                        } else if (l2_level == 2) {
-                            walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L2, l2_i, false,
-                                                     direct);
+                            if (satp.mode == AddrXlateMode::SV48 &&
+                                l2_level == 3) {
+                                walker->l2tlb->L2TLBInsert(
+                                    inl2Entry.vaddr, inl2Entry, l2_level,
+                                    L_L2L3, l2_i, false, direct);
+                            } else if (l2_level == 2) {
+                                walker->l2tlb->L2TLBInsert(
+                                    inl2Entry.vaddr, inl2Entry, l2_level,
+                                    L_L2L2, l2_i, false, direct);
+                            }
+                            if (l2_level == 1) {
+                                walker->l2tlb->L2TLBInsert(
+                                    inl2Entry.vaddr, inl2Entry, l2_level,
+                                    L_L2L1, l2_i, false, direct);
+                            }
+
+                            if (l2_level == 0) {
+                                panic("l2_level is 0,may be wrong\n");
+                            }
                         }
-                        if (l2_level == 1) {
-                            walker->l2tlb->L2TLBInsert(inl2Entry.vaddr, inl2Entry, l2_level, L_L2L1, l2_i, false,
-                                                     direct);
-                        }
-
-                        if (l2_level == 0) {
-                            panic("l2_level is 0,may be wrong\n");
+                        if (!has_valid_pte) {
+                            panic("stepWalk: entries inserted into l2tlb "
+                                  "should have valid one.\n");
                         }
                     }
-                    if (!has_valid_pte)
-                        panic("stepWalk: entries inserted into l2tlb should have valid one.\n");
 
                     Addr shift = (PageShift + LEVEL_BITS * level);
                     Addr idx_f = (entry.vaddr >> shift) & LEVEL_MASK;
@@ -1978,8 +2004,11 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
                 return fault;
             }
         }
-        walker->retryPtwLevelBlockedStates();
-        walker->retryPtwMissQueue();
+        // Functional walks must not trigger timing PTW retries.
+        if (!functional) {
+            walker->retryPtwLevelBlockedStates();
+            walker->retryPtwMissQueue();
+        }
         RequestPtr request = std::make_shared<Request>(
             nextRead, oldRead->getSize(), flags, walker->requestorId);
         if (nextRead == 0)
