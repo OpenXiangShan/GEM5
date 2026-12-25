@@ -10,6 +10,7 @@ namespace gem5
 {
 
 class BaseCache;
+class MSHR;
 
 // Single RN, four slices. Classic owns the tags, data and coherence state.
 class OpenLLC : public CacheWrapper
@@ -17,6 +18,11 @@ class OpenLLC : public CacheWrapper
   public:
     explicit OpenLLC(const OpenLLCParams &p);
     DrainState drain() override;
+
+    bool prefetchBlocked() const { return pendingPF != nullptr; }
+    void offerPrefetch(PacketPtr pkt);
+    bool deferPrefetch(MSHR *mshr, PacketPtr pkt);
+    void cancelPrefetch(MSHR *mshr);
 
   private:
     static constexpr unsigned Slices = 4;
@@ -27,7 +33,7 @@ class OpenLLC : public CacheWrapper
 
     BaseCache *const cache;
     const Cycles copybackDelay;
-    enum class Kind { Read, Header, Data, Refill };
+    enum class Kind { Read, Stash, Header, Data, Refill };
 
     struct RequestSlot
     {
@@ -44,12 +50,16 @@ class OpenLLC : public CacheWrapper
         Tick release = 0;
         Tick allocate = 0;
         Tick dataReady = 0;
+        bool prefetch = false;
+        MSHR *stash = nullptr;
     };
     struct RefillSlot
     {
         Addr block = 0;
         Tick ready = 0;
         bool issued = false;
+        MSHR *stash = nullptr;
+        PacketPtr data = nullptr;
     };
     struct Slice
     {
@@ -58,7 +68,8 @@ class OpenLLC : public CacheWrapper
         std::array<RefillSlot, 16> refills{};
         unsigned filling = 0;
         unsigned refillPending = 0;
-        unsigned writes = 0;
+        // Non-demand responses retire locally, without a CPU data reply.
+        unsigned timed = 0;
         unsigned valid = 0;
         unsigned pending = 0;
         unsigned occupied = 0;
@@ -83,6 +94,13 @@ class OpenLLC : public CacheWrapper
     EventFunctionWrapper dataEvent;
     bool cacheBlocked = false;
     int retrySlice = -1;
+    PacketPtr pendingPF = nullptr;
+    Tick nextHeader = 0;
+    Tick pfHeaderUntil = 0;
+    bool preferPF = false;
+    bool admitPrefetch();
+    void startPrefetch(const RequestSlot &req, ResponseSlot &resp);
+    void finish(unsigned id);
     Tick nextTxData = 0;
     Tick nextData = 0;
     unsigned outstanding = 0;
@@ -94,7 +112,8 @@ class OpenLLC : public CacheWrapper
     void finishWrite(unsigned id);
     void startWrite(const RequestSlot &req, ResponseSlot &resp);
     bool conflict(const Slice &s, unsigned set);
-    void record(Slice &s, unsigned set, bool refill = false);
+    void record(Slice &s, unsigned set, bool refill = false,
+                bool write = true);
     void issue();
     bool tryIssue(unsigned id, RefillSlot *refill);
     void retry();
@@ -108,6 +127,8 @@ class OpenLLC : public CacheWrapper
         statistics::Scalar wbAccepted, wbIssued, wbDone, headerOnly;
         statistics::Scalar txBeats, txWait, refillIssued, refillPriority;
         statistics::Scalar wbLineRetries, refillFull;
+        statistics::Scalar pfAccepted, pfIssued, pfMiss, pfCanceled;
+        statistics::Scalar pfRefill, pfDone, pfHeaderWait, headerRetries;
         statistics::Histogram latency;
     } stats;
 };

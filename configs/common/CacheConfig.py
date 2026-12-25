@@ -205,6 +205,10 @@ def connect_openllc(system, cpu_port, mem_port):
     if (int(cache.size) != 32 * 1024**2 or int(cache.assoc) != 16
             or int(system.cache_line_size) != 64):
         fatal("OpenLLC requires 32 MiB, 16 ways and 64-byte lines")
+    # Keep all 4 x 16 response slots usable. Classic excludes a demand
+    # reserve and one extra entry from prefetch allocation.
+    if cache.prefetcher != NULL and int(cache.mshrs) == 64:
+        cache.mshrs = 64 + int(cache.demand_mshr_reserve) + 1
     cache.num_slices = -1
     cache.tag_latency = 4
     cache.data_latency = 4

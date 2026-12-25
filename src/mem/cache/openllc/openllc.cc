@@ -14,6 +14,8 @@ OpenLLC::OpenLLC(const OpenLLCParams &p)
       dataEvent([this] { inner_cpu_port.sendRetryResp(); }, name()),
       stats(this)
 {
+    if (cache->prefetcher)
+        cache->openLLC = this;
     fatal_if(copybackDelay < Cycles(2),
              "Copyback data must complete after S4 allocation");
 }
@@ -51,12 +53,134 @@ OpenLLC::Stats::Stats(statistics::Group *parent)
                "NAKs behind same-line evictions"),
       ADD_STAT(refillFull, statistics::units::Count::get(),
                "Refill buffer full waits"),
+      ADD_STAT(pfAccepted, statistics::units::Count::get(),
+               "Stash headers buffered"),
+      ADD_STAT(pfIssued, statistics::units::Count::get(),
+               "Stash headers entering S1"),
+      ADD_STAT(pfMiss, statistics::units::Count::get(),
+               "Stash MSHRs allocated"),
+      ADD_STAT(pfCanceled, statistics::units::Count::get(),
+               "Stashes squashed by upstream snoops"),
+      ADD_STAT(pfRefill, statistics::units::Count::get(),
+               "Stash refills entering S1"),
+      ADD_STAT(pfDone, statistics::units::Count::get(),
+               "Stashes completed excluding squashes"),
+      ADD_STAT(pfHeaderWait, statistics::units::Count::get(),
+               "Blocked stash admission attempts"),
+      ADD_STAT(headerRetries, statistics::units::Count::get(),
+               "Headers retried due to TXREQ arbitration"),
       ADD_STAT(latency, statistics::units::Cycle::get(), "Read accept to return")
 {
     accepted.init(Slices);
     issued.init(Slices);
     completed.init(Slices);
     latency.init(32);
+}
+
+void
+OpenLLC::offerPrefetch(PacketPtr pkt)
+{
+    assert(!pendingPF && pkt->cmd == MemCmd::HardPFReq);
+    pendingPF = pkt;
+    ++outstanding;
+    if (!admitPrefetch())
+        wake();
+}
+
+bool
+OpenLLC::admitPrefetch()
+{
+    const Addr block = pendingPF->getBlockAddr(64);
+    const unsigned id = sliceOf(block);
+    auto &s = slices[id];
+    const unsigned free = s.freeRequests();
+    if (!free || curTick() < nextHeader ||
+        (retrySlice >= 0 && !preferPF && !cacheBlocked &&
+         slices[retrySlice].freeRequests())) {
+        ++stats.pfHeaderWait;
+        preferPF = true;
+        return false;
+    }
+    const unsigned slot = __builtin_ctz(free);
+    s.requests[slot] = {pendingPF, curTick(), block, Kind::Stash};
+    s.valid |= 1u << slot;
+    pendingPF = nullptr;
+    pfHeaderUntil = nextHeader = nextCycle();
+    preferPF = false;
+    ++stats.pfAccepted;
+    DPRINTF(OpenLLC, "pfAccept %#x slice=%u\n", block, id);
+    wake();
+    return true;
+}
+
+void
+OpenLLC::startPrefetch(const RequestSlot &req, ResponseSlot &resp)
+{
+    ++stats.pfIssued;
+    // Tag and MSHR checks consume S1 even if Classic suppresses the
+    // request. A stash header does not write the client directory.
+    bool hit = false;
+    resp.stash = cache->handlePrefetch(req.pkt, hit, clockEdge(Cycles(4)));
+    resp.pkt = nullptr;
+    DPRINTF(OpenLLC, "pfIssue %#x miss=%d hit=%d\n", req.block,
+            resp.stash != nullptr, hit);
+    if (resp.stash) {
+        ++stats.pfMiss;
+        resp.allocate = clockEdge(Cycles(3));
+        resp.release = resp.dataReady = MaxTick;
+        wake(resp.allocate);
+    } else {
+        resp.release = clockEdge(Cycles(5));
+        wake(resp.release);
+    }
+}
+
+bool
+OpenLLC::deferPrefetch(MSHR *mshr, PacketPtr pkt)
+{
+    if (!mshr)
+        return false;
+    auto &s = slices[sliceOf(mshr->blkAddr)];
+    for (unsigned bits = s.filling; bits; bits &= bits - 1) {
+        auto &r = s.refills[__builtin_ctz(bits)];
+        if (r.stash != mshr)
+            continue;
+        assert(!r.data && !r.issued);
+        r.data = pkt;
+        // Account for the final data beat and the next arbitration edge.
+        r.ready = clockEdge(Cycles(2));
+        wake(r.ready);
+        DPRINTF(OpenLLC, "pfData %#x\n", r.block);
+        return true;
+    }
+    return false;
+}
+
+void
+OpenLLC::cancelPrefetch(MSHR *mshr)
+{
+    // An upstream snoop can squash a prefetch after MSHR allocation.
+    const unsigned id = sliceOf(mshr->blkAddr);
+    auto &s = slices[id];
+    for (unsigned bits = s.filling; bits; bits &= bits - 1) {
+        const auto &r = s.refills[__builtin_ctz(bits)];
+        if (r.stash == mshr) {
+            assert(!r.data);
+            s.filling &= ~(bits & -bits);
+            for (unsigned slots = s.timed; slots; slots &= slots - 1) {
+                auto &resp = s.responses[__builtin_ctz(slots)];
+                if (resp.stash == mshr) {
+                    s.timed &= ~(slots & -slots);
+                    s.occupied &= ~(slots & -slots);
+                    ++stats.pfCanceled;
+                    finish(id);
+                    wake();
+                    return;
+                }
+            }
+            panic("Missing stash response");
+        }
+    }
 }
 
 unsigned
@@ -83,27 +207,44 @@ OpenLLC::cpuSidePortRecvTimingReq(PacketPtr pkt)
         !pkt->req->isCacheMaintenance();
     const bool eviction = pkt->isWriteback() || cmd == MemCmd::CleanEvict;
 
+    // The upper XBar already serializes ordinary headers. Its local
+    // prefetch peer alternates with a retried header under contention.
+    const bool pf_turn = pendingPF && preferPF &&
+        slices[sliceOf(pendingPF->getAddr())].freeRequests();
+    if ((demand || eviction) && (curTick() < pfHeaderUntil || pf_turn)) {
+        ++stats.headerRetries;
+        retrySlice = id;
+        if (!retryEvent.scheduled())
+            schedule(retryEvent, nextCycle());
+        return false;
+    }
+
     // Classic takes ownership of evictions immediately for functional and
     // snoop visibility. Never let a later request observe that early update.
     for (unsigned bits = s.valid; bits; bits &= bits - 1) {
         const auto &older = s.requests[__builtin_ctz(bits)];
-        if (older.block == block && (!demand || older.kind != Kind::Read)) {
-            if (older.kind != Kind::Read)
+        if (older.block == block && (!demand ||
+            (older.kind != Kind::Read && older.kind != Kind::Stash))) {
+            if (older.kind != Kind::Read && older.kind != Kind::Stash)
                 ++stats.wbLineRetries;
             retrySlice = id;
             return false;
         }
     }
-    for (unsigned bits = s.writes; bits; bits &= bits - 1) {
-        if (s.responses[__builtin_ctz(bits)].block == block) {
-            ++stats.wbLineRetries;
+    for (unsigned bits = s.timed; bits; bits &= bits - 1) {
+        const auto &resp = s.responses[__builtin_ctz(bits)];
+        if (resp.block == block && !(demand && resp.prefetch)) {
+            if (!resp.prefetch)
+                ++stats.wbLineRetries;
             retrySlice = id;
             return false;
         }
     }
     for (unsigned bits = s.filling; bits; bits &= bits - 1) {
-        if (s.refills[__builtin_ctz(bits)].block == block) {
-            ++stats.wbLineRetries;
+        const auto &r = s.refills[__builtin_ctz(bits)];
+        if (r.block == block && !(demand && r.stash)) {
+            if (!r.stash)
+                ++stats.wbLineRetries;
             retrySlice = id;
             return false;
         }
@@ -136,6 +277,7 @@ OpenLLC::cpuSidePortRecvTimingReq(PacketPtr pkt)
             return true;
         pkt = nullptr;
     }
+    nextHeader = nextCycle();
     const unsigned index = __builtin_ctz(free);
     s.requests[index] = {pkt, curTick(), block, kind};
     s.valid |= 1u << index;
@@ -191,6 +333,12 @@ void
 OpenLLC::finishWrite(unsigned id)
 {
     ++stats.wbDone;
+    finish(id);
+}
+
+void
+OpenLLC::finish(unsigned id)
+{
     if (retrySlice == id && !retryEvent.scheduled())
         schedule(retryEvent, nextCycle());
     if (--outstanding == 0 && drainState() == DrainState::Draining)
@@ -212,6 +360,13 @@ void
 OpenLLC::issue()
 {
     bool again = false;
+    if (pendingPF) {
+        if (admitPrefetch()) {
+            cache->schedMemSideSendEvent(nextCycle());
+        } else {
+            again = slices[sliceOf(pendingPF->getAddr())].freeRequests();
+        }
+    }
     Tick next = MaxTick;
     for (unsigned id = 0; id < Slices; ++id) {
         auto &s = slices[id];
@@ -222,12 +377,21 @@ OpenLLC::issue()
                 next = std::min(next, r.ready);
             } else if (r.issued) {
                 s.filling &= ~(bits & -bits);
-                finishWrite(id);
+                if (r.stash) {
+                    // Remove the reservation first so the callback can
+                    // install the line without re-entering the pipeline.
+                    assert(r.data);
+                    cache->recvTimingResp(r.data);
+                    ++stats.pfDone;
+                    finish(id);
+                } else {
+                    finishWrite(id);
+                }
             } else {
                 ready |= bits & -bits;
             }
         }
-        for (unsigned bits = s.writes; bits; bits &= bits - 1) {
+        for (unsigned bits = s.timed; bits; bits &= bits - 1) {
             auto &resp = s.responses[__builtin_ctz(bits)];
             if (resp.allocate && resp.allocate <= curTick()) {
                 // RefillUnit takes the lowest free slot at S4, after
@@ -235,7 +399,8 @@ OpenLLC::issue()
                 const unsigned slot = __builtin_ctz(~s.filling);
                 assert(slot < s.refills.size());
                 s.filling |= 1u << slot;
-                s.refills[slot] = {resp.block, resp.dataReady, false};
+                s.refills[slot] = {resp.block, resp.dataReady, false,
+                                   resp.stash};
                 resp.allocate = 0;
                 next = std::min(next, resp.dataReady);
             }
@@ -244,10 +409,16 @@ OpenLLC::issue()
                 next = std::min(next, due);
                 continue;
             }
-            s.writes &= ~(bits & -bits);
+            s.timed &= ~(bits & -bits);
             s.occupied &= ~(bits & -bits);
-            if (!resp.dataReady)
-                finishWrite(id);
+            if (!resp.dataReady) {
+                if (resp.prefetch) {
+                    ++stats.pfDone;
+                    finish(id);
+                } else {
+                    finishWrite(id);
+                }
+            }
         }
         RefillSlot *candidate = nullptr;
         if (ready)
@@ -307,10 +478,10 @@ OpenLLC::conflict(const Slice &s, unsigned set)
 }
 
 void
-OpenLLC::record(Slice &s, unsigned set, bool refill)
+OpenLLC::record(Slice &s, unsigned set, bool refill, bool write)
 {
     s.history[curCycle() % 3] = {
-        clockEdge(Cycles(2)), clockEdge(Cycles(4)), set, refill};
+        write ? clockEdge(Cycles(2)) : 0, clockEdge(Cycles(4)), set, refill};
 }
 
 bool
@@ -333,10 +504,23 @@ OpenLLC::tryIssue(unsigned id, RefillSlot *refill)
         refill->issued = true;
         refill->ready = clockEdge(Cycles(2));
         wake(refill->ready);
-        ++stats.refillIssued;
+        if (refill->stash) {
+            ++stats.pfRefill;
+            for (unsigned slots = s.timed; slots; slots &= slots - 1) {
+                auto &resp = s.responses[__builtin_ctz(slots)];
+                if (resp.stash == refill->stash) {
+                    resp.release = nextCycle();
+                    wake(resp.release);
+                    break;
+                }
+            }
+        } else {
+            ++stats.refillIssued;
+        }
         if (eligible)
             ++stats.refillPriority;
-        DPRINTF(OpenLLC, "refill %#x slice=%u headers=%#x\n",
+        DPRINTF(OpenLLC, "%s %#x slice=%u headers=%#x\n",
+                refill->stash ? "pfRefill" : "refill",
                 refill->block, id, eligible);
         return true;
     }
@@ -377,6 +561,10 @@ OpenLLC::tryIssue(unsigned id, RefillSlot *refill)
         }
     }
 
+    // A queued prefetch can outlive the MSHR capacity check at dequeue.
+    if (req.kind == Kind::Stash && !cache->canPrefetch())
+        return true;
+
     // Bus header delay is paid exactly once, inside Classic.
     if (req.kind == Kind::Read && !inner_cpu_port.sendTimingReq(req.pkt)) {
         ++stats.cacheRetries;
@@ -386,9 +574,13 @@ OpenLLC::tryIssue(unsigned id, RefillSlot *refill)
     const unsigned slot = __builtin_ctz(~s.occupied);
     s.occupied |= 1u << slot;
     s.responses[slot] = {req.pkt, block, req.accepted};
-    record(s, set);
-    if (req.kind != Kind::Read) {
-        s.writes |= 1u << slot;
+    record(s, set, false, req.kind != Kind::Stash);
+    if (req.kind == Kind::Stash) {
+        s.timed |= 1u << slot;
+        s.responses[slot].prefetch = true;
+        startPrefetch(req, s.responses[slot]);
+    } else if (req.kind != Kind::Read) {
+        s.timed |= 1u << slot;
         startWrite(req, s.responses[slot]);
     } else {
         ++stats.issued[id];

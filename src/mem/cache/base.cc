@@ -70,6 +70,7 @@
 #include "debug/TagReadFail.hh"
 #include "mem/cache/compressors/base.hh"
 #include "mem/cache/mshr.hh"
+#include "mem/cache/openllc/openllc.hh"
 #include "mem/cache/prefetch/associative_set_impl.hh"
 #include "mem/cache/queue_entry.hh"
 #include "mem/cache/tags/compressed_tags.hh"
@@ -1056,7 +1057,7 @@ BaseCache::registerDcacheMainPipeLSQ(o3::LSQ *lsq)
 }
 
 MSHR *
-BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
+BaseCache::handlePrefetch(PacketPtr pkt, bool &hit, Tick ready)
 {
     std::unique_ptr<Packet> packet(pkt);
     const bool main_pipe = usesDcachePrefetchMainPipe();
@@ -1105,6 +1106,12 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit)
             main_pipe ? "MainPipe" : "Classic", addr);
     assert(pkt->req->requestorId() < system->maxRequestors());
     stats.cmdStats(pkt).mshrMisses[pkt->req->requestorId()]++;
+    // A wrapper may issue outside the send arbiter after a tag lookup.
+    if (ready) {
+        MSHR *mshr = allocateMissBuffer(packet.release(), ready, false);
+        schedMemSideSendEvent(ready);
+        return mshr;
+    }
     // S2 is outside the send arbiter, so schedule the outbound request.
     return allocateMissBuffer(packet.release(),
                               main_pipe ? clockEdge() : curTick(), main_pipe);
@@ -1157,6 +1164,10 @@ void
 BaseCache::recvTimingResp(PacketPtr pkt)
 {
     assert(pkt->isResponse());
+
+    if (openLLC && openLLC->deferPrefetch(
+            dynamic_cast<MSHR *>(pkt->senderState), pkt))
+        return;
 
     stats.bytesRecv += pkt->getSize();
 
@@ -1308,6 +1319,9 @@ BaseCache::recvTimingResp(PacketPtr pkt)
                     PrefetchSourceType::PF_NONE,
                 &dcache_refill_need_data_read);
             assert(blk != nullptr);
+            // OpenLLC already waited for both beats and the S3 write.
+            if (openLLC && pure_prefetch_fill)
+                blk->setWhenReady(curTick());
             if (prefetcher) {
                 prefetcher->notifyCachelineRefill(pkt->getAddr(), pkt->isSecure());
             }
@@ -1819,6 +1833,7 @@ BaseCache::getNextQueueEntry()
     // fall through... no pending requests.  Try a prefetch.
     assert(!miss_mshr && !wq_entry);
     if (!partitioned_l1i && prefetcher && !usesDcachePrefetchMainPipe() &&
+        (!openLLC || !openLLC->prefetchBlocked()) &&
         canPrefetch() && !isPrefetchIssueBlocked()) {
         PacketPtr pkt = nullptr;
         if (cacheLevel != 1) {
@@ -1830,6 +1845,10 @@ BaseCache::getNextQueueEntry()
                 ++stats.prefetchTagReadFails;
         }
         if (pkt) {
+            if (openLLC) {
+                openLLC->offerPrefetch(pkt);
+                return nullptr;
+            }
             bool hit = false;
             if (auto *mshr = handlePrefetch(pkt, hit))
                 return mshr;
@@ -3023,7 +3042,8 @@ BaseCache::nextQueueReadyTime() const
     // Will signal once enoguh MSHRs are deallocated
     if (prefetcher && !usesDcachePrefetchMainPipe() &&
         canPrefetch() &&
-        !isPrefetchIssueBlocked()) {
+        !isPrefetchIssueBlocked() &&
+        (!openLLC || !openLLC->prefetchBlocked())) {
         nextReady = std::min(nextReady, nextPrefetchReadyTime());
     }
 
