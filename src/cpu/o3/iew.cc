@@ -2382,6 +2382,23 @@ IEW::SquashCheckAfterExe(DynInstPtr inst)
             // If incorrect, then signal the ROB that it must be squashed.
             squashDueToBranch(inst, tid);
 
+            if (ldstQueue.violation(tid)) {
+                assert(inst->isMemRef());
+                // Drain any younger load violation flagged by this same
+                // mispredicted memory instruction; squashDueToBranch() (or an
+                // older pending squash) already covers violator.
+                [[maybe_unused]] DynInstPtr violator =
+                    ldstQueue.getMemDepViolator(tid);
+                assert(violator->seqNum > inst->seqNum);
+                assert(toCommit->squashedSeqNum[tid] < violator->seqNum);
+
+                DPRINTF(IEW, "LDSTQ violation [sn:%lli] from mispredicted "
+                        "inst [sn:%lli] covered by squash\n",
+                        violator->seqNum, inst->seqNum);
+
+                ++iewStats.memOrderViolationEvents;
+            }
+
             ppMispredict->notify(inst);
 
             if (inst->readPredTaken()) {
