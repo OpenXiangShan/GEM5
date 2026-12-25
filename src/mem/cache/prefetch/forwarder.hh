@@ -53,6 +53,8 @@ class PrefetcherForwarder : public Base
                   const uint8_t *data, unsigned size) override
     { if (real_pf) real_pf->hintData(hint, demand, data, size); }
     void notifyFill(const PacketPtr &pkt) override;
+    icp::Controller *correlationObserver() override
+    { return real_pf ? real_pf->correlationObserver() : nullptr; }
     void coreDirectAddrNotify(const PacketPtr &pkt) override;
     bool hasHintDownStream() const override;
     void nofityHitToDownStream(const PacketPtr &pkt) override;

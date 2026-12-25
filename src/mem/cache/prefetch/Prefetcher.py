@@ -1191,6 +1191,32 @@ class XSCompositePrefetcher(QueuedPrefetcher):
     cxx_class = 'gem5::prefetch::XSCompositePrefetcher'
     cxx_header = 'mem/cache/prefetch/sms.hh'
 
+    icp_cpu = Param.BaseCPU(NULL, "Retirement probe for instruction correlation")
+    icp_mode = Param.Unsigned(0, "0: disabled, 1: instruction correlation")
+    icp_epoch = Param.Unsigned(2048, "Miss or first-use samples per epoch")
+    icp_min_miss = Param.Unsigned(4, "Minimum misses for successor PCs")
+    icp_attempts = Param.Unsigned(8, "Tree attempts per PC and epoch")
+    icp_degree = Param.Unsigned(8, "Maximum predictions per line response")
+    icp_paths = Param.Unsigned(7, "Trigger mask: L1 PF=1, L2 PF=2, demand=4")
+    icp_min_accuracy = Param.Percent(0, "Minimum shadow match rate, 0 disables feedback")
+    icp_skip_covered = Param.Bool(False, "Skip recent XS stream, stride and refill lines")
+    icp_lookahead = Param.Unsigned(0, "Extra exact-offset dependent load hops")
+    icp_destination = Param.Unsigned(0, "Demand target: 0 for LLC, 1 for L1, 2 for L2")
+    icp_hit_replay = Param.Bool(False, "Replay exact-width L1 load hits")
+    icp_pf_policy = Param.Unsigned(
+        0, "Prefetch origins: 0 all, 1 exclude CDP, 2 stream/stride only"
+    )
+    icp_cdp_policy = Param.Unsigned(
+        0, "Trained pointer producers: trim CDP extensions=1, select fields=2"
+    )
+    icp_demand_levels = Param.Unsigned(3, "Demand replay mask: L1=1, L2=2")
+    icp_min_density = Param.Percent(
+        0, "Minimum predictions per 100 sampled L1 accesses, 0 disables"
+    )
+    icp_float_leaves = Param.Bool(False, "Allow scalar float load successors")
+    icp_dense_indices = Param.Bool(False, "Detect dense 4-byte index arrays")
+    icp_feedback_pf_only = Param.Bool(False, "Apply feedback only to PF triggers")
+
     use_virtual_addresses = True
     prefetch_on_pf_hit = True
     on_read = True
