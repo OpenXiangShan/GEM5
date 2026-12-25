@@ -1128,6 +1128,11 @@ Cache::cleanEvictBlk(CacheBlk *blk)
 
     if (blk->isSecure())
         req->setFlags(Request::SECURE);
+    if (isReadOnly) {
+        // Tag read-only L1I clean evictions so downstream replacement
+        // policies can ignore them (TileLink-UL ICache has no Channel C).
+        req->setFlags(Request::INST_FETCH);
+    }
 
     req->taskId(blk->getTaskId());
     req->setXsMetadata(blk->getXsMetadata());
