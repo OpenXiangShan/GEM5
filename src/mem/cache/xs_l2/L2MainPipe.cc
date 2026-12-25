@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstdint>
 
-#include "PipelineResources.hh"
 #include "base/trace.hh"
 #include "debug/L2MainPipe.hh"
 #include "mem/cache/xs_l2/L2CacheSlice.hh"
@@ -28,7 +27,8 @@ L2MainPipe::L2MainPipe(L2CacheSlice* _owner, unsigned depth)
                                                  PipelineResources::GrantBuf;
     taskResourceMap[TaskSource::L3Snoop]       = PipelineResources::DirRead;
     taskResourceMap[TaskSource::L2MSHRGrant]   = PipelineResources::DirRead  |
-                                                 PipelineResources::DataRead |
+                                                 PipelineResources::DirWrite |
+                                                 PipelineResources::DataWrite |
                                                  PipelineResources::GrantBuf;
     taskResourceMap[TaskSource::L2MSHRRelease] = PipelineResources::DataWrite;
     taskResourceMap[TaskSource::L2PF]          = PipelineResources::DirRead;
@@ -41,7 +41,7 @@ L2MainPipe::getDirWriteStage() const
     return owner->pipeDirWriteStage - 1;
 }
 
-inline PipelineResources
+PipelineResources
 L2MainPipe::getPipelineResources(PacketPtr pkt, TaskSource source) const
 {
     return taskResourceMap.at(source) | getExtraResources(pkt, source);
@@ -74,18 +74,24 @@ PipelineResources
 L2MainPipe::getExtraResources(PacketPtr pkt, TaskSource source) const
 {
     PipelineResources extra = PipelineResources::Free;
+    if (source == TaskSource::L2MSHRGrant) {
+        return extra;
+    }
     bool hit = owner->cache_accessor->findBlock(pkt->getAddr(), pkt->isSecure()) != nullptr;
-    if (source == TaskSource::L1MSHR) {
-        // acquire from L1 should write directory when hit in L2
-        if (hit) {
+    if (source == TaskSource::L1MSHR && hit) {
+        // Read-only clients issue Get rather than Acquire. Classic packets
+        // do not carry a TileLink opcode, so use the available request flags.
+        const bool get = pkt->cmd == MemCmd::ReadCleanReq ||
+                         pkt->req->isInstFetch() || pkt->req->isPTWalk();
+        if (!get) {
             extra |= PipelineResources::DirWrite;
-
-            // upgrade req does not need data sram reading
-            // otherwise, the req should read from data sram
-            if (!pkt->isUpgrade()) {
-                extra |= PipelineResources::DataRead;
-            }
         }
+        if (!pkt->isUpgrade()) {
+            extra |= PipelineResources::DataRead;
+        }
+    } else if (source == TaskSource::L2PF && hit) {
+        // A Hint hit updates the DRRIP state in the directory bank.
+        extra |= PipelineResources::DirWrite;
     } else if (source == TaskSource::L3Snoop) {
         // snoop should write directory and read data sram when hit in L2
         if (hit) {
@@ -96,25 +102,13 @@ L2MainPipe::getExtraResources(PacketPtr pkt, TaskSource source) const
 }
 
 bool
-L2MainPipe::hasMCP2Stall(PipelineResources resource, PacketPtr pkt) const
+L2MainPipe::hasMCP2Stall(TaskSource source, Addr addr) const
 {
-    // Data is multi cycle path 2,
-    // so if last cycle needs to read or write data,
-    // this cycle is not available to read or write data
-    // With DataSram banking: only stall if accessing the same bank
-    bool stall = false;
-    if (resource & (PipelineResources::DataRead | PipelineResources::DataWrite)) {
-        bool prevCycleHasDataAccess = (scoreboardResources[1] &
-                                      (PipelineResources::DataRead |
-                                       PipelineResources::DataWrite)) != 0;
-        if (prevCycleHasDataAccess) {
-            // Check if accessing the same DataSram bank
-            bool sameBank = owner->getDataBankIdx(pkt->getAddr()) ==
-                            owner->getDataBankIdx(scoreboardTasks[1].addr);
-            stall |= sameBank;
-        }
-    }
-    return stall;
+    // Only A-channel Hints (L2PF) bypass MCP2 on either side of a pair.
+    const auto &prev = scoreboardTasks[1];
+    return prev.source != TaskSource::NoWhere &&
+           prev.source != TaskSource::L2PF && source != TaskSource::L2PF &&
+           owner->getDataBankIdx(addr) == owner->getDataBankIdx(prev.addr);
 }
 
 bool
@@ -135,12 +129,6 @@ L2MainPipe::hasDirSramStall(PipelineResources resource, PacketPtr pkt) const
 }
 
 bool
-L2MainPipe::isResourceAvailable(PipelineResources resource, PacketPtr pkt) const
-{
-    return !hasMCP2Stall(resource, pkt) && !hasDirSramStall(resource, pkt);
-}
-
-bool
 L2MainPipe::setBlockByDir(PacketPtr pkt, TaskSource source) const
 {
     if (source == TaskSource::L1MSHR) {
@@ -156,9 +144,9 @@ L2MainPipe::setBlockByDir(PacketPtr pkt, TaskSource source) const
 }
 
 bool
-L2MainPipe::isTaskAvailable(PacketPtr pkt, TaskSource source) const
+L2MainPipe::isTaskAvailable(PacketPtr pkt, TaskSource source,
+                            PipelineResources resources) const
 {
-    PipelineResources resources = getPipelineResources(pkt, source);
     bool setBlock = setBlockByDir(pkt, source);
     if (owner->dirReadBypass) {
         bool sameSet = owner->getSetIdx(pkt->getAddr()) == owner->getSetIdx(scoreboardTasks[getDirWriteStage()].addr);
@@ -168,8 +156,10 @@ L2MainPipe::isTaskAvailable(PacketPtr pkt, TaskSource source) const
         }
         setBlock = false;
     }
-    bool available = (scoreboardTasks[0].source == TaskSource::NoWhere) && !setBlock &&
-                     isResourceAvailable(resources, pkt);
+    const bool mcp2Stall = hasMCP2Stall(source, pkt->getAddr());
+    const bool dirStall = hasDirSramStall(resources, pkt);
+    const bool available = scoreboardTasks[0].source == TaskSource::NoWhere &&
+                           !setBlock && !mcp2Stall && !dirStall;
 
     // record stats
     if (source == TaskSource::L1MSHR) {
@@ -179,10 +169,10 @@ L2MainPipe::isTaskAvailable(PacketPtr pkt, TaskSource source) const
         if (setBlock) {
             owner->stats.l1ReqPipeSetConflict++;
         }
-        if (hasMCP2Stall(resources, pkt)) {
+        if (mcp2Stall) {
             owner->stats.l1ReqPipeMCP2Stall++;
         }
-        if (hasDirSramStall(resources, pkt)) {
+        if (dirStall) {
             owner->stats.l1ReqPipeDirSramStall++;
         }
     }
@@ -190,12 +180,13 @@ L2MainPipe::isTaskAvailable(PacketPtr pkt, TaskSource source) const
 }
 
 void
-L2MainPipe::buildTask(PacketPtr pkt, TaskSource source)
+L2MainPipe::buildTask(Addr addr, TaskSource source, PipelineResources resources,
+                      PacketPtr grant)
 {
     scoreboardTasks[0].source = source;
-    scoreboardTasks[0].pkt = pkt;
-    scoreboardTasks[0].addr = pkt->getAddr();
-    scoreboardResources[0] |= getPipelineResources(pkt, source);
+    scoreboardTasks[0].pkt = grant;
+    scoreboardTasks[0].addr = addr;
+    scoreboardResources[0] = resources;
 }
 
 void

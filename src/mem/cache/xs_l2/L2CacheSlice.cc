@@ -114,13 +114,16 @@ L2CacheSlice::processResponses()
 
     PacketPtr pkt = ready_responses.empty() ? nullptr : ready_responses.front();
 
-    // we want to build a L2 MSHR grant task
+    const auto resources = pkt ?
+        mainPipe.getPipelineResources(pkt, TaskSource::L2MSHRGrant) :
+        PipelineResources::Free;
     if (pkt &&
         reqArb.arbitrate(TaskSource::L2MSHRGrant, curCycle()) &&
-        mainPipe.isTaskAvailable(pkt, TaskSource::L2MSHRGrant))
+        mainPipe.isTaskAvailable(pkt, TaskSource::L2MSHRGrant, resources))
     {
         DPRINTF(L2CacheSlice, "Building L2 MSHR grant task for addr: %#x\n", pkt->getAddr());
-        mainPipe.buildTask(pkt, TaskSource::L2MSHRGrant);
+        mainPipe.buildTask(pkt->getAddr(), TaskSource::L2MSHRGrant,
+                           resources, pkt);
         scheduleTickMainPipe();
         ready_responses.pop_front();
     }
@@ -270,21 +273,21 @@ L2CacheSlice::trySendFromBuffer()
 bool
 L2CacheSlice::innerCpuPortSendTimingReq(PacketPtr pkt, TaskSource source)
 {
-    if (reqArb.arbitrate(source, curCycle()) &&
-        mainPipe.isTaskAvailable(pkt, source))
-    {
-        DPRINTF(L2CacheSlice, "Request arbitration succeeded, sending request to inner cache\n");
-        bool success = CacheWrapper::cpuSidePortRecvTimingReq(pkt);
-        if (success) {
-            mainPipe.buildTask(pkt, source);
-            scheduleTickMainPipe();
+    // Snapshot before the cache can allocate a block or consume the packet.
+    const Addr addr = pkt->getAddr();
+    if (reqArb.arbitrate(source, curCycle())) {
+        const auto resources = mainPipe.getPipelineResources(pkt, source);
+        if (mainPipe.isTaskAvailable(pkt, source, resources)) {
+            bool success = CacheWrapper::cpuSidePortRecvTimingReq(pkt);
+            if (success) {
+                mainPipe.buildTask(addr, source, resources);
+                scheduleTickMainPipe();
+            }
+            return success;
         }
-        return success;
-    } else {
-        DPRINTF(L2CacheSlice, "Request arbitration failed, scheduling retry event\n");
-        schedule(arbFailRetryEvent, nextCycle());
-        return false;
     }
+    schedule(arbFailRetryEvent, nextCycle());
+    return false;
 }
 
 } // namespace gem5
