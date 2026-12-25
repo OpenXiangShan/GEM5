@@ -105,8 +105,6 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
       iewToCommitDelay(params.iewToCommitDelay),
       wbWidth(params.wbWidth),
       vectorMemCompletionDelay(params.vectorMemCompletionDelay),
-      smtLQBorrowDonorHoldCycles(params.smtLQBorrowDonorHoldCycles),
-      smtSQBorrowDonorHoldCycles(params.smtSQBorrowDonorHoldCycles),
       lsqBorrowDonorSkipRenameGate(params.lsqBorrowDonorSkipRenameGate),
       enableStoreSetTrain(params.enable_storeSet_train),
       mdpViolationAtCommit(params.mdp_violation_timing == "atCommit"),
@@ -149,8 +147,6 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         fetchRedirect[tid] = false;
         serializeOnNextInst[tid] = false;
-        lqBorrowingDonorCycles[tid] = 0;
-        sqBorrowingDonorCycles[tid] = 0;
     }
 
     assert(renameToIEWDelay == 1);
@@ -903,8 +899,6 @@ IEW::takeOverFrom()
 
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         fetchRedirect[tid] = false;
-        lqBorrowingDonorCycles[tid] = 0;
-        sqBorrowingDonorCycles[tid] = 0;
     }
 
     updateLSQNextCycle = false;
@@ -2791,50 +2785,16 @@ IEW::tick()
     scheduler->tick();
     ldstQueue.tick();
 
-    // Update LSQ borrowing donor status for LQ and SQ.
-    // A thread becomes a donor if it has no buffered rename instructions and
-    // was stalled last cycle. The stall reasons are read from prevIewInfo
-    // (getWire(-1) of IEW's own slot): toFetch is the current-cycle write
-    // port whose iewInfo is written later by dispatchInsts(), so reading it
-    // here would always observe NoStall. Hold cycles provide hysteresis to
-    // avoid frequent donor state transitions, mirroring the ROB donor logic
-    // in Commit::tick().
+    // Gate on buffered Rename work before accepting this cycle's bundle.
+    // dispatchInsts() writes the current wire later, so read last cycle's.
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        bool has_buffered_rename =
+        const bool gated =
             !lsqBorrowDonorSkipRenameGate && !fixedbuffer[tid].empty();
-
-        bool lq_donor = false;
-        bool sq_donor = false;
-        if (has_buffered_rename) {
-            // The thread still has rename instructions buffered and will
-            // keep consuming LQ/SQ entries; drop any pending donor marking.
-            lqBorrowingDonorCycles[tid] = 0;
-            sqBorrowingDonorCycles[tid] = 0;
-        } else {
-            // For LQ: determine if thread should be a donor
-            lq_donor = smtHasBorrowThrottleLQStall(prevIewInfo->iewInfo[tid]);
-            if (lq_donor) {
-                lqBorrowingDonorCycles[tid] = smtLQBorrowDonorHoldCycles;
-            } else if (lqBorrowingDonorCycles[tid] > 0) {
-                --lqBorrowingDonorCycles[tid];
-            }
-            lq_donor = lqBorrowingDonorCycles[tid] > 0;
-
-            // For SQ: determine if thread should be a donor
-            sq_donor = smtHasBorrowThrottleSQStall(prevIewInfo->iewInfo[tid]);
-            if (sq_donor) {
-                sqBorrowingDonorCycles[tid] = smtSQBorrowDonorHoldCycles;
-            } else if (sqBorrowingDonorCycles[tid] > 0) {
-                --sqBorrowingDonorCycles[tid];
-            }
-            sq_donor = sqBorrowingDonorCycles[tid] > 0;
-        }
-
-        ldstQueue.setLQBorrowingDonor(tid, lq_donor);
-        ldstQueue.setSQBorrowingDonor(tid, sq_donor);
+        const auto &info = prevIewInfo->iewInfo[tid];
+        ldstQueue.updateBorrowing(tid, gated,
+            !gated && smtHasBorrowThrottleLQStall(info),
+            !gated && smtHasBorrowThrottleSQStall(info));
     }
-
-    // Add borrowing state hold cycle for LSQ
     ldstQueue.addBorrowingStateHoldCycle();
 
     // dispatch
