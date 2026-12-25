@@ -408,6 +408,7 @@ namespace RiscvISA
         bool reservePtwLevel(WalkerState *state, int level);
         void releasePtwLevel(WalkerState *state);
         void retryPtwLevelBlockedStates();
+        bool shouldDeferNextline() const;
         bool ptwMissQueueHintMatch(const MissQueueEntry &entry,
                                    const TlbEntry &refill_entry,
                                    uint8_t translateMode) const;
@@ -461,7 +462,7 @@ namespace RiscvISA
             l2tlb = _l2tlb;
         }
 
-        using Params = RiscvPagetableWalkerParams;
+        PARAMS(RiscvPagetableWalker);
 
         Walker(const Params &params) :
             ClockedObject(params), port(name() + ".port", this),
