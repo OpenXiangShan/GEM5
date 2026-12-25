@@ -1000,9 +1000,14 @@ def xiangshan_system_init(*, smt=False):
                         type=float, default=0.95,
                         help="Minimum window score for pattern membership (0, 1]")
     parser.add_argument("--oracle-lvp-classes", default=None,
-                        help="Comma-separated Oracle patterns, or last_value for perfect confidence")
+                        help="Comma-separated Oracle patterns, last_value, or selective_constant")
+    parser.add_argument(
+        "--oracle-lvp-pc-windows", metavar="PATH",
+        help="For selective_constant, a JSON PC-to-window map or a directory "
+             "of <workload>.json maps. Unlisted PCs retain window 512.",
+    )
     parser.add_argument("--oracle-lvp-window-size", type=int, default=128,
-                        help="Committed values per PC in Oracle LVP sample mode")
+                        help="Committed history length. For selective_constant use 32, 64, 128, 256 or 512")
     vp_group.add_argument(
         "--oracle-lvp",
         action="store_true",

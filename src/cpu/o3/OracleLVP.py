@@ -1,4 +1,4 @@
-from m5.params import Param
+from m5.params import Param, VectorParam
 from m5.objects.ValuePredictor import ValuePredictor
 
 
@@ -13,3 +13,5 @@ class OracleLVP(ValuePredictor):
     windowSize = Param.Unsigned(128, "Committed values per sampled PC")
     classes = Param.String("", "Enabled patterns, empty for full Oracle")
     patternThreshold = Param.Float(0.95, "Minimum score for a known pattern")
+    windowPCs = VectorParam.Addr([], "PCs with a fixed constant-window override")
+    pcWindows = VectorParam.Unsigned([], "Strict constant windows for windowPCs")

@@ -162,3 +162,52 @@ for stat in VPpredicted VPcorrected; do
     grep -Eq "^system.cpu.valuePred.$stat[[:space:]]+23[[:space:]]" "$out/last/stats.txt"
 done
 echo "perfect-confidence last value passed with 23 correct predictions"
+
+# Three PCs: always constant, changes after 32 then stable, changes every 32.
+"${prefix}gcc" -nostdlib -static -fno-pic -march=rv64gc -mabi=lp64d \
+    -Wl,-Ttext=0x80000000,--build-id=none,--no-relax \
+    tests/test-progs/riscv-oracle-lvp/windows.S -o "$out/windows.elf"
+"${prefix}objcopy" -O binary "$out/windows.elf" "$out/windows.bin"
+for mode in profile replay; do
+    flags=(--oracle-lvp-window-size=32)
+    if [[ $mode == replay ]]; then
+        python3 util/xs_scripts/select_constant_windows.py \
+            "$out/profile/oracle_lvp_windows.csv" "$out/windows.json"
+        flags=(--oracle-lvp-window-size=512 --oracle-lvp-pc-windows="$out/windows.json")
+    fi
+    "$gem5" --outdir="$out/$mode" configs/example/kmhv3.py \
+        --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+        --difftest-ref-so="$ref" --oracle-lvp --oracle-lvp-classes=selective_constant \
+        "${flags[@]}" --raw-cpt --generic-rv-cpt="$out/windows.bin" --maxinsts=400000 \
+        > "$out/$mode.log" 2>&1 || { tail -40 "$out/$mode.log"; exit 1; }
+    grep -q 'because m5_exit instruction encountered' "$out/$mode.log"
+done
+python3 - "$out" <<'PY'
+import csv
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+for mode, expected in (("profile", 961), ("replay", 912)):
+    with (root / mode / "oracle_lvp_windows.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    pcs = sorted({r["pc"] for r in rows}, key=lambda s: int(s, 0))
+    a, b, c = pcs
+    assert json.loads((root / "windows.json").read_text()) == {a: 32, b: 64}
+    counts = {(r["pc"], int(r["window"])): tuple(int(r[k]) for k in
+              ("trials", "wrong", "broken")) for r in rows}
+    assert counts[a, 512] == (8, 0, 0)
+    for w in (32, 64, 128, 256):
+        assert counts[a, w] == (512 - w, 0, 0)
+    assert counts[b, 32] == (457, 1, 1)
+    assert counts[b, 64] == (424, 0, 0)
+    assert counts[c, 32] == (16, 16, 16)
+    assert sum(int(r["trials"]) for r in rows if int(r["selected"])) == expected
+    lines = (root / mode / "stats.txt").read_text().splitlines()
+    stats = {p[0]: p[1] for line in lines if len(p := line.split()) >= 2}
+    for key in ("VPpredicted", "VPcorrected"):
+        assert int(stats["system.cpu.valuePred." + key]) == expected
+    assert int(stats["system.cpu.commit.squashDueToValuePrediction"]) == 0
+print("per-PC constant windows passed with thresholds 32, 64 and 512")
+PY

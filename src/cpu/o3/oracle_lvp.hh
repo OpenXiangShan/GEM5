@@ -15,7 +15,7 @@ namespace gem5::o3
 
 class CPU;
 class OracleNemu;
-class LoadPatternSampler;
+class LoadSampler;
 
 class OracleLVP final : public valuepred::VPUnit
 {
@@ -69,7 +69,7 @@ class OracleLVP final : public valuepred::VPUnit
     InstSeqNum serializing = 0;
     bool syncRegs = false;
     bool syncMemory = false;
-    std::unique_ptr<LoadPatternSampler> sampler;
+    std::unique_ptr<LoadSampler> sampler;
     std::unique_ptr<OracleNemu> shadow;
     riscv64_CPU_regfile regs{};
 

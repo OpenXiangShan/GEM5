@@ -8,6 +8,7 @@
 
 #include "arch/riscv/insts/fusion.hh"
 #include "arch/riscv/insts/standard.hh"
+#include "cpu/o3/constant_window_sampler.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/load_pattern_sampler.hh"
@@ -82,9 +83,16 @@ OracleLVP::OracleLVP(const Params &p)
       oracleStats(this)
 {
     fatal_if(sampleOnly && !p.classes.empty(), "Sampling cannot issue Oracle values");
-    if (sampleOnly || (!p.classes.empty() && !lastValueOnly))
-        sampler = std::make_unique<LoadPatternSampler>(
-            p.windowSize, p.patternThreshold, p.classes);
+    if (p.classes == "selective_constant") {
+        sampler = std::make_unique<ConstantWindowSampler>(
+            p.windowSize, p.windowPCs, p.pcWindows);
+    } else {
+        fatal_if(!p.windowPCs.empty() || !p.pcWindows.empty(),
+                 "PC windows require selective_constant");
+        if (sampleOnly || (!p.classes.empty() && !lastValueOnly))
+            sampler = std::make_unique<LoadPatternSampler>(
+                p.windowSize, p.patternThreshold, p.classes);
+    }
     oracleStats.eligibleCoverage = stats.VPcorrected / oracleStats.eligibleLoads;
     fatal_if(numThreads != 1, "OracleLVP requires a single hart");
 }

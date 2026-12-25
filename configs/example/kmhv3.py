@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import sys
 
@@ -30,6 +31,18 @@ def setPtwLevelLimitParams(args, tlb):
     tlb.walker.ptw_level2_limit = args.ptw_level2_limit
     tlb.walker.ptw_level3_limit = args.ptw_level3_limit
     tlb.walker.ptw_miss_queue_size = args.ptw_miss_queue_size
+
+
+def _oracle_pc_windows(path, checkpoint):
+    if os.path.isdir(path):
+        # Normal GCPT layout: <workload>/<point>/<image>.zstd.
+        workload = os.path.basename(os.path.dirname(os.path.dirname(checkpoint)))
+        path = os.path.join(path, workload + ".json")
+    with open(path) as stream:
+        windows = json.load(stream)
+    if not isinstance(windows, dict) or any(type(v) is not int for v in windows.values()):
+        m5.util.fatal("Expected a JSON object mapping PC addresses to integer windows")
+    return [int(pc, 0) for pc in windows], list(windows.values())
 
 
 def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
@@ -122,6 +135,9 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         if classes is not None and (not getattr(args, "oracle_lvp", False)
                                     or not classes.strip()):
             m5.util.fatal("--oracle-lvp-classes requires --oracle-lvp and a nonempty list")
+        pc_windows = getattr(args, "oracle_lvp_pc_windows", None)
+        if pc_windows and (classes != "selective_constant" or args.oracle_lvp_window_size != 512):
+            m5.util.fatal("--oracle-lvp-pc-windows requires selective_constant and window size 512")
         if getattr(args, "oracle_lvp_sample", False):
             if (args.num_cpus != 1 or args.smt or args.enable_spmt or
                     args.enable_h_gcpt or args.oracle_lvp_window_size < 4):
@@ -134,8 +150,10 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             if (args.num_cpus != 1 or args.smt or args.enable_spmt or
                     args.enable_h_gcpt or not args.enable_difftest):
                 m5.util.fatal("--oracle-lvp requires normal single-hart NEMU DiffTest")
+            pcs, windows = _oracle_pc_windows(pc_windows, args.generic_rv_cpt) if pc_windows else ([], [])
             cpu.valuePred = OracleLVP(
                 classes=classes or "", windowSize=args.oracle_lvp_window_size,
+                windowPCs=pcs, pcWindows=windows,
                 patternThreshold=args.oracle_lvp_threshold,
             )
         elif args.enable_value_prediction:
