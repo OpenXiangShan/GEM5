@@ -58,6 +58,7 @@
 #include "base/types.hh"
 #include "cpu/golden_global_mem.hh"
 #include "cpu/inst_seq.hh"
+#include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/lsq.hh"
 #include "debug/ArchDB.hh"
 #include "debug/Cache.hh"
@@ -709,6 +710,14 @@ bool
 BaseCache::tryAccessTag(PacketPtr pkt)
 {
     if ((cacheLevel == 1) && pkt->needsResponse() && pkt->isRead()) {
+        if (!isReadOnly && pkt->cmd == MemCmd::ReadReq && pkt->getLSQPtr()) {
+            auto *req = pkt->findNextSenderState<o3::LSQ::LSQRequest>();
+            // Scalar LoadPipes have independent tag-read ports. The issue
+            // queue already checks MainPipe tag-write conflicts for S0.
+            if (req && req->isNormalLd() && !req->instruction()->isVector()) {
+                return true;
+            }
+        }
         if (!tagAccessCheck()) {
             // send tag read fail signal to lsu
             stats.loadTagReadFails++;
