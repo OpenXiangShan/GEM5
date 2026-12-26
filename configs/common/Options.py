@@ -163,6 +163,12 @@ def addNoISAOptions(parser, configure_xiangshan=False):
     parser.add_argument("--l2_slices", type=int, default=4)
     parser.add_argument("--classic-l2", action="store_true", default=False,
                         help="use classic L2 cache, instead of RTL aligned L2 cache")
+    parser.add_argument("--ptw-to-l2-req-cycles", type=int, default=None,
+                        help="Extra CPU cycles on PTW-to-L2 read requests "
+                             "(None defaults to 0; kmhv3.py sets 2)")
+    parser.add_argument("--ptw-to-l2-resp-cycles", type=int, default=None,
+                        help="Extra CPU cycles on PTW-to-L2 read responses "
+                             "(None defaults to 0; kmhv3.py sets 3)")
 
     parser.add_argument("--l3_size", type=str, default="16MB")
     parser.add_argument("--l3_assoc", type=int, default=16)

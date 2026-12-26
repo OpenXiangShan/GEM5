@@ -132,6 +132,9 @@ class MemDelay : public ClockedObject
     RespPacketQueue respQueue;
     SnoopRespPacketQueue snoopRespQueue;
 
+    const bool ignorePacketDelay;
+    const bool passThroughFunctional;
+
   protected:
     /**
      * Delay a request by some number of ticks.
@@ -175,6 +178,8 @@ class SimpleMemDelay : public MemDelay
   protected: // Params
     const Tick readReqDelay;
     const Tick readRespDelay;
+    const Cycles readReqCycles;
+    const Cycles readRespCycles;
 
     const Tick writeReqDelay;
     const Tick writeRespDelay;
