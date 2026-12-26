@@ -1,7 +1,10 @@
 #ifndef __MEM_CACHE_PREFETCH_TEMPORAL_HH__
 #define __MEM_CACHE_PREFETCH_TEMPORAL_HH__
 
+#include <cstddef>
 #include <deque>
+#include <functional>
+#include <optional>
 #include <unordered_map>
 
 #include "cpu/o3/dyn_inst_xsmeta.hh"
@@ -51,14 +54,71 @@ class TemporalPrefetcher : public Queued, public HintFeedbackSink
         Addr pc;
         ContextID context;
         temporal::RecordRef record;
+        temporal::ConfidenceRef confidence;
+        uint64_t groupId{0};
         uint64_t window;
         uint8_t kindRole;
         temporal::OutcomeState outcome;
         bool dependent{false};
+        bool issueProbe{false};
         uint8_t originalPosition{0};
         uint8_t admissionPosition{0};
     };
     std::unordered_map<uint64_t, Owner> owners;
+    struct RecoveryKey
+    {
+        uint64_t pch;
+        int context;
+
+        bool operator==(const RecoveryKey &other) const
+        {
+            return pch == other.pch && context == other.context;
+        }
+    };
+    struct RecoveryKeyHash
+    {
+        std::size_t operator()(const RecoveryKey &key) const
+        {
+            const auto pc = std::hash<uint64_t>{}(key.pch);
+            return pc ^ (std::hash<int>{}(key.context) +
+                         0x9e3779b97f4a7c15ULL + (pc << 6) + (pc >> 2));
+        }
+    };
+    struct RecoveryTrace
+    {
+        uint64_t id{0};
+        uint64_t probeGroup{0};
+        uint64_t probeCid{0};
+        uint64_t pch{0};
+        Addr rawpc{0};
+        int context{-1};
+        uint64_t recoveredTick{0};
+        uint64_t recoveredWindow{0};
+        uint64_t firstNormalTick{0};
+        uint64_t firstNormalGroup{0};
+        uint64_t firstUseTick{0};
+        uint64_t firstUseCid{0};
+        temporal::RecordRef probeRecord;
+        temporal::ConfidenceRef confidence;
+        unsigned remaining{0};
+        unsigned unresolved{0};
+        unsigned stale{0};
+        unsigned otherTimely{0};
+        bool firstNormal{false};
+        bool timely{false};
+    };
+    enum class RecoveryFailure : uint8_t
+    {
+        False,
+        Stale,
+        Unresolved,
+        Superseded,
+    };
+    std::unordered_map<uint64_t, RecoveryTrace> recoveryTraces;
+    std::unordered_map<RecoveryKey, uint64_t, RecoveryKeyHash>
+        recoveryPending;
+    std::unordered_map<uint64_t, uint64_t> recoveryOwners;
+    uint64_t nextRecoveryTrace{0};
     std::deque<std::pair<ContextID, InstSeqNum>> observedLoads;
     std::deque<uint64_t> ownerOrder;
     uint64_t feedbackWindow{0};
@@ -83,7 +143,9 @@ class TemporalPrefetcher : public Queued, public HintFeedbackSink
         TPStats(statistics::Group *parent, unsigned metaSets, unsigned samplerSets);
         statistics::Scalar trains, filterHits, samplerHits, pairs, records,
             recorderReplacements, metaHits, metaBlocked, issueBlocked,
-            issueProbes, metaProbes, candidates, queued, useful, late, dropped,
+            issueProbes;
+        statistics::Vector probeRecovery;
+        statistics::Scalar metaProbes, candidates, queued, useful, late, dropped,
             ownerExpired, l1dAccepted, l2Accepted, tailGroups, tailCuts,
             tailProbeAccepted, tailQueuePressure, routeRejected, routeUnchecked;
         statistics::Scalar monitorHits, monitorUnused, accuracyWindows,
@@ -105,11 +167,26 @@ class TemporalPrefetcher : public Queued, public HintFeedbackSink
     } stats;
     std::array<uint64_t, 32> lastTailControl{};
     bool owns(uint64_t id) const;
+    static const char *feedbackEventName(FeedbackEvent kind, bool demandRead);
     void event(FeedbackEvent kind, const Owner *owner = nullptr);
     void finish(uint64_t id, FeedbackEvent kind,
-                std::optional<temporal::FeedbackKind> reward = std::nullopt);
+                std::optional<temporal::FeedbackKind> reward = std::nullopt,
+                bool demandRead = false);
     void invalidateRecord(unsigned slot);
-    void outcome(uint64_t id, temporal::OutcomeEvent event);
+    std::optional<temporal::ConfidenceUpdate> outcome(
+        uint64_t id, temporal::OutcomeEvent event);
+    void invalidateConfidence(unsigned set, unsigned way);
+    std::optional<uint64_t> beginRecoveryGroup(
+        const temporal::Replay &record, Addr rawpc, uint64_t gid);
+    void registerRecovery(uint64_t id, const Owner &owner,
+                          const temporal::ConfidenceUpdate &update);
+    void failRecovery(uint64_t trace, const char *reason,
+                      RecoveryFailure failure = RecoveryFailure::False);
+    void completeRecoveryOwner(uint64_t id, FeedbackEvent kind,
+                               bool recordValid,
+                               const temporal::ConfidenceUpdate *update =
+                                   nullptr,
+                               bool demandRead = false);
     bool trainLoad(const PacketPtr &pkt, bool miss);
     void refreshIssueSchedule();
     void processL2Issue();
@@ -118,7 +195,7 @@ class TemporalPrefetcher : public Queued, public HintFeedbackSink
                                    Addr target);
     unsigned replay(const PacketPtr &pkt, Addr pc, ContextID context,
         Addr line, uint8_t kind, const temporal::Replay &record, bool miss,
-        uint64_t gid);
+        uint64_t gid, std::optional<uint64_t> recovery = std::nullopt);
 
   public:
     explicit TemporalPrefetcher(const TemporalPrefetcherParams &p);

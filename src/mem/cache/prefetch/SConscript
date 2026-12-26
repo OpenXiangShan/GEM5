@@ -63,6 +63,7 @@ DebugFlag('DespacitoStreamPrefetcher')
 DebugFlag('LLDPrefetcher')
 DebugFlag('TemporalPrefetcher')
 DebugFlag('TPReplay')
+DebugFlag('TPRecovery')
 
 GTest('context_key.test', 'context_key.test.cc')
 GTest('lldp_logic.test', 'lldp_logic.test.cc')

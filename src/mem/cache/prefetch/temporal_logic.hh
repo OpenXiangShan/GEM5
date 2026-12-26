@@ -185,9 +185,66 @@ struct Confidence
     bool valid{false};
     uint32_t pcTag{0};
     int context{-1};
+    uint16_t generation{0};
     uint8_t issue{32}, meta{32};
     bool dependent{false};
     uint8_t usefulness{32}, timeliness{32}, sentEvidence{0};
+};
+
+// Confidence placement is a hash, not a reversible set index. Callers that
+// only have a physical slot (for example a replacement callback) must use the
+// set and way directly and recompute this hash for each owner's PC.
+constexpr unsigned CONFIDENCE_SETS = 64;
+constexpr unsigned CONFIDENCE_WAYS = 4;
+
+constexpr unsigned
+confidenceSetForHash(uint64_t hash)
+{
+    return (hash ^ (hash >> 7)) & (CONFIDENCE_SETS - 1);
+}
+
+// A probe bonus is valid only while the exact confidence slot that created
+// the probe still exists. The set is implicit in the PC hash; way and
+// generation reject a slot that was replaced and later reallocated to the
+// same PC.
+struct ConfidenceRef
+{
+    uint16_t generation{0};
+    uint8_t way{0};
+    bool valid{false};
+
+    bool operator==(const ConfidenceRef &other) const
+    {
+        return valid == other.valid && way == other.way &&
+            generation == other.generation;
+    }
+
+    bool matchesPhysical(uint64_t hash, unsigned set, unsigned slotWay) const
+    {
+        return valid && way < CONFIDENCE_WAYS && way == slotWay &&
+            confidenceSetForHash(hash) == set;
+    }
+};
+
+inline bool
+invalidateConfidenceRef(ConfidenceRef &ref, uint64_t hash, unsigned set,
+                        unsigned slotWay)
+{
+    if (!ref.matchesPhysical(hash, set, slotWay))
+        return false;
+    ref.valid = false;
+    return true;
+}
+
+struct ConfidenceUpdate
+{
+    Confidence before;
+    Confidence after;
+    uint8_t way{0};
+    bool confidenceHit{false};
+    bool identityMatch{false};
+    bool bonusApplied{false};
+    bool recovered{false};
 };
 
 constexpr unsigned MAX_REPLAY_DEGREE = 12;
@@ -243,9 +300,27 @@ metaCharge(unsigned count)
 struct Replay : Record
 {
     RecordRef reference;
+    ConfidenceRef confidenceRef;
     Confidence confidence;
+    ReplayGate gate{ReplayGate::Allowed};
     uint8_t degree{0};
 };
+
+constexpr bool
+probeBonusEligible(bool issueProbe, bool sent, bool firstTerminal,
+                   bool timely, bool validRecord)
+{
+    return issueProbe && sent && firstTerminal && timely && validRecord;
+}
+
+// Recovery success is a demand-read observation, not merely any timely
+// access that happens to hit the prefetched line.
+constexpr bool
+recoveryTimelyRead(bool timely, bool demandRead, bool validRecord,
+                   bool validConfidence)
+{
+    return timely && demandRead && validRecord && validConfidence;
+}
 
 enum class ReplayTarget : uint8_t { None, L1D, L2 };
 
@@ -377,6 +452,7 @@ struct Counters
     uint64_t issueBlocked{0}, issueProbes{0}, metaProbes{0};
     uint64_t recordRefreshes{0};
     uint64_t staleFeedback{0}, generationWraps{0};
+    uint64_t confidenceGenerationWraps{0};
     uint64_t sameLine{0};
     uint64_t crossLine{0}, crossLineTrained{0}, samplerWrites{0};
     uint64_t encodableRecords{0}, installedLines{0}, encodableLines{0};
@@ -399,13 +475,13 @@ class Engine
     static constexpr unsigned RECORDER_WAYS = 2;
     static constexpr unsigned ROLE_SETS = 256;
     static constexpr unsigned ROLE_WAYS = 1;
-    static constexpr unsigned CONF_SETS = 64;
-    static constexpr unsigned CONF_WAYS = 4;
+    static constexpr unsigned CONF_SETS = CONFIDENCE_SETS;
+    static constexpr unsigned CONF_WAYS = CONFIDENCE_WAYS;
     // hashPC already folds the low PC bits into bits 13 and above.
     // XORing those back cancels the variation within a fetch block.
     static constexpr unsigned confidenceSet(uint64_t hash)
     {
-        return (hash ^ (hash >> 7)) & (CONF_SETS - 1);
+        return confidenceSetForHash(hash);
     }
     static constexpr unsigned META_WAYS = 16;
     static constexpr unsigned META_SETS = 1536;
@@ -425,6 +501,7 @@ class Engine
     const unsigned maxLength;
     RecordPools pools;
     std::function<void(unsigned)> invalidateSlot;
+    std::function<void(unsigned, unsigned)> invalidateConfidence;
 
     template <class Entry> unsigned recordClass(const Entry &record) const
     { return unsigned(record.kind) * 4 + record.roles; }
@@ -446,24 +523,42 @@ class Engine
         return &entry.recordState;
     }
 
-    Confidence &conf(uint64_t pc, int context)
+    Confidence &conf(uint64_t pc, int context, bool *hitOut = nullptr,
+                     unsigned *wayOut = nullptr)
     {
         bool hit;
         const auto tag = indexTag<CONF_SETS>(pc);
-        auto &c = confidence.access(confidenceSet(pc),
+        const auto set = confidenceSet(pc);
+        auto &c = confidence.access(set,
             [=](const auto &e) {
                 return e.pcTag == tag && e.context == context;
             }, hit);
+        const unsigned way = &c - confidence.data[set].data();
         if (!hit) {
+            if (c.generation == 0xffff) {
+                ++counters.confidenceGenerationWraps;
+                if (!invalidateConfidence)
+                    throw std::overflow_error(
+                        "TP confidence generation wrap requires owner invalidation");
+                invalidateConfidence(set, way);
+            }
+            const uint16_t nextGeneration = c.generation == 0xffff ?
+                uint16_t(0) : c.generation ? uint16_t(c.generation + 1) :
+                uint16_t(1);
             c = {};
             c.valid = true;
             c.pcTag = tag;
             c.context = context;
+            c.generation = nextGeneration;
             for (const auto &entry : roleTable.data[pc & (ROLE_SETS - 1)])
                 if (entry.valid && entry.pcTag == indexTag<ROLE_SETS>(pc) &&
                     entry.context == context)
                     c.dependent = entry.roles != 0;
         }
+        if (hitOut)
+            *hitOut = hit;
+        if (wayOut)
+            *wayOut = way;
         return c;
     }
     unsigned metaSet(uint64_t pc, uint64_t trigger) const
@@ -663,6 +758,10 @@ class Engine
     void setInvalidationHandler(std::function<void(unsigned)> handler)
     { invalidateSlot = std::move(handler); }
 
+    void setConfidenceInvalidationHandler(
+        std::function<void(unsigned, unsigned)> handler)
+    { invalidateConfidence = std::move(handler); }
+
     std::optional<RecordState> inspect(RecordRef reference)
     {
         auto *s = state(reference);
@@ -749,9 +848,15 @@ class Engine
 
     // Scores are bounded evidence, not accuracy percentages. Charge actual
     // sends; reward one load hit and, separately, first-load readiness.
-    void outcome(uint64_t pc, int context, unsigned credit)
+    ConfidenceUpdate outcome(uint64_t pc, int context, unsigned credit)
     {
-        auto &c = conf(pc, context);
+        ConfidenceUpdate update;
+        bool hit;
+        unsigned way;
+        auto &c = conf(pc, context, &hit, &way);
+        update.before = c;
+        update.confidenceHit = hit;
+        update.way = way;
         if (credit & OutcomeState::Send) {
             c.usefulness -= c.usefulness != 0;
             c.timeliness -= c.timeliness != 0;
@@ -761,6 +866,8 @@ class Engine
             c.usefulness = std::min<unsigned>(63, c.usefulness + 2);
         if (credit & OutcomeState::Timely)
             c.timeliness = std::min<unsigned>(63, c.timeliness + 2);
+        update.after = c;
+        return update;
     }
 
     // Observation only: no PLRU, confidence, training or counter updates.
@@ -788,7 +895,8 @@ class Engine
         std::optional<Replay> output;
         if (hit) {
             ++counters.metaHits;
-            auto &c = conf(pc, context);
+            unsigned confidenceWay;
+            auto &c = conf(pc, context, nullptr, &confidenceWay);
             const Confidence snapshot = c;
             const auto index = slot(metaSet(pc, line), m);
             const auto &s = m.recordState;
@@ -798,9 +906,12 @@ class Engine
                 output.emplace();
                 static_cast<Record &>(*output) = completedRecord(m, line);
                 output->reference = RecordRef(index, s.generation());
+                output->confidenceRef = {c.generation,
+                    uint8_t(confidenceWay), true};
                 output->confidence = snapshot;
-                output->degree = replayDegree(snapshot,
-                    low ? ReplayGate::IssueProbe : ReplayGate::Allowed);
+                output->gate = low ? ReplayGate::IssueProbe :
+                                     ReplayGate::Allowed;
+                output->degree = replayDegree(snapshot, output->gate);
                 output->roles |= role;
                 if (low)
                     ++counters.issueProbes;
@@ -918,20 +1029,53 @@ class Engine
     }
     // RTL charges a group when it leaves the data queue. The gem5 adapter
     // charges accepted queue entries; later useful/late feedback rewards PCs.
-    void issued(uint64_t actualPC, int context, unsigned count)
+    ConfidenceUpdate issued(uint64_t actualPC, int context, unsigned count)
     {
-        auto &c = conf(hashPC(actualPC), context);
+        ConfidenceUpdate update;
+        bool hit;
+        unsigned way;
+        auto &c = conf(hashPC(actualPC), context, &hit, &way);
+        update.before = c;
+        update.confidenceHit = hit;
+        update.way = way;
         const unsigned issuePenalty = issueCharge(count);
         const unsigned metaPenalty = metaCharge(count);
         c.issue = c.issue > issuePenalty ? c.issue - issuePenalty : 0;
         c.meta = c.meta > metaPenalty ? c.meta - metaPenalty : 0;
+        update.after = c;
+        return update;
     }
-    void useful(uint64_t actualPC, int context, bool late = false)
+
+    std::optional<ConfidenceUpdate>
+    chargeAccepted(uint64_t actualPC, int context, unsigned accepted)
     {
-        auto &c = conf(hashPC(actualPC), context);
+        if (!accepted)
+            return std::nullopt;
+        return issued(actualPC, context, accepted);
+    }
+    ConfidenceUpdate useful(uint64_t actualPC, int context, bool late = false,
+                            bool probeBonus = false,
+                            const ConfidenceRef &expected = {})
+    {
+        ConfidenceUpdate update;
+        bool hit;
+        unsigned way;
+        auto &c = conf(hashPC(actualPC), context, &hit, &way);
+        update.before = c;
+        update.confidenceHit = hit;
+        update.way = way;
+        update.identityMatch = hit && expected.valid && way == expected.way &&
+            c.generation == expected.generation;
         c.issue = std::min<unsigned>(63, c.issue + 1);
         if (!late)
             c.meta = std::min<unsigned>(63, c.meta + 1);
+        if (probeBonus && !late && update.identityMatch && c.issue < 32) {
+            ++c.issue;
+            update.bonusApplied = true;
+            update.recovered = c.issue == 32;
+        }
+        update.after = c;
+        return update;
     }
 };
 } // namespace gem5::prefetch::temporal

@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <memory>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 #include "mem/cache/prefetch/temporal_logic.hh"
 
@@ -79,6 +82,175 @@ tableAccessSum(Engine &engine, unsigned wanted)
                 total += accesses;
     });
     return total;
+}
+
+std::vector<uint64_t>
+sameConfidenceSetPCs(unsigned set, std::size_t count)
+{
+    std::vector<uint64_t> pcs;
+    for (uint64_t pc = 0x1000; pcs.size() < count; pc += 2) {
+        const auto hash = hashPC(pc);
+        if (Engine::confidenceSet(hash) != set)
+            continue;
+        bool duplicate = false;
+        for (const auto prior : pcs) {
+            const auto priorHash = hashPC(prior);
+            if (priorHash == hash ||
+                indexTag<Engine::CONF_SETS>(priorHash) ==
+                    indexTag<Engine::CONF_SETS>(hash)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate)
+            pcs.push_back(pc);
+    }
+    return pcs;
+}
+
+ConfidenceRef
+confidenceRefForHash(Engine &engine, uint64_t hash, int context)
+{
+    const auto set = Engine::confidenceSet(hash);
+    ConfidenceRef ref;
+    engine.visitTables([&](unsigned, auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        if constexpr (std::is_same_v<Entry, Confidence>) {
+            for (unsigned way = 0; way < table.data[set].size(); ++way) {
+                const auto &entry = table.data[set][way];
+                if (entry.valid &&
+                    entry.pcTag == indexTag<Engine::CONF_SETS>(hash) &&
+                    entry.context == context) {
+                    ref = {entry.generation, uint8_t(way), true};
+                    break;
+                }
+            }
+        }
+    });
+    return ref;
+}
+
+Replay
+learnRecordForPC(Engine &engine, uint64_t actualPC, uint64_t firstLine)
+{
+    for (unsigned i = 0; i < 1024; ++i) {
+        auto record = engine.observe(actualPC, 0, firstLine + i % 16);
+        if (record)
+            return *record;
+    }
+    ADD_FAILURE() << "No learned record for pc " << actualPC;
+    return {};
+}
+
+Confidence
+confidenceSnapshot(Engine &engine, uint64_t actualPC, int context)
+{
+    const auto confidence =
+        engine.confidenceForHash(hashPC(actualPC), context, false);
+    if (!confidence) {
+        ADD_FAILURE() << "No confidence entry for pc " << actualPC;
+        return {};
+    }
+    return *confidence;
+}
+
+enum class ProbeOutcome { Timely, Unused, Late };
+
+const char *
+probeOutcomeName(ProbeOutcome outcome)
+{
+    switch (outcome) {
+      case ProbeOutcome::Timely:
+        return "Timely";
+      case ProbeOutcome::Unused:
+        return "Unused";
+      case ProbeOutcome::Late:
+        return "Late";
+    }
+    return "Unknown";
+}
+
+std::optional<Replay>
+nextRealIssueProbe(Engine &engine, uint64_t actualPC, int context,
+                   uint64_t trigger, const char *tag)
+{
+    const auto blockedBefore = engine.counters.issueBlocked;
+    const auto probesBefore = engine.counters.issueProbes;
+    unsigned blocked = 0;
+    std::optional<Replay> probe;
+    for (unsigned i = 0; i < 64 && !probe; ++i) {
+        auto replay = engine.query(actualPC, context, trigger);
+        if (replay)
+            probe = replay;
+        else
+            ++blocked;
+    }
+    EXPECT_EQ(blocked, 63U) << tag;
+    EXPECT_EQ(engine.counters.issueBlocked - blockedBefore, 63U) << tag;
+    EXPECT_EQ(engine.counters.issueProbes - probesBefore, 1U) << tag;
+    if (!probe) {
+        ADD_FAILURE() << "No real IssueProbe for " << tag;
+        return std::nullopt;
+    }
+    EXPECT_EQ(probe->gate, ReplayGate::IssueProbe) << tag;
+    EXPECT_EQ(probe->degree, 1U) << tag;
+    EXPECT_LT(unsigned(probe->confidence.issue), 32U) << tag;
+    EXPECT_TRUE(probe->confidenceRef.valid) << tag;
+    std::printf("p0-extra %s step=query gate=IssueProbe degree=%u "
+                "issue=%u meta=%u cid=g%u.way%u\n",
+                tag, unsigned(probe->degree),
+                unsigned(probe->confidence.issue),
+                unsigned(probe->confidence.meta),
+                unsigned(probe->confidenceRef.generation),
+                unsigned(probe->confidenceRef.way));
+    return probe;
+}
+
+Confidence
+settleProbe(Engine &engine, uint64_t actualPC, int context,
+            const Replay &probe, ProbeOutcome outcome, bool bonusMode,
+            const char *tag, uint8_t expectedIssue, uint8_t expectedMeta,
+            bool expectRecovered)
+{
+    const auto charge = engine.chargeAccepted(actualPC, context, 1);
+    EXPECT_TRUE(charge) << tag;
+    if (charge) {
+        std::printf("p0-extra %s.charge accepted=1 issue=%u->%u "
+                    "meta=%u->%u\n", tag,
+                    unsigned(charge->before.issue),
+                    unsigned(charge->after.issue),
+                    unsigned(charge->before.meta),
+                    unsigned(charge->after.meta));
+    }
+
+    if (outcome == ProbeOutcome::Unused) {
+        const auto after = confidenceSnapshot(engine, actualPC, context);
+        const auto ref = confidenceRefForHash(engine, hashPC(actualPC),
+                                               context);
+        EXPECT_TRUE(ref == probe.confidenceRef) << tag;
+        EXPECT_EQ(after.issue, expectedIssue) << tag;
+        EXPECT_EQ(after.meta, expectedMeta) << tag;
+        std::printf("p0-extra %s.settle outcome=Unused issue=%u meta=%u "
+                    "bonus=0 recovered=0\n", tag, unsigned(after.issue),
+                    unsigned(after.meta));
+        return after;
+    }
+
+    const auto update = engine.useful(actualPC, context,
+        outcome == ProbeOutcome::Late, bonusMode, probe.confidenceRef);
+    const bool expectBonus =
+        bonusMode && outcome == ProbeOutcome::Timely;
+    EXPECT_TRUE(update.identityMatch) << tag;
+    EXPECT_EQ(update.bonusApplied, expectBonus) << tag;
+    EXPECT_EQ(update.recovered, expectRecovered) << tag;
+    EXPECT_EQ(update.after.issue, expectedIssue) << tag;
+    EXPECT_EQ(update.after.meta, expectedMeta) << tag;
+    std::printf("p0-extra %s.settle outcome=%s issue=%u meta=%u bonus=%u "
+                "recovered=%u identity=%u\n", tag,
+                probeOutcomeName(outcome), unsigned(update.after.issue),
+                unsigned(update.after.meta), unsigned(update.bonusApplied),
+                unsigned(update.recovered), unsigned(update.identityMatch));
+    return update.after;
 }
 } // anonymous namespace
 
@@ -1194,6 +1366,221 @@ TEST(TemporalBilling, RoundedChargesMatchSuccessfulAdmissions)
     EXPECT_EQ(confidence->meta, 1);
 }
 
+TEST(TemporalRecovery, BaseProbeScoreIsThirtyTwentyNineThirty)
+{
+    auto engine = std::make_unique<Engine>();
+    const auto record = learnRecord(*engine);
+    const auto pc = hashPC(TestPC);
+    mutateConfidence(*engine, pc, 0, [](Confidence &confidence) {
+        confidence.issue = 30;
+    });
+
+    const auto blockedBefore = engine->counters.issueBlocked;
+    const auto probesBefore = engine->counters.issueProbes;
+    for (unsigned i = 0; i < 63; ++i)
+        EXPECT_FALSE(engine->query(TestPC, 0, record.trigger));
+    const auto probe = engine->query(TestPC, 0, record.trigger);
+    ASSERT_TRUE(probe);
+    EXPECT_EQ(probe->degree, 1);
+    EXPECT_EQ(probe->confidence.issue, 30);
+    EXPECT_EQ(engine->counters.issueBlocked - blockedBefore, 63);
+    EXPECT_EQ(engine->counters.issueProbes - probesBefore, 1);
+
+    auto confidence = engine->confidenceForHash(pc, 0, false);
+    ASSERT_TRUE(confidence);
+    EXPECT_EQ(confidence->issue, 30);
+    engine->issued(TestPC, 0, 1);
+    confidence = engine->confidenceForHash(pc, 0, false);
+    ASSERT_TRUE(confidence);
+    EXPECT_EQ(confidence->issue, 29);
+    engine->useful(TestPC, 0, false);
+    confidence = engine->confidenceForHash(pc, 0, false);
+    ASSERT_TRUE(confidence);
+    EXPECT_EQ(confidence->issue, 30);
+}
+
+TEST(TemporalRecovery, ProbeBonusUsesOneConfidenceWriteAndRestoresToThirtyTwo)
+{
+    auto engine = std::make_unique<Engine>();
+    const auto record = learnRecord(*engine);
+    const auto pc = hashPC(TestPC);
+    mutateConfidence(*engine, pc, 0, [](Confidence &confidence) {
+        confidence.issue = 30;
+    });
+
+    std::optional<Replay> probe;
+    for (unsigned i = 0; i < 64 && !probe; ++i) {
+        auto replay = engine->query(TestPC, 0, record.trigger);
+        if (replay && replay->gate == ReplayGate::IssueProbe)
+            probe = replay;
+    }
+    ASSERT_TRUE(probe);
+    ASSERT_TRUE(probe->confidenceRef.valid);
+
+    const auto charge = engine->chargeAccepted(TestPC, 0, 1);
+    ASSERT_TRUE(charge);
+    EXPECT_EQ(charge->after.issue, 29);
+    const auto accesses = tableAccessSum(*engine, 5);
+    const auto first = engine->useful(TestPC, 0, false, true,
+                                      probe->confidenceRef);
+    EXPECT_EQ(tableAccessSum(*engine, 5), accesses + 1);
+    EXPECT_TRUE(first.identityMatch);
+    EXPECT_TRUE(first.bonusApplied);
+    EXPECT_FALSE(first.recovered);
+    EXPECT_EQ(first.after.issue, 31);
+
+    const auto recharge = engine->chargeAccepted(TestPC, 0, 1);
+    ASSERT_TRUE(recharge);
+    EXPECT_EQ(recharge->after.issue, 30);
+    const auto second = engine->useful(TestPC, 0, false, true,
+                                       probe->confidenceRef);
+    EXPECT_TRUE(second.identityMatch);
+    EXPECT_TRUE(second.bonusApplied);
+    EXPECT_TRUE(second.recovered);
+    EXPECT_EQ(second.after.issue, 32);
+
+    const auto beyond = engine->useful(TestPC, 0, false, true,
+                                       probe->confidenceRef);
+    EXPECT_FALSE(beyond.bonusApplied);
+    EXPECT_EQ(beyond.after.issue, 33);
+}
+
+TEST(TemporalRecovery, ProbeBonusBoundariesAndReinsertedSamePc)
+{
+    auto engine = std::make_unique<Engine>();
+    engine->mark(TestPC, 0, 1);
+    const auto pc = hashPC(TestPC);
+    const struct Boundary
+    {
+        uint8_t before;
+        uint8_t after;
+        bool bonus;
+    } boundaries[] = {{0, 2, true}, {1, 3, true}, {31, 32, false},
+                      {32, 33, false}, {63, 63, false}};
+    for (const auto &boundary : boundaries) {
+        mutateConfidence(*engine, pc, 0, [&](Confidence &confidence) {
+            confidence.issue = boundary.before;
+            confidence.meta = boundary.before;
+        });
+        const auto ref = confidenceRefForHash(*engine, pc, 0);
+        ASSERT_TRUE(ref.valid);
+        const auto update = engine->useful(TestPC, 0, false, true, ref);
+        EXPECT_TRUE(update.identityMatch);
+        EXPECT_EQ(update.after.issue, boundary.after);
+        EXPECT_EQ(update.bonusApplied, boundary.bonus);
+    }
+
+    mutateConfidence(*engine, pc, 0, [](Confidence &confidence) {
+        confidence.issue = 30;
+        confidence.meta = 30;
+    });
+    const auto ref = confidenceRefForHash(*engine, pc, 0);
+    const auto late = engine->useful(TestPC, 0, true, true, ref);
+    EXPECT_FALSE(late.bonusApplied);
+    EXPECT_EQ(late.after.issue, 31);
+    EXPECT_EQ(late.after.meta, 30);
+
+    const auto pcs = sameConfidenceSetPCs(0, 5);
+    Engine replaced;
+    for (unsigned i = 0; i < 4; ++i)
+        replaced.issued(pcs[i], 0, 1);
+    const auto oldRef = confidenceRefForHash(replaced, hashPC(pcs[0]), 0);
+    ASSERT_TRUE(oldRef.valid);
+    replaced.visitTables([&](unsigned, auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        if constexpr (std::is_same_v<Entry, Confidence>)
+            table.data[0][oldRef.way].valid = false;
+    });
+    replaced.issued(pcs[4], 0, 1);
+    replaced.issued(pcs[0], 0, 1);
+    const auto newRef = confidenceRefForHash(replaced, hashPC(pcs[0]), 0);
+    ASSERT_TRUE(newRef.valid);
+    EXPECT_NE(newRef.generation, oldRef.generation);
+    const auto stale = replaced.useful(pcs[0], 0, false, true, oldRef);
+    EXPECT_FALSE(stale.identityMatch);
+    EXPECT_FALSE(stale.bonusApplied);
+    EXPECT_EQ(stale.after.issue, 32);
+}
+
+TEST(TemporalRecovery, ConfidenceWrapInvalidatesOldPhysicalSlotIdentity)
+{
+    constexpr unsigned set = 0;
+    const auto pcs = sameConfidenceSetPCs(set, 5);
+    Engine engine;
+    std::array<ConfidenceRef, 4> refs;
+    for (unsigned i = 0; i < refs.size(); ++i) {
+        engine.issued(pcs[i], 0, 1);
+        refs[i] = confidenceRefForHash(engine, hashPC(pcs[i]), 0);
+        ASSERT_TRUE(refs[i].valid);
+    }
+    engine.visitTables([&](unsigned, auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        if constexpr (std::is_same_v<Entry, Confidence>)
+            for (auto &entry : table.data[set])
+                entry.generation = 0xffff;
+    });
+
+    std::vector<std::pair<unsigned, unsigned>> invalidations;
+    engine.setConfidenceInvalidationHandler([&](unsigned wrappedSet,
+                                                unsigned way) {
+        invalidations.emplace_back(wrappedSet, way);
+    });
+    engine.issued(pcs[4], 0, 1);
+    ASSERT_EQ(invalidations.size(), 1U);
+    const auto wrappedSet = invalidations.front().first;
+    const auto way = invalidations.front().second;
+    EXPECT_EQ(wrappedSet, set);
+    EXPECT_EQ(engine.counters.confidenceGenerationWraps, 1U);
+
+    unsigned oldIndex = 0;
+    while (oldIndex < refs.size() && refs[oldIndex].way != way)
+        ++oldIndex;
+    ASSERT_LT(oldIndex, refs.size());
+    EXPECT_NE(hashPC(pcs[oldIndex]), hashPC(pcs[4]));
+    auto oldRef = refs[oldIndex];
+    oldRef.generation = 0xffff;
+    EXPECT_TRUE(oldRef.matchesPhysical(hashPC(pcs[oldIndex]), set, way));
+    EXPECT_TRUE(invalidateConfidenceRef(oldRef, hashPC(pcs[oldIndex]), set,
+                                        way));
+    EXPECT_FALSE(oldRef.valid);
+
+    std::optional<Confidence> installed;
+    engine.visitTables([&](unsigned, auto &table) {
+        using Entry = std::decay_t<decltype(table.data[0][0])>;
+        if constexpr (std::is_same_v<Entry, Confidence>)
+            installed = table.data[set][way];
+    });
+    ASSERT_TRUE(installed);
+    EXPECT_EQ(installed->generation, 0);
+    EXPECT_EQ(installed->pcTag, indexTag<Engine::CONF_SETS>(hashPC(pcs[4])));
+}
+
+TEST(TemporalRecovery, DemandReadAndChargeGuards)
+{
+    EXPECT_FALSE(recoveryTimelyRead(true, false, true, true));
+    EXPECT_TRUE(recoveryTimelyRead(true, true, true, true));
+    EXPECT_FALSE(recoveryTimelyRead(true, true, false, true));
+    EXPECT_FALSE(recoveryTimelyRead(true, true, true, false));
+
+    EXPECT_TRUE(probeBonusEligible(true, true, true, true, true));
+    EXPECT_FALSE(probeBonusEligible(false, true, true, true, true));
+    EXPECT_FALSE(probeBonusEligible(true, false, true, true, true));
+    EXPECT_FALSE(probeBonusEligible(true, true, false, true, true));
+    EXPECT_FALSE(probeBonusEligible(true, true, true, false, true));
+    EXPECT_FALSE(probeBonusEligible(true, true, true, true, false));
+
+    Engine engine;
+    engine.mark(TestPC, 0, 1);
+    const auto accesses = tableAccessSum(engine, 5);
+    EXPECT_FALSE(engine.chargeAccepted(TestPC, 0, 0));
+    EXPECT_EQ(tableAccessSum(engine, 5), accesses);
+    const auto charged = engine.chargeAccepted(TestPC, 0, 1);
+    ASSERT_TRUE(charged);
+    EXPECT_EQ(tableAccessSum(engine, 5), accesses + 1);
+    EXPECT_EQ(charged->before.issue, 32);
+    EXPECT_EQ(charged->after.issue, 31);
+}
+
 TEST(TemporalConfidence, DependenceIsStickyPerEntryAndContextSpecific)
 {
     auto engine = std::make_unique<Engine>();
@@ -1761,4 +2148,266 @@ TEST(TemporalAccuracy, DisabledAndInvalidParameters)
     }
     EXPECT_THROW(AccuracyMonitor(true, 4, 5, 10), std::invalid_argument);
     EXPECT_THROW(AccuracyMonitor(true, 4, 3, 0), std::invalid_argument);
+}
+
+TEST(TemporalRecovery, ProbeSettlementSequencesBaseAndBonus)
+{
+    struct Sequence
+    {
+        const char *name;
+        ProbeOutcome first;
+        ProbeOutcome second;
+    };
+    const Sequence sequences[] = {
+        {"timely_timely", ProbeOutcome::Timely, ProbeOutcome::Timely},
+        {"unused_unused", ProbeOutcome::Unused, ProbeOutcome::Unused},
+        {"late_timely", ProbeOutcome::Late, ProbeOutcome::Timely},
+        {"timely_late", ProbeOutcome::Timely, ProbeOutcome::Late},
+    };
+
+    for (const auto &sequence : sequences) {
+        for (unsigned mode = 0; mode < 2; ++mode) {
+            const bool bonusMode = mode != 0;
+            Engine engine;
+            const auto record = learnRecordForPC(engine, TestPC, 0);
+            mutateConfidence(engine, hashPC(TestPC), 0,
+                [](Confidence &confidence) {
+                    confidence.issue = 30;
+                    confidence.meta = 30;
+                });
+
+            uint8_t firstIssue = 30, firstMeta = 30;
+            uint8_t secondIssue = 30, secondMeta = 30;
+            bool secondRecovered = false;
+            if (sequence.first == ProbeOutcome::Unused &&
+                sequence.second == ProbeOutcome::Unused) {
+                firstIssue = firstMeta = 29;
+                secondIssue = secondMeta = 28;
+            } else if (sequence.first == ProbeOutcome::Late &&
+                       sequence.second == ProbeOutcome::Timely) {
+                firstIssue = 30;
+                firstMeta = 29;
+                secondIssue = bonusMode ? 31 : 30;
+                secondMeta = 29;
+            } else if (sequence.first == ProbeOutcome::Timely &&
+                       sequence.second == ProbeOutcome::Late) {
+                firstIssue = bonusMode ? 31 : 30;
+                firstMeta = 30;
+                secondIssue = bonusMode ? 31 : 30;
+                secondMeta = 29;
+            } else {
+                firstIssue = bonusMode ? 31 : 30;
+                firstMeta = 30;
+                secondIssue = bonusMode ? 32 : 30;
+                secondMeta = 30;
+                secondRecovered = bonusMode;
+            }
+
+            std::printf("p0-extra seq=%s mode=%s start issue=30 meta=30\n",
+                        sequence.name, bonusMode ? "A" : "base");
+            const auto blockedBefore = engine.counters.issueBlocked;
+            const auto probesBefore = engine.counters.issueProbes;
+
+            const auto firstProbe = nextRealIssueProbe(engine, TestPC, 0,
+                record.trigger, (std::string("seq.") + sequence.name +
+                                 ".probe1").c_str());
+            ASSERT_TRUE(firstProbe) << sequence.name;
+            settleProbe(engine, TestPC, 0, *firstProbe, sequence.first,
+                        bonusMode,
+                        (std::string("seq.") + sequence.name +
+                         ".probe1").c_str(),
+                        firstIssue, firstMeta, false);
+
+            const auto secondProbe = nextRealIssueProbe(engine, TestPC, 0,
+                record.trigger, (std::string("seq.") + sequence.name +
+                                 ".probe2").c_str());
+            ASSERT_TRUE(secondProbe) << sequence.name;
+            settleProbe(engine, TestPC, 0, *secondProbe, sequence.second,
+                        bonusMode,
+                        (std::string("seq.") + sequence.name +
+                         ".probe2").c_str(),
+                        secondIssue, secondMeta, secondRecovered);
+
+            EXPECT_EQ(engine.counters.issueBlocked - blockedBefore, 126U)
+                << sequence.name;
+            EXPECT_EQ(engine.counters.issueProbes - probesBefore, 2U)
+                << sequence.name;
+
+            const auto next = engine.query(TestPC, 0, record.trigger);
+            const bool expectAllowed = bonusMode &&
+                sequence.first == ProbeOutcome::Timely &&
+                sequence.second == ProbeOutcome::Timely;
+            if (expectAllowed) {
+                ASSERT_TRUE(next) << sequence.name;
+                EXPECT_EQ(next->gate, ReplayGate::Allowed) << sequence.name;
+                EXPECT_EQ(unsigned(next->confidence.issue), 32U)
+                    << sequence.name;
+                EXPECT_EQ(unsigned(next->confidence.meta), 30U)
+                    << sequence.name;
+                EXPECT_EQ(next->degree, 4U) << sequence.name;
+                std::printf("p0-extra seq=%s mode=%s next_query gate=Allowed "
+                            "issue=%u meta=%u\n", sequence.name,
+                            bonusMode ? "A" : "base",
+                            unsigned(next->confidence.issue),
+                            unsigned(next->confidence.meta));
+            } else {
+                EXPECT_FALSE(next) << sequence.name;
+                const auto after =
+                    confidenceSnapshot(engine, TestPC, 0);
+                std::printf("p0-extra seq=%s mode=%s next_query "
+                            "gate=IssueBlocked issue=%u meta=%u\n",
+                            sequence.name, bonusMode ? "A" : "base",
+                            unsigned(after.issue), unsigned(after.meta));
+            }
+        }
+    }
+}
+
+TEST(TemporalRecovery, TwoPCsShareIssueProbeOpportunity)
+{
+    constexpr uint64_t pc0 = TestPC;
+    constexpr uint64_t pc1 = TestPC + 0x100;
+    Engine engine;
+    const auto record0 = learnRecordForPC(engine, pc0, 0);
+    const auto record1 = learnRecordForPC(engine, pc1, 256);
+    ASSERT_TRUE(engine.peek(pc0, 0, record0.trigger));
+    ASSERT_TRUE(engine.peek(pc1, 0, record1.trigger));
+    for (const auto pc : {pc0, pc1}) {
+        mutateConfidence(engine, hashPC(pc), 0,
+            [](Confidence &confidence) {
+                confidence.issue = 30;
+                confidence.meta = 30;
+            });
+    }
+
+    const auto blockedBefore = engine.counters.issueBlocked;
+    const auto probesBefore = engine.counters.issueProbes;
+    for (unsigned i = 0; i < 63; ++i) {
+        const bool second = (i & 1) != 0;
+        EXPECT_FALSE(engine.query(second ? pc1 : pc0, 0,
+            second ? record1.trigger : record0.trigger));
+    }
+    EXPECT_EQ(engine.counters.issueBlocked - blockedBefore, 63U);
+    EXPECT_EQ(engine.counters.issueProbes - probesBefore, 0U);
+
+    const auto first = engine.query(pc1, 0, record1.trigger);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->gate, ReplayGate::IssueProbe);
+    EXPECT_EQ(first->degree, 1U);
+    EXPECT_EQ(unsigned(first->confidence.issue), 30U);
+    EXPECT_EQ(engine.counters.issueBlocked - blockedBefore, 63U);
+    EXPECT_EQ(engine.counters.issueProbes - probesBefore, 1U);
+
+    const auto charge = engine.chargeAccepted(pc1, 0, 1);
+    ASSERT_TRUE(charge);
+    const auto firstUpdate = engine.useful(pc1, 0, false, true,
+                                           first->confidenceRef);
+    EXPECT_TRUE(firstUpdate.identityMatch);
+    EXPECT_TRUE(firstUpdate.bonusApplied);
+    EXPECT_EQ(unsigned(firstUpdate.after.issue), 31U);
+    EXPECT_EQ(unsigned(firstUpdate.after.meta), 30U);
+
+    for (unsigned i = 0; i < 63; ++i) {
+        const bool firstPC = (i & 1) != 0;
+        EXPECT_FALSE(engine.query(firstPC ? pc0 : pc1, 0,
+            firstPC ? record0.trigger : record1.trigger));
+    }
+    const auto second = engine.query(pc0, 0, record0.trigger);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->gate, ReplayGate::IssueProbe);
+    EXPECT_EQ(second->degree, 1U);
+    EXPECT_EQ(unsigned(second->confidence.issue), 30U);
+    EXPECT_EQ(engine.counters.issueBlocked - blockedBefore, 126U);
+    EXPECT_EQ(engine.counters.issueProbes - probesBefore, 2U);
+
+    const auto ref0 = confidenceRefForHash(engine, hashPC(pc0), 0);
+    const auto ref1 = confidenceRefForHash(engine, hashPC(pc1), 0);
+    EXPECT_TRUE(ref0 == second->confidenceRef);
+    EXPECT_TRUE(ref1 == first->confidenceRef);
+    EXPECT_EQ(unsigned(confidenceSnapshot(engine, pc0, 0).issue), 30U);
+    EXPECT_EQ(unsigned(confidenceSnapshot(engine, pc1, 0).issue), 31U);
+    std::printf("p0-extra shared64 pc_count=2 blocked=126 probes=2 "
+                "first_pc=1 issue=30 second_pc=0 issue=30\n");
+}
+
+TEST(TemporalRecovery, G0PauseAndCrossWindowPendingProbe)
+{
+    Engine engine;
+    const auto record = learnRecordForPC(engine, TestPC, 0);
+    mutateConfidence(engine, hashPC(TestPC), 0,
+        [](Confidence &confidence) {
+            confidence.issue = 30;
+            confidence.meta = 30;
+        });
+
+    unsigned simulatedWindow = 0;
+    const auto pending = nextRealIssueProbe(engine, TestPC, 0,
+        record.trigger, "cross_window.window0.pending");
+    ASSERT_TRUE(pending);
+    const auto blockedAfterProbe = engine.counters.issueBlocked;
+    const auto probesAfterProbe = engine.counters.issueProbes;
+
+    AccuracyMonitor monitor(true, 1000, 800, 100000);
+    constexpr uint64_t startCycle = 1000;
+    for (unsigned i = 0; i < 1000; ++i) {
+        const auto result = monitor.observe(startCycle + i, i < 200);
+        EXPECT_EQ(result, i + 1 == 1000 ?
+            AccuracyMonitor::Disable : AccuracyMonitor::None);
+    }
+    constexpr uint64_t triggerCycle = startCycle + 999;
+    constexpr uint64_t resumeCycle = triggerCycle + 100000;
+    ASSERT_TRUE(monitor.paused(triggerCycle));
+    EXPECT_TRUE(monitor.paused(resumeCycle - 1));
+    EXPECT_EQ(monitor.observe(resumeCycle - 1, false),
+              AccuracyMonitor::None);
+    EXPECT_FALSE(monitor.paused(resumeCycle));
+
+    // The adapter suppresses Engine queries while G0 is paused.
+    EXPECT_EQ(engine.counters.issueBlocked, blockedAfterProbe);
+    EXPECT_EQ(engine.counters.issueProbes, probesAfterProbe);
+    EXPECT_TRUE(confidenceRefForHash(engine, hashPC(TestPC), 0) ==
+                pending->confidenceRef);
+
+    ++simulatedWindow;
+    std::printf("p0-extra g0_pause trigger=%llu resume=%llu "
+                "engine_queries=0 window=0->%u\n",
+                (unsigned long long)triggerCycle,
+                (unsigned long long)resumeCycle, simulatedWindow);
+
+    const auto charge = engine.chargeAccepted(TestPC, 0, 1);
+    ASSERT_TRUE(charge);
+    const auto first = engine.useful(TestPC, 0, false, true,
+                                     pending->confidenceRef);
+    EXPECT_TRUE(first.identityMatch);
+    EXPECT_TRUE(first.bonusApplied);
+    EXPECT_FALSE(first.recovered);
+    EXPECT_EQ(unsigned(first.after.issue), 31U);
+    EXPECT_EQ(unsigned(first.after.meta), 30U);
+    std::printf("p0-extra cross_window pending_settle window=%u "
+                "issue=%u meta=%u bonus=1 recovered=0\n",
+                simulatedWindow, unsigned(first.after.issue),
+                unsigned(first.after.meta));
+
+    const auto second = nextRealIssueProbe(engine, TestPC, 0,
+        record.trigger, "cross_window.window1.probe2");
+    ASSERT_TRUE(second);
+    const auto secondCharge = engine.chargeAccepted(TestPC, 0, 1);
+    ASSERT_TRUE(secondCharge);
+    const auto recovered = engine.useful(TestPC, 0, false, true,
+                                         second->confidenceRef);
+    EXPECT_TRUE(recovered.identityMatch);
+    EXPECT_TRUE(recovered.bonusApplied);
+    EXPECT_TRUE(recovered.recovered);
+    EXPECT_EQ(unsigned(recovered.after.issue), 32U);
+    EXPECT_EQ(unsigned(recovered.after.meta), 30U);
+
+    const auto allowed = engine.query(TestPC, 0, record.trigger);
+    ASSERT_TRUE(allowed);
+    EXPECT_EQ(allowed->gate, ReplayGate::Allowed);
+    EXPECT_EQ(unsigned(allowed->confidence.issue), 32U);
+    EXPECT_EQ(allowed->degree, 4U);
+    std::printf("p0-extra cross_window next_query gate=Allowed "
+                "issue=%u meta=%u\n",
+                unsigned(allowed->confidence.issue),
+                unsigned(allowed->confidence.meta));
 }

@@ -1,6 +1,7 @@
 #include "mem/cache/prefetch/temporal.hh"
 
 #include "cpu/base.hh"
+#include "debug/TPRecovery.hh"
 #include "debug/TPReplay.hh"
 #include "debug/TemporalPrefetcher.hh"
 #include "mem/cache/prefetch/lldp_tp_cooperation.hh"
@@ -19,6 +20,40 @@ constexpr std::array<const char *, TailControlMetrics> tailControlNames = {
     "qualitySkipped", "receiveSkipped", "expired", "receiveExpired",
     "staleEpoch", "lostFeedback", "unusedAfterUpper", "unsentTimely",
     "unsentUnused", "unresolved", "receiveUnresolved"};
+
+enum ProbeRecoveryMetric : unsigned
+{
+    ProbeQueries,
+    ProbeCharged,
+    ProbeSent,
+    ProbeTimely,
+    ProbeRewarded,
+    ProbeRecovered,
+    ProbeAlreadyRecovered,
+    ProbeNotSent,
+    ProbeStaleRecord,
+    ProbeStaleConfidence,
+    ProbeNonTimely,
+    ProbeConfidenceWraps,
+    RecoveryFirstNormal,
+    RecoveryNormalTimely,
+    RecoveryOtherTimely,
+    RecoveryFalse,
+    RecoveryStale,
+    RecoveryUnresolved,
+    RecoverySuperseded,
+    RecoveryCrossRoiRewards,
+    RecoveryCrossRoiRecoveries,
+    RecoveryDroppedAgain,
+    ProbeRecoveryMetrics
+};
+
+constexpr std::array<const char *, ProbeRecoveryMetrics> probeRecoveryNames = {
+    "probes", "charged", "sent", "timely", "rewarded", "recovered",
+    "alreadyRecovered", "notSent", "staleRecord", "staleConfidence",
+    "nonTimely", "confidenceWraps", "firstNormal", "normalTimely",
+    "otherTimely", "falseRecovery", "staleRecovery", "unresolved",
+    "superseded", "crossRoiRewards", "crossRoiRecoveries", "droppedAgain"};
 
 std::array<uint64_t, TailControlMetrics>
 tailControlCounters(const temporal_tail::Stats &stats)
@@ -77,6 +112,8 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
       ADD_STAT(metaBlocked, statistics::units::Count::get(), "Confidence blocked record installs"),
       ADD_STAT(issueBlocked, statistics::units::Count::get(), "Confidence blocked groups"),
       ADD_STAT(issueProbes, statistics::units::Count::get(), "Sparse group probes"),
+      ADD_STAT(probeRecovery, statistics::units::Count::get(),
+               "Native probe rewards and recovery outcomes"),
       ADD_STAT(metaProbes, statistics::units::Count::get(), "Sparse install probes"),
       ADD_STAT(candidates, statistics::units::Count::get(), "TP replay candidates"),
       ADD_STAT(queued, statistics::units::Count::get(), "TP accepted queue entries"),
@@ -162,6 +199,9 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
         feedbackEvents.subname(i, events[i]);
         previousWindowFeedback.subname(i, events[i]);
     }
+    probeRecovery.init(probeRecoveryNames.size());
+    for (unsigned i = 0; i < probeRecoveryNames.size(); ++i)
+        probeRecovery.subname(i, probeRecoveryNames[i]);
     const std::array<const char *, 6> controls = {
         "blocked", "probes", "sameContentRefresh", "staleFeedback",
         "generationWrap", "sentCost"};
@@ -276,6 +316,10 @@ TemporalPrefetcher::TemporalPrefetcher(const TemporalPrefetcherParams &p)
     engine.setInvalidationHandler([this](unsigned slot) {
         invalidateRecord(slot);
     });
+    engine.setConfidenceInvalidationHandler([this](unsigned set,
+                                                   unsigned way) {
+        invalidateConfidence(set, way);
+    });
 }
 
 void
@@ -292,6 +336,35 @@ bool
 TemporalPrefetcher::owns(uint64_t id) const
 {
     return id && (id >> 48) == requestorId;
+}
+
+const char *
+TemporalPrefetcher::feedbackEventName(FeedbackEvent kind, bool demandRead)
+{
+    switch (kind) {
+      case FeedbackEvent::Timely:
+        return demandRead ? "timely_read" : "timely_other";
+      case FeedbackEvent::NotReady: return "not_ready";
+      case FeedbackEvent::PermissionMiss: return "permission_miss";
+      case FeedbackEvent::LateDemand: return "late_demand";
+      case FeedbackEvent::Unused: return "unused";
+      case FeedbackEvent::CacheDuplicate: return "cache_duplicate";
+      case FeedbackEvent::MshrDuplicate: return "mshr_duplicate";
+      case FeedbackEvent::WbDuplicate: return "wb_duplicate";
+      case FeedbackEvent::Dropped: return "dropped";
+      case FeedbackEvent::Expired: return "expired";
+      case FeedbackEvent::GenerationExpired: return "generation_expired";
+      case FeedbackEvent::Queued: return "queued";
+      case FeedbackEvent::Sent: return "sent";
+      case FeedbackEvent::StaleRecord: return "stale_record";
+      case FeedbackEvent::DuplicateTerminal: return "duplicate_terminal";
+      case FeedbackEvent::Unknown: return "unknown";
+      case FeedbackEvent::UnownedSent: return "unowned_sent";
+      case FeedbackEvent::ReadTimely: return "read_timely";
+      case FeedbackEvent::OtherTimely: return "other_timely";
+      case FeedbackEvent::Count: break;
+    }
+    return "other";
 }
 
 void
@@ -314,16 +387,402 @@ void
 TemporalPrefetcher::invalidateRecord(unsigned slot)
 {
     for (auto &[id, owner] : owners) {
-        if (owner.record.slot() == slot && !owner.record.settled()) {
-            owner.record.settle();
-            event(FeedbackEvent::GenerationExpired, &owner);
-        }
+        if (owner.record.slot() == slot && !owner.record.settled())
+            finish(id, FeedbackEvent::GenerationExpired);
     }
 }
 
 void
+TemporalPrefetcher::invalidateConfidence(unsigned set, unsigned way)
+{
+    // A physical confidence slot can be reused by a different PC. Clear only
+    // the extra probe-bonus eligibility; the base feedback path is unchanged.
+    ++stats.probeRecovery[ProbeConfidenceWraps];
+    for (auto &[id, owner] : owners) {
+        const uint64_t pch = temporal::hashPC(owner.pc);
+        if (!temporal::invalidateConfidenceRef(owner.confidence, pch, set,
+                                               way))
+            continue;
+        if (owner.issueProbe || !owner.record.settled()) {
+            DPRINTF(TPRecovery,
+                    "ev=rebuild tick=%llu gid=%llu cid=%llu pch=%#llx "
+                    "rawpc=%#llx ctx=%d set=%u way=%u gen=%u probe=%u "
+                    "settled=%u "
+                    "reason=conf_wrap roi=%llu\n",
+                    (unsigned long long)curTick(),
+                    (unsigned long long)owner.groupId,
+                    (unsigned long long)id, (unsigned long long)pch,
+                    (unsigned long long)owner.pc, int(owner.context), set,
+                    way, owner.confidence.generation,
+                    unsigned(owner.issueProbe),
+                    unsigned(owner.record.settled()),
+                    (unsigned long long)feedbackWindow);
+        }
+    }
+    for (auto it = recoveryPending.begin(); it != recoveryPending.end();) {
+        const auto trace = recoveryTraces.find(it->second);
+        if (trace != recoveryTraces.end() &&
+            trace->second.confidence.matchesPhysical(it->first.pch, set, way)) {
+            const uint64_t id = it->second;
+            it = recoveryPending.erase(it);
+            DPRINTF(TPRecovery,
+                    "ev=rebuild tick=%llu trace=%llu probe_gid=%llu "
+                    "probe_cid=%llu pch=%#llx rawpc=%#llx ctx=%d set=%u "
+                    "way=%u gen=%u "
+                    "reason=conf_wrap roi=%llu\n",
+                    (unsigned long long)curTick(), (unsigned long long)id,
+                    (unsigned long long)trace->second.probeGroup,
+                    (unsigned long long)trace->second.probeCid,
+                    (unsigned long long)trace->second.pch,
+                    (unsigned long long)trace->second.rawpc,
+                    trace->second.context,
+                    set, way,
+                    trace->second.confidence.generation,
+                    (unsigned long long)feedbackWindow);
+            failRecovery(id, "conf_wrap", RecoveryFailure::Stale);
+            continue;
+        }
+        ++it;
+    }
+}
+
+void
+TemporalPrefetcher::failRecovery(uint64_t traceId, const char *reason,
+                                  RecoveryFailure failure)
+{
+    const auto it = recoveryTraces.find(traceId);
+    if (it == recoveryTraces.end())
+        return;
+    const auto &trace = it->second;
+    ProbeRecoveryMetric metric = RecoveryFalse;
+    const char *result = "false";
+    switch (failure) {
+      case RecoveryFailure::False:
+        break;
+      case RecoveryFailure::Stale:
+        metric = RecoveryStale;
+        result = "stale";
+        break;
+      case RecoveryFailure::Unresolved:
+        metric = RecoveryUnresolved;
+        result = "unresolved";
+        break;
+      case RecoveryFailure::Superseded:
+        metric = RecoverySuperseded;
+        result = "superseded";
+        break;
+    }
+    ++stats.probeRecovery[metric];
+    if (failure == RecoveryFailure::Superseded) {
+        DPRINTF(TPRecovery,
+                "ev=recovery_superseded trace=%llu tick=%llu "
+                "probe_gid=%llu probe_cid=%llu pch=%#llx rawpc=%#llx "
+                "ctx=%d reason=%s "
+                "remaining=%u stale=%u unresolved=%u since_recovery=%llu "
+                "recovered_roi=%llu roi=%llu\n",
+                (unsigned long long)trace.id, (unsigned long long)curTick(),
+                (unsigned long long)trace.probeGroup,
+                (unsigned long long)trace.probeCid,
+                (unsigned long long)trace.pch,
+                (unsigned long long)trace.rawpc, trace.context, reason,
+                trace.remaining, trace.stale, trace.unresolved,
+                (unsigned long long)(curTick() - trace.recoveredTick),
+                (unsigned long long)trace.recoveredWindow,
+                (unsigned long long)feedbackWindow);
+    } else {
+        DPRINTF(TPRecovery,
+                "ev=false_recovery trace=%llu tick=%llu gid=%llu "
+                "probe_gid=%llu probe_cid=%llu pch=%#llx rawpc=%#llx "
+                "ctx=%d result=%s "
+                "reason=%s remaining=%u stale=%u unresolved=%u "
+                "other_timely=%u since_recovery=%llu recovered_roi=%llu "
+                "roi=%llu\n",
+                (unsigned long long)trace.id, (unsigned long long)curTick(),
+                (unsigned long long)trace.firstNormalGroup,
+                (unsigned long long)trace.probeGroup,
+                (unsigned long long)trace.probeCid,
+                (unsigned long long)trace.pch,
+                (unsigned long long)trace.rawpc, trace.context, result, reason,
+                trace.remaining, trace.stale, trace.unresolved,
+                trace.otherTimely,
+                (unsigned long long)(curTick() - trace.recoveredTick),
+                (unsigned long long)trace.recoveredWindow,
+                (unsigned long long)feedbackWindow);
+    }
+    const RecoveryKey key{trace.pch, trace.context};
+    const auto pending = recoveryPending.find(key);
+    if (pending != recoveryPending.end() && pending->second == traceId)
+        recoveryPending.erase(pending);
+    recoveryTraces.erase(it);
+}
+
+std::optional<uint64_t>
+TemporalPrefetcher::beginRecoveryGroup(const temporal::Replay &record,
+                                       Addr rawpc, uint64_t gid)
+{
+    const RecoveryKey key{record.pc, record.context};
+    const auto pending = recoveryPending.find(key);
+    if (pending == recoveryPending.end())
+        return std::nullopt;
+    const uint64_t traceId = pending->second;
+    const auto traceIt = recoveryTraces.find(traceId);
+    if (traceIt == recoveryTraces.end()) {
+        recoveryPending.erase(pending);
+        return std::nullopt;
+    }
+    const auto &trace = traceIt->second;
+    // confidence belongs to a PC and context across triggers
+    if (!trace.confidence.valid ||
+        !(trace.confidence == record.confidenceRef)) {
+        DPRINTF(TPRecovery,
+                "ev=rebuild tick=%llu trace=%llu probe_gid=%llu "
+                "probe_cid=%llu pch=%#llx rawpc=%#llx ctx=%d "
+                "expected_way=%u "
+                "expected_gen=%u current_way=%u "
+                "current_gen=%u reason=conf_rebuilt roi=%llu\n",
+                (unsigned long long)curTick(), (unsigned long long)traceId,
+                (unsigned long long)trace.probeGroup,
+                (unsigned long long)trace.probeCid,
+                (unsigned long long)trace.pch, (unsigned long long)rawpc,
+                trace.context,
+                trace.confidence.way, trace.confidence.generation,
+                record.confidenceRef.way, record.confidenceRef.generation,
+                (unsigned long long)feedbackWindow);
+        recoveryPending.erase(pending);
+        failRecovery(traceId, "conf_rebuilt", RecoveryFailure::Stale);
+        return std::nullopt;
+    }
+    if (record.gate != temporal::ReplayGate::Allowed) {
+        recoveryPending.erase(pending);
+        failRecovery(traceId, "no_normal_gate", RecoveryFailure::False);
+        return std::nullopt;
+    }
+    recoveryPending.erase(pending);
+    auto &mutableTrace = recoveryTraces.at(traceId);
+    mutableTrace.firstNormal = true;
+    mutableTrace.firstNormalTick = curTick();
+    mutableTrace.firstNormalGroup = gid;
+    ++stats.probeRecovery[RecoveryFirstNormal];
+    DPRINTF(TPRecovery,
+            "ev=first_normal trace=%llu tick=%llu gid=%llu probe_gid=%llu "
+            "probe_cid=%llu pch=%#llx rawpc=%#llx ctx=%d slot=%u "
+            "rule_gen=%u "
+            "conf_way=%u conf_gen=%u issue=%u meta=%u useful=%u timely=%u "
+            "sent=%u degree=%u since_recovery=%llu recovered_roi=%llu "
+            "roi=%llu\n",
+            (unsigned long long)traceId, (unsigned long long)curTick(),
+            (unsigned long long)gid,
+            (unsigned long long)mutableTrace.probeGroup,
+            (unsigned long long)mutableTrace.probeCid,
+            (unsigned long long)record.pc, (unsigned long long)rawpc,
+            record.context,
+            record.reference.slot(),
+            record.reference.generation(), record.confidenceRef.way,
+            record.confidenceRef.generation, record.confidence.issue,
+            record.confidence.meta, record.confidence.usefulness,
+            record.confidence.timeliness, record.confidence.sentEvidence,
+            record.degree,
+            (unsigned long long)(curTick() - mutableTrace.recoveredTick),
+            (unsigned long long)mutableTrace.recoveredWindow,
+            (unsigned long long)feedbackWindow);
+    return traceId;
+}
+
+void
+TemporalPrefetcher::registerRecovery(uint64_t id, const Owner &owner,
+                                     const temporal::ConfidenceUpdate &update)
+{
+    const RecoveryKey key{temporal::hashPC(owner.pc), int(owner.context)};
+    const auto oldPending = recoveryPending.find(key);
+    if (oldPending != recoveryPending.end()) {
+        const uint64_t oldId = oldPending->second;
+        recoveryPending.erase(oldPending);
+        failRecovery(oldId, "superseded", RecoveryFailure::Superseded);
+    }
+    constexpr std::size_t MaxRecoveryTraces = 4096;
+    if (recoveryTraces.size() >= MaxRecoveryTraces) {
+        const uint64_t oldId = recoveryTraces.begin()->first;
+        const auto &old = recoveryTraces.begin()->second;
+        const auto pending = recoveryPending.find(RecoveryKey{old.pch,
+                                                              old.context});
+        if (pending != recoveryPending.end() && pending->second == oldId)
+            recoveryPending.erase(pending);
+        for (auto it = recoveryOwners.begin(); it != recoveryOwners.end();) {
+            if (it->second == oldId)
+                it = recoveryOwners.erase(it);
+            else
+                ++it;
+        }
+        ++stats.probeRecovery[RecoveryUnresolved];
+        DPRINTF(TPRecovery,
+                "ev=recovery_cap tick=%llu trace=%llu probe_gid=%llu "
+                "probe_cid=%llu pch=%#llx rawpc=%#llx ctx=%d "
+                "reason=trace_cap roi=%llu\n",
+                (unsigned long long)curTick(), (unsigned long long)oldId,
+                (unsigned long long)old.probeGroup,
+                (unsigned long long)old.probeCid,
+                (unsigned long long)old.pch,
+                (unsigned long long)old.rawpc, old.context,
+                (unsigned long long)feedbackWindow);
+        recoveryTraces.erase(oldId);
+    }
+    RecoveryTrace trace;
+    trace.id = ++nextRecoveryTrace;
+    if (!trace.id)
+        trace.id = ++nextRecoveryTrace;
+    trace.probeGroup = owner.groupId;
+    trace.probeCid = id;
+    trace.pch = key.pch;
+    trace.rawpc = owner.pc;
+    trace.context = key.context;
+    trace.recoveredTick = curTick();
+    trace.recoveredWindow = feedbackWindow;
+    trace.probeRecord = owner.record;
+    trace.confidence = owner.confidence;
+    recoveryTraces.emplace(trace.id, trace);
+    recoveryPending.emplace(key, trace.id);
+    DPRINTF(TPRecovery,
+            "ev=recover trace=%llu tick=%llu gid=%llu cid=%llu "
+            "pch=%#llx rawpc=%#llx ctx=%d conf_way=%u conf_gen=%u "
+            "issue=%u->%u meta=%u->%u useful=%u->%u timely=%u->%u "
+            "roi=%llu\n",
+            (unsigned long long)trace.id, (unsigned long long)curTick(),
+            (unsigned long long)trace.probeGroup,
+            (unsigned long long)trace.probeCid,
+            (unsigned long long)trace.pch,
+            (unsigned long long)owner.pc, key.context,
+            owner.confidence.way, owner.confidence.generation,
+            update.before.issue, update.after.issue,
+            update.before.meta, update.after.meta,
+            update.before.usefulness, update.after.usefulness,
+            update.before.timeliness, update.after.timeliness,
+            (unsigned long long)feedbackWindow);
+}
+
+void
+TemporalPrefetcher::completeRecoveryOwner(uint64_t id, FeedbackEvent kind,
+                                          bool recordValid,
+                                          const temporal::ConfidenceUpdate *update,
+                                          bool demandRead)
+{
+    const auto ownerIt = recoveryOwners.find(id);
+    if (ownerIt == recoveryOwners.end())
+        return;
+    const uint64_t traceId = ownerIt->second;
+    recoveryOwners.erase(ownerIt);
+    const auto traceIt = recoveryTraces.find(traceId);
+    if (traceIt == recoveryTraces.end())
+        return;
+    auto &trace = traceIt->second;
+    const bool timelyKind = kind == FeedbackEvent::Timely;
+    const bool confidenceValid = update && update->identityMatch;
+    const bool identityValid = recordValid && confidenceValid;
+    const bool timely = temporal::recoveryTimelyRead(
+        timelyKind, demandRead, recordValid, confidenceValid);
+    const bool otherTimely = timelyKind && !demandRead && identityValid;
+    const bool stale = timelyKind && !identityValid;
+    const bool unresolved = kind == FeedbackEvent::Dropped ||
+        kind == FeedbackEvent::Expired ||
+        kind == FeedbackEvent::GenerationExpired;
+    if (timely && !trace.timely) {
+        trace.timely = true;
+        trace.firstUseTick = curTick();
+        trace.firstUseCid = id;
+        ++stats.probeRecovery[RecoveryNormalTimely];
+        DPRINTF(TPRecovery,
+                "ev=recovery_use trace=%llu tick=%llu gid=%llu cid=%llu "
+                "probe_gid=%llu probe_cid=%llu pch=%#llx rawpc=%#llx "
+                "ctx=%d demand_read=1 "
+                "issue=%u meta=%u useful=%u timely=%u "
+                "since_recovery=%llu since_normal=%llu recovered_roi=%llu "
+                "roi=%llu\n",
+                (unsigned long long)traceId, (unsigned long long)curTick(),
+                (unsigned long long)trace.firstNormalGroup,
+                (unsigned long long)id,
+                (unsigned long long)trace.probeGroup,
+                (unsigned long long)trace.probeCid,
+                (unsigned long long)trace.pch,
+                (unsigned long long)trace.rawpc, trace.context,
+                update ? update->after.issue : 0U,
+                update ? update->after.meta : 0U,
+                update ? update->after.usefulness : 0U,
+                update ? update->after.timeliness : 0U,
+                (unsigned long long)(curTick() - trace.recoveredTick),
+                (unsigned long long)(curTick() - trace.firstNormalTick),
+                (unsigned long long)trace.recoveredWindow,
+                (unsigned long long)feedbackWindow);
+    }
+    if (otherTimely) {
+        ++trace.otherTimely;
+        if (trace.otherTimely == 1) {
+            ++stats.probeRecovery[RecoveryOtherTimely];
+            DPRINTF(TPRecovery,
+                    "ev=recovery_other_timely trace=%llu tick=%llu gid=%llu "
+                    "cid=%llu probe_gid=%llu probe_cid=%llu pch=%#llx "
+                    "rawpc=%#llx ctx=%d "
+                    "demand_read=0 reason=non_read_timely "
+                    "since_recovery=%llu since_normal=%llu recovered_roi=%llu "
+                    "roi=%llu\n",
+                    (unsigned long long)traceId,
+                    (unsigned long long)curTick(),
+                    (unsigned long long)trace.firstNormalGroup,
+                    (unsigned long long)id,
+                    (unsigned long long)trace.probeGroup,
+                    (unsigned long long)trace.probeCid,
+                    (unsigned long long)trace.pch,
+                    (unsigned long long)trace.rawpc, trace.context,
+                    (unsigned long long)(curTick() - trace.recoveredTick),
+                    (unsigned long long)(curTick() - trace.firstNormalTick),
+                    (unsigned long long)trace.recoveredWindow,
+                    (unsigned long long)feedbackWindow);
+        }
+    }
+    if (stale)
+        ++trace.stale;
+    if (unresolved)
+        ++trace.unresolved;
+    if (trace.remaining)
+        --trace.remaining;
+    if (trace.remaining)
+        return;
+    if (trace.timely) {
+        DPRINTF(TPRecovery,
+                "ev=recovery_done trace=%llu tick=%llu gid=%llu "
+                "cid=%llu probe_gid=%llu probe_cid=%llu pch=%#llx "
+                "rawpc=%#llx ctx=%d result=recovered stale=%u "
+                "unresolved=%u other_timely=%u since_recovery=%llu "
+                "recovered_roi=%llu roi=%llu\n",
+                (unsigned long long)traceId,
+                (unsigned long long)curTick(),
+                (unsigned long long)trace.firstNormalGroup,
+                (unsigned long long)trace.firstUseCid,
+                (unsigned long long)trace.probeGroup,
+                (unsigned long long)trace.probeCid,
+                (unsigned long long)trace.pch,
+                (unsigned long long)trace.rawpc, trace.context,
+                trace.stale, trace.unresolved, trace.otherTimely,
+                (unsigned long long)(curTick() - trace.recoveredTick),
+                (unsigned long long)trace.recoveredWindow,
+                (unsigned long long)feedbackWindow);
+    } else {
+        RecoveryFailure failure = RecoveryFailure::False;
+        const char *reason = "no_timely_read";
+        if (trace.unresolved) {
+            failure = RecoveryFailure::Unresolved;
+            reason = "unresolved";
+        } else if (trace.stale) {
+            failure = RecoveryFailure::Stale;
+            reason = "stale";
+        }
+        failRecovery(traceId, reason, failure);
+        return;
+    }
+    recoveryTraces.erase(traceIt);
+}
+
+void
 TemporalPrefetcher::finish(uint64_t id, FeedbackEvent kind,
-    std::optional<temporal::FeedbackKind> reward)
+    std::optional<temporal::FeedbackKind> reward, bool demandRead)
 {
     if (!owns(id))
         return;
@@ -346,29 +805,145 @@ TemporalPrefetcher::finish(uint64_t id, FeedbackEvent kind,
         return;
     }
     event(kind, &owner);
+    bool recordValid = false;
+    const bool feedbackAttempted = reward.has_value();
     if (reward) {
         if (*reward == temporal::FeedbackKind::Timely ||
             *reward == temporal::FeedbackKind::PermissionMiss)
             stats.useful++;
         else if (*reward == temporal::FeedbackKind::Late)
             stats.late++;
-        if (!engine.feedback(owner.record, *reward)) {
+        recordValid = engine.feedback(owner.record, *reward);
+        if (!recordValid) {
             event(FeedbackEvent::StaleRecord, &owner);
         }
     }
-    // Preserve the v3.1 PC credit, independently of record replacement.
+    const bool probeBonus = temporal::probeBonusEligible(owner.issueProbe,
+        owner.record.sent(), true, kind == FeedbackEvent::Timely &&
+        reward && *reward == temporal::FeedbackKind::Timely, recordValid);
+    temporal::ConfidenceUpdate update;
+    bool scored = false;
+    // Preserve the v3.1 PC credit, independently of record replacement. The
+    // probe bonus shares this write so no second confidence lookup is added.
     if (kind == FeedbackEvent::Timely || kind == FeedbackEvent::NotReady ||
-        kind == FeedbackEvent::PermissionMiss)
-        engine.useful(owner.pc, owner.context, false);
-    else if (kind == FeedbackEvent::LateDemand ||
-             kind == FeedbackEvent::MshrDuplicate) {
-        engine.useful(owner.pc, owner.context, true);
+        kind == FeedbackEvent::PermissionMiss) {
+        update = engine.useful(owner.pc, owner.context, false, probeBonus,
+                               owner.confidence);
+        scored = true;
+    } else if (kind == FeedbackEvent::LateDemand ||
+               kind == FeedbackEvent::MshrDuplicate) {
+        update = engine.useful(owner.pc, owner.context, true, false,
+                               owner.confidence);
+        scored = true;
         if (kind == FeedbackEvent::MshrDuplicate)
             stats.late++;
+    }
+
+    const uint64_t pch = temporal::hashPC(owner.pc);
+    const char *firstKind = feedbackEventName(kind, demandRead);
+    const bool crossRoi = owner.window != feedbackWindow;
+    const bool staleRecord = feedbackAttempted && !recordValid;
+    const bool unresolved = kind == FeedbackEvent::Dropped ||
+        kind == FeedbackEvent::Expired ||
+        kind == FeedbackEvent::GenerationExpired;
+    if (owner.issueProbe) {
+        if (kind != FeedbackEvent::Timely) {
+            ++stats.probeRecovery[ProbeNonTimely];
+            if (staleRecord)
+                ++stats.probeRecovery[ProbeStaleRecord];
+            DPRINTF(TPRecovery,
+                    "ev=probe_result tick=%llu gid=%llu cid=%llu pch=%#llx "
+                    "rawpc=%#llx ctx=%d first_kind=%s sent=%u scored=%u "
+                    "issue=%u->%u meta=%u->%u useful=%u->%u timely=%u->%u "
+                    "stale=%u unresolved=%u roi=%llu owner_roi=%llu "
+                    "cross_roi=%u\n",
+                    (unsigned long long)curTick(),
+                    (unsigned long long)owner.groupId,
+                    (unsigned long long)id, (unsigned long long)pch,
+                    (unsigned long long)owner.pc, int(owner.context),
+                    firstKind, unsigned(owner.record.sent()),
+                    unsigned(scored), update.before.issue,
+                    update.after.issue, update.before.meta,
+                    update.after.meta, update.before.usefulness,
+                    update.after.usefulness, update.before.timeliness,
+                    update.after.timeliness, unsigned(staleRecord),
+                    unsigned(unresolved),
+                    (unsigned long long)feedbackWindow,
+                    (unsigned long long)owner.window, unsigned(crossRoi));
+        } else {
+            ++stats.probeRecovery[ProbeTimely];
+            if (!owner.record.sent())
+                ++stats.probeRecovery[ProbeNotSent];
+            if (staleRecord)
+                ++stats.probeRecovery[ProbeStaleRecord];
+            if (!update.identityMatch) {
+                ++stats.probeRecovery[ProbeStaleConfidence];
+                DPRINTF(TPRecovery,
+                        "ev=rebuild tick=%llu gid=%llu cid=%llu pch=%#llx "
+                        "rawpc=%#llx ctx=%d "
+                        "expected_way=%u expected_gen=%u current_way=%u "
+                        "current_gen=%u conf_hit=%u sent=%u record_ok=%u "
+                        "reason=stale_confidence roi=%llu\n",
+                        (unsigned long long)curTick(),
+                        (unsigned long long)owner.groupId,
+                        (unsigned long long)id,
+                        (unsigned long long)pch,
+                        (unsigned long long)owner.pc, int(owner.context),
+                        owner.confidence.way, owner.confidence.generation,
+                        update.way, update.after.generation,
+                        unsigned(update.confidenceHit),
+                        unsigned(owner.record.sent()),
+                        unsigned(recordValid),
+                        (unsigned long long)feedbackWindow);
+            }
+            if (update.bonusApplied) {
+                ++stats.probeRecovery[ProbeRewarded];
+                if (crossRoi)
+                    ++stats.probeRecovery[RecoveryCrossRoiRewards];
+                if (update.recovered) {
+                    ++stats.probeRecovery[ProbeRecovered];
+                    if (crossRoi)
+                        ++stats.probeRecovery[RecoveryCrossRoiRecoveries];
+                    registerRecovery(id, owner, update);
+                }
+            } else if (owner.record.sent() && recordValid &&
+                       update.identityMatch) {
+                ++stats.probeRecovery[ProbeAlreadyRecovered];
+            }
+            DPRINTF(TPRecovery,
+                    "ev=probe_reward tick=%llu gid=%llu cid=%llu pch=%#llx "
+                    "rawpc=%#llx ctx=%d first_kind=%s demand_read=%u sent=%u "
+                    "record_ok=%u stale=%u unresolved=0 conf_hit=%u "
+                    "conf_match=%u "
+                    "expected_way=%u expected_gen=%u current_way=%u "
+                    "current_gen=%u issue=%u->%u meta=%u->%u "
+                    "useful=%u->%u timely=%u->%u bonus=%u recovered=%u "
+                    "roi=%llu owner_roi=%llu cross_roi=%u\n",
+                    (unsigned long long)curTick(),
+                    (unsigned long long)owner.groupId,
+                    (unsigned long long)id, (unsigned long long)pch,
+                    (unsigned long long)owner.pc, int(owner.context),
+                    firstKind, unsigned(demandRead),
+                    unsigned(owner.record.sent()), unsigned(recordValid),
+                    unsigned(staleRecord),
+                    unsigned(update.confidenceHit),
+                    unsigned(update.identityMatch), owner.confidence.way,
+                    owner.confidence.generation, update.way,
+                    update.after.generation, update.before.issue,
+                    update.after.issue, update.before.meta,
+                    update.after.meta, update.before.usefulness,
+                    update.after.usefulness, update.before.timeliness,
+                    update.after.timeliness, unsigned(update.bonusApplied),
+                    unsigned(update.recovered),
+                    (unsigned long long)feedbackWindow,
+                    (unsigned long long)owner.window,
+                    unsigned(crossRoi));
+        }
     }
     // A demand may merge after MSHR allocation but before downstream send.
     // Keep the sent bit independently so that send is still counted once.
     owner.record.settle();
+    completeRecoveryOwner(id, kind, recordValid, &update, demandRead);
 }
 
 void
@@ -463,7 +1038,31 @@ TemporalPrefetcher::trainLoad(const PacketPtr &pkt, bool miss)
             stats.pausedGroups++;
             ++g0Blocked;
         } else {
-            replay(pkt, pc, context, line, kind, *record, miss, gid);
+            if (record->gate == temporal::ReplayGate::IssueProbe) {
+                ++stats.probeRecovery[ProbeQueries];
+                DPRINTF(TPRecovery,
+                        "ev=probe gid=%llu tick=%llu pch=%#llx rawpc=%#llx "
+                        "ctx=%d "
+                        "slot=%u rule_gen=%u conf_way=%u conf_gen=%u "
+                        "issue=%u meta=%u useful=%u timely=%u sent=%u "
+                        "degree=%u roi=%llu\n",
+                        (unsigned long long)gid,
+                        (unsigned long long)curTick(),
+                        (unsigned long long)record->pc,
+                        (unsigned long long)pc, int(context),
+                        record->reference.slot(),
+                        record->reference.generation(),
+                        record->confidenceRef.way,
+                        record->confidenceRef.generation,
+                        record->confidence.issue, record->confidence.meta,
+                        record->confidence.usefulness,
+                        record->confidence.timeliness,
+                        record->confidence.sentEvidence, degree,
+                        (unsigned long long)feedbackWindow);
+            }
+            const auto recovery = beginRecoveryGroup(*record, pc, gid);
+            replay(pkt, pc, context, line, kind, *record, miss, gid,
+                   recovery);
         }
     }
     if (joint)
@@ -550,7 +1149,7 @@ TemporalPrefetcher::queueCooperativeTarget(const PacketPtr &pkt, Addr pc,
 unsigned
 TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
     Addr line, uint8_t kind, const temporal::Replay &record, bool miss,
-    uint64_t gid)
+    uint64_t gid, std::optional<uint64_t> recovery)
 {
     DPRINTF(TemporalPrefetcher,
             "replay pc=%#x trigger=%#x length=%u roles=%u degree=%u\n",
@@ -558,6 +1157,13 @@ TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
             record.degree);
     stats.recordRoles[record.roles]++;
     unsigned l1dAccepted = 0;
+    const uint64_t pch = temporal::hashPC(pc);
+    uint64_t probeCid = 0;
+    std::optional<std::vector<uint64_t>> recoveryGroupOwners;
+    if (recovery) {
+        recoveryGroupOwners.emplace();
+        recoveryGroupOwners->reserve(temporal::L1D_REPLAY_LIMIT);
+    }
     temporal_tail::Controller::Group tailGroup{};
     bool tailGroupReady = false;
     unsigned tailAdmitted = 0;
@@ -640,21 +1246,34 @@ TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
         if (source == PrefetchSourceType::TP) {
             ++l1dAccepted;
             ++stats.l1dAccepted;
-            owners[id] = {pc, context, record.reference, feedbackWindow,
-                          uint8_t(kind * 4 + record.roles), {}, false,
-                          decision.originalPosition,
-                          decision.admissionPosition};
+            Owner owner;
+            owner.pc = pc;
+            owner.context = context;
+            owner.record = record.reference;
+            owner.confidence = record.confidenceRef;
+            owner.groupId = gid;
+            owner.window = feedbackWindow;
+            owner.kindRole = uint8_t(kind * 4 + record.roles);
+            owner.issueProbe = record.gate == temporal::ReplayGate::IssueProbe;
+            owner.originalPosition = decision.originalPosition;
+            owner.admissionPosition = decision.admissionPosition;
+            owners[id] = owner;
+            if (owner.issueProbe)
+                probeCid = id;
+            if (recoveryGroupOwners)
+                recoveryGroupOwners->push_back(id);
             ownerOrder.push_back(id);
             event(FeedbackEvent::Queued, &owners.at(id));
             if (ownerOrder.size() > 1024) {
-                const auto old = owners.find(ownerOrder.front());
+                const uint64_t oldId = ownerOrder.front();
+                const auto old = owners.find(oldId);
                 if (old != owners.end()) {
                     if (old->second.outcome.sent() &&
                         !old->second.outcome.resolved())
                         stats.effectFeedback[10]++;
                     if (!old->second.record.settled()) {
                         stats.ownerExpired++;
-                        event(FeedbackEvent::Expired, &old->second);
+                        finish(oldId, FeedbackEvent::Expired);
                     }
                     owners.erase(old);
                 }
@@ -717,8 +1336,80 @@ TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
                     (unsigned long long)(decision.line * blkSize),
                     obs, reason);
         });
-    if (l1dAccepted)
-        engine.issued(pc, context, l1dAccepted);
+    const auto charge = engine.chargeAccepted(pc, context, l1dAccepted);
+    if (charge && record.gate == temporal::ReplayGate::IssueProbe) {
+        ++stats.probeRecovery[ProbeCharged];
+        DPRINTF(TPRecovery,
+                "ev=probe_charge gid=%llu cid=%llu tick=%llu pch=%#llx "
+                "rawpc=%#llx ctx=%d accepted=%u "
+                "issue=%u->%u meta=%u->%u useful=%u->%u timely=%u->%u "
+                "sent=%u roi=%llu\n",
+                (unsigned long long)gid, (unsigned long long)probeCid,
+                (unsigned long long)curTick(), (unsigned long long)pch,
+                (unsigned long long)pc, int(context), l1dAccepted,
+                charge->before.issue, charge->after.issue,
+                charge->before.meta, charge->after.meta,
+                charge->before.usefulness, charge->after.usefulness,
+                charge->before.timeliness, charge->after.timeliness,
+                charge->after.sentEvidence,
+                (unsigned long long)feedbackWindow);
+    }
+    if (recovery) {
+        const auto traceIt = recoveryTraces.find(*recovery);
+        if (traceIt != recoveryTraces.end()) {
+            auto &trace = traceIt->second;
+            unsigned attached = 0;
+            unsigned settled = 0;
+            for (const auto ownerId : *recoveryGroupOwners) {
+                const auto owner = owners.find(ownerId);
+                if (owner == owners.end() || owner->second.record.settled()) {
+                    ++settled;
+                    continue;
+                }
+                recoveryOwners[ownerId] = *recovery;
+                ++attached;
+            }
+            trace.remaining = attached;
+            if (!attached) {
+                failRecovery(*recovery,
+                             l1dAccepted ? "all_settled" : "no_admit");
+            } else {
+                if (charge && charge->before.issue >= 32 &&
+                    charge->after.issue < 32) {
+                    ++stats.probeRecovery[RecoveryDroppedAgain];
+                    DPRINTF(TPRecovery,
+                            "ev=recovery_drop trace=%llu tick=%llu "
+                            "gid=%llu pch=%#llx rawpc=%#llx ctx=%d "
+                            "issue=%u->%u accepted=%u roi=%llu\n",
+                            (unsigned long long)*recovery,
+                            (unsigned long long)curTick(),
+                            (unsigned long long)gid,
+                            (unsigned long long)pch,
+                            (unsigned long long)pc, int(context),
+                            charge->before.issue, charge->after.issue,
+                            l1dAccepted,
+                            (unsigned long long)feedbackWindow);
+                }
+                DPRINTF(TPRecovery,
+                        "ev=recovery_admit trace=%llu tick=%llu gid=%llu "
+                        "pch=%#llx rawpc=%#llx ctx=%d accepted=%u "
+                        "attached=%u settled=%u issue=%u->%u meta=%u->%u "
+                        "since_recovery=%llu recovered_roi=%llu roi=%llu\n",
+                        (unsigned long long)*recovery,
+                        (unsigned long long)curTick(),
+                        (unsigned long long)gid,
+                        (unsigned long long)pch, (unsigned long long)pc,
+                        int(context), l1dAccepted, attached, settled,
+                        charge ? charge->before.issue : 0U,
+                        charge ? charge->after.issue : 0U,
+                        charge ? charge->before.meta : 0U,
+                        charge ? charge->after.meta : 0U,
+                        (unsigned long long)(curTick() - trace.recoveredTick),
+                        (unsigned long long)trace.recoveredWindow,
+                        (unsigned long long)feedbackWindow);
+            }
+        }
+    }
     return accepted;
 }
 
@@ -1028,11 +1719,29 @@ TemporalPrefetcher::resolveLine(bool useful, uint64_t id)
                 (unsigned long long)queueAtTrigger, dropped,
                 (unsigned long long)g0PauseUntil,
                 (unsigned long long)feedbackWindow);
+        DPRINTF(TPRecovery,
+                "ev=g0_window cyc=%llu start=%llu end=%llu hit=%u "
+                "unused=%u result=pause cross_roi=%u queue=%llu cancels=%u "
+                "blocked=0 pause_until=%llu roi=%llu\n",
+                (unsigned long long)cycle, (unsigned long long)start,
+                (unsigned long long)cycle, hits, unused, crossRoi,
+                (unsigned long long)queueAtTrigger, dropped,
+                (unsigned long long)g0PauseUntil,
+                (unsigned long long)feedbackWindow);
         refreshIssueSchedule();
         DPRINTF(TemporalPrefetcher, "TP accuracy backoff, dropped %u\n",
                 dropped);
     } else {
         DPRINTF(TPReplay,
+                "ev=g0_window cyc=%llu start=%llu end=%llu hit=%u "
+                "unused=%u result=healthy cross_roi=%u queue=%llu "
+                "cancels=0 blocked=0 roi=%llu\n",
+                (unsigned long long)cycle, (unsigned long long)start,
+                (unsigned long long)cycle, hits, unused, crossRoi,
+                (unsigned long long)(pfq.size() +
+                                     pfqMissingTranslation.size()),
+                (unsigned long long)feedbackWindow);
+        DPRINTF(TPRecovery,
                 "ev=g0_window cyc=%llu start=%llu end=%llu hit=%u "
                 "unused=%u result=healthy cross_roi=%u queue=%llu "
                 "cancels=0 blocked=0 roi=%llu\n",
@@ -1051,6 +1760,12 @@ TemporalPrefetcher::traceG0State()
     if (!g0Paused || monitor.paused(cycle))
         return;
     DPRINTF(TPReplay,
+            "ev=g0_resume tick=%llu cyc=%llu resume_at=%llu blocked=%u "
+            "roi=%llu\n",
+            (unsigned long long)curTick(), (unsigned long long)cycle,
+            (unsigned long long)g0PauseUntil, g0Blocked,
+            (unsigned long long)feedbackWindow);
+    DPRINTF(TPRecovery,
             "ev=g0_resume tick=%llu cyc=%llu resume_at=%llu blocked=%u "
             "roi=%llu\n",
             (unsigned long long)curTick(), (unsigned long long)cycle,
@@ -1083,10 +1798,12 @@ TemporalPrefetcher::notifyPrefetchDemandHit(PrefetchSourceType source,
     if (first && ready)
         event(demand->isRead() ? FeedbackEvent::ReadTimely :
               FeedbackEvent::OtherTimely, &it->second);
+    const bool demandRead = demand->isDemand() && demand->isRead();
     finish(id, ready ? FeedbackEvent::Timely : miss ?
         FeedbackEvent::PermissionMiss : FeedbackEvent::NotReady,
         ready ? temporal::FeedbackKind::Timely :
-                temporal::FeedbackKind::PermissionMiss);
+                temporal::FeedbackKind::PermissionMiss,
+        demandRead);
 }
 
 void
@@ -1110,22 +1827,44 @@ TemporalPrefetcher::notifyPrefetchSent(const PacketPtr &pkt)
         !pkt->req->hasContextId() ||
         pkt->req->contextId() != it->second.context,
         "TP trigger hashPC/context changed before downstream send");
-    outcome(id, temporal::OutcomeEvent::Sent);
+    const auto update = outcome(id, temporal::OutcomeEvent::Sent);
     auto &owner = it->second;
     if (owner.record.sent())
         return;
     event(FeedbackEvent::Sent, &owner);
     owner.record.markSent();
+    if (owner.issueProbe) {
+        ++stats.probeRecovery[ProbeSent];
+        DPRINTF(TPRecovery,
+                "ev=probe_send tick=%llu gid=%llu cid=%llu pch=%#llx "
+                "rawpc=%#llx ctx=%d "
+                "conf_way=%u conf_gen=%u issue=%u meta=%u useful=%u "
+                "timely=%u sent_evidence=%u conf_hit=%u roi=%llu\n",
+                (unsigned long long)curTick(),
+                (unsigned long long)owner.groupId,
+                (unsigned long long)id,
+                (unsigned long long)temporal::hashPC(owner.pc),
+                (unsigned long long)owner.pc, int(owner.context),
+                owner.confidence.way, owner.confidence.generation,
+                update ? update->after.issue : 0U,
+                update ? update->after.meta : 0U,
+                update ? update->after.usefulness : 0U,
+                update ? update->after.timeliness : 0U,
+                update ? update->after.sentEvidence : 0U,
+                update ? unsigned(update->confidenceHit) : 0U,
+                (unsigned long long)feedbackWindow);
+    }
 }
-void
+
+std::optional<temporal::ConfidenceUpdate>
 TemporalPrefetcher::outcome(uint64_t id, temporal::OutcomeEvent event)
 {
     if (!owns(id))
-        return;
+        return std::nullopt;
     const auto it = owners.find(id);
     if (it == owners.end()) {
         stats.effectFeedback[11]++;
-        return;
+        return std::nullopt;
     }
     auto &owner = it->second;
     const auto pc = temporal::hashPC(owner.pc);
@@ -1135,11 +1874,12 @@ TemporalPrefetcher::outcome(uint64_t id, temporal::OutcomeEvent event)
     }
     const unsigned credit = owner.outcome.advance(event);
     if (!credit)
-        return;
-    engine.outcome(pc, owner.context, credit);
+        return std::nullopt;
+    auto update = engine.outcome(pc, owner.context, credit);
     for (unsigned i = 0; i < 5; ++i)
         if (credit & (1U << i))
             stats.effectFeedback[unsigned(owner.dependent) * 5 + i]++;
+    return update;
 }
 
 void
@@ -1204,6 +1944,14 @@ TemporalPrefetcher::resetStats()
     ++feedbackWindow;
     lastTailControl = tailControlCounters(tailController.getStats());
     DPRINTF(TPReplay,
+            "ev=roi_reset tick=%llu roi=%llu queue=%llu paused=%u "
+            "g0_open=%u g0_start_roi=%llu\n",
+            (unsigned long long)curTick(),
+            (unsigned long long)feedbackWindow,
+            (unsigned long long)(pfq.size() + pfqMissingTranslation.size()),
+            unsigned(g0Paused), unsigned(g0WindowOpen),
+            (unsigned long long)g0StartWindow);
+    DPRINTF(TPRecovery,
             "ev=roi_reset tick=%llu roi=%llu queue=%llu paused=%u "
             "g0_open=%u g0_start_roi=%llu\n",
             (unsigned long long)curTick(),
