@@ -61,6 +61,14 @@ class RiscvPagetableWalker(ClockedObject):
     ptw_level3_limit = Param.Unsigned(1, "PTW level-3 parallelism limit")
     ptw_miss_queue_size = Param.Unsigned(40,
             "Number of pending one-stage direct PTW misses")
+    ptw_req_fsm_cycles = Param.Unsigned(
+        0, "PTW/LLPTW enqueue + PMP addr_check cycles (KMHv3: 2)")
+    ptw_level_step_cycles = Param.Unsigned(
+        0, "PTW inter-level step + PMP check cycles (KMHv3: 2)")
+    ptw_resp_cycles = Param.Unsigned(
+        0, "PTW/LLPTW final mem_out response cycles (KMHv3: 1)")
+    enable_ptw_mem_arb = Param.Bool(
+        False, "Per-walker 1 req/cycle mem_arb (upper PTW > leaf/nextline)")
 
 class RiscvTLB(BaseTLB):
     type = 'RiscvTLB'

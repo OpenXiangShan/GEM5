@@ -205,6 +205,9 @@ namespace RiscvISA
             Addr blockedPtwRead;
             unsigned blockedPtwReadSize;
             Request::Flags blockedPtwFlags;
+            bool blockedPtwIsInitial = false;
+            Tick readReadyTick = 0;
+            uint64_t readEnqueueSeq = 0;
 
 
           public:
@@ -263,7 +266,8 @@ namespace RiscvISA
           private:
             /** setup the walk state started by a Gstage translation .
                 (hgatp + idx as the base address) */
-            Fault startTwoStageWalk(Addr ppn, Addr vaddr);
+            Fault startTwoStageWalk(Addr ppn, Addr vaddr,
+                                    bool is_initial = false);
             Fault startTwoStageWalkFromTLBNotInG(Addr ppn, Addr vaddr);
             Fault startTwoStageWalkFromTLBInG(Addr ppn, Addr vaddr);
 
@@ -272,13 +276,22 @@ namespace RiscvISA
             Fault stepWalk(PacketPtr &write);
             void sendPackets();
             void endWalk();
+            void armReadReadyTick(unsigned delay_cycles);
+            void finishOrDelayResp(RequestorState &r, Fault fault,
+                bool has_paddr = false, Addr paddr = 0,
+                bool warn_overflow = false,
+                std::shared_ptr<bool> two_stage_refilled = {});
+            bool isUpperPtwRead() const
+            { return !nextline && currentPtwResourceLevel() > 0; }
             bool usePtwLevelLimit() const;
             int currentPtwResourceLevel() const;
             bool waitForPtwLevel(int target_level, Addr next_read,
-                                 unsigned read_size, Request::Flags flags);
+                                 unsigned read_size, Request::Flags flags,
+                                 bool is_initial = false);
             bool deferPtwLevelRead(int target_level, Addr next_read,
                                    unsigned read_size, Request::Flags flags,
-                                   PacketPtr old_read);
+                                   PacketPtr old_read,
+                                   bool is_initial = false);
             bool retryBlockedPtwLevel();
             Fault endGstageWalk();
             Fault pageFault(bool present, bool G);
@@ -330,6 +343,7 @@ namespace RiscvISA
 
             statistics::Scalar ptwMemCount;
             statistics::Scalar ptwMemCycle;
+            statistics::Scalar ptwMemArbBlockedCycles;
             statistics::Formula ptwAvgMemLatency;
         } stats;
 
@@ -343,8 +357,27 @@ namespace RiscvISA
             explicit WalkerSenderState(WalkerState *state) : senderWalk(state) {}
         };
 
-        // Outstanding L0 cache-line reads that may accept additional waiters.
+        struct DelayedResp
+        {
+            Tick readyTick;
+            TLB *source;
+            TLB::TranslationContext context;
+            BaseMMU::Translation *translation;
+            RequestPtr req;
+            ThreadContext *tc;
+            BaseMMU::Mode mode;
+            PrivilegeMode pmode;
+            Addr paddr;
+            Fault fault;
+            bool hasPaddr, warnOverflow, preOverflow, directRefill;
+            uint8_t compressMode, refillMode;
+            std::shared_ptr<bool> twoStageRefilled;
+            TlbEntry refillEntry;
+        };
+
+        // Outstanding L0 reads & delayed mem_out responses.
         std::list<WalkerSenderState *> l0ReadGroups;
+        std::deque<DelayedResp> delayedRespQueue;
 
       public:
         // Kick off the state machine.
@@ -402,8 +435,51 @@ namespace RiscvISA
         Tick lastPtwMemCycleTick;
         /** Number of PTW memory requests currently in flight. */
         unsigned outstandingPtwMemReqs;
+        // Per-walker 1 req/cycle mem_arb (upper PTW > LLPTW/nextline).
+        unsigned ptwReqFsmCycles, ptwLevelStepCycles, ptwRespCycles;
+        bool enablePtwMemArb, hasMemArbBlockedCycle = false;
+        Tick lastMemArbTick = MaxTick;
+        Cycles lastMemArbBlockedCycle = Cycles(0);
+        uint64_t nextPtwReadSeq = 0;
 
         void updatePtwMemCycleStats();
+        bool usePtwSendQueue() const
+        { return enablePtwMemArb || ptwReqFsmCycles || ptwLevelStepCycles; }
+        bool isPendingReadRequest(const WalkerState *s) const
+        {
+            return s && s->timing && !s->waitingForPtwLevel &&
+                   s->state == WalkerState::Waiting &&
+                   s->read && s->read->isRequest();
+        }
+        bool memArbBusy(Tick now) const
+        {
+            return enablePtwMemArb && lastMemArbTick != MaxTick &&
+                   now < lastMemArbTick + clockPeriod();
+        }
+        void scheduleEventAt(Event &ev, Tick when)
+        {
+            if (when == MaxTick) { if (ev.scheduled()) deschedule(ev); }
+            else if (!ev.scheduled()) schedule(ev, when);
+            else if (ev.when() != when) reschedule(ev, when);
+        }
+        bool isDrained() const
+        {
+            return (!usePtwSendQueue() && !ptwRespCycles) ||
+                   (currStates.empty() && delayedRespQueue.empty() &&
+                    !ptwSendEvent.scheduled() && !ptwRespEvent.scheduled());
+        }
+        void checkDrainDone()
+        {
+            if (drainState() == DrainState::Draining && isDrained())
+                signalDrainDone();
+        }
+        WalkerSenderState *findL0ReadGroup(const WalkerState *s,
+                                           const PacketPtr pkt) const;
+        void dispatchPtwPackets();
+        void enqueueDelayedResp(DelayedResp &&resp);
+        void applyDirectL1Refill(TLB *source, const TlbEntry &e,
+                                 Addr lookup_vaddr, uint8_t compress_mode);
+        void handlePtwRespEvent();
         bool ptwLevelAvailable(WalkerState *state, int level) const;
         bool reservePtwLevel(WalkerState *state, int level);
         void releasePtwLevel(WalkerState *state);
@@ -423,6 +499,7 @@ namespace RiscvISA
         //void handlePendingSquash();
 
         void dol2TLBHit();
+        DrainState drain() override;
         void preDumpStats() override;
         void resetStats() override;
 
@@ -432,6 +509,8 @@ namespace RiscvISA
 
 
         EventFunctionWrapper doL2TLBHitEvent;
+        EventFunctionWrapper ptwSendEvent;
+        EventFunctionWrapper ptwRespEvent;
 
         // Functions for dealing with packets.
         bool recvTimingResp(PacketPtr pkt);
@@ -489,7 +568,13 @@ namespace RiscvISA
             ptwMissQueueHeadRequeued(false),
             lastPtwMemCycleTick(0),
             outstandingPtwMemReqs(0),
-            doL2TLBHitEvent([this]{dol2TLBHit();},name())
+            ptwReqFsmCycles(params.ptw_req_fsm_cycles),
+            ptwLevelStepCycles(params.ptw_level_step_cycles),
+            ptwRespCycles(params.ptw_resp_cycles),
+            enablePtwMemArb(params.enable_ptw_mem_arb),
+            doL2TLBHitEvent([this]{dol2TLBHit();},name()),
+            ptwSendEvent([this]{ dispatchPtwPackets(); }, name()),
+            ptwRespEvent([this]{ handlePtwRespEvent(); }, name())
         {
         }
     };
