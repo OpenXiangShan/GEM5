@@ -33,52 +33,75 @@ WorkerPrefetcher::WorkerStats::WorkerStats(statistics::Group *parent)
       ADD_STAT(tpl2Queued, statistics::units::Count::get(),
                "TPL2 hints accepted into the local prefetch queue"),
       ADD_STAT(tpl2Dropped, statistics::units::Count::get(),
-               "TPL2 hints dropped by worker filtering")
+               "TPL2 hints dropped by worker filtering"),
+      ADD_STAT(localBufferFull, statistics::units::Count::get(),
+               "New-source hints rejected by the bounded local buffer")
 {
 }
 
-void
-WorkerPrefetcher::rxHint(BaseMMU::Translation *dpp)
+bool
+WorkerPrefetcher::enqueueReceivedHint(DeferredPacket &incoming,
+                                      bool bound_new_sources)
 {
-    auto ptr = reinterpret_cast<DeferredPacket *>(dpp);
-    const bool tpl2 = ptr->pfInfo.getXsMetadata().prefetchSource ==
+    auto &dpp = incoming;
+    const auto source = dpp.pfInfo.getXsMetadata().prefetchSource;
+    const bool tpl2 = source ==
         PrefetchSourceType::TPL2;
     if (tpl2) {
         ++workerStats.tpl2Received;
-        const auto &metadata = ptr->pfInfo.getXsMetadata();
-        const Addr addr = ptr->pfInfo.getAddr();
+        const auto &metadata = dpp.pfInfo.getXsMetadata();
+        const Addr addr = dpp.pfInfo.getAddr();
         DPRINTF(TPReplay,
                 "ev=l2_received tick=%llu src=TPL2 cid=%llu line=%llu "
                 "addr=%#llx host=%d\n",
                 (unsigned long long)curTick(),
                 (unsigned long long)metadata.prefetchCandidateId,
                 (unsigned long long)(addr / blkSize),
-                (unsigned long long)addr, ptr->pfahead_host);
+                (unsigned long long)addr, dpp.pfahead_host);
     }
 
     // ignore if pfahead_host > itself level
-    if ((ptr->pfahead ? (ptr->pfahead_host <= cache->level()) : true) &&
-        (ptr->pfInfo.getXsMetadata().prefetchSource == PrefetchSourceType::SStream)) {
-        Addr filter_key = sharedFilterKey(ptr->pfInfo, ptr->pfInfo.getAddr());
+    if ((dpp.pfahead ? (dpp.pfahead_host <= cache->level()) : true) &&
+        (source == PrefetchSourceType::SStream)) {
+        Addr filter_key = sharedFilterKey(dpp.pfInfo, dpp.pfInfo.getAddr());
         if (pfLRUFilter.contains(filter_key)) {
             DPRINTF(WorkerPref,
                     "Worker: offload: [%lx, %d] skip recently in "
                     "localBuffer\n",
-                    ptr->pfInfo.getAddr(), ptr->pfahead_host);
-            return;
+                    dpp.pfInfo.getAddr(), dpp.pfahead_host);
+            return false;
         }
         pfLRUFilter.insert(filter_key, 0);
     }
 
     workerStats.hintsReceived++;
 
-    DPRINTF(WorkerPref, "Worker: put [%lx, %d] into localBuffer(size:%lu)\n", ptr->pfInfo.getAddr(), ptr->pfahead_host,
+    if (bound_new_sources &&
+        (source == PrefetchSourceType::LLDPScan ||
+         source == PrefetchSourceType::TPL2) &&
+        localBuffer.size() >= queueSize) {
+        ++workerStats.localBufferFull;
+        prefetchDropped(dpp);
+        delete dpp.pkt;
+        dpp.pkt = nullptr;
+        return false;
+    }
+
+    DPRINTF(WorkerPref, "Worker: put [%lx, %d] into localBuffer(size:%lu)\n", dpp.pfInfo.getAddr(), dpp.pfahead_host,
             localBuffer.size());
-    localBuffer.push_back(*ptr);
+    localBuffer.push_back(dpp);
 
     if (!transferEvent->scheduled()) {
         schedule(transferEvent, nextCycle());
     }
+    return true;
+}
+
+void
+WorkerPrefetcher::rxHint(BaseMMU::Translation *translation)
+{
+    auto *ptr = static_cast<DeferredPacket *>(translation);
+    enqueueReceivedHint(*ptr, false);
 }
 
 void
@@ -118,8 +141,11 @@ WorkerPrefetcher::transfer()
                     (unsigned long long)traceAddr,
                     (unsigned long long)pfq.size());
         };
-        auto drop_local_packet = [this, &dpp_it]() {
-            prefetchDropped(*dpp_it);
+        auto drop_local_packet = [this, &dpp_it](bool queue_rejected) {
+            if (queue_rejected)
+                prefetchQueueRejected(*dpp_it);
+            else
+                prefetchDropped(*dpp_it);
             if (dpp_it->pkt != nullptr) {
                 delete dpp_it->pkt;
                 dpp_it->pkt = nullptr;
@@ -127,18 +153,18 @@ WorkerPrefetcher::transfer()
         };
         if (queueFilter) {
             if (alreadyInQueue(pfq, dpp_it->pfInfo, dpp_it->priority)) {
-                drop_local_packet();
+                drop_local_packet(true);
                 traceDrop("pfq");
                 DPRINTF(WorkerPref, "Worker: [%lx, %d] was already in pfq\n", dpp_it->pfInfo.getAddr(),
                         dpp_it->pfahead_host);
             } else if (alreadyInQueue(pfqMissingTranslation, dpp_it->pfInfo,
                                       dpp_it->priority)) {
-                drop_local_packet();
+                drop_local_packet(true);
                 traceDrop("pfq_translation");
                 DPRINTF(WorkerPref, "Worker: [%lx, %d] was already in pfq\n", dpp_it->pfInfo.getAddr(),
                         dpp_it->pfahead_host);
             } else if (!admitPfControlDeferredPacket(*dpp_it)) {
-                drop_local_packet();
+                drop_local_packet(true);
                 traceDrop("policy");
                 DPRINTF(WorkerPref, "Worker: [%lx, %d] dropped by PF control admission\n",
                         dpp_it->pfInfo.getAddr(), dpp_it->pfahead_host);
@@ -150,7 +176,7 @@ WorkerPrefetcher::transfer()
             }
         } else {
             if (!admitPfControlDeferredPacket(*dpp_it)) {
-                drop_local_packet();
+                drop_local_packet(true);
                 traceDrop("policy");
                 DPRINTF(WorkerPref, "Worker: [%lx, %d] dropped by PF control admission\n",
                         dpp_it->pfInfo.getAddr(), dpp_it->pfahead_host);

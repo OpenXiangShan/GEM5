@@ -4,6 +4,7 @@
 #include "debug/TPRecovery.hh"
 #include "debug/TPReplay.hh"
 #include "debug/TemporalPrefetcher.hh"
+#include "mem/cache/prefetch/hint_policy_link.hh"
 #include "mem/cache/prefetch/lldp_tp_cooperation.hh"
 #include "params/TemporalPrefetcher.hh"
 
@@ -97,6 +98,13 @@ tailFeedbackEvent(HintFeedbackEvent event)
     }
     return temporal_tail::Event::Neutral;
 }
+
+bool
+isObservedPfqSource(PrefetchSourceType source)
+{
+    return source == PrefetchSourceType::TP ||
+        source == PrefetchSourceType::TPL2;
+}
 } // namespace
 
 TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
@@ -114,6 +122,35 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
       ADD_STAT(issueProbes, statistics::units::Count::get(), "Sparse group probes"),
       ADD_STAT(probeRecovery, statistics::units::Count::get(),
                "Native probe rewards and recovery outcomes"),
+      ADD_STAT(probeFirstNormalCycles, statistics::units::Cycle::get(),
+               "Sum of since-recovery cycles; denominator is "
+               "probeRecovery::firstNormal"),
+      ADD_STAT(probeL1dQueueCycles, statistics::units::Cycle::get(),
+               "Sum of observed L1D PFQ enqueue-to-dequeue cycles"),
+      ADD_STAT(probeL1dQueueSamples, statistics::units::Count::get(),
+               "Observed L1D PFQ dequeue samples"),
+      ADD_STAT(probeTpl2QueueCycles, statistics::units::Cycle::get(),
+               "Sum of observed TPL2 PFQ enqueue-to-transfer cycles"),
+      ADD_STAT(probeTpl2QueueSamples, statistics::units::Count::get(),
+               "Observed TPL2 PFQ transfer samples"),
+      ADD_STAT(probeTableAlloc, statistics::units::Count::get(),
+               "Probe eligibility table allocations"),
+      ADD_STAT(probeTableHit, statistics::units::Count::get(),
+               "Probe eligibility entries matched at first terminal"),
+      ADD_STAT(probeTableMiss, statistics::units::Count::get(),
+               "Probe first terminals with no eligibility entry"),
+      ADD_STAT(probeTableFull, statistics::units::Count::get(),
+               "Probe admissions skipped because the eligibility table is full"),
+      ADD_STAT(probeTableStale, statistics::units::Count::get(),
+               "Probe eligibility entries rejected or cleared as stale"),
+      ADD_STAT(probeTableWrapClears, statistics::units::Count::get(),
+               "Probe eligibility entries cleared by confidence generation wrap"),
+      ADD_STAT(probeTableOwnerClears, statistics::units::Count::get(),
+               "Probe eligibility entries cleared during owner slot cleanup"),
+      ADD_STAT(probeTableOccupancy, statistics::units::Count::get(),
+               "Current probe eligibility table occupancy"),
+      ADD_STAT(probeTablePeak, statistics::units::Count::get(),
+               "Peak probe eligibility table occupancy"),
       ADD_STAT(metaProbes, statistics::units::Count::get(), "Sparse install probes"),
       ADD_STAT(candidates, statistics::units::Count::get(), "TP replay candidates"),
       ADD_STAT(queued, statistics::units::Count::get(), "TP accepted queue entries"),
@@ -145,6 +182,18 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
       ADD_STAT(backoffDrops, statistics::units::Count::get(), "Queued TP requests cancelled"),
       ADD_STAT(pausedGroups, statistics::units::Count::get(), "Native TP groups suppressed"),
       ADD_STAT(pausedCooperative, statistics::units::Count::get(), "Cooperative TP targets suppressed"),
+      ADD_STAT(tpl2ModeA, statistics::units::Count::get(), "TPL2 groups in mode A"),
+      ADD_STAT(tpl2ModeB, statistics::units::Count::get(), "TPL2 groups in mode B"),
+      ADD_STAT(tpl2ModeC, statistics::units::Count::get(), "TPL2 groups in mode C"),
+      ADD_STAT(tpl2ModeD, statistics::units::Count::get(), "TPL2 groups in mode D"),
+      ADD_STAT(tpl2Tier, statistics::units::Count::get(),
+               "TPL2 groups by latched mode-C tier"),
+      ADD_STAT(tpl2ProbeGroups, statistics::units::Count::get(),
+               "Mode-C tier-0 TPL2 groups selected for a probe"),
+      ADD_STAT(tpl2ThrottleCuts, statistics::units::Count::get(),
+               "TPL2 candidates cut by a non-A mode limit"),
+      ADD_STAT(tpl2FeedbackIgnored, statistics::units::Count::get(),
+               "TPL2 feedback ignored because the mode disables legacy tracking"),
       ADD_STAT(trainRoles, statistics::units::Count::get(), "LLDP roles on training PCs"),
       ADD_STAT(recordRoles, statistics::units::Count::get(), "LLDP roles on replay records"),
       ADD_STAT(degreeDistribution, statistics::units::Count::get(),
@@ -300,11 +349,15 @@ TemporalPrefetcher::TPStats::TPStats(statistics::Group *parent,
     degreeDistribution.init(temporal::MAX_REPLAY_DEGREE + 1);
     for (unsigned degree = 0; degree <= temporal::MAX_REPLAY_DEGREE; ++degree)
         degreeDistribution.subname(degree, "d" + std::to_string(degree));
+    tpl2Tier.init(hint_mode::ModeCount);
+    for (unsigned tier = 0; tier < hint_mode::ModeCount; ++tier)
+        tpl2Tier.subname(tier, "tier" + std::to_string(tier));
 }
 
 TemporalPrefetcher::TemporalPrefetcher(const TemporalPrefetcherParams &p)
     : Queued(p), engine(p.record_length),
       trainingCPU(p.training_cpu), throttleCycles(p.throttle_cycles),
+      probeSlots(p.probe_slots),
       accuracyBackoffCycles(p.backoff_cycles),
       monitor(p.enable_accuracy_monitor, p.accuracy_window,
               p.unused_threshold, p.backoff_cycles),
@@ -313,6 +366,8 @@ TemporalPrefetcher::TemporalPrefetcher(const TemporalPrefetcherParams &p)
 {
     fatal_if(p.record_length < 9 || p.record_length > 16 || !throttleCycles,
              "TP requires record_length in [9,16] and a positive throttle");
+    fatal_if(probeSlots != 0 && probeSlots != probe_eligibility::DefaultSlots,
+             "TP probe_slots must be 0 (full identity) or 8 (bounded table)");
     engine.setInvalidationHandler([this](unsigned slot) {
         invalidateRecord(slot);
     });
@@ -320,6 +375,35 @@ TemporalPrefetcher::TemporalPrefetcher(const TemporalPrefetcherParams &p)
                                                    unsigned way) {
         invalidateConfidence(set, way);
     });
+}
+
+void
+TemporalPrefetcher::addHintDownStream(Base *down_stream)
+{
+    Queued::addHintDownStream(down_stream);
+    hintPolicyLink = dynamic_cast<const HintPolicyLink *>(down_stream);
+}
+
+unsigned
+TemporalPrefetcher::tpl2HintMode() const
+{
+    if (!hintPolicyLink)
+        return unsigned(hint_mode::Mode::A);
+    return unsigned(hint_mode::mode(hintPolicyLink->hintMode(false)));
+}
+
+unsigned
+TemporalPrefetcher::tpl2HintTier() const
+{
+    if (!hintPolicyLink)
+        return 3;
+    return hint_mode::tier(hintPolicyLink->hintTier(false));
+}
+
+bool
+TemporalPrefetcher::legacyTpl2FeedbackEnabled() const
+{
+    return tpl2HintMode() == unsigned(hint_mode::Mode::A);
 }
 
 void
@@ -398,25 +482,32 @@ TemporalPrefetcher::invalidateConfidence(unsigned set, unsigned way)
     // A physical confidence slot can be reused by a different PC. Clear only
     // the extra probe-bonus eligibility; the base feedback path is unchanged.
     ++stats.probeRecovery[ProbeConfidenceWraps];
-    for (auto &[id, owner] : owners) {
-        const uint64_t pch = temporal::hashPC(owner.pc);
-        if (!temporal::invalidateConfidenceRef(owner.confidence, pch, set,
-                                               way))
-            continue;
-        if (owner.issueProbe || !owner.record.settled()) {
-            DPRINTF(TPRecovery,
-                    "ev=rebuild tick=%llu gid=%llu cid=%llu pch=%#llx "
-                    "rawpc=%#llx ctx=%d set=%u way=%u gen=%u probe=%u "
-                    "settled=%u "
-                    "reason=conf_wrap roi=%llu\n",
-                    (unsigned long long)curTick(),
-                    (unsigned long long)owner.groupId,
-                    (unsigned long long)id, (unsigned long long)pch,
-                    (unsigned long long)owner.pc, int(owner.context), set,
-                    way, owner.confidence.generation,
-                    unsigned(owner.issueProbe),
-                    unsigned(owner.record.settled()),
-                    (unsigned long long)feedbackWindow);
+    if (probeSlots) {
+        stats.probeTableWrapClears +=
+            probeEligibility.invalidateConfidence(set, way);
+    } else {
+        // The full-identity path still keeps the per-owner confidence
+        // reference used by normal feedback.
+        for (auto &[id, owner] : owners) {
+            const uint64_t pch = temporal::hashPC(owner.pc);
+            if (!temporal::invalidateConfidenceRef(owner.confidence, pch, set,
+                                                   way))
+                continue;
+            if (owner.issueProbe || !owner.record.settled()) {
+                DPRINTF(TPRecovery,
+                        "ev=rebuild tick=%llu gid=%llu cid=%llu pch=%#llx "
+                        "rawpc=%#llx ctx=%d set=%u way=%u gen=%u probe=%u "
+                        "settled=%u "
+                        "reason=conf_wrap roi=%llu\n",
+                        (unsigned long long)curTick(),
+                        (unsigned long long)owner.groupId,
+                        (unsigned long long)id, (unsigned long long)pch,
+                        (unsigned long long)owner.pc, int(owner.context), set,
+                        way, owner.confidence.generation,
+                        unsigned(owner.issueProbe),
+                        unsigned(owner.record.settled()),
+                        (unsigned long long)feedbackWindow);
+            }
         }
     }
     for (auto it = recoveryPending.begin(); it != recoveryPending.end();) {
@@ -562,6 +653,8 @@ TemporalPrefetcher::beginRecoveryGroup(const temporal::Replay &record,
     mutableTrace.firstNormal = true;
     mutableTrace.firstNormalTick = curTick();
     mutableTrace.firstNormalGroup = gid;
+    const Tick sinceRecovery = curTick() - mutableTrace.recoveredTick;
+    stats.probeFirstNormalCycles += sinceRecovery / clockPeriod();
     ++stats.probeRecovery[RecoveryFirstNormal];
     DPRINTF(TPRecovery,
             "ev=first_normal trace=%llu tick=%llu gid=%llu probe_gid=%llu "
@@ -582,7 +675,7 @@ TemporalPrefetcher::beginRecoveryGroup(const temporal::Replay &record,
             record.confidence.meta, record.confidence.usefulness,
             record.confidence.timeliness, record.confidence.sentEvidence,
             record.degree,
-            (unsigned long long)(curTick() - mutableTrace.recoveredTick),
+            (unsigned long long)sinceRecovery,
             (unsigned long long)mutableTrace.recoveredWindow,
             (unsigned long long)feedbackWindow);
     return traceId;
@@ -590,7 +683,8 @@ TemporalPrefetcher::beginRecoveryGroup(const temporal::Replay &record,
 
 void
 TemporalPrefetcher::registerRecovery(uint64_t id, const Owner &owner,
-                                     const temporal::ConfidenceUpdate &update)
+                                     const temporal::ConfidenceUpdate &update,
+                                     const temporal::ConfidenceRef &confidence)
 {
     const RecoveryKey key{temporal::hashPC(owner.pc), int(owner.context)};
     const auto oldPending = recoveryPending.find(key);
@@ -638,7 +732,7 @@ TemporalPrefetcher::registerRecovery(uint64_t id, const Owner &owner,
     trace.recoveredTick = curTick();
     trace.recoveredWindow = feedbackWindow;
     trace.probeRecord = owner.record;
-    trace.confidence = owner.confidence;
+    trace.confidence = confidence;
     recoveryTraces.emplace(trace.id, trace);
     recoveryPending.emplace(key, trace.id);
     DPRINTF(TPRecovery,
@@ -651,7 +745,7 @@ TemporalPrefetcher::registerRecovery(uint64_t id, const Owner &owner,
             (unsigned long long)trace.probeCid,
             (unsigned long long)trace.pch,
             (unsigned long long)owner.pc, key.context,
-            owner.confidence.way, owner.confidence.generation,
+            confidence.way, confidence.generation,
             update.before.issue, update.after.issue,
             update.before.meta, update.after.meta,
             update.before.usefulness, update.after.usefulness,
@@ -675,7 +769,14 @@ TemporalPrefetcher::completeRecoveryOwner(uint64_t id, FeedbackEvent kind,
         return;
     auto &trace = traceIt->second;
     const bool timelyKind = kind == FeedbackEvent::Timely;
-    const bool confidenceValid = update && update->identityMatch;
+    bool confidenceValid = update && update->identityMatch;
+    // The bounded table is not present for normal owners after recovery.
+    // Use the recovery trace only for observation, never for scoring.
+    if (!confidenceValid && probeSlots && update && update->confidenceHit &&
+        trace.confidence.valid &&
+        update->way == trace.confidence.way &&
+        update->after.generation == trace.confidence.generation)
+        confidenceValid = true;
     const bool identityValid = recordValid && confidenceValid;
     const bool timely = temporal::recoveryTimelyRead(
         timelyKind, demandRead, recordValid, confidenceValid);
@@ -818,9 +919,37 @@ TemporalPrefetcher::finish(uint64_t id, FeedbackEvent kind,
             event(FeedbackEvent::StaleRecord, &owner);
         }
     }
-    const bool probeBonus = temporal::probeBonusEligible(owner.issueProbe,
+    const uint64_t pch = temporal::hashPC(owner.pc);
+    bool tableHit = false;
+    temporal::ConfidenceRef tableExpected;
+    if (probeSlots) {
+        const auto resolved =
+            probeEligibility.consumeByOwner(owner.ownerSlot);
+        if (resolved.result == probe_eligibility::ResolveResult::Hit) {
+            const uint8_t set =
+                uint8_t(temporal::confidenceSetForHash(pch));
+            if (resolved.entry.confidenceSet != set) {
+                ++stats.probeTableStale;
+            } else {
+                tableHit = true;
+                tableExpected = {resolved.entry.confidenceGeneration,
+                                 resolved.entry.confidenceWay, true};
+                ++stats.probeTableHit;
+            }
+        } else if (owner.issueProbe) {
+            ++stats.probeTableMiss;
+        }
+    }
+    // A bounded table hit is itself the IssueProbe authority at the first
+    // terminal. Per-owner probe state is only needed for diagnostics.
+    const bool effectiveIssueProbe = probeSlots ? tableHit : owner.issueProbe;
+    const bool probeBonus = temporal::probeBonusEligible(effectiveIssueProbe,
         owner.record.sent(), true, kind == FeedbackEvent::Timely &&
         reward && *reward == temporal::FeedbackKind::Timely, recordValid);
+    // In bounded mode, only the consumed table entry can authorize a bonus;
+    // a miss deliberately leaves the scoring identity invalid.
+    const temporal::ConfidenceRef expected =
+        probeSlots ? tableExpected : owner.confidence;
     temporal::ConfidenceUpdate update;
     bool scored = false;
     // Preserve the v3.1 PC credit, independently of record replacement. The
@@ -828,25 +957,32 @@ TemporalPrefetcher::finish(uint64_t id, FeedbackEvent kind,
     if (kind == FeedbackEvent::Timely || kind == FeedbackEvent::NotReady ||
         kind == FeedbackEvent::PermissionMiss) {
         update = engine.useful(owner.pc, owner.context, false, probeBonus,
-                               owner.confidence);
+                               expected);
         scored = true;
     } else if (kind == FeedbackEvent::LateDemand ||
                kind == FeedbackEvent::MshrDuplicate) {
         update = engine.useful(owner.pc, owner.context, true, false,
-                               owner.confidence);
+                               expected);
         scored = true;
         if (kind == FeedbackEvent::MshrDuplicate)
             stats.late++;
     }
 
-    const uint64_t pch = temporal::hashPC(owner.pc);
+    bool diagnosticIdentityMatch = update.identityMatch;
+    if (probeSlots && !tableHit && update.confidenceHit &&
+        owner.confidence.valid &&
+        update.way == owner.confidence.way &&
+        update.after.generation == owner.confidence.generation)
+        diagnosticIdentityMatch = true;
+
     const char *firstKind = feedbackEventName(kind, demandRead);
     const bool crossRoi = owner.window != feedbackWindow;
     const bool staleRecord = feedbackAttempted && !recordValid;
     const bool unresolved = kind == FeedbackEvent::Dropped ||
         kind == FeedbackEvent::Expired ||
         kind == FeedbackEvent::GenerationExpired;
-    if (owner.issueProbe) {
+    const bool observeProbe = owner.issueProbe || tableHit;
+    if (observeProbe) {
         if (kind != FeedbackEvent::Timely) {
             ++stats.probeRecovery[ProbeNonTimely];
             if (staleRecord)
@@ -876,7 +1012,7 @@ TemporalPrefetcher::finish(uint64_t id, FeedbackEvent kind,
                 ++stats.probeRecovery[ProbeNotSent];
             if (staleRecord)
                 ++stats.probeRecovery[ProbeStaleRecord];
-            if (!update.identityMatch) {
+            if (!diagnosticIdentityMatch) {
                 ++stats.probeRecovery[ProbeStaleConfidence];
                 DPRINTF(TPRecovery,
                         "ev=rebuild tick=%llu gid=%llu cid=%llu pch=%#llx "
@@ -889,56 +1025,59 @@ TemporalPrefetcher::finish(uint64_t id, FeedbackEvent kind,
                         (unsigned long long)id,
                         (unsigned long long)pch,
                         (unsigned long long)owner.pc, int(owner.context),
-                        owner.confidence.way, owner.confidence.generation,
+                        expected.way, expected.generation,
                         update.way, update.after.generation,
                         unsigned(update.confidenceHit),
                         unsigned(owner.record.sent()),
                         unsigned(recordValid),
                         (unsigned long long)feedbackWindow);
             }
-            if (update.bonusApplied) {
-                ++stats.probeRecovery[ProbeRewarded];
-                if (crossRoi)
-                    ++stats.probeRecovery[RecoveryCrossRoiRewards];
-                if (update.recovered) {
-                    ++stats.probeRecovery[ProbeRecovered];
-                    if (crossRoi)
-                        ++stats.probeRecovery[RecoveryCrossRoiRecoveries];
-                    registerRecovery(id, owner, update);
-                }
-            } else if (owner.record.sent() && recordValid &&
-                       update.identityMatch) {
-                ++stats.probeRecovery[ProbeAlreadyRecovered];
-            }
-            DPRINTF(TPRecovery,
-                    "ev=probe_reward tick=%llu gid=%llu cid=%llu pch=%#llx "
-                    "rawpc=%#llx ctx=%d first_kind=%s demand_read=%u sent=%u "
-                    "record_ok=%u stale=%u unresolved=0 conf_hit=%u "
-                    "conf_match=%u "
-                    "expected_way=%u expected_gen=%u current_way=%u "
-                    "current_gen=%u issue=%u->%u meta=%u->%u "
-                    "useful=%u->%u timely=%u->%u bonus=%u recovered=%u "
-                    "roi=%llu owner_roi=%llu cross_roi=%u\n",
-                    (unsigned long long)curTick(),
-                    (unsigned long long)owner.groupId,
-                    (unsigned long long)id, (unsigned long long)pch,
-                    (unsigned long long)owner.pc, int(owner.context),
-                    firstKind, unsigned(demandRead),
-                    unsigned(owner.record.sent()), unsigned(recordValid),
-                    unsigned(staleRecord),
-                    unsigned(update.confidenceHit),
-                    unsigned(update.identityMatch), owner.confidence.way,
-                    owner.confidence.generation, update.way,
-                    update.after.generation, update.before.issue,
-                    update.after.issue, update.before.meta,
-                    update.after.meta, update.before.usefulness,
-                    update.after.usefulness, update.before.timeliness,
-                    update.after.timeliness, unsigned(update.bonusApplied),
-                    unsigned(update.recovered),
-                    (unsigned long long)feedbackWindow,
-                    (unsigned long long)owner.window,
-                    unsigned(crossRoi));
         }
+    }
+    if (update.bonusApplied) {
+        ++stats.probeRecovery[ProbeRewarded];
+        if (crossRoi)
+            ++stats.probeRecovery[RecoveryCrossRoiRewards];
+        if (update.recovered) {
+            ++stats.probeRecovery[ProbeRecovered];
+            if (crossRoi)
+                ++stats.probeRecovery[RecoveryCrossRoiRecoveries];
+            registerRecovery(id, owner, update,
+                             probeSlots ? tableExpected : owner.confidence);
+        }
+    }
+    if (observeProbe && kind == FeedbackEvent::Timely) {
+        if (!update.bonusApplied && effectiveIssueProbe &&
+            owner.record.sent() && recordValid && update.identityMatch)
+            ++stats.probeRecovery[ProbeAlreadyRecovered];
+        DPRINTF(TPRecovery,
+                "ev=probe_reward tick=%llu gid=%llu cid=%llu pch=%#llx "
+                "rawpc=%#llx ctx=%d first_kind=%s demand_read=%u sent=%u "
+                "record_ok=%u stale=%u unresolved=0 conf_hit=%u "
+                "conf_match=%u "
+                "expected_way=%u expected_gen=%u current_way=%u "
+                "current_gen=%u issue=%u->%u meta=%u->%u "
+                "useful=%u->%u timely=%u->%u bonus=%u recovered=%u "
+                "roi=%llu owner_roi=%llu cross_roi=%u\n",
+                (unsigned long long)curTick(),
+                (unsigned long long)owner.groupId,
+                (unsigned long long)id, (unsigned long long)pch,
+                (unsigned long long)owner.pc, int(owner.context),
+                firstKind, unsigned(demandRead),
+                unsigned(owner.record.sent()), unsigned(recordValid),
+                unsigned(staleRecord),
+                unsigned(update.confidenceHit),
+                unsigned(diagnosticIdentityMatch), expected.way,
+                expected.generation, update.way,
+                update.after.generation, update.before.issue,
+                update.after.issue, update.before.meta,
+                update.after.meta, update.before.usefulness,
+                update.after.usefulness, update.before.timeliness,
+                update.after.timeliness, unsigned(update.bonusApplied),
+                unsigned(update.recovered),
+                (unsigned long long)feedbackWindow,
+                (unsigned long long)owner.window,
+                unsigned(crossRoi));
     }
     // A demand may merge after MSHR allocation but before downstream send.
     // Keep the sent bit independently so that send is still counted once.
@@ -1158,6 +1297,7 @@ TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
     stats.recordRoles[record.roles]++;
     unsigned l1dAccepted = 0;
     const uint64_t pch = temporal::hashPC(pc);
+    const auto tpl2Mode = hint_mode::mode(tpl2HintMode());
     uint64_t probeCid = 0;
     std::optional<std::vector<uint64_t>> recoveryGroupOwners;
     if (recovery) {
@@ -1172,21 +1312,51 @@ TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
         const bool tailCandidate =
             decision.target == temporal::ReplayTarget::L2;
         if (tailCandidate && !tailGroupReady) {
-            tailGroup = tailController.beginGroup(record.pc,
-                static_cast<uint32_t>(context), true);
+            unsigned tier = 3;
+            if (tpl2Mode == hint_mode::Mode::A) {
+                tailGroup = tailController.beginGroup(record.pc,
+                    static_cast<uint32_t>(context), true);
+            } else {
+                if (tpl2Mode == hint_mode::Mode::C)
+                    tier = tpl2HintTier();
+                const bool sampled = tpl2Mode == hint_mode::Mode::C &&
+                    tier == 0 && tpl2Probe.sample();
+                const unsigned tailDegree = record.degree >
+                        temporal::L1D_REPLAY_LIMIT ?
+                    record.degree - temporal::L1D_REPLAY_LIMIT : 0;
+                const auto plan = hint_mode::planTpl2(
+                    tpl2Mode, tailDegree, tier, sampled);
+                tailGroup.limit = plan.limit;
+                tailGroup.probe = plan.probe;
+            }
             tailGroupReady = true;
             ++stats.tailGroups;
+            switch (tpl2Mode) {
+              case hint_mode::Mode::A: ++stats.tpl2ModeA; break;
+              case hint_mode::Mode::B: ++stats.tpl2ModeB; break;
+              case hint_mode::Mode::C: ++stats.tpl2ModeC; break;
+              case hint_mode::Mode::D: ++stats.tpl2ModeD; break;
+            }
+            if (tpl2Mode == hint_mode::Mode::C)
+                ++stats.tpl2Tier[tier];
+            if (tpl2Mode == hint_mode::Mode::C && tier == 0 &&
+                tailGroup.probe)
+                ++stats.tpl2ProbeGroups;
             DPRINTF(TPReplay,
                     "ev=tail_group gid=%llu tick=%llu pc=%#llx ctx=%d "
-                    "slot=%u epoch=%u T=%u probe=%u roi=%llu\n",
+                    "slot=%u epoch=%u mode=%u tier=%u T=%u probe=%u "
+                    "roi=%llu\n",
                     (unsigned long long)gid, (unsigned long long)curTick(),
                     (unsigned long long)record.pc, int(context),
-                    tailGroup.slot, tailGroup.epoch, tailGroup.limit,
+                    tailGroup.slot, tailGroup.epoch, unsigned(tpl2Mode),
+                    tier, tailGroup.limit,
                     unsigned(tailGroup.probe),
                     (unsigned long long)feedbackWindow);
         }
         if (tailCandidate && tailAdmitted >= tailGroup.limit) {
             ++stats.tailCuts;
+            if (tpl2Mode != hint_mode::Mode::A)
+                ++stats.tpl2ThrottleCuts;
             ++stats.routeUnchecked;
             DPRINTF(TPReplay,
                     "ev=cand gid=%llu tick=%llu origin=native orig=%u apos=0 "
@@ -1250,7 +1420,8 @@ TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
             owner.pc = pc;
             owner.context = context;
             owner.record = record.reference;
-            owner.confidence = record.confidenceRef;
+            if (!probeSlots)
+                owner.confidence = record.confidenceRef;
             owner.groupId = gid;
             owner.window = feedbackWindow;
             owner.kindRole = uint8_t(kind * 4 + record.roles);
@@ -1264,7 +1435,7 @@ TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
                 recoveryGroupOwners->push_back(id);
             ownerOrder.push_back(id);
             event(FeedbackEvent::Queued, &owners.at(id));
-            if (ownerOrder.size() > 1024) {
+            if (ownerOrder.size() > probe_eligibility::MaxOwnerSlots) {
                 const uint64_t oldId = ownerOrder.front();
                 const auto old = owners.find(oldId);
                 if (old != owners.end()) {
@@ -1275,16 +1446,55 @@ TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
                         stats.ownerExpired++;
                         finish(oldId, FeedbackEvent::Expired);
                     }
+                    if (probeSlots &&
+                        old->second.ownerSlot !=
+                            probe_eligibility::InvalidOwnerSlot) {
+                        if (probeEligibility.invalidateOwner(
+                                old->second.ownerSlot))
+                            ++stats.probeTableOwnerClears;
+                    }
                     owners.erase(old);
                 }
                 ownerOrder.pop_front();
+            }
+            if (probeSlots) {
+                auto &stored = owners.at(id);
+                stored.ownerSlot = nextOwnerSlot;
+                nextOwnerSlot =
+                    probe_eligibility::advanceOwnerSlot(nextOwnerSlot);
+                if (record.gate == temporal::ReplayGate::IssueProbe &&
+                    record.confidenceRef.valid) {
+                    stored.confidence = record.confidenceRef;
+                    const probe_eligibility::Identity identity{
+                        stored.ownerSlot,
+                        uint8_t(temporal::confidenceSetForHash(pch)),
+                        record.confidenceRef.way,
+                        record.confidenceRef.generation};
+                    switch (probeEligibility.allocate(identity)) {
+                      case probe_eligibility::AllocateResult::Allocated:
+                        ++stats.probeTableAlloc;
+                        break;
+                      case probe_eligibility::AllocateResult::AlreadyPresent:
+                        break;
+                      case probe_eligibility::AllocateResult::Full:
+                        ++stats.probeTableFull;
+                        break;
+                      case probe_eligibility::AllocateResult::OwnerOccupied:
+                        ++stats.probeTableStale;
+                        break;
+                      case probe_eligibility::AllocateResult::Invalid:
+                        break;
+                    }
+                }
+                stats.probeTablePeak = probeEligibility.peakOccupancy();
             }
         } else {
             ++stats.l2Accepted;
             ++tailAdmitted;
             if (tailGroup.probe)
                 ++stats.tailProbeAccepted;
-            tailController.associate(id, tailGroup, curCycle());
+            if (tpl2Mode == hint_mode::Mode::A)
+                tailController.associate(id, tailGroup, curCycle());
         }
         ++stats.queued;
         DPRINTF(TPReplay,
@@ -1414,6 +1624,65 @@ TemporalPrefetcher::replay(const PacketPtr &pkt, Addr pc, ContextID context,
 }
 
 void
+TemporalPrefetcher::observePfqEnqueue(const DeferredPacket &dpp)
+{
+    const auto &metadata = dpp.pfInfo.getXsMetadata();
+    const auto source = metadata.prefetchSource;
+    const uint64_t id = metadata.prefetchCandidateId;
+    if (!isObservedPfqSource(source) || !id)
+        return;
+
+    const uint64_t cycle = uint64_t(curCycle());
+    const uint8_t sourceCode = uint8_t(source);
+    if (pfqObservations.enqueue(id, sourceCode, cycle))
+        return;
+
+    // A configured PFQ can exceed the fixed observation table. Reclaim
+    // entries removed through an untracked path (for example a base offload)
+    // before leaving this request unobserved.
+    pfqObservations.prune([this](
+                              const temporal_observation::PfqObservation &entry) {
+        for (const auto &queued : pfq) {
+            const auto &queuedMeta = queued.pfInfo.getXsMetadata();
+            if (uint8_t(queuedMeta.prefetchSource) == entry.source &&
+                queuedMeta.prefetchCandidateId == entry.candidateId)
+                return true;
+        }
+        return false;
+    });
+    pfqObservations.enqueue(id, sourceCode, cycle);
+}
+
+void
+TemporalPrefetcher::forgetPfqObservation(const DeferredPacket &dpp)
+{
+    const auto &metadata = dpp.pfInfo.getXsMetadata();
+    const auto source = metadata.prefetchSource;
+    const uint64_t id = metadata.prefetchCandidateId;
+    if (!isObservedPfqSource(source) || !id)
+        return;
+    pfqObservations.remove(id, uint8_t(source));
+}
+
+void
+TemporalPrefetcher::recordPfqDequeue(uint64_t id, PrefetchSourceType source)
+{
+    if (!isObservedPfqSource(source) || !id)
+        return;
+    const auto cycles = pfqObservations.dequeue(
+        id, uint8_t(source), uint64_t(curCycle()));
+    if (!cycles)
+        return;
+    if (source == PrefetchSourceType::TP) {
+        stats.probeL1dQueueCycles += *cycles;
+        ++stats.probeL1dQueueSamples;
+    } else {
+        stats.probeTpl2QueueCycles += *cycles;
+        ++stats.probeTpl2QueueSamples;
+    }
+}
+
+void
 TemporalPrefetcher::addToQueue(std::list<DeferredPacket> &queue, DeferredPacket &dpp)
 {
     const bool isPfq = &queue == &pfq;
@@ -1437,6 +1706,7 @@ TemporalPrefetcher::addToQueue(std::list<DeferredPacket> &queue, DeferredPacket 
     Queued::addToQueue(queue, dpp);
     dropReason = savedReason;
     if (isPfq) {
+        observePfqEnqueue(dpp);
         const uint64_t newHeadId = pfq.empty() ? 0 :
             pfq.front().pfInfo.getXsMetadata().prefetchCandidateId;
         if (oldHeadId != newHeadId)
@@ -1507,11 +1777,12 @@ TemporalPrefetcher::processL2Issue()
     const unsigned queueBefore = pfq.size();
     DeferredPacket dpp = pfq.front();
     pfq.pop_front();
+    const auto &metadata = dpp.pfInfo.getXsMetadata();
+    recordPfqDequeue(metadata.prefetchCandidateId, metadata.prefetchSource);
     dpp.pfahead = true;
     dpp.pfahead_host = 2;
     prefetchStats.pfaheadOffloaded++;
     prefetchStats.pfOffloaded++;
-    const auto &metadata = dpp.pfInfo.getXsMetadata();
     const uint64_t id = metadata.prefetchCandidateId;
     const Addr addr = dpp.pkt ? dpp.pkt->getAddr() : dpp.pfInfo.getAddr();
     const Addr line = addr / blkSize;
@@ -1519,7 +1790,8 @@ TemporalPrefetcher::processL2Issue()
     // Snapshot the shared TP queue before rxHint synchronously reports
     // Received.  Half full is roughly 64 cycles of backlog at 32 entries.
     const bool pressured = queueBefore >= (queueSize + 1) / 2;
-    tailController.setPressure(id, pressured, curCycle());
+    if (legacyTpl2FeedbackEnabled())
+        tailController.setPressure(id, pressured, curCycle());
     if (pressured)
         ++stats.tailQueuePressure;
     hintDownStream->rxHint(&dpp);
@@ -1569,8 +1841,12 @@ TemporalPrefetcher::getPacket()
         !hasPendingPacket())
         return nullptr;
     traceG0State();
+    const auto &headMetadata = pfq.front().pfInfo.getXsMetadata();
+    const uint64_t queuedId = headMetadata.prefetchCandidateId;
+    const auto queuedSource = headMetadata.prefetchSource;
     PacketPtr pkt = Queued::getPacket();
     if (pkt) {
+        recordPfqDequeue(queuedId, queuedSource);
         nextIssue = curTick() + throttleCycles * clockPeriod();
         const auto &metadata = pkt->req->getXsMetadata();
         const uint64_t id = metadata.prefetchCandidateId;
@@ -1610,6 +1886,7 @@ TemporalPrefetcher::prefetchDropped(const DeferredPacket &dpp)
     const auto &metadata = dpp.pfInfo.getXsMetadata();
     const auto source = metadata.prefetchSource;
     const auto id = metadata.prefetchCandidateId;
+    forgetPfqObservation(dpp);
     if (source == PrefetchSourceType::TP ||
         source == PrefetchSourceType::TPL2) {
         const Addr addr = dpp.pkt ? dpp.pkt->getAddr() : dpp.pfInfo.getAddr();
@@ -1626,7 +1903,7 @@ TemporalPrefetcher::prefetchDropped(const DeferredPacket &dpp)
                 (unsigned long long)addr, reason);
     }
     if (source == PrefetchSourceType::TPL2) {
-        if (id)
+        if (id && legacyTpl2FeedbackEnabled())
             tailController.onFeedback(id, temporal_tail::Event::Cancelled,
                                       curCycle());
         stats.dropped++;
@@ -1642,9 +1919,14 @@ void
 TemporalPrefetcher::onHintFeedback(unsigned source, uint64_t candidate_id,
                                    HintFeedbackEvent event)
 {
-    if (source == unsigned(PrefetchSourceType::TPL2))
+    if (source == unsigned(PrefetchSourceType::TPL2)) {
+        if (!legacyTpl2FeedbackEnabled()) {
+            ++stats.tpl2FeedbackIgnored;
+            return;
+        }
         tailController.onFeedback(candidate_id, tailFeedbackEvent(event),
                                   curCycle());
+    }
 }
 
 void
@@ -1831,6 +2113,8 @@ TemporalPrefetcher::notifyPrefetchSent(const PacketPtr &pkt)
     auto &owner = it->second;
     if (owner.record.sent())
         return;
+    // Eligibility is allocated only at admission and consumed at the first
+    // terminal. A late send cannot recreate a consumed table entry.
     event(FeedbackEvent::Sent, &owner);
     owner.record.markSent();
     if (owner.issueProbe) {
@@ -1940,8 +2224,11 @@ void
 TemporalPrefetcher::resetStats()
 {
     Queued::resetStats();
+    // In-flight PFQ observations survive ROI resets. Their full local
+    // enqueue-to-pop latency is charged to the ROI in which they leave.
     pausedBaseline = monitor.pausedCycles(curCycle());
     ++feedbackWindow;
+    probeEligibility.resetPeak();
     lastTailControl = tailControlCounters(tailController.getStats());
     DPRINTF(TPReplay,
             "ev=roi_reset tick=%llu roi=%llu queue=%llu paused=%u "
@@ -2075,5 +2362,7 @@ TemporalPrefetcher::preDumpStats()
             table.reportedEvictions[set] = table.setEvictions[set];
         }
     });
+    stats.probeTableOccupancy = probeEligibility.occupancy();
+    stats.probeTablePeak = probeEligibility.peakOccupancy();
 }
 } // namespace gem5::prefetch

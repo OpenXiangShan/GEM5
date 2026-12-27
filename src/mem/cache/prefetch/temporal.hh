@@ -1,6 +1,7 @@
 #ifndef __MEM_CACHE_PREFETCH_TEMPORAL_HH__
 #define __MEM_CACHE_PREFETCH_TEMPORAL_HH__
 
+#include <array>
 #include <cstddef>
 #include <deque>
 #include <functional>
@@ -9,8 +10,11 @@
 
 #include "cpu/o3/dyn_inst_xsmeta.hh"
 #include "mem/cache/prefetch/hint_feedback.hh"
+#include "mem/cache/prefetch/hint_mode_control.hh"
+#include "mem/cache/prefetch/probe_eligibility.hh"
 #include "mem/cache/prefetch/queued.hh"
 #include "mem/cache/prefetch/temporal_logic.hh"
+#include "mem/cache/prefetch/temporal_observation.hh"
 #include "mem/cache/prefetch/temporal_tail.hh"
 
 namespace gem5
@@ -19,6 +23,8 @@ class BaseCPU;
 struct TemporalPrefetcherParams;
 namespace prefetch
 {
+class HintPolicyLink;
+
 class TemporalPrefetcher : public Queued, public HintFeedbackSink
 {
     friend class LldpTpCooperation;
@@ -26,10 +32,13 @@ class TemporalPrefetcher : public Queued, public HintFeedbackSink
     LldpTpCooperation *cooperation = nullptr;
     temporal::Engine engine;
     temporal_tail::Controller tailController;
+    const HintPolicyLink *hintPolicyLink{nullptr};
+    hint_mode::ProbeSampler32 tpl2Probe;
     temporal::Counters lastDumpCounters;
     std::array<uint64_t, 5> lastPoolCounters{};
     BaseCPU *trainingCPU;
     const unsigned throttleCycles;
+    const unsigned probeSlots;
     const uint64_t accuracyBackoffCycles;
     temporal::AccuracyMonitor monitor;
     uint64_t pausedBaseline{0};
@@ -49,6 +58,7 @@ class TemporalPrefetcher : public Queued, public HintFeedbackSink
     Tick nextSend{0};
     Tick nextIssue{0};
     uint64_t candidateId{0};
+    temporal_observation::PfqObservationTable pfqObservations;
     struct Owner
     {
         Addr pc;
@@ -63,8 +73,11 @@ class TemporalPrefetcher : public Queued, public HintFeedbackSink
         bool issueProbe{false};
         uint8_t originalPosition{0};
         uint8_t admissionPosition{0};
+        uint16_t ownerSlot{probe_eligibility::InvalidOwnerSlot};
     };
     std::unordered_map<uint64_t, Owner> owners;
+    probe_eligibility::Table<> probeEligibility;
+    uint16_t nextOwnerSlot{0};
     struct RecoveryKey
     {
         uint64_t pch;
@@ -145,12 +158,22 @@ class TemporalPrefetcher : public Queued, public HintFeedbackSink
             recorderReplacements, metaHits, metaBlocked, issueBlocked,
             issueProbes;
         statistics::Vector probeRecovery;
+        statistics::Scalar probeFirstNormalCycles, probeL1dQueueCycles,
+            probeL1dQueueSamples, probeTpl2QueueCycles,
+            probeTpl2QueueSamples;
+        statistics::Scalar probeTableAlloc, probeTableHit, probeTableMiss,
+            probeTableFull, probeTableStale, probeTableWrapClears,
+            probeTableOwnerClears, probeTableOccupancy, probeTablePeak;
         statistics::Scalar metaProbes, candidates, queued, useful, late, dropped,
             ownerExpired, l1dAccepted, l2Accepted, tailGroups, tailCuts,
             tailProbeAccepted, tailQueuePressure, routeRejected, routeUnchecked;
         statistics::Scalar monitorHits, monitorUnused, accuracyWindows,
             backoffs, pausedCycles, backoffDrops, pausedGroups,
             pausedCooperative;
+        statistics::Scalar tpl2ModeA, tpl2ModeB, tpl2ModeC, tpl2ModeD;
+        statistics::Vector tpl2Tier;
+        statistics::Scalar tpl2ProbeGroups, tpl2ThrottleCuts,
+            tpl2FeedbackIgnored;
         statistics::Vector trainRoles, recordRoles;
         statistics::Vector degreeDistribution;
         statistics::Vector roleSets, filterSets, samplerSets, recorderSets,
@@ -179,7 +202,8 @@ class TemporalPrefetcher : public Queued, public HintFeedbackSink
     std::optional<uint64_t> beginRecoveryGroup(
         const temporal::Replay &record, Addr rawpc, uint64_t gid);
     void registerRecovery(uint64_t id, const Owner &owner,
-                          const temporal::ConfidenceUpdate &update);
+                          const temporal::ConfidenceUpdate &update,
+                          const temporal::ConfidenceRef &confidence);
     void failRecovery(uint64_t trace, const char *reason,
                       RecoveryFailure failure = RecoveryFailure::False);
     void completeRecoveryOwner(uint64_t id, FeedbackEvent kind,
@@ -188,8 +212,14 @@ class TemporalPrefetcher : public Queued, public HintFeedbackSink
                                    nullptr,
                                bool demandRead = false);
     bool trainLoad(const PacketPtr &pkt, bool miss);
+    unsigned tpl2HintMode() const;
+    unsigned tpl2HintTier() const;
+    bool legacyTpl2FeedbackEnabled() const;
     void refreshIssueSchedule();
     void processL2Issue();
+    void observePfqEnqueue(const DeferredPacket &dpp);
+    void forgetPfqObservation(const DeferredPacket &dpp);
+    void recordPfqDequeue(uint64_t id, PrefetchSourceType source);
     void traceG0State();
     uint64_t queueCooperativeTarget(const PacketPtr &pkt, Addr pc,
                                    Addr target);
@@ -199,6 +229,7 @@ class TemporalPrefetcher : public Queued, public HintFeedbackSink
 
   public:
     explicit TemporalPrefetcher(const TemporalPrefetcherParams &p);
+    void addHintDownStream(Base *down_stream) override;
 
     using Queued::notifyPrefetchUseful;
     using Queued::prefetchUnused;

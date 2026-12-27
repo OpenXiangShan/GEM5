@@ -72,10 +72,17 @@ class WorkerPrefetcher : public Queued
         statistics::Scalar tpl2Received;
         statistics::Scalar tpl2Queued;
         statistics::Scalar tpl2Dropped;
+        statistics::Scalar localBufferFull;
 
     } workerStats;
 
   protected:
+    bool enqueueReceivedHint(DeferredPacket &dpp, bool bound_new_sources);
+    virtual void prefetchQueueRejected(const DeferredPacket &dpp)
+    {
+        prefetchDropped(dpp);
+    }
+
     boost::compute::detail::lru_cache<Addr, Addr> pfLRUFilter;
 
     std::list<DeferredPacket> localBuffer;

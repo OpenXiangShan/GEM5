@@ -11,6 +11,7 @@
 
 #include "cpu/o3/dyn_inst_xsmeta.hh"
 #include "mem/cache/prefetch/hint_feedback.hh"
+#include "mem/cache/prefetch/hint_mode_control.hh"
 #include "mem/cache/prefetch/queued.hh"
 
 namespace gem5
@@ -19,6 +20,8 @@ class BaseCPU;
 struct LLDPrefetcherParams;
 namespace prefetch
 {
+class HintPolicyLink;
+
 class LLDPrefetcher : public Queued, public HintFeedbackSink
 {
     friend class LldpTpCooperation;
@@ -143,6 +146,9 @@ class LLDPrefetcher : public Queued, public HintFeedbackSink
         std::vector<uint8_t> bytes;
         std::vector<Addr> seen;
         unsigned cursor{0};
+        unsigned fieldLimit{0};
+        unsigned probeField{0};
+        bool probe{false};
     };
     static constexpr unsigned ScanFeedbackSlots = 256;
     BoundedHintFeedback<ScanFeedbackSlots> scanFeedback;
@@ -152,12 +158,17 @@ class LLDPrefetcher : public Queued, public HintFeedbackSink
     EventFunctionWrapper scanEvent;
     const unsigned scanDegree;
     const unsigned scanQueueSize;
+    const HintPolicyLink *hintPolicyLink{nullptr};
+    hint_mode::ScanProbeSampler scanProbe;
     Tick lastReplay = MaxTick;
     void startScan(const PacketPtr &pkt, const lldp::Hint &hint,
                    const uint8_t *data, unsigned row, Addr primary);
     bool scanRuleCurrent(const ScanBatch &batch) const;
     void scanTick();
     void queueScan(const ScanBatch &batch, Addr address, unsigned field);
+    bool legacyScanFeedbackEnabled() const;
+    unsigned scanHintMode() const;
+    unsigned scanHintTier() const;
     uint64_t allocateCandidateId();
     HintFieldGateTable::Key scanGateKey(const ScanBatch &batch,
                                         unsigned field) const;
@@ -220,6 +231,11 @@ class LLDPrefetcher : public Queued, public HintFeedbackSink
             scanDropped, scanToL2;
         statistics::Scalar scanGateOutcomes, scanGateUseful, scanGateSkipped,
             scanGateProbes, scanGateDisabled, scanGateRecovered;
+        statistics::Scalar scanModeA, scanModeB, scanModeC, scanModeD;
+        statistics::Vector scanTier;
+        statistics::Scalar scanFieldCapped, scanProbeBatches,
+            scanThrottleSkipped, scanFeedbackIgnored;
+        statistics::Vector scanProbeFields;
         statistics::Scalar scanFeedbackFull, scanFeedbackStale;
         statistics::Scalar scanFeedbackReceived, scanFeedbackQueued,
             scanFeedbackSent, scanFeedbackDemand, scanFeedbackTimely,
@@ -275,6 +291,7 @@ class LLDPrefetcher : public Queued, public HintFeedbackSink
 
   public:
     LLDPrefetcher(const LLDPrefetcherParams &p);
+    void addHintDownStream(Base *down_stream) override;
     void regProbeListeners() override;
     void preDumpStats() override;
     void dependenceTrain(const o3::XsDynInstMetaPtr &meta);

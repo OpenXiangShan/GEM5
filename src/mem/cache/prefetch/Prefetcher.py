@@ -246,6 +246,8 @@ class TemporalPrefetcher(QueuedPrefetcher):
     training_cpu = Param.BaseCPU(NULL, "CPU providing LLDP PC role probes")
     record_length = Param.Unsigned(12, "Maximum lines per TP record")
     throttle_cycles = Param.Unsigned(4, "Minimum cycles between TP packet issues")
+    probe_slots = Param.Unsigned(0,
+        "Probe eligibility table slots (0=full identity, 8=bounded table)")
     enable_accuracy_monitor = Param.Bool(True, "Pause TP after inaccurate windows")
     accuracy_window = Param.Unsigned(1000, "Resolved TP lines per accuracy window")
     unused_threshold = Param.Unsigned(800, "Unused lines triggering TP backoff")
@@ -1411,6 +1413,14 @@ class L2CompositeWithWorkerPrefetcher(CompositeWithWorkerPrefetcher):
     lldp = Param.LLDPrefetcher(LLDPrefetcher(is_sub_prefetcher=True),
                                "LLDP component")
     enable_lldp = Param.Bool(False, "Enable LLDP component")
+    hint_scan_mode = Param.Unsigned(0,
+        "L2 LLDPScan hint policy: 0=A, 1=B, 2=C, 3=D")
+    hint_tpl2_mode = Param.Unsigned(0,
+        "L2 TPL2 hint policy: 0=A, 1=B, 2=C, 3=D")
+    hint_link_cycles = Param.Unsigned(0,
+        "Shared L2 hint link latency in cycles; 0 bypasses the link")
+    hint_return_cycles = Param.Unsigned(4,
+        "Mode-C tier return latency in cycles")
 
 class L3CompositeWithWorkerPrefetcher(CompositeWithWorkerPrefetcher):
     type = 'L3CompositeWithWorkerPrefetcher'

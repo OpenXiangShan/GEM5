@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <set>
+#include <string>
 
 #include "cpu/base.hh"
 #include "debug/LLDPrefetcher.hh"
 #include "debug/TPReplay.hh"
+#include "mem/cache/prefetch/hint_policy_link.hh"
 #include "mem/cache/prefetch/lldp_tp_cooperation.hh"
 #include "params/LLDPrefetcher.hh"
 
@@ -79,6 +81,22 @@ LLDPrefetcher::LLDPStats::LLDPStats(statistics::Group *parent)
                "Scan field gates closed after a low-value sample window"),
       ADD_STAT(scanGateRecovered, statistics::units::Count::get(),
                "Closed Scan field gates reopened by demand evidence"),
+      ADD_STAT(scanModeA, statistics::units::Count::get(), "Scan batches in mode A"),
+      ADD_STAT(scanModeB, statistics::units::Count::get(), "Scan batches in mode B"),
+      ADD_STAT(scanModeC, statistics::units::Count::get(), "Scan batches in mode C"),
+      ADD_STAT(scanModeD, statistics::units::Count::get(), "Scan batches in mode D"),
+      ADD_STAT(scanTier, statistics::units::Count::get(),
+               "Scan batches by latched mode-C tier"),
+      ADD_STAT(scanFieldCapped, statistics::units::Count::get(),
+               "Scan fields removed by mode or latched tier limits"),
+      ADD_STAT(scanProbeBatches, statistics::units::Count::get(),
+               "Mode-C tier-0 Scan batches selected for a field probe"),
+      ADD_STAT(scanThrottleSkipped, statistics::units::Count::get(),
+               "Mode-C tier-0 Scan batches skipped between probes"),
+      ADD_STAT(scanFeedbackIgnored, statistics::units::Count::get(),
+               "Scan feedback ignored because the mode disables legacy tracking"),
+      ADD_STAT(scanProbeFields, statistics::units::Count::get(),
+               "Mode-C tier-0 Scan probes by selected field"),
       ADD_STAT(scanFeedbackFull, statistics::units::Count::get(),
                "Scan feedback owners rejected because a bounded slot was pending"),
       ADD_STAT(scanFeedbackStale, statistics::units::Count::get(),
@@ -185,6 +203,14 @@ LLDPrefetcher::LLDPStats::LLDPStats(statistics::Group *parent)
     candidatesByType.init(NUM_PF_SOURCES);
     for (unsigned source = 0; source < NUM_PF_SOURCES; ++source)
         candidatesByType.subname(source, prefetchSourceTypeName(source));
+    scanTier.init(hint_mode::ModeCount);
+    scanTier.subname(0, "tier0");
+    scanTier.subname(1, "tier1");
+    scanTier.subname(2, "tier2");
+    scanTier.subname(3, "tier3");
+    scanProbeFields.init(hint_mode::ScanLimit);
+    for (unsigned field = 0; field < hint_mode::ScanLimit; ++field)
+        scanProbeFields.subname(field, "field" + std::to_string(field));
     immValueHist.init(256);
     lineDeltaHist.init(129);
     offsetDeltaHist.init(127);
@@ -249,6 +275,35 @@ LLDPrefetcher::LLDPrefetcher(const LLDPrefetcherParams &p)
     fatal_if(!useVirtualAddresses, "LLDP replay generates virtual addresses");
     fatal_if(scanDegree >= blkSize, "LLDP scan degree exceeds line capacity");
     fatal_if(scanDegree && !scanQueueSize, "LLDP scans need a non-empty FIFO");
+}
+
+void
+LLDPrefetcher::addHintDownStream(Base *down_stream)
+{
+    Queued::addHintDownStream(down_stream);
+    hintPolicyLink = dynamic_cast<const HintPolicyLink *>(down_stream);
+}
+
+unsigned
+LLDPrefetcher::scanHintMode() const
+{
+    if (!hintPolicyLink)
+        return unsigned(hint_mode::Mode::A);
+    return unsigned(hint_mode::mode(hintPolicyLink->hintMode(true)));
+}
+
+unsigned
+LLDPrefetcher::scanHintTier() const
+{
+    if (!hintPolicyLink)
+        return 3;
+    return hint_mode::tier(hintPolicyLink->hintTier(true));
+}
+
+bool
+LLDPrefetcher::legacyScanFeedbackEnabled() const
+{
+    return scanHintMode() == unsigned(hint_mode::Mode::A);
 }
 
 void
@@ -378,9 +433,10 @@ LLDPrefetcher::prefetchDropped(const DeferredPacket &dpp)
                         (unsigned long long)metadata.prefetchCandidateId,
                         (unsigned long long)(dpp.pfInfo.getAddr() / blkSize),
                         scanCancelReason);
-                onHintFeedback(unsigned(metadata.prefetchSource),
-                               metadata.prefetchCandidateId,
-                               HintFeedbackEvent::Cancelled);
+                if (legacyScanFeedbackEnabled())
+                    onHintFeedback(unsigned(metadata.prefetchSource),
+                                   metadata.prefetchCandidateId,
+                                   HintFeedbackEvent::Cancelled);
             } else {
                 DPRINTF(TPReplay,
                         "ev=scan_drop tick=%llu pcp=%#x ctx=%u gen=%llu "
@@ -391,9 +447,10 @@ LLDPrefetcher::prefetchDropped(const DeferredPacket &dpp)
                         (unsigned long long)metadata.prefetchGeneration,
                         (unsigned long long)metadata.prefetchCandidateId,
                         (unsigned long long)(dpp.pfInfo.getAddr() / blkSize));
-                onHintFeedback(unsigned(metadata.prefetchSource),
-                               metadata.prefetchCandidateId,
-                               HintFeedbackEvent::Dropped);
+                if (legacyScanFeedbackEnabled())
+                    onHintFeedback(unsigned(metadata.prefetchSource),
+                                   metadata.prefetchCandidateId,
+                                   HintFeedbackEvent::Dropped);
             }
         }
         return;
@@ -431,12 +488,18 @@ LLDPrefetcher::translationFlush(ContextID context)
     });
     scanCancelReason = nullptr;
     const uint32_t context_u32 = static_cast<uint32_t>(context);
-    const unsigned reset_gates = scanGates.invalidateIf(
-        [=](const HintFieldGateTable::Key &key) {
-            return key.context == context_u32;
-        });
-    const unsigned reset_owners = scanFeedback.invalidateIf(
-        [=](const auto &slot) { return slot.identity.context == context_u32; });
+    unsigned reset_gates = 0;
+    unsigned reset_owners = 0;
+    if (legacyScanFeedbackEnabled()) {
+        reset_gates = scanGates.invalidateIf(
+            [=](const HintFieldGateTable::Key &key) {
+                return key.context == context_u32;
+            });
+        reset_owners = scanFeedback.invalidateIf(
+            [=](const auto &slot) {
+                return slot.identity.context == context_u32;
+            });
+    }
     if (reset_gates || reset_owners) {
         DPRINTF(TPReplay,
                 "ev=scan_reset tick=%llu ctx=%u reason=flush gates=%u "
@@ -766,7 +829,7 @@ LLDPrefetcher::commitUpdate(const Update &update)
         const bool scanIdentityChanged = old.valid &&
             (!sameRule || committed.generation != old.generation ||
              before.aliasGeneration != after.aliasGeneration);
-        if (scanIdentityChanged) {
+        if (legacyScanFeedbackEnabled() && scanIdentityChanged) {
             const unsigned reset_gates = scanGates.invalidateIf(
                 [&](const HintFieldGateTable::Key &key) {
                     return key.row == update.row;
@@ -1094,13 +1157,52 @@ void
 LLDPrefetcher::startScan(const PacketPtr &pkt, const lldp::Hint &hint,
                          const uint8_t *data, unsigned row, Addr primary)
 {
-    const unsigned count = hint.forwardFields(blkSize, scanDegree);
-    if (!count)
+    const unsigned available = hint.forwardFields(blkSize, scanDegree);
+    if (!available)
         return;
     if (scans.size() >= scanQueueSize) {
         ++stats.scanFull;
         return;
     }
+
+    const unsigned modeValue = scanHintMode();
+    const auto mode = hint_mode::mode(modeValue);
+    const unsigned tier = mode == hint_mode::Mode::C ? scanHintTier() : 3;
+    bool sampled = false;
+    unsigned probeField = 0;
+    if (mode == hint_mode::Mode::C && tier == 0) {
+        sampled = scanProbe.sample();
+        if (sampled)
+            probeField = scanProbe.field(
+                std::min(available, hint_mode::ScanLimit));
+    }
+    const auto plan = hint_mode::planScan(mode, available, tier, sampled,
+                                          probeField);
+    switch (mode) {
+      case hint_mode::Mode::A: ++stats.scanModeA; break;
+      case hint_mode::Mode::B: ++stats.scanModeB; break;
+      case hint_mode::Mode::C: ++stats.scanModeC; break;
+      case hint_mode::Mode::D: ++stats.scanModeD; break;
+    }
+    if (mode == hint_mode::Mode::C)
+        ++stats.scanTier[tier];
+    if (mode != hint_mode::Mode::A && available > plan.fieldLimit)
+        stats.scanFieldCapped += available - plan.fieldLimit;
+    if (plan.skip) {
+        ++stats.scanThrottleSkipped;
+        DPRINTF(TPReplay,
+                "ev=scan_skip tick=%llu pcp=%#x pc=%#x ctx=%u row=%u "
+                "gen=%llu agen=%llu mode=%u tier=%u available=%u reason=tier0\n",
+                (unsigned long long)curTick(),
+                (unsigned long long)hint.producerPC,
+                (unsigned long long)table[row].consumers[0].consumerPC,
+                pkt->req->contextId(), row,
+                (unsigned long long)hint.generation,
+                (unsigned long long)table[row].consumers[0].aliasGeneration,
+                modeValue, tier, available);
+        return;
+    }
+
     const uint8_t *first = data + hint.offset + hint.size;
     // Keep the exact rule used for the primary across interleaved training.
     const auto &sub = table[row].consumers[0];
@@ -1116,10 +1218,17 @@ LLDPrefetcher::startScan(const PacketPtr &pkt, const lldp::Hint &hint,
     batch.consumerLoadSizeLog2 = sub.loadSizeLog2;
     batch.consumerLoadSigned = sub.loadSigned;
     batch.consumerLoadReplayable = sub.loadReplayable;
-    batch.bytes.assign(first, first + count * hint.size);
+    batch.bytes.assign(first, first + plan.processLimit * hint.size);
+    batch.fieldLimit = plan.fieldLimit;
+    batch.probeField = plan.probeField;
+    batch.probe = plan.probe;
     batch.seen.push_back(primary);
     scans.push_back(std::move(batch));
     ++stats.scanBatches;
+    if (plan.probe) {
+        ++stats.scanProbeBatches;
+        ++stats.scanProbeFields[plan.probeField];
+    }
     if (!scanEvent.scheduled())
         schedule(scanEvent, nextCycle());
 }
@@ -1167,6 +1276,7 @@ LLDPrefetcher::scanTick()
                pfqMissingTranslation.size() >= missingTranslationQueueSize) {
         ++stats.scanBusy;
     } else {
+        const unsigned field = batch.cursor / hint.size;
         const auto value = lldp::loadValue(batch.bytes.data() + batch.cursor,
                                            hint.size, hint.signExtend);
         uint64_t address = value;
@@ -1174,30 +1284,34 @@ LLDPrefetcher::scanTick()
         assert(valid);
         address += uint64_t(batch.loadImm);
         batch.cursor += hint.size;
-        const unsigned field = batch.cursor / hint.size - 1;
-        ++stats.scanFields;
         const Addr line = blockAddress(address);
         const bool duplicate = !lldp::markDistinctLine(batch.seen, line);
-        DPRINTF(LLDPrefetcher, "scan PCp=%#x PCc=%#x offset=%u step=%u "
-                "size=%u value=%#x va=%#x duplicate=%d\n", hint.producerPC,
-                batch.consumerPC, hint.offset, batch.cursor / hint.size,
-                hint.size, value, address, duplicate);
-        if (duplicate) {
-            ++stats.scanDuplicates;
-            DPRINTF(TPReplay,
-                    "ev=scan_duplicate tick=%llu pcp=%#x pc=%#x ctx=%u "
-                    "row=%u gen=%llu agen=%llu field=%u line=%llu\n",
-                    (unsigned long long)curTick(),
-                    (unsigned long long)hint.producerPC,
-                    (unsigned long long)batch.consumerPC,
-                    batch.request->contextId(), batch.row,
-                    (unsigned long long)hint.generation,
-                    (unsigned long long)batch.aliasGeneration, field,
-                    (unsigned long long)(line / blkSize));
-        } else {
-            queueScan(batch, line, field);
+        const bool selected = batch.probe ? field == batch.probeField :
+            field < batch.fieldLimit;
+        if (selected) {
+            ++stats.scanFields;
+            DPRINTF(LLDPrefetcher, "scan PCp=%#x PCc=%#x offset=%u step=%u "
+                    "size=%u value=%#x va=%#x duplicate=%d\n",
+                    hint.producerPC, batch.consumerPC, hint.offset,
+                    batch.cursor / hint.size, hint.size, value, address,
+                    duplicate);
+            if (duplicate) {
+                ++stats.scanDuplicates;
+                DPRINTF(TPReplay,
+                        "ev=scan_duplicate tick=%llu pcp=%#x pc=%#x ctx=%u "
+                        "row=%u gen=%llu agen=%llu field=%u line=%llu\n",
+                        (unsigned long long)curTick(),
+                        (unsigned long long)hint.producerPC,
+                        (unsigned long long)batch.consumerPC,
+                        batch.request->contextId(), batch.row,
+                        (unsigned long long)hint.generation,
+                        (unsigned long long)batch.aliasGeneration, field,
+                        (unsigned long long)(line / blkSize));
+            } else {
+                queueScan(batch, line, field);
+            }
         }
-        if (batch.cursor == batch.bytes.size())
+        if (batch.cursor >= batch.bytes.size())
             scans.pop_front();
     }
     if (!scans.empty())
@@ -1223,7 +1337,7 @@ LLDPrefetcher::queueScan(const ScanBatch &batch, Addr line, unsigned field)
     constexpr auto source = PrefetchSourceType::LLDPScan;
     const uint32_t ctx = static_cast<uint32_t>(batch.request->contextId());
     const Addr consumer_pc = table[batch.row].consumers[0].consumerPC;
-    const auto key = scanGateKey(batch, field);
+    const bool legacyFeedback = legacyScanFeedbackEnabled();
     auto traceGate = [&](const char *decision, uint64_t candidate_id,
                          const HintFieldGateTable::Admission &admission,
                          const char *feedback) {
@@ -1253,14 +1367,18 @@ LLDPrefetcher::queueScan(const ScanBatch &batch, Addr line, unsigned field)
         return;
     }
 
-    const auto admission = scanGates.admit(key, curTick());
-    if (!admission.allow) {
-        ++stats.scanGateSkipped;
-        traceGate("skip", 0, admission, "none");
-        return;
+    HintFieldGateTable::Admission admission;
+    if (legacyFeedback) {
+        const auto key = scanGateKey(batch, field);
+        admission = scanGates.admit(key, curTick());
+        if (!admission.allow) {
+            ++stats.scanGateSkipped;
+            traceGate("skip", 0, admission, "none");
+            return;
+        }
+        if (admission.probe)
+            ++stats.scanGateProbes;
     }
-    if (admission.probe)
-        ++stats.scanGateProbes;
 
     const uint64_t id = allocateCandidateId();
     Packet trigger(batch.request, MemCmd::ReadReq);
@@ -1272,22 +1390,26 @@ LLDPrefetcher::queueScan(const ScanBatch &batch, Addr line, unsigned field)
     command.pfahead = true;
     command.pfahead_host = 2;
 
-    HintFeedbackIdentity identity;
-    identity.producerPC = batch.hint.producerPC;
-    identity.consumerPC = consumer_pc;
-    identity.targetLine = line / blkSize;
-    identity.generation = batch.hint.generation;
-    identity.aliasGeneration = batch.aliasGeneration;
-    identity.context = ctx;
-    identity.field = static_cast<uint8_t>(field);
-    identity.ruleSlot = static_cast<uint8_t>(batch.row);
-    const auto allocation = scanFeedback.allocate(
-        id, unsigned(source), identity, curTick());
-    const bool feedback_sampled = allocation !=
-        BoundedHintFeedback<ScanFeedbackSlots>::AllocateResult::Full;
-    if (!feedback_sampled)
-        ++stats.scanFeedbackFull;
-    const char *feedback = feedback_sampled ? "sampled" : "full";
+    bool feedback_sampled = false;
+    const char *feedback = "off";
+    if (legacyFeedback) {
+        HintFeedbackIdentity identity;
+        identity.producerPC = batch.hint.producerPC;
+        identity.consumerPC = consumer_pc;
+        identity.targetLine = line / blkSize;
+        identity.generation = batch.hint.generation;
+        identity.aliasGeneration = batch.aliasGeneration;
+        identity.context = ctx;
+        identity.field = static_cast<uint8_t>(field);
+        identity.ruleSlot = static_cast<uint8_t>(batch.row);
+        const auto allocation = scanFeedback.allocate(
+            id, unsigned(source), identity, curTick());
+        feedback_sampled = allocation !=
+            BoundedHintFeedback<ScanFeedbackSlots>::AllocateResult::Full;
+        if (!feedback_sampled)
+            ++stats.scanFeedbackFull;
+        feedback = feedback_sampled ? "sampled" : "full";
+    }
 
     if (!insert(&trigger, candidate, command)) {
         ++stats.scanFiltered;
@@ -1515,6 +1637,10 @@ LLDPrefetcher::onHintFeedback(unsigned source, uint64_t candidate_id,
         unsigned(PrefetchSourceType::LLDPScan);
     if (source != scan_source)
         return;
+    if (!legacyScanFeedbackEnabled()) {
+        ++stats.scanFeedbackIgnored;
+        return;
+    }
 
     const uint64_t tick = curTick();
     const auto *snapshot = scanFeedback.peek(candidate_id, tick);
