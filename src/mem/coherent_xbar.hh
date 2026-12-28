@@ -199,6 +199,11 @@ class CoherentXBar : public BaseXBar
 
         void recvRangeChange() override { xbar.recvRangeChange(id); }
         void recvReqRetry() override { xbar.recvReqRetry(id); }
+        void recvRetrySnoopResp() override
+        {
+            xbar.snoopLayers[id]->recvRetry();
+        }
+
 
     };
 

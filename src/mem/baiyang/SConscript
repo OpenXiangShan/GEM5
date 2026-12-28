@@ -1,0 +1,58 @@
+import json
+from pathlib import Path
+from subprocess import CalledProcessError, check_output
+
+from SCons.Errors import UserError
+
+Import('*')
+
+# Opt in per build invocation; disabled builds need neither repository nor Verilator.
+bundle = ARGUMENTS.get('BAIYANG_DIR')
+if not bundle:
+    Return()
+
+bundle = Path(Dir('#').abspath) / bundle
+yuquan, model = bundle / 'YuQuan', bundle / 'model'
+pin = Path(File('yuquan.pin').srcnode().abspath).read_text().strip()
+try:
+    sha = check_output(['git', '-C', str(yuquan), 'rev-parse', 'HEAD'],
+                       text=True).strip()
+    check_output(['git', '-C', str(yuquan), 'diff', '--quiet', 'HEAD', '--'])
+    version = check_output(['verilator', '--version'], text=True).strip()
+    verilator = Path(check_output(['verilator', '--getenv', 'VERILATOR_ROOT'],
+                                  text=True).strip())
+    stamp = (model / 'provenance.txt').read_text().splitlines()
+except (OSError, CalledProcessError) as err:
+    raise UserError(f'Invalid BAIYANG_DIR or Verilator: {err}')
+if sha != pin or stamp != [pin, version, 'shared-ram']:
+    raise UserError(f'Baiyang requires YuQuan {pin} and a matching Verilator build')
+
+model_lib = model / 'VYuQuanDualChannel__ALL.a'
+mapping = yuquan / 'simulation/config/address_mapping_yuquan_dual_rank.ini'
+includes = [yuquan / 'simulation/include', model, verilator / 'include']
+sources = [yuquan / 'simulation/src/dfi' / (name + '.cpp') for name in
+           ('address_mapping', 'ddr4_model', 'dfi_handshake_fsm', 'virtual_ram')]
+runtime = [verilator / 'include' / (name + '.cpp') for name in
+           ('verilated', 'verilated_threads')]
+for path in [model_lib, mapping, model / 'VYuQuanDualChannel.h', *sources, *runtime]:
+    if not path.is_file():
+        raise UserError('Missing Baiyang dependency: ' + str(path))
+
+env.Append(LIBS=[File(str(model_lib))])
+SimObject('Baiyang.py', sim_objects=['Baiyang'])
+
+def write_mapping_header(target, source, env):
+    Path(target[0].abspath).write_text(
+        'inline constexpr char BaiyangMap3[] = ' +
+        json.dumps(source[0].value) + ';\n')
+
+env.Command('mapping.hh', Value(str(mapping)), write_mapping_header)
+Source('baiyang.cc')
+flags = {'CPPPATH': [str(path) for path in includes],
+         'CPPDEFINES': [('VM_SC', 0), ('VM_TRACE', 0), ('VM_VPI', 0)]}
+Source('yuquan.cc', append=flags)
+for path in sources + runtime:
+    # Copy to the build tree so no object files are written next to upstream sources.
+    target = env.Command(path.name, str(path), Copy('$TARGET', '$SOURCE'))[0]
+    Source(target, append=flags)
+DebugFlag('Baiyang')

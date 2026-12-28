@@ -578,8 +578,12 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
     snoops++;
     snoopTraffic += pkt_size;
 
-    // we should only see express snoops from caches
-    assert(pkt->isExpressSnoop());
+    // A downstream cache sends express snoops. Without an L3 the
+    // memory xbar can also broadcast a neighbour's original request
+    // directly to an L2 xbar. Keep its non-express MSHR semantics.
+    assert(pkt->isExpressSnoop() ||
+           dynamic_cast<CoherentXBarResponsePort *>(
+               &memSidePorts[mem_side_port_id]->getPeer()));
 
     // set the packet header and payload delay, for now use forward latency
     // @todo Assess the choice of latency further
@@ -685,6 +689,8 @@ CoherentXBar::recvTimingSnoopResp(PacketPtr pkt, PortID cpu_side_port_id)
         clockPeriod();
 
     // set the packet header and payload delay
+    const Tick old_header_delay = pkt->headerDelay;
+    const Tick old_payload_delay = pkt->payloadDelay;
     calcPacketTiming(pkt, xbar_delay);
 
     // determine how long to be crossbar layer is busy
@@ -696,18 +702,24 @@ CoherentXBar::recvTimingSnoopResp(PacketPtr pkt, PortID cpu_side_port_id)
         // e.g. coming from the L1 and going to the L2, and it should
         // be forwarded as a snoop response
 
-        if (snoopFilter) {
-            // update the probe filter so that it can properly track the line
-            snoopFilter->updateSnoopForward(pkt,
-                            *cpuSidePorts[cpu_side_port_id],
-                            *memSidePorts[dest_port_id]);
+        // The downstream crossbar can also have a busy response layer.
+        // Keep the route and restore timing when it refuses the packet.
+        // After a successful transfer, the receiver owns the packet.
+        const Packet response(pkt, false, false);
+        if (!memSidePorts[dest_port_id]->sendTimingSnoopResp(pkt)) {
+            pkt->headerDelay = old_header_delay;
+            pkt->payloadDelay = old_payload_delay;
+            snoopLayers[dest_port_id]->failedTiming(
+                src_port, clockEdge(Cycles(1)));
+            return false;
         }
 
-        [[maybe_unused]] bool success =
-            memSidePorts[dest_port_id]->sendTimingSnoopResp(pkt);
+        if (snoopFilter) {
+            snoopFilter->updateSnoopForward(&response, *src_port,
+                                           *memSidePorts[dest_port_id]);
+        }
         pktCount[cpu_side_port_id][dest_port_id]++;
         pktSize[cpu_side_port_id][dest_port_id] += pkt_size;
-        assert(success);
 
         snoopLayers[dest_port_id]->succeededTiming(packetFinishTime);
     } else {

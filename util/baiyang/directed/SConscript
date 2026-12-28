@@ -1,0 +1,4 @@
+Import('*')
+
+SimObject('BaiyangTest.py', sim_objects=['BaiyangTest'])
+Source('baiyang_test.cc')

@@ -52,6 +52,10 @@ def create_mem_intf(intf, r, i, intlv_bits, intlv_size,
         fatal("MCSim is only supported by the Classic memory configuration")
 
     import math
+
+    if hasattr(m5.objects, "Baiyang") and issubclass(intf, m5.objects.Baiyang):
+        fatal("Baiyang must be connected by the classic memory configuration")
+
     intlv_low_bit = int(math.log(intlv_size, 2))
 
     # Use basic hashing for the channel selection, and preferably use
@@ -173,6 +177,18 @@ def config_mem(options, system):
         subsystem.mem_ctrls = [
             m5.objects.MCSim(range=system.mem_ranges[0], port=xbar.mem_side_ports)
         ]
+        return
+
+    if opt_mem_type == "Baiyang":
+        if (opt_mem_channels != 1 or len(system.mem_ranges) != 1 or
+                opt_nvm_type or opt_elastic_trace_en or opt_tlm_memory or
+                opt_external_memory_system):
+            fatal("Baiyang requires --mem-channels=1, one contiguous range "
+                  "and no NVM, elastic trace or external memory")
+        if not hasattr(m5.objects, "Baiyang"):
+            fatal("Baiyang was not enabled at build time")
+        subsystem.mem_ctrls = [m5.objects.Baiyang(
+            range=system.mem_ranges[0], port=xbar.mem_side_ports)]
         return
 
     if opt_tlm_memory:

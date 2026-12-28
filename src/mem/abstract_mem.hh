@@ -111,6 +111,9 @@ class AbstractMemory : public ClockedObject
 {
   protected:
 
+    // Account for a device-filled read or a write already committed by the device.
+    void completeExternalAccess(PacketPtr pkt);
+
     // Address range of this memory
     AddrRange range;
 
@@ -202,6 +205,8 @@ class AbstractMemory : public ClockedObject
 
 
   private:
+
+    void accessImpl(PacketPtr pkt, bool dataTransferred);
 
     // Prevent copying
     AbstractMemory(const AbstractMemory&);

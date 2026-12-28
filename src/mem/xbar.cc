@@ -625,7 +625,7 @@ BaseXBar::Layer<SrcType, DstType>::drain()
     //We should check that we're not "doing" anything, and that noone is
     //waiting. We might be idle but have someone waiting if the device we
     //contacted for a retry didn't actually retry.
-    if (state != IDLE) {
+    if (state != IDLE || waitingForPeer || !waitingForLayer.empty()) {
         DPRINTF(Drain, "Crossbar not drained\n");
         return DrainState::Draining;
     } else {

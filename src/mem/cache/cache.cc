@@ -1335,12 +1335,16 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
                     (uint64_t)deferring_mshr);
         }
 
-        // If the packet is deferred and the deferring MSHR is not the one that promised to respond,
-        // then we should not respond.
-        // This situation happens when a packet is not setting pendingModifiedResp properly.
-        if (is_deferred && deferring_mshr && (uint64_t)deferring_mshr != pkt->getCacheRespondingBy()) {
-            assert(pkt->flags.noneSet(Packet::STATIC_DATA|Packet::DYNAMIC_DATA));
-            respond = false;
+        if (is_deferred && deferring_mshr) {
+            // Replaying the snoop may find a responder above us. Its copy
+            // can include a store from the just-completed upgrade. The
+            // original MSHR is the fallback, so do not send a second reply.
+            const bool promised =
+                uint64_t(deferring_mshr) == pkt->getCacheRespondingBy();
+            if (!promised)
+                assert(pkt->flags.noneSet(Packet::STATIC_DATA |
+                                          Packet::DYNAMIC_DATA));
+            respond = respond && promised && !pkt->cacheResponding();
         }
 
         gem5_assert(!(isReadOnly && blk->isSet(CacheBlk::DirtyBit)),

@@ -381,6 +381,21 @@ tracePacket(System *sys, const char *label, PacketPtr pkt)
 void
 AbstractMemory::access(PacketPtr pkt)
 {
+    accessImpl(pkt, false);
+}
+
+void
+AbstractMemory::completeExternalAccess(PacketPtr pkt)
+{
+    panic_if((!pkt->isWrite() && !pkt->isRead()) || pkt->isLLSC() ||
+             pkt->cmd == MemCmd::SwapReq,
+             "External completion requires an ordinary read or write");
+    accessImpl(pkt, true);
+}
+
+void
+AbstractMemory::accessImpl(PacketPtr pkt, bool dataTransferred)
+{
     if (pkt->cacheResponding()) {
         DPRINTF(MemoryAccess, "Cache responding to %#llx: not responding\n",
                 pkt->getAddr());
@@ -472,7 +487,7 @@ AbstractMemory::access(PacketPtr pkt)
             // to do the LL/SC tracking here
             trackLoadLocked(pkt);
         }
-        if (pmemAddr) {
+        if (pmemAddr && !dataTransferred) {
             pkt->setData(host_addr);
         }
         if (pmemAddr && system()->multiContextDifftest() &&
@@ -493,7 +508,8 @@ AbstractMemory::access(PacketPtr pkt)
     } else if (pkt->isWrite()) {
         if (writeOK(pkt)) {
             if (pmemAddr) {
-                pkt->writeData(host_addr);
+                if (!dataTransferred)
+                    pkt->writeData(host_addr);
                 if (update_golden) {
                     system()->getGoldenMemManager()->updateGoldenMem(
                         pkt->getAddr(), host_addr,
