@@ -685,8 +685,19 @@ if env['GCC']:
     # opt and fast share the same cc flags, also add the optimization to the
     # linkflags as LTO defers the optimization to link time
     for target in ['opt', 'fast']:
-        envs[target].Append(CCFLAGS=['-O3', '${LTO_CCFLAGS}'])
-        envs[target].Append(LINKFLAGS=['-O3', '${LTO_LINKFLAGS}'])
+        envs[target].Append(CCFLAGS=['-O3', '${LTO_CCFLAGS}', '${NATIVE_OPT_CCFLAGS}'])
+        envs[target].Append(LINKFLAGS=['-O3', '${LTO_LINKFLAGS}', '${NATIVE_OPT_LINKFLAGS}'])
+        if GetOption('pgo_prof'):
+            pgo_flag = (f'-fprofile-generate={GetOption("pgo_dir")}'
+                        if GetOption('pgo_dir') else '-fprofile-generate')
+            envs[target].Append(CCFLAGS=[pgo_flag], LINKFLAGS=[pgo_flag])
+        elif GetOption('pgo_use') is not None:
+            pgo_flag = f'-fprofile-use={GetOption("pgo_use")}'
+            envs[target].Append(
+                CCFLAGS=[pgo_flag, '-fprofile-correction',
+                         '-Wno-error=missing-profile',
+                         '-Wno-error=coverage-mismatch'],
+                LINKFLAGS=[pgo_flag, '-fprofile-correction'])
 
 elif env['CLANG']:
     envs['debug'].Append(CCFLAGS=['-g', '-O0'])
@@ -703,17 +714,26 @@ elif env['CLANG']:
             ])
     else:
         for target in ['opt', 'fast']:
-            envs[target].Append(CCFLAGS=['-O3', '${LTO_CCFLAGS}'])
-            envs[target].Append(LINKFLAGS=['-O3', '${LTO_LINKFLAGS}'])
+            envs[target].Append(CCFLAGS=['-O3', '${LTO_CCFLAGS}', '${NATIVE_OPT_CCFLAGS}'])
+            envs[target].Append(LINKFLAGS=['-O3', '${LTO_LINKFLAGS}', '${NATIVE_OPT_LINKFLAGS}'])
 
     for target in ['opt', 'fast']:
         if GetOption('pgo_prof'):
-            envs[target].Append(CCFLAGS=['-fprofile-generate',])
-            envs[target].Append(LINKFLAGS=['-fprofile-generate',])
+            pgo_flag = (f'-fprofile-generate={GetOption("pgo_dir")}'
+                        if GetOption('pgo_dir') else '-fprofile-generate')
+            envs[target].Append(CCFLAGS=[pgo_flag])
+            envs[target].Append(LINKFLAGS=[pgo_flag])
         elif GetOption('pgo_use') is not None:
-            envs[target].Append(CCFLAGS=['-fprofile-use={}'.format(GetOption('pgo_use')),
-                                '-fsplit-machine-functions'])
-            envs[target].Append(LINKFLAGS=['-fprofile-use={}'.format(GetOption('pgo_use')),])
+            pgo_flag = f'-fprofile-use={GetOption("pgo_use")}'
+            envs[target].Append(CCFLAGS=[
+                pgo_flag,
+                '-fsplit-machine-functions',
+                '-mllvm', '-enable-ext-tsp-block-placement=true',
+            ])
+            envs[target].Append(LINKFLAGS=[
+                pgo_flag,
+                '-fsplit-machine-functions',
+            ])
 else:
     error('Unknown compiler, please fix compiler options')
 
