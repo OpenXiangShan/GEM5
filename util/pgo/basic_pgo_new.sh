@@ -40,7 +40,7 @@ printf 'RTL MCSim shared archive snapshot (checkout 2e6d30b)\n'
 printf '%s  %s\n' 08627239954f43e7a81d3f646996e562d0f361f186495dfa0c2e6f00a77a2c74 "$model/build-verilator-lib/libmcsim.a" | sha256sum -c
 check $?
 
-baiyang="$matched/bundle"
+baiyang=/nfs/home/luchao/ddr_project/review/baiyang/final/bundle
 export GIT_CONFIG_COUNT=1
 export GIT_CONFIG_KEY_0=safe.directory
 export GIT_CONFIG_VALUE_0="$baiyang/YuQuan"
