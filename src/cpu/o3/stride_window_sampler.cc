@@ -100,10 +100,10 @@ StrideWindowSampler::dump() const
     std::ofstream out(path);
     out << "pc,pattern,window,selected,trials,in_flight,one_step_wrong,wrong,broken\n";
     for (const auto &[pc, e] : entries) {
-        auto write = [&](const Counts &c, unsigned size, bool base) {
+        auto write = [&, addr = pc](const Counts &c, unsigned size, bool base) {
             if (!c.trials)
                 return;
-            out << "0x" << std::hex << pc << std::dec
+            out << "0x" << std::hex << addr << std::dec
                 << (base ? ",constant," : ",stride,") << size << ','
                 << (base || size == window) << ',' << c.trials << ','
                 << c.inFlight << ',' << c.oneStepWrong << ',' << c.wrong
