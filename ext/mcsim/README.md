@@ -37,25 +37,8 @@ make -C ext/mcsim/MCSim verilator-lib
 scons build/RISCV/gem5.opt MCSIM_DIR=ext/mcsim/MCSim
 ```
 
-本 PR 固定到经过 GEM5 构建和测试的 MCSim commit：
+子模块固定到 `b26b9bbb4e1b80e773432ac84d048ca955ec028f`，包含空队列访问修复。
 
-```text
-b26b9bbb4e1b80e773432ac84d048ca955ec028f
-```
-
-版本关系是：MCSim 项目版本 `2e6d30b6cfcb3ea77e069ae2dbeccaa915c419e4`
-→ 地址映射更新 `838e8183649a2dc880a13907f3e4d519948630de`
-→ 本 PR 的空队列保护 `b26b9bbb4e1b80e773432ac84d048ca955ec028f`。
-因此本 PR 保留 `b26b9bbb`：它包含项目版本之后的地址映射提交，并额外修复了空读写队列访问。
-运行上面的 `git submodule update` 后，可用 `git -C ext/mcsim/MCSim rev-parse HEAD`
-确认检出的精确版本。
-
-XiangShan 源码树也通过 YuQuan 子模块记录了一个 MCSim gitlink；此外，RTL 构建支持用
-`MCSIM_HOME` 指向外部副本。当前记录的 XiangShan → YuQuan → MCSim 提交链为
-`54f29110` → `82ae34ec` → `99bd60f3`。已有 RTL 性能归档的构建日志则记录实际使用
-外部目录 `vendor/MCSim`，其 SHA 是 `838e8183`，不是本 PR 的 `b26b9bbb`。
-因此源码 gitlink 与某次 RTL 构建实际使用的版本要分别核实；严格比较两端性能时，
-应让 RTL 和 GEM5 使用同一个精确 commit，并在日志中记录 `MCSIM_HOME` 对应的 SHA。
 `verilator-lib` 是 MCSim 的库构建目标，这一步不需要编译香山 RTL。
 只有编译 GEM5 时传入 `MCSIM_DIR`，才会把 MCSim 编进去。也可以指向外部 MCSim 目录，
 该目录需要有 `include/mcsim_c_api.h` 和 `build-verilator-lib/libmcsim.a`。
@@ -87,12 +70,5 @@ RTL 的 `MCSIM_CPU_FREQ_MHZ` 要与 GEM5 的 [`cpu_freq_mhz`](../../src/mem/mcsi
 使用相同的内存控制器模型，但 GEM5 和 RTL 的 cache、预取和总线仍可能送出不同的请求流，
 所以 IPC 不一定相同。DRAMsim3 还使用独立的 DDR 时序和地址映射配置。
 
-这个版本仍有已知的空队列访问问题：只收到读或写请求时，MCSim 可能访问另一侧空队列的队首，
-开启 `_GLIBCXX_ASSERTIONS` 的库可能因此中止仿真。修复应在 MCSim 合入后，由 RTL 和 GEM5
-同步更新版本。
-
-`diagnostic/DRAMsim3-MCSim-primary-aligned.ini` 是性能归因用的 DRAMsim3 对照配置，匹配
-当前 MCSim 的 2 channel、地址字段顺序（rank 在 row 上方），并近似匹配 tCK/CL/tRCD/tRP 等主要时序。可用
-`--dramsim3-ini=ext/mcsim/diagnostic/DRAMsim3-MCSim-primary-aligned.ini` 运行。它用于区分
-主要配置差异的影响，不会改变 DRAMsim3 默认值；MCSim 与 DRAMsim3 的刷新实现、控制器调度
-和读返回流水线仍不同，因此这不是两个模型的完全等价配置。
+用于性能归因的 DRAMsim3 配置保存在[独立 CI 测试提交](https://github.com/OpenXiangShan/GEM5/blob/d28b7f23e30ee1b2f73c7c1eb62ca98677272bca/ext/mcsim/diagnostic/DRAMsim3-MCSim-primary-aligned.ini)。
+它只用于核对主要内存参数对性能的影响；运行 MCSim 不需要该文件。
