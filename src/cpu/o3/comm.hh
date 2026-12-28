@@ -371,6 +371,9 @@ struct TimeStruct
         /** Complete FetchBlocks produced at the doneFtqId boundary. */
         std::vector<branch_prediction::btb_pred::CommittedFetchBlock>
             committedFetchBlocks; // *F
+        /** Branches committed in the trap-squashed FetchTarget. */
+        std::vector<branch_prediction::btb_pred::BranchOutcome>
+            trapCommittedBranches; // *F
         uint64_t squashedTargetId; // F
         unsigned squashedLoopIter; // F
 
