@@ -1202,7 +1202,14 @@ TLB::l2TLBRemove(size_t idx, int choose)
 
     l2ReplacementFor(choose).invalidate(line);
     stats.l2tlbRemove[choose]++;
-    if (head->used)
+    bool line_used = false;
+    for (unsigned i = 0; i < ptes_per_entry; ++i) {
+        if (head[i].used) {
+            line_used = true;
+            break;
+        }
+    }
+    if (line_used)
         stats.l2tlbUsedRemove[choose]++;
     else
         stats.l2tlbUnusedRemove[choose]++;
