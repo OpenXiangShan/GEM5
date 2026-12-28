@@ -27,6 +27,15 @@ class XsStreamPrefetcher : public Queued
     const int initialDepth;
     int depth;
     const bool enableAutoDepth;
+
+    static constexpr unsigned DEPTH_WINDOW_DEMANDS = 4096;
+    static constexpr unsigned DEPTH_MIN_SAMPLES = 128;
+    static constexpr unsigned DEPTH_LOW_MATCH_PCT = 40;
+    static constexpr unsigned DEPTH_HIGH_MATCH_PCT = 75;
+    static constexpr unsigned DEPTH_LATE_PCT = 20;
+    static constexpr unsigned DEPTH_CONFIRM_WINDOWS = 4;
+    static constexpr unsigned DEPTH_COOLDOWN_WINDOWS = 2;
+
     unsigned demands = 0;
     unsigned useful = 0;
     unsigned unused = 0;
@@ -99,7 +108,7 @@ class XsStreamPrefetcher : public Queued
 
     void onDemand()
     {
-        if (enableAutoDepth && ++demands == 4096)
+        if (enableAutoDepth && ++demands == DEPTH_WINDOW_DEMANDS)
             updateDepth();
     }
     void onUseful() { if (enableAutoDepth) ++useful; }

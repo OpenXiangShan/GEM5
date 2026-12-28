@@ -69,21 +69,24 @@ XsStreamPrefetcher::updateDepth()
     const unsigned matched = useful + lateMatches;
     const unsigned total = matched + unused;
     const bool shorten = depth == initialDepth && depth > 1 &&
-        total >= 128 && 100 * matched < 40 * total;
-    const bool restore = depth != initialDepth && matched >= 128 &&
-        100 * matched >= 75 * total && 100 * lateMatches >= 20 * matched;
+        total >= DEPTH_MIN_SAMPLES &&
+        100 * matched < DEPTH_LOW_MATCH_PCT * total;
+    const bool restore = depth != initialDepth &&
+        matched >= DEPTH_MIN_SAMPLES &&
+        100 * matched >= DEPTH_HIGH_MATCH_PCT * total &&
+        100 * lateMatches >= DEPTH_LATE_PCT * matched;
 
-    // Require four consecutive windows and let old requests drain after
+    // Require consecutive windows and let old requests drain after
     // a switch. Only one direction is possible at each depth.
     if (cooldown) {
         --cooldown;
     } else if (!shorten && !restore) {
         votes = 0;
-    } else if (++votes == 4) {
+    } else if (++votes == DEPTH_CONFIRM_WINDOWS) {
         depth = shorten ? initialDepth / 2 : initialDepth;
         DPRINTF(XsStreamPrefetcher, "L1 depth changed to %d\n", depth);
         votes = 0;
-        cooldown = 2;
+        cooldown = DEPTH_COOLDOWN_WINDOWS;
     }
     demands = useful = unused = lateMatches = 0;
 }
