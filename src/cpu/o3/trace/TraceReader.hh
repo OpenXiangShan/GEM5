@@ -96,6 +96,14 @@ class TraceReader : public statistics::Group
     virtual bool softSeekToInstruction(uint64_t instrIndex);
     void resetHistory();
     bool isEOF() const { return eofReached && instrBuffer.empty(); }
+    bool
+    hasPendingReplay() const
+    {
+        return replayActive && !historyWindow.empty() &&
+            replayIndex >= historyStartIndex &&
+            replayIndex <= historyStartIndex + historyWindow.size() - 1;
+    }
+
     size_t getBufferSize() const { return instrBuffer.size(); }
     const std::string& name() const { return readerName; }
     virtual bool reset() = 0;
@@ -206,6 +214,7 @@ public:
                                          const AddrMapConfig &cfg);
 
 protected:
+    static uint8_t metadataFallthroughBytes(Addr pc, Addr next_pc);
     static bool isApproxFallthrough(Addr pc, Addr next_pc);
     static void reconcilePendingWithNext(TraceInstruction &pending,
                                          TraceInstruction &next,
@@ -249,6 +258,7 @@ protected:
     virtual bool parseInstruction(TraceInstruction &instr) = 0;
     virtual bool validateTraceFile() = 0;
     void addToBuffer(const TraceInstruction &instr);
+    void addToBuffer(TraceInstruction &&instr);
     void updateStats(const TraceInstruction &instr);
     uint64_t getNextSeqNum() { return currentSeqNum++; }
 };

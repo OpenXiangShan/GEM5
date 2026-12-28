@@ -267,6 +267,7 @@ BTBTAGEUpperBound::notePredictionResult(
     std::unordered_map<Addr, TageInfoForMGSC> &tageInfoForMgscs) const
 {
     btbEntry.taken = pred.taken;
+    tageInfoForMgscs[btbEntry.branch.pc].tage_final_provider_table = pred.finalProviderTable;
     tageInfoForMgscs[btbEntry.branch.pc].tage_pred_taken = pred.taken;
     tageInfoForMgscs[btbEntry.branch.pc].tage_main_taken =
         pred.mainInfo.found ? pred.mainInfo.taken() : false;
@@ -548,8 +549,11 @@ BTBTAGEUpperBound::update(
 }
 
 void
-BTBTAGEUpperBound::checkFoldedHist(const bitset &history, const char *when)
+BTBTAGEUpperBound::checkFoldedHist(const bitset &history, ThreadID tid,
+                                   const char *when)
 {
+    (void)history;
+    (void)tid;
     (void)when;
     if (historySource == HistorySource::PathHash) {
         assert(exactPathHistory == history);

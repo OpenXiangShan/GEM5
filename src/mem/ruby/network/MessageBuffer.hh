@@ -144,6 +144,12 @@ class MessageBuffer : public SimObject
     //! removes it from the queue and returns its total delay.
     Tick dequeue(Tick current_time, bool decrement_messages = true);
 
+    // Observe the actual delivery time after link delay and randomization.
+    void setEnqueueObserver(std::function<void(const Message &, Tick)> observer)
+    {
+        assert(!enqueueObserver);
+        enqueueObserver = std::move(observer);
+    }
     void registerDequeueCallback(std::function<void()> callback);
     void unregisterDequeueCallback();
 
@@ -211,6 +217,7 @@ class MessageBuffer : public SimObject
     std::vector<MsgPtr> m_prio_heap;
 
     std::function<void()> m_dequeue_callback;
+    std::function<void(const Message &, Tick)> enqueueObserver;
 
     // use a std::map for the stalled messages as this container is
     // sorted and ensures a well-defined iteration order

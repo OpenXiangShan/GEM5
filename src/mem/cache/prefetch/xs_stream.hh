@@ -22,21 +22,16 @@ namespace prefetch
 {
 class XsStreamPrefetcher : public Queued
 {
-    protected:
-    const unsigned int regionSize;
-    const unsigned int regionBlks;
-
-
-    Addr regionAddress(Addr a) { return a / regionSize; };
-
-    Addr regionOffset(Addr a) { return (a / blkSize) % regionBlks; }
   protected:
+    const unsigned int regionSize;
     int depth;
     int badPreNum;
     bool enableAutoDepth;
     bool enableL3StreamPre;
+    const bool allowCrossRegion;
     const bool strictActive;
     const unsigned l2Depth;
+    const unsigned l3Depth;
     const int l2Ratio = 2;
     const int l3Ratio = 3;
     const int DEPTHRIGHT = 1 << 9;

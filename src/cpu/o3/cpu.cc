@@ -47,6 +47,8 @@
 #include <limits>
 
 #include "arch/riscv/regs/misc.hh"
+#include "arch/riscv/regs/vector.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "config/the_isa.hh"
 #include "cpu/activity.hh"
 #include "cpu/checker/cpu.hh"
@@ -66,12 +68,19 @@
 #include "debug/Quiesce.hh"
 #include "debug/ValueCommit.hh"
 #include "enums/MemoryMode.hh"
+#include "mem/cache/prefetch/fdip.hh"
 #include "sim/async.hh"
 #include "sim/cur_tick.hh"
 #include "sim/full_system.hh"
 #include "sim/process.hh"
 #include "sim/stat_control.hh"
 #include "sim/system.hh"
+
+#if GEM5_ENABLE_MATRIX
+#include "arch/riscv/matrix.hh"
+#include "cpu/o3/matrix_cpu_state.hh"
+
+#endif
 
 namespace gem5
 {
@@ -104,7 +113,11 @@ CPU::CPU(const BaseO3CPUParams &params)
               params.numPhysVecPredRegs,
               params.numPhysCCRegs,
               params.numPhysRMiscRegs,
+#if GEM5_ENABLE_MATRIX
+              matrixRegClasses(params)),
+#else
               params.isa[0]->regClasses()),
+#endif
 
       freeList(name() + ".freelist", &regFile, params),
 
@@ -164,6 +177,10 @@ CPU::CPU(const BaseO3CPUParams &params)
         tids.resize(numThreads);
     }
 
+#if GEM5_ENABLE_MATRIX
+    initMatrix(params);
+
+#endif
     // The stages also need their CPU pointer setup.  However this
     // must be done at the upper level CPU because they have pointers
     // to the upper level CPU, and not this CPU.
@@ -654,6 +671,9 @@ CPU::tick()
     rename.tick();
     decode.tick();
     fetch.tick();
+#if GEM5_ENABLE_MATRIX
+    serviceMatrixBackend();
+#endif
 
     fetchTimebuffer.advance();
     decodeTimebuffer.advance();
@@ -672,6 +692,15 @@ CPU::tick()
     }
     if (dip) {
         dip->tick();
+    }
+
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        if (!pendingWfi[tid] || !commit.readyToWait(tid))
+            continue;
+        if (!hasInFlightInsts(tid)) {
+            pendingWfi[tid] = false;
+            waitForInterrupt(tid);
+        }
     }
 
     if (!tickEvent.scheduled()) {
@@ -718,6 +747,26 @@ void
 CPU::startup()
 {
     BaseCPU::startup();
+#if GEM5_ENABLE_MATRIX
+    if (enableMatrixBackend) {
+        // ISA checkpoint loading has finished. Restore renamed tile sources
+        // from the committed CSRs before fetch can read them.
+        for (ThreadID tid = 0; tid < numThreads; ++tid) {
+            setArchReg(TheISA::MatrixRenamedTileMReg,
+                       readMiscRegNoEffect(TheISA::MISCREG_MTILEM, tid), tid);
+            setArchReg(TheISA::MatrixRenamedTileNReg,
+                       readMiscRegNoEffect(TheISA::MISCREG_MTILEN, tid), tid);
+            setArchReg(TheISA::MatrixRenamedTileKReg,
+                       readMiscRegNoEffect(TheISA::MISCREG_MTILEK, tid), tid);
+        }
+    }
+#endif
+
+    // Checkpoints store the architectural CSR, so rebuild its physical value.
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        setRenamedVL(tid, readMiscRegNoEffect(RiscvISA::MISCREG_VL, tid));
+
+  
 
     fetch.startupStage();
     decode.startupStage();
@@ -725,6 +774,14 @@ CPU::startup()
     rename.startupStage();
     commit.startupStage();
     freeList.resetEntries();
+}
+
+void
+CPU::setRenamedVL(ThreadID tid, RegVal vl)
+{
+    const auto &reg = RiscvISA::VecRenamedVLReg;
+    if (commitRenameMap[tid].lookup(reg).PhyReg())
+        setArchReg(reg, vl, tid);
 }
 
 void
@@ -798,12 +855,15 @@ CPU::activateContext(ThreadID tid)
 
     // Needs to set each stage to running as well.
     activateThread(tid);
+    commit.activateThread(tid);
 
     // We don't want to wake the CPU if it is drained. In that case,
     // we just want to flag the thread as active and schedule the tick
     // event from drainResume() instead.
     if (drainState() == DrainState::Drained)
         return;
+
+    fetch.wakeFromQuiesce(tid);
 
     // If we are time 0 or if the last activation time is in the past,
     // schedule the next tick and wake up the fetch unit
@@ -813,7 +873,6 @@ CPU::activateContext(ThreadID tid)
         // Be sure to signal that there's some activity so the CPU doesn't
         // deschedule itself.
         activityRec.activity();
-        fetch.wakeFromQuiesce();
 
         Cycles cycles(curCycle() - lastRunningCycle);
         // @todo: This is an oddity that is only here to match the stats
@@ -824,9 +883,8 @@ CPU::activateContext(ThreadID tid)
         lastActivatedCycle = curTick();
 
         _status = Running;
-
-        BaseCPU::activateContext(tid);
     }
+    BaseCPU::activateContext(tid);
 }
 
 void
@@ -962,11 +1020,18 @@ CPU::removeThread(ThreadID tid)
 */
 }
 
+bool
+CPU::hasInFlightInsts(ThreadID tid) const
+{
+    return std::any_of(instList.begin(), instList.end(),
+        [tid](const DynInstPtr &inst) { return inst->threadNumber == tid; });
+}
+
 Fault
-CPU::getInterrupts()
+CPU::getInterrupts(ThreadID tid)
 {
     // Check if there are any outstanding interrupts
-    return interrupts[0]->getInterrupt();
+    return interrupts[tid]->getInterrupt();
 }
 
 int
@@ -977,19 +1042,14 @@ CPU::getInterruptsNO()
 }
 
 void
-CPU::processInterrupts(const Fault &interrupt)
+CPU::processInterrupts(const Fault &interrupt, ThreadID tid)
 {
-    // Check for interrupts here.  For now can copy the code that
-    // exists within isa_fullsys_traits.hh.  Also assume that thread 0
-    // is the one that handles the interrupts.
-    // @todo: Possibly consolidate the interrupt checking code.
-    // @todo: Allow other threads to handle interrupts.
-
     assert(interrupt != NoFault);
-    interrupts[0]->updateIntrInfo();
-
-    DPRINTF(O3CPU, "Interrupt %s being handled\n", interrupt->name());
-    trap(interrupt, 0, nullptr);
+    // The source may deassert before the trap redirect reaches Fetch.
+    pendingWfi[tid] = false;
+    interrupts[tid]->updateIntrInfo();
+    DPRINTF(O3CPU, "[tid:%i] Interrupt %s being handled\n", tid, interrupt->name());
+    trap(interrupt, tid, nullptr);
 }
 
 void
@@ -1002,6 +1062,9 @@ CPU::trap(const Fault &fault, ThreadID tid, const StaticInstPtr &inst)
 void
 CPU::serializeThread(CheckpointOut &cp, ThreadID tid) const
 {
+#if GEM5_ENABLE_MATRIX
+    checkMatrixCheckpoint(tid);
+#endif
     thread[tid]->serialize(cp);
 }
 
@@ -1017,6 +1080,9 @@ CPU::drain()
     // Deschedule any power gating event (if any)
     deschedulePowerGatingEvent();
 
+#if GEM5_ENABLE_MATRIX
+    checkMatrixDrain();
+#endif
     // If the CPU isn't doing anything, then return immediately.
     if (switchedOut())
         return DrainState::Drained;
@@ -1034,9 +1100,10 @@ CPU::drain()
     // Wake the CPU and record activity so everything can drain out if
     // the CPU was not able to immediately drain.
     if (!isCpuDrained())  {
-        // If a thread is suspended, wake it up so it can be drained
+        // WFI threads have already drained and must stay asleep.
         for (auto t : threadContexts) {
-            if (t->status() == gem5::ThreadContext::Suspended){
+            if (t->status() == gem5::ThreadContext::Suspended &&
+                !waitingForInterrupt[t->threadId()]) {
                 DPRINTF(Drain, "Currently suspended so activate %i \n",
                         t->threadId());
                 t->activate();
@@ -1076,7 +1143,14 @@ CPU::drain()
 bool
 CPU::tryDrain()
 {
-    if (drainState() != DrainState::Draining || !isCpuDrained())
+    if (drainState() != DrainState::Draining)
+        return false;
+
+#if GEM5_ENABLE_MATRIX
+    // A Matrix command may write a register after draining starts.
+    checkMatrixDrain();
+#endif
+    if (!isCpuDrained())
         return false;
 
     if (tickEvent.scheduled())
@@ -1134,6 +1208,13 @@ CPU::isCpuDrained() const
         drained = false;
     }
 
+#if GEM5_ENABLE_MATRIX
+    if (matrixHasPendingWork()) {
+        DPRINTF(Drain, "Matrix backend not drained.\n");
+        drained = false;
+    }
+
+#endif
     return drained;
 }
 
@@ -1171,6 +1252,9 @@ CPU::drainResume()
 void
 CPU::switchOut()
 {
+#if GEM5_ENABLE_MATRIX
+    checkMatrixSwitchOut();
+#endif
     DPRINTF(O3CPU, "Switching out\n");
     BaseCPU::switchOut();
 
@@ -1186,6 +1270,13 @@ void
 CPU::takeOverFrom(BaseCPU *oldCPU)
 {
     BaseCPU::takeOverFrom(oldCPU);
+
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        const RegVal vl = oldCPU->getContext(tid)->readMiscRegNoEffect(
+            RiscvISA::MISCREG_VL);
+        setMiscRegNoEffect(RiscvISA::MISCREG_VL, vl, tid);
+        setRenamedVL(tid, vl);
+    }
 
     fetch.takeOverFrom();
     decode.takeOverFrom();
@@ -1841,6 +1932,9 @@ CPU::readGem5Regs(ThreadID tid)
     diffAllStates->gem5RegFile.fcsr =
         (readMiscRegNoEffect(RiscvISA::MISCREG_FRM, tid) & 0x7) << 5 |
         (readMiscRegNoEffect(RiscvISA::MISCREG_FFLAGS, tid) & 0x1f);
+#if GEM5_ENABLE_MATRIX
+    readMatrixRegs(tid);
+#endif
     for (int i = 0; i < 32; i++) {
         diffAllStates->gem5RegFile[i] = readArchIntReg(i, tid);
         diffAllStates->gem5RegFile[i + 32] = readArchFloatReg(i, tid);
@@ -1923,6 +2017,19 @@ CPU::getOldestInFlightSeqNum() const
     }
     // No in-flight instructions: return a large value so cleanup can proceed.
     return std::numeric_limits<InstSeqNum>::max();
+}
+
+void
+CPU::addFDIPPrefetcher(gem5::prefetch::Base *prefetcher)
+{
+    if (prefetcher == nullptr) {
+        fdipPrefetcher = nullptr;
+        return;
+    }
+    auto *fdip = dynamic_cast<gem5::prefetch::FDIPPrefetcher *>(prefetcher);
+    fatal_if(!fdip, "%s: addFDIPPrefetcher expected FDIPPrefetcher, got %s\n",
+             name(), prefetcher->name());
+    fdipPrefetcher = fdip;
 }
 
 } // namespace o3

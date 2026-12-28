@@ -41,6 +41,7 @@
 
 #include "cpu/o3/thread_context.hh"
 
+#include "arch/riscv/regs/misc.hh"
 #include "arch/vecregs.hh"
 #include "config/the_isa.hh"
 #include "debug/O3CPU.hh"
@@ -91,7 +92,7 @@ ThreadContext::suspend()
     if (thread->status() == gem5::ThreadContext::Suspended)
         return;
 
-    if (cpu->isDraining()) {
+    if (cpu->isDraining() && !cpu->isWaitingForInterrupt(threadId())) {
         DPRINTF(O3CPU, "Ignoring suspend on TC due to pending drain\n");
         return;
     }
@@ -147,6 +148,7 @@ void
 ThreadContext::clearArchRegs()
 {
     cpu->isa[thread->threadId()]->clear();
+    cpu->setRenamedVL(threadId(), readMiscRegNoEffect(RiscvISA::MISCREG_VL));
 }
 
 RegVal
@@ -207,6 +209,8 @@ void
 ThreadContext::setMiscRegNoEffect(RegIndex misc_reg, RegVal val)
 {
     cpu->setMiscRegNoEffect(misc_reg, val, thread->threadId());
+    if (misc_reg == RiscvISA::MISCREG_VL)
+        cpu->setRenamedVL(thread->threadId(), val);
 
     conditionalSquash();
 }
@@ -215,6 +219,8 @@ void
 ThreadContext::setMiscReg(RegIndex misc_reg, RegVal val)
 {
     cpu->setMiscReg(misc_reg, val, thread->threadId());
+    if (misc_reg == RiscvISA::MISCREG_VL)
+        cpu->setRenamedVL(thread->threadId(), val);
 
     conditionalSquash();
 }

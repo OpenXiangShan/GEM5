@@ -55,6 +55,40 @@
 namespace gem5
 {
 
+struct MSHRPartitionOccupancy
+{
+    unsigned demandOwned = 0;
+    unsigned instPrefetchOwned = 0;
+};
+
+class MSHRPartitionPolicy
+{
+  public:
+    static constexpr bool
+    canService(bool is_hit, bool has_mshr, bool can_allocate)
+    {
+        return is_hit || has_mshr || can_allocate;
+    }
+
+    static constexpr bool
+    canAllocate(MSHR::AllocationOwner owner,
+                const MSHRPartitionOccupancy &occupancy,
+                unsigned demand_limit, unsigned inst_prefetch_limit)
+    {
+        switch (owner) {
+          case MSHR::AllocationOwner::Demand:
+            return demand_limit == 0 ||
+                   occupancy.demandOwned < demand_limit;
+          case MSHR::AllocationOwner::InstPrefetch:
+            return inst_prefetch_limit == 0 ||
+                   occupancy.instPrefetchOwned < inst_prefetch_limit;
+          case MSHR::AllocationOwner::Unallocated:
+            return false;
+        }
+        return false;
+    }
+};
+
 /**
  * A Class for maintaining a list of pending and allocated memory requests.
  */
@@ -76,6 +110,11 @@ class MSHRQueue : public Queue<MSHR>
     Counter occupancyEntryTicks;
 
     void updateOccupancyStats(Tick now);
+
+    // Bound the number of demand sends that may bypass an older ready
+    // prefetch so demand traffic stays prioritized without starving prefetches.
+    static constexpr unsigned MaxDemandPasses = 4;
+    unsigned demandPasses = 0;
 
   public:
 
@@ -195,6 +234,28 @@ class MSHRQueue : public Queue<MSHR>
     {
         return canPrefetchWithExtraAllocated(0);
     }
+
+    MSHRPartitionOccupancy partitionOccupancy() const
+    {
+        MSHRPartitionOccupancy occupancy;
+        for (const auto *entry : allocatedList) {
+            if (entry->allocatedByInstPrefetch()) {
+                ++occupancy.instPrefetchOwned;
+            } else {
+                ++occupancy.demandOwned;
+            }
+        }
+        return occupancy;
+    }
+
+    bool canAllocate(MSHR::AllocationOwner owner, unsigned demand_limit,
+                     unsigned inst_prefetch_limit) const
+    {
+        return !isFull() && MSHRPartitionPolicy::canAllocate(
+            owner, partitionOccupancy(), demand_limit, inst_prefetch_limit);
+    }
+
+    MSHR *getNext(bool demand_first) const;
 };
 
 } // namespace gem5

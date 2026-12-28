@@ -262,6 +262,16 @@ RubyPort::MemResponsePort::recvTimingReq(PacketPtr pkt)
         panic("RubyPort should never see request with the "
               "cacheResponding flag set\n");
 
+    if (pkt->sbufferMergeTarget) {
+        // The XS StoreBuffer may only join a predecessor whose merge window
+        // is still open. Ruby tracks requests per line, but a CPU response
+        // can remain in flight after the CHI transaction has finished.
+        // Let the LSQ replay locally until the predecessor is retired.
+        assert(pkt->isDcacheMainPipeSbufferReq());
+        pkt->sbufferMergeFailed = true;
+        return false;
+    }
+
     // ruby doesn't support cache maintenance operations at the
     // moment, as a workaround, we respond right away
     if (pkt->req->isCacheMaintenance()) {

@@ -44,9 +44,12 @@
 #include "arch/riscv/pma_checker.hh"
 #include "arch/riscv/pmp.hh"
 #include "arch/riscv/pra_constants.hh"
+#include "arch/riscv/tlb_replacement_policies/base.hh"
+#include "arch/riscv/tlb_replacement_policies/tree_plru_rp.hh"
 #include "arch/riscv/utility.hh"
 #include "base/cprintf.hh"
 #include "base/inifile.hh"
+#include "base/intmath.hh"
 #include "base/str.hh"
 #include "base/trace.hh"
 #include "base/types.hh"
@@ -70,6 +73,9 @@ namespace gem5
 {
 
 using namespace RiscvISA;
+
+static constexpr size_t L2L1Ways = 2;
+static constexpr size_t L2L0Ways = 4;
 
 ///////////////////////////////////////////////////////////////////////
 //
@@ -127,15 +133,132 @@ firstValidIdx(uint8_t valid_idx)
     return -1;
 }
 
+TLB::ReplacementTable::ReplacementTable(replacement_policy::Base *policy,
+                                        size_t units, size_t ways,
+                                        const char *table_name)
+    : policy(policy),
+      tlbPolicy(dynamic_cast<TlbReplacementPolicy *>(policy)),
+      entries(units)
+{
+    if (units == 0)
+        return;
+
+    fatal_if(!policy, "%s requires a replacement policy", table_name);
+    const auto *tree = dynamic_cast<const TlbTreePLRU *>(tlbPolicy);
+    fatal_if(tree && tree->getNumLeaves() != ways,
+             "%s (%s): Tree-PLRU num_leaves=%u, expected %u ways",
+             policy->name(), table_name, tree->getNumLeaves(), ways);
+
+    for (auto &entry : entries)
+        entry.replacementData = policy->instantiateEntry();
+}
+
+void
+TLB::ReplacementTable::reset(size_t unit, uint64_t sequence)
+{
+    const auto &data = entries[unit].replacementData;
+    // Cache policies use the packet-free overload.
+    if (tlbPolicy)
+        tlbPolicy->resetOnFill(data, {sequence});
+    else
+        policy->reset(data);
+}
+
+void
+TLB::ReplacementTable::touch(size_t unit, uint64_t sequence)
+{
+    const auto &data = entries[unit].replacementData;
+    if (tlbPolicy)
+        tlbPolicy->touchOnHit(data, {sequence});
+    else
+        policy->touch(data);
+}
+
+void
+TLB::ReplacementTable::invalidate(size_t unit)
+{
+    policy->invalidate(entries[unit].replacementData);
+}
+
+size_t
+TLB::ReplacementTable::getVictim(size_t first, size_t ways)
+{
+    ReplacementCandidates candidates;
+    candidates.reserve(ways);
+    for (size_t unit = first; unit < first + ways; ++unit)
+        candidates.push_back(&entries[unit]);
+    return policy->getVictim(candidates) - entries.data();
+}
+
+size_t
+TLB::l2Ways(int level) const
+{
+    if (level == L_L2L1)
+        return L2L1Ways;
+    if (level == L_L2L0)
+        return L2L0Ways;
+    return l2TlbSize[level - 1];
+}
+
+void
+TLB::initL2Replacement(int level, replacement_policy::Base *policy,
+                       const char *bank_name)
+{
+    const int bank = level - 1;
+    const size_t lines = l2TlbSize[bank];
+    const size_t ways = l2Ways(level);
+    if (level == L_L2L1 || level == L_L2L0) {
+        fatal_if(lines < ways || lines % ways || !isPowerOf2(lines / ways),
+                 "L2 TLB bank %d needs %d ways and a power-of-two set count",
+                 level, ways);
+    }
+    // Instantiation follows set and way order, just like victim candidates.
+    l2Replacement[bank].emplace(policy, lines, ways, bank_name);
+}
+
+TLB::ReplacementTable &
+TLB::l2ReplacementFor(int level)
+{
+    // All superpage sizes share the same storage and replacement state.
+    return *l2Replacement[std::min(level, static_cast<int>(L_L2sp3)) - 1];
+}
+
+size_t
+TLB::l2ReplacementUnit(const TlbEntry *entry, int level) const
+{
+    return (entry - l2Tlb[level - 1]) / l2tlbPtesPerEntry(level);
+}
+
+size_t
+TLB::l1RefillWay()
+{
+    // L1 is fully associative: array indices are the ways of set 0.
+    // As in TLBStorage, the policy selects a way even during cold fills.
+    const size_t way = l1Replacement.getVictim(0, tlb.size());
+    if (tlb[way].trieHandle) {
+        stats.l1tlbEvictions++;
+        remove(way);
+    }
+    return way;
+}
+
+void
+TLB::touchL1(TlbEntry &entry)
+{
+    // Compressed lookup independently uses this order to select a match.
+    entry.lruSeq = nextSeq();
+    l1Replacement.touch(&entry - tlb.data(), entry.lruSeq);
+}
+
 TLB::TLB(const Params &p) :
     BaseTLB(p), is_dtlb(p.is_dtlb),is_L1tlb(p.is_L1tlb),isStage2(p.is_stage2),
     isTheSharedL2(p.is_the_sharedL2),
     enableL1DirectCompression(p.enable_l1_direct_compression),
+    gMidLookupCycles(p.g_mid_lookup_cycles),
     size(p.size),sizeBack(32),
     l2TlbL3Size(p.l2tlb_l3_size),
     l2TlbL2Size(p.l2tlb_l2_size),l2TlbL1Size(p.l2tlb_l1_size),
     l2TlbL0Size(p.l2tlb_l0_size),l2TlbSpSize(p.l2tlb_sp_size),
-    L2TLB_L1_MASK(0),L2TLB_L0_MASK(0),
     regulationNum(p.regulation_num),
     tlb(size),lruSeq(0),hitInSp(false),
     hitPreEntry(0),hitPreNum(0),
@@ -155,19 +278,12 @@ TLB::TLB(const Params &p) :
     tlbL2L3(l2TlbL3Size),tlbL2L2(l2TlbL2Size),
     tlbL2L1(l2TlbL1Size *l2tlbLineSize),tlbL2L0(l2TlbL0Size *l2tlbLineSize),
     tlbL2Sp(l2TlbSpSize),
-    forwardPre(forwardPreSize),backPre(32)
+    forwardPre(forwardPreSize),backPre(32),
+    l1Replacement(p.replacement_policy, is_L1tlb ? size : 0, size, "L1 TLB")
 {
-    L2TLB_L1_MASK = (((uint64_t)1) << static_cast<int>(std::log2(l2TlbL1Size / L2L1LRU_NUM))) - 1;
-    L2TLB_L0_MASK = (((uint64_t)1) << static_cast<int>(std::log2(l2TlbL0Size / L2L0LRU_NUM))) - 1;
-
     if (is_L1tlb) {
         DPRINTF(TLBVerbose, "tlb11\n");
-        for (size_t x = 0; x < size; x++) {
-            tlb[x].trieHandle = nullptr;
-            freeList.push_back(&tlb[x]);
-        }
         walker = p.walker;
-        walker->setTLB(this);
         TLB *l2tlb;
         if (isStage2) {
             l2tlb = this;
@@ -181,11 +297,11 @@ TLB::TLB(const Params &p) :
     if (isStage2 || isTheSharedL2) {
         DPRINTF(TLBVerbose, "tlbL2\n");
 
-        configL2Tlb(&freeListL2L3,&trieL2L3,tlbL2L3,l2TlbL3Size,false);
-        configL2Tlb(&freeListL2L2,&trieL2L2,tlbL2L2,l2TlbL2Size,false);
-        configL2Tlb(&freeListL2L1,&trieL2L1,tlbL2L1,l2TlbL1Size,false);
-        configL2Tlb(&freeListL2L0,&trieL2L0,tlbL2L0,l2TlbL0Size,false);
-        configL2Tlb(&freeListL2sp,&trieL2sp,tlbL2Sp,l2TlbSpSize,true);
+        initL2Replacement(L_L2L3, p.l2_l3_replacement_policy, "L2 TLB L3");
+        initL2Replacement(L_L2L2, p.l2_l2_replacement_policy, "L2 TLB L2");
+        initL2Replacement(L_L2L1, p.l2_l1_replacement_policy, "L2 TLB L1");
+        initL2Replacement(L_L2L0, p.l2_l0_replacement_policy, "L2 TLB L0");
+        initL2Replacement(L_L2sp3, p.l2_sp_replacement_policy, "L2 TLB superpage");
 
         for (size_t x_g = 0; x_g < forwardPreSize; x_g++) {
             forwardPre[x_g].trieHandle = nullptr;
@@ -211,42 +327,6 @@ TLB::getWalker()
 }
 
 void
-TLB::configL2Tlb(EntryList *List_choose, TlbEntryTrie *Trie_l2_choose, std::vector<TlbEntry> &l2Tlb_choose,
-                 size_t size, bool sp)
-{
-    int push_times = 1;
-    if (sp) {
-        push_times = 3;
-    }
-
-    for (auto &entry : l2Tlb_choose) {
-        entry.trieHandle = nullptr;
-        List_choose->push_back(&entry);
-    }
-
-    for (int push_time = 0; push_time < push_times; push_time++) {
-        l2Tlb.push_back(l2Tlb_choose.data());
-        l2TlbSize.push_back(size);
-        l2Trie.push_back(Trie_l2_choose);
-        l2Freelist.push_back(List_choose);
-    }
-}
-
-void
-TLB::evictLRU()
-{
-    // Find the entry with the lowest (and hence least recently updated)
-    // sequence number.
-
-    size_t lru = 0;
-    for (size_t i = 1; i < size; i++) {
-        if (tlb[i].lruSeq < tlb[lru].lruSeq)
-            lru = i;
-    }
-
-    remove(lru);
-}
-void
 TLB::evictForwardPre()
 {
     size_t lru = 0;
@@ -270,97 +350,34 @@ TLB::evictBackPre()
     removeBackPre(lru);
 }
 
-void
-TLB::l2TLBEvictLRU(int l2TLBlevel, Addr vaddr)
+size_t
+TLB::l2RefillLine(int level, Addr vpn)
 {
-    size_t lru;
-    size_t i;
-    Addr l1_index;
-    Addr l0_index;
-    l1_index = (vaddr >> (PageShift + 1 * LEVEL_BITS + L2TLB_BLK_OFFSET)) & (L2TLB_L1_MASK);
-    l0_index = (vaddr >> (PageShift + 0 * LEVEL_BITS + L2TLB_BLK_OFFSET)) & (L2TLB_L0_MASK);
-    int l2_index_num = 0;
-    int l1_index_num = 0;
-    int l0_index_num = 0;
-    DPRINTF(TLB, "l2tlb_evictLRU tlb_l2l1_size %d\n", tlbL2L1.size());
-    DPRINTF(TLB, "l2TLBEvictLRU level %d vaddr %#x\n", l2TLBlevel, vaddr);
-
-    if (l2TLBlevel == L_L2L3) {
-        lru = 0;
-        for (i = 1; i < tlbL2L3.size(); i++) {
-            if (tlbL2L3[i].lruSeq < tlbL2L3[lru].lruSeq){
-                lru = i;
-            }
-        }
-        l2TLBRemove(lru, L_L2L3);
-        DPRINTF(TLB, "removed\n");
-    } else if (l2TLBlevel == L_L2L2) {
-        lru = 0;
-        for (i = 1; i < tlbL2L2.size(); i++) {
-            if (tlbL2L2[i].lruSeq < tlbL2L2[lru].lruSeq){
-                lru = i;
-            }
-        }
-        l2TLBRemove(lru, L_L2L2);
-        DPRINTF(TLB, "removed\n");
-    } else if (l2TLBlevel == L_L2L1) {
-        lru = 0;
-        for (i = 0; i < l2TlbL1Size * l2tlbLineSize; i += l2tlbLineSize) {
-            if ((tlbL2L1[i].index == l1_index) && (tlbL2L1[i].trieHandle != nullptr)) {
-                DPRINTF(TLBVerbose, "vaddr %#x index %#x\n", tlbL2L1[i].vaddr, l1_index);
-                if (l1_index_num == 0) {
-                    lru = i;
-                } else if (tlbL2L1[i].lruSeq < tlbL2L1[lru].lruSeq) {
-                    lru = i;
-                }
-                l1_index_num++;
-            }
-        }
-        if (l1_index_num == L2L1LRU_NUM) {
-            l2TLBRemove(lru, L_L2L1);
-            DPRINTF(TLB, "removed\n");
-        } else if (l1_index_num > 2) {
-            panic("wrong in l2l1 tlb l1_index_num %d\n",l1_index_num);
-        } else if (freeListL2L1.empty())
-            panic("TLB::l2TLBEvictLRU freeListL2L1 should not be empty.");
-        else
-            DPRINTF(TLB, "still have entries.\n");
-    } else if (l2TLBlevel == L_L2L0) {
-        lru = 0;
-        for (i = 0; i < l2TlbL0Size * l2tlbLineSize; i = i + l2tlbLineSize) {
-            if ((tlbL2L0[i].index == l0_index) && (tlbL2L0[i].trieHandle != nullptr)) {
-                if (l0_index_num == 0) {
-                    lru = i;
-                } else if (tlbL2L0[i].lruSeq < tlbL2L0[lru].lruSeq) {
-                    lru = i;
-                }
-                l0_index_num++;
-            }
-            else if ((tlbL2L0[i].index == l0_index) && (tlbL2L0[i].trieHandle == nullptr)) {
-                DPRINTF(TLB, "trieHandle nullptr. i: %d\n", i);
-            }
-        }
-
-        if (l0_index_num == L2L0LRU_NUM){
-            l2TLBRemove(lru, L_L2L0);
-            DPRINTF(TLB, "removed\n");
-        } else if (l0_index_num > L2L0LRU_NUM){
-            panic("wrong in l2l0 tlb l0_index_num %d\n",l0_index_num);
-        } else if (freeListL2L0.empty())
-            panic("TLB::l2TLBEvictLRU freeListL2L0 should not be empty."
-                  " l0_index_num: %d , tlbL2L0.size: %d.", l0_index_num, tlbL2L0.size());
-        else
-            DPRINTF(TLB, "still have entries.\n");
-    } else if ((l2TLBlevel == L_L2sp1) || (l2TLBlevel == L_L2sp2) || (l2TLBlevel == L_L2sp3)) {
-        lru =0;
-        for (i = 1; i < tlbL2Sp.size(); i++) {
-            if (tlbL2Sp[i].lruSeq < tlbL2Sp[lru].lruSeq) {
-                lru = i;
-            }
-        }
-        l2TLBRemove(lru, L_L2sp3);
-        DPRINTF(TLB, "removed\n");
+    const size_t lines = l2TlbSize[level - 1];
+    size_t first = 0;
+    const size_t ways = l2Ways(level);
+    if (level == L_L2L1 || level == L_L2L0) {
+        const unsigned shift = PageShift + L2TLB_BLK_OFFSET +
+                               (level == L_L2L1 ? LEVEL_BITS : 0);
+        const size_t set = (vpn >> shift) & (lines / ways - 1);
+        first = set * ways;
     }
+
+    const unsigned ptes_per_entry = l2tlbPtesPerEntry(level);
+    const auto *slots = l2Tlb[level - 1];
+    for (size_t line = first; line < first + ways; ++line) {
+        // A line's first trie handle serves as its valid bit.
+        if (!slots[line * ptes_per_entry].trieHandle)
+            return line;
+    }
+
+    const size_t victim = l2ReplacementFor(level).getVictim(first, ways);
+    // Superpage sizes share one bank and one eviction counter.
+    const int stats_level = std::min(level, static_cast<int>(L_L2sp3));
+    stats.l2TlbEvictions[stats_level]++;
+    l2TLBRemove(victim * ptes_per_entry,
+                std::min(level, static_cast<int>(L_L2sp3)));
+    return victim;
 }
 
 TlbEntry *
@@ -395,7 +412,7 @@ TLB::lookup(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden,
 
     if (!hidden) {
         if (entry)
-            entry->lruSeq = nextSeq();
+            touchL1(*entry);
 
         if (is_prefetch) {
             if (mode == BaseMMU::Write)
@@ -510,21 +527,7 @@ TLB::autoOpenNextline()
     }
     return auto_nextline;
 }
-void
-TLB::updateL2TLBSeq(TlbEntryTrie *Trie_l2, Addr vpn, Addr step,
-                    uint16_t asid, uint8_t translateMode,
-                    unsigned prefix_width)
-{
-    for (int i = 0; i < l2tlbLineSize; i++) {
-        TlbEntry *m_entry = Trie_l2->lookup(
-            buildKey(vpn + step * i, asid, translateMode), prefix_width);
-        if (m_entry == nullptr) {
-            DPRINTF(TLB, "l2sp1 vaddr basic %#x vaddr %#x \n", vpn, vpn + step * i);
-            panic("l2 TLB link num is empty\n");
-        }
-        m_entry->lruSeq = nextSeq();
-    }
-}
+
 TlbEntry *
 TLB::lookupL2TLB(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden, int f_level, bool sign_used,
                  uint8_t translateMode)
@@ -559,24 +562,28 @@ TLB::lookupL2TLB(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden, int f
         DPRINTF(TLB, "look up l2tlb in l2l3\n");
         TlbEntry *entry_l2l3 = trieL2L3.lookup(buildKey(f_vpnl2l3, asid, translateMode));
         entry_l2 = entry_l2l3;
-        if ((!hidden) && (entry_l2l3))
-            entry_l2l3->lruSeq = nextSeq();
     }
     if (f_level == L_L2L2) {
         DPRINTF(TLB, "look up l2tlb in l2l2 key %#x\n", buildKey(f_vpnl2l2, asid, translateMode));
         TlbEntry *entry_l2l2 = trieL2L2.lookup(buildKey(f_vpnl2l2, asid, translateMode));
         entry_l2 = entry_l2l2;
-        if ((!hidden) && (entry_l2l2))
-            entry_l2l2->lruSeq = nextSeq();
     }
     if (f_level == L_L2L1) {
         DPRINTF(TLB, "look up l2tlb in l2l1\n");
         TlbEntry *entry_l2l1 = trieL2L1.lookup(buildKey(f_vpnl2l1, asid, translateMode));
         entry_l2 = entry_l2l1;
-        step = 0x1ll << (PageShift + 1 * LEVEL_BITS);
-        if ((!hidden) && (entry_l2l1))
-            updateL2TLBSeq(&trieL2L1, vpnl2l1, step, asid, translateMode,
-                           TlbEntryTrie::MaxBits - LEVEL_BITS);
+        if (!hidden && entry_l2l1) {
+            constexpr Addr stride = Addr(1) << (PageShift + LEVEL_BITS);
+            constexpr unsigned prefix_width =
+                TlbEntryTrie::MaxBits - LEVEL_BITS;
+            for (int i = 0; i < l2tlbLineSize; ++i) {
+                const Addr addr = vpnl2l1 + stride * i;
+                panic_if(!trieL2L1.lookup(buildKey(addr, asid, translateMode),
+                                          prefix_width),
+                         "L2 TLB L1 line %#x is missing PTE %#x", vpnl2l1,
+                         addr);
+            }
+        }
     }
     if (f_level == L_L2L0) {
         DPRINTF(TLB, "look up l2tlb in l2l0\n");
@@ -602,8 +609,6 @@ TLB::lookupL2TLB(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden, int f
                     DPRINTF(TLB, "l2l0 vaddr basic %#x vaddr %#x\n", vpnl2l0, vpnl2l0 + step * i);
                     panic("l2l0 TLB link num is empty\n");
                 }
-                if (!hidden)
-                    m_entry_l2l0->lruSeq = nextSeq();
                 if (write_sign)
                     m_entry_l2l0->preSign = true;
             }
@@ -636,8 +641,6 @@ TLB::lookupL2TLB(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden, int f
         TlbEntry *entry_l2sp3 = trieL2sp.lookup(
             buildKey(f_vpnl2l3, asid, translateMode), prefix_width);
         entry_l2 = entry_l2sp3;
-        if (!hidden && entry_l2sp3)
-            entry_l2sp3->lruSeq = nextSeq();
     }
     if (f_level == L_L2sp2) {
         DPRINTF(TLB, "look up l2tlb in l2sp2\n");
@@ -646,8 +649,6 @@ TLB::lookupL2TLB(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden, int f
         TlbEntry *entry_l2sp2 = trieL2sp.lookup(
             buildKey(f_vpnl2l2, asid, translateMode), prefix_width);
         entry_l2 = entry_l2sp2;
-        if (!hidden && entry_l2sp2)
-            entry_l2sp2->lruSeq = nextSeq();
     }
     if (f_level == L_L2sp1) {
         DPRINTF(TLB, "look up l2tlb in l2sp1\n");
@@ -656,8 +657,29 @@ TLB::lookupL2TLB(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden, int f
         TlbEntry *entry_l2sp1 = trieL2sp.lookup(
             buildKey(f_vpnl2l1, asid, translateMode), prefix_width);
         entry_l2 = entry_l2sp1;
-        if (!hidden && entry_l2sp1)
-            entry_l2sp1->lruSeq = nextSeq();
+    }
+
+    if (!hidden) {
+        const int stats_level =
+            std::min(f_level, static_cast<int>(L_L2sp3));
+        if (mode == BaseMMU::Write) {
+            stats.l2TlbWriteAccesses[stats_level]++;
+            if (entry_l2)
+                stats.l2TlbWriteHits[stats_level]++;
+            else
+                stats.l2TlbWriteMisses[stats_level]++;
+        } else {
+            stats.l2TlbReadAccesses[stats_level]++;
+            if (entry_l2)
+                stats.l2TlbReadHits[stats_level]++;
+            else
+                stats.l2TlbReadMisses[stats_level]++;
+        }
+
+        if (entry_l2) {
+            l2ReplacementFor(f_level).touch(
+                l2ReplacementUnit(entry_l2, f_level), nextSeq());
+        }
     }
 
     if (sign_used) {
@@ -692,7 +714,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
             entry, translateMode);
         if (merged_entry) {
             if (walker)
-                walker->notifyTlbRefillHint(*merged_entry, translateMode);
+                walker->notifyTlbRefillHint(*this, *merged_entry, translateMode);
             return merged_entry;
         }
     }
@@ -729,9 +751,9 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
             newEntry->trieHandle = kept_handle;
             newEntry->translateMode = allstage;
             newEntry->vaddr = vpn;
-            newEntry->lruSeq = nextSeq();
+            touchL1(*newEntry);
             if (walker)
-                walker->notifyTlbRefillHint(*newEntry, translateMode);
+                walker->notifyTlbRefillHint(*this, *newEntry, translateMode);
             return newEntry;
         }
     }
@@ -780,15 +802,12 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
         }
 
         if (walker)
-            walker->notifyTlbRefillHint(*newEntry, translateMode);
+            walker->notifyTlbRefillHint(*this, *newEntry, translateMode);
         return newEntry;
     }
 
-    if (freeList.empty())
-        evictLRU();
-
-    newEntry = freeList.front();
-    freeList.pop_front();
+    const size_t way = l1RefillWay();
+    newEntry = &tlb[way];
 
     Addr key = buildKey(vpn, entry.asid, translateMode);
     if (translateMode == gstage)
@@ -796,6 +815,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
     *newEntry = entry;
     newEntry->translateMode = translateMode;
     newEntry->lruSeq = nextSeq();
+    l1Replacement.reset(way, newEntry->lruSeq);
     newEntry->vaddr = vpn;
     newEntry->trieHandle = trie.insert(
         key, TlbEntryTrie::MaxBits - entry.logBytes + PGSHFT, newEntry);
@@ -805,7 +825,7 @@ TLB::insert(Addr vpn, const TlbEntry &entry,bool squashed_update,uint8_t transla
     stats.ALLInsert++;
     allUsed++;
     if (walker)
-        walker->notifyTlbRefillHint(*newEntry, translateMode);
+        walker->notifyTlbRefillHint(*this, *newEntry, translateMode);
     return newEntry;
 }
 
@@ -853,34 +873,20 @@ TLB::insertBackPre(Addr vpn, const TlbEntry &entry) //insert pre-fetech
 }
 
 TlbEntry *
-TLB::L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose, EntryList *List, TlbEntryTrie *Trie_l2, int sign,
+TLB::L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose, unsigned pte_index,
                    bool squashed_update, uint8_t translateMode)
 {
-    if (!List || !Trie_l2)
-        panic("L2TLBInsertIn: List or Trie_l2 should not be 0\n");
-
     DPRINTF(TLB,
             "l2tlb insert(vpn=%#x, entry.vaddr %#x asid=%#x): ppn=%#x pte=%#x "
             "size=%#x choose %d\n",
             vpn, entry.vaddr, translateMode == gstage ? entry.vmid : entry.asid,
             entry.paddr, entry.pte, entry.size(), choose);
-    TlbEntry *newEntry;
-    Addr key;
-    if (translateMode == gstage)
-        newEntry = lookupL2TLB(vpn, entry.vmid, BaseMMU::Read, true, choose, false, translateMode);
-    else
-        newEntry = lookupL2TLB(vpn, entry.asid, BaseMMU::Read, true, choose, false, translateMode);
-
-    Addr step = 0;
-    if ((choose == L_L2L3) || (choose == L_L2sp3)) {
-        step = 0x1ll << (PageShift + 3 * LEVEL_BITS);
-    } else if ((choose == L_L2L2) || (choose == L_L2sp2)) {
-        step = 0x1ll << (PageShift + 2 * LEVEL_BITS);
-    } else if ((choose == L_L2L1) || (choose == L_L2sp1)) {
-        step = 0x1ll << (PageShift + 1 * LEVEL_BITS);
-    } else if (choose == L_L2L0) {
-        step = 0x1ll << (PageShift + 0 * LEVEL_BITS);
-    }
+    const uint16_t id = translateMode == gstage ? entry.vmid : entry.asid;
+    const Addr key = buildKey(vpn, id, translateMode);
+    const unsigned width = TlbEntryTrie::MaxBits - entry.logBytes + PGSHFT;
+    auto &bank_trie = *l2Trie[choose - 1];
+    const unsigned ptes_per_entry = l2tlbPtesPerEntry(choose);
+    TlbEntry *newEntry = bank_trie.lookup(key, width);
 
     if (squashed_update) {
         if (newEntry) {
@@ -889,79 +895,58 @@ TLB::L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose, EntryList *List,
             }
             newEntry->isSquashed = true;
             stats.squashedInsertL2++;
-            for (unsigned i = 1; i < l2tlbPtesPerEntry(choose); i++) {
-                if (translateMode == gstage) {
-                    newEntry =
-                        lookupL2TLB(vpn + step * i, entry.vmid, BaseMMU::Read, true, choose, false, translateMode);
-                } else {
-                    newEntry =
-                        lookupL2TLB(vpn + step * i, entry.asid, BaseMMU::Read, true, choose, false, translateMode);
-                }
+            const Addr step = Addr(1) << entry.logBytes;
+            for (unsigned i = 1; i < ptes_per_entry; ++i) {
+                newEntry = bank_trie.lookup(
+                    buildKey(vpn + step * i, id, translateMode), width);
                 stats.squashedInsertL2++;
-                if (newEntry) {
+                if (newEntry)
                     newEntry->isSquashed = true;
-                }
             }
         }
         return newEntry;
     }
     if (newEntry) {
         newEntry->pte = entry.pte;
+        newEntry->paddr = entry.paddr;
+        newEntry->translateMode = translateMode;
         if (newEntry->vaddr != vpn) {
-            Addr newEntryAddr = ((buildKey(newEntry->vaddr, newEntry->asid, translateMode) >> 12) << 12);
-            Addr vpnAddr = ((buildKey(entry.vaddr, entry.asid, translateMode) >> 12) << 12);
-            Addr vpngpaddr = ((buildKey(entry.gpaddr, entry.vmid, translateMode) >> 12) << 12);
-            warn("vaddr newEntry vaddr %lx vpn %lx key newEntry vaddr %lx vpn %lx vpngpaddr %lx\n", newEntry->vaddr,
-                 vpn, newEntryAddr, vpnAddr, vpngpaddr);
-
-            DPRINTF(TLBVerbosel2, "newEntryAddr %#x vpnAddr %#x\n", newEntryAddr, vpnAddr);
-            DPRINTF(TLBVerbosel2, "l2tlb insert(vpn=%#x, vpn2 %#x asid=%#x): ppn=%#x pte=%#x size=%#x level %d\n", vpn,
-                    entry.vaddr, entry.asid, entry.paddr, entry.pte, entry.size(), choose);
-            DPRINTF(TLBVerbosel2, "newentry(vpn=%#x, vpn2 %#x asid=%#x): ppn=%#x pte=%#x size=%#x level %d\n", vpn,
-                    newEntry->vaddr, newEntry->asid, newEntry->paddr, newEntry->pte, newEntry->size(), choose);
-            DPRINTF(TLBVerbosel2, "newEntry->vaddr %#x vpn %#x choose %d\n", newEntry->vaddr, vpn, choose);
-            if ((newEntryAddr != vpnAddr) && (newEntryAddr != vpngpaddr))
-                panic("tlb match but key is wrong\n");
+            const uint16_t saved_id =
+                translateMode == gstage ? newEntry->vmid : newEntry->asid;
+            const Addr old_key = buildKey(newEntry->vaddr, saved_id, translateMode);
+            panic_if(old_key != key,
+                     "L2TLB refresh key mismatch: old=%#lx new=%#lx "
+                     "(newEntry->vaddr=%#lx vpn=%#lx mode=%u)\n",
+                     old_key, key, newEntry->vaddr, vpn, translateMode);
         }
         return newEntry;
     }
-    DPRINTF(TLB, "not hit in l2 tlb\n");
-    if ((choose == L_L2L1 || choose == L_L2L0) && (sign == 0)) {
-        DPRINTF(TLB, "choose %d sign %d\n", choose, sign);
-        l2TLBEvictLRU(choose, vpn);
+    auto *slots = l2Tlb[choose - 1];
+    const unsigned pte = ptes_per_entry == 1 ? 0 : pte_index;
+    assert(pte < ptes_per_entry);
+    size_t line;
+    if (pte == 0) {
+        line = l2RefillLine(choose, vpn);
     } else {
-        if ((*List).empty())
-            l2TLBEvictLRU(choose, vpn);
-        else
-            DPRINTF(TLB, "eviction is not needed, tlb still have entries.\n");
+        // The walker refills a whole line in PTE order in one callback.
+        const Addr line_vpn = vpn - (Addr(pte) << entry.logBytes);
+        const auto *head = bank_trie.lookup(
+            buildKey(line_vpn, id, translateMode), width);
+        assert(head);
+        line = (head - slots) / ptes_per_entry;
     }
 
-    if ((*List).empty())
-        panic("TLB::L2TLBInsertIn freeList should not be empty.");
-
-    newEntry = (*List).front();
-    (*List).pop_front();
-
-    key = buildKey(vpn, entry.asid, translateMode);
-    if (translateMode == gstage)
-        key = buildKey(vpn, entry.vmid, translateMode);
-
-    if (newEntry == nullptr)
-        panic("TLB::L2TLBInsertIn newEntry should not be nullptr.");
-
+    newEntry = &slots[line * ptes_per_entry + pte];
+    assert(!newEntry->trieHandle);
     *newEntry = entry;
-    newEntry->lruSeq = nextSeq();
+    newEntry->translateMode = translateMode;
     newEntry->vaddr = vpn;
-    if (entry.paddr == 0) {
-        DPRINTF(TLB, " l2tlb num is outside vaddr %#x paddr %#x \n",
-                entry.vaddr, entry.paddr);
-    }
+    newEntry->trieHandle = bank_trie.insert(key, width, newEntry);
+    if (pte == 0)
+        l2ReplacementFor(choose).reset(line, nextSeq());
 
-    newEntry->trieHandle = (*Trie_l2).insert(
-        key, TlbEntryTrie::MaxBits - entry.logBytes + PGSHFT, newEntry);
-
-    DPRINTF(TLB, "l2tlb trie insert key %#x logbytes %#x len %#x\n", key,
-            entry.logBytes,TlbEntryTrie::MaxBits - entry.logBytes + PGSHFT);
+    DPRINTF(TLB, "l2tlb trie insert key %#x logbytes %#x len %#x\n",
+            key, entry.logBytes, width);
     stats.ALLInsertL2++;
     if (choose == L_L2L0)
         allUsed++;
@@ -975,19 +960,14 @@ TLB::L2TLBInsertIn(Addr vpn, const TlbEntry &entry, int choose, EntryList *List,
 }
 
 TlbEntry *
-TLB::L2TLBInsert(Addr vpn, const TlbEntry &entry, int level, int choose, int sign, bool squashed_update,
+TLB::L2TLBInsert(Addr vpn, const TlbEntry &entry, int level, int choose, unsigned pte_index, bool squashed_update,
                  uint8_t translateMode)
 {
-    TLB *l2tlb;
-    if (isStage2) {
-        l2tlb = this;
-    } else {
-        l2tlb = static_cast<TLB *>(nextLevel());
-    }
+    TLB *l2tlb = sharedL2();
 
     TlbEntry *newEntry = nullptr;
     DPRINTF(TLB, "choose %d vpn %#x entry->vaddr %#x\n", choose, vpn, entry.vaddr);
-    newEntry = l2tlb->L2TLBInsertIn(vpn, entry, choose, l2tlb->l2Freelist[choose - 1], l2tlb->l2Trie[choose - 1], sign,
+    newEntry = l2tlb->L2TLBInsertIn(vpn, entry, choose, pte_index,
                                     squashed_update, translateMode);
 
     if (!squashed_update) {
@@ -1000,81 +980,42 @@ TLB::L2TLBInsert(Addr vpn, const TlbEntry &entry, int level, int choose, int sig
 void
 TLB::demapPage(Addr vpn, uint64_t asid)
 {
-    DPRINTF(TLBGPre, "flush(vpn=%#x, asid=%#x)\n", vpn, asid);
+    demapLocal(vpn, asid);
+    sharedL2()->demapPageL2(vpn, asid);
+}
+
+void
+TLB::demapLocal(Addr vpn, uint64_t asid)
+{
     asid &= 0xFFFF;
+    DPRINTF(TLB, "L1 demap(vpn=%#x, asid=%#x)\n", vpn, asid);
 
-    size_t i;
-
-    TLB *l2tlb;
-    if (isStage2) {
-        l2tlb = this;
-    } else {
-        l2tlb = static_cast<TLB *>(nextLevel());
-    }
-
-    if ((l2tlb == nullptr) && (!isStage2))
-        panic("l2tlb is fault\n");
-
-    l2tlb->advanceTranslationGen();
-
-    auto vaddrMatches = [vpn](const TlbEntry &entry) {
-        if (entry.isCompressed && entry.translateMode == direct) {
-            return tlbKeyComparablePageBase(vpn, entry.logBytes) ==
-                   tlbKeyComparablePageBase(entry.vaddr, entry.logBytes);
-        }
-        const Addr entry_mask = ~(entry.size() - 1);
-        return (vpn & entry_mask) == (entry.vaddr & entry_mask);
-    };
-
-    if (vpn == 0 && asid == 0) {
-        flushAll();
-        if (!isStage2) {
-            l2tlb->flushAll();
-        }
-
-    }
-
-    else {
-        DPRINTF(TLB, "flush(vpn=%#x, asid=%#x)\n", vpn, asid);
-        DPRINTF(TLB, "l1tlb flush(vpn=%#x, asid=%#x)\n", vpn, asid);
-        if (vpn != 0 && asid != 0) {
-            for (i = 0; i < size; i++) {
-                if (!tlb[i].trieHandle)
-                    continue;
-                if (vaddrMatches(tlb[i]) && tlb[i].asid == asid) {
-                    remove(i);
-                    continue;
-                }
-                if (tlb[i].trieHandle) {
-                    Addr mask = ~(tlb[i].size() - 1);
-                    if ((vpn & mask) == (tlb[i].gpaddr & mask) &&
-                        tlb[i].vmid == asid)
-                        remove(i);
-                }
-            }
-            l2tlb->demapPageL2(vpn, asid);
-        } else {
-            for (i = 0; i < size; i++) {
-                if (tlb[i].trieHandle) {
-                    if ((vpn == 0 || vaddrMatches(tlb[i])) &&
-                        (asid == 0 || tlb[i].asid == asid))
-                        remove(i);
-                }
-                if (tlb[i].trieHandle) {
-                    Addr mask = ~(tlb[i].size() - 1);
-                    if ((vpn == 0 || (vpn & mask) == (tlb[i].gpaddr & mask)) && (asid == 0 || tlb[i].vmid == asid))
-                        remove(i);
-                }
-            }
-            l2tlb->demapPageL2(vpn, asid);
+    for (size_t i = 0; i < size; i++) {
+        const auto &entry = tlb[i];
+        if (!entry.trieHandle)
+            continue;
+        const Addr mask = ~(entry.size() - 1);
+        const bool vaMatch = entry.isCompressed && entry.translateMode == direct ?
+            tlbKeyComparablePageBase(vpn, entry.logBytes) ==
+            tlbKeyComparablePageBase(entry.vaddr, entry.logBytes) :
+            (vpn & mask) == (entry.vaddr & mask);
+        if (((vpn == 0 || vaMatch) && (asid == 0 || entry.asid == asid)) ||
+            ((vpn == 0 || (vpn & mask) == (entry.gpaddr & mask)) &&
+             (asid == 0 || entry.vmid == asid))) {
+            remove(i);
         }
     }
+    notifyInvalidation();
 }
 
 void
 TLB::demapPageL2(Addr vpn, uint64_t asid)
 {
     asid &= 0xFFFF;
+    if (vpn == 0 && asid == 0) {
+        flushAll();
+        return;
+    }
     advanceTranslationGen();
     std::vector<Addr> vpn_vec;
     Addr vpnl2l3 = (vpn >> (PageShift + 3 * LEVEL_BITS))
@@ -1120,25 +1061,21 @@ TLB::demapPageL2(Addr vpn, uint64_t asid)
     if (vpn != 0 && asid != 0) {
         if (isStage2 || isTheSharedL2) {
             for (i = 1; i < L_L2SUM; i++) {
-                int tlb_i = 0;
-                if (i - 1 > L_L2L0)
-                    tlb_i = L_L2L0;
-                else
-                    tlb_i = i - 1;
+                const auto *slots = l2Tlb[i - 1];
                 if (l2_newEntry[i]) {
                     TlbEntry *m_newEntry = lookupL2TLB(vpn_vec[i - 1], asid, BaseMMU::Read, true, i, false, direct);
                     assert(m_newEntry != nullptr);
-                    l2TLBRemove(m_newEntry - l2Tlb[tlb_i], i);
+                    l2TLBRemove(m_newEntry - slots, i);
                 }
                 if (l2_newEntry1[i]) {
                     TlbEntry *m_newEntry = lookupL2TLB(vpn_vec[i - 1], asid, BaseMMU::Read, true, i, true, gstage);
                     assert(m_newEntry != nullptr);
-                    l2TLBRemove(m_newEntry - l2Tlb[tlb_i], i);
+                    l2TLBRemove(m_newEntry - slots, i);
                 }
                 if (l2_newEntry2[i]) {
                     TlbEntry *m_newEntry = lookupL2TLB(vpn_vec[i - 1], asid, BaseMMU::Read, true, i, true, vsstage);
                     assert(m_newEntry != nullptr);
-                    l2TLBRemove(m_newEntry - l2Tlb[tlb_i], i);
+                    l2TLBRemove(m_newEntry - slots, i);
                 }
             }
         }
@@ -1176,23 +1113,191 @@ TLB::demapPageL2(Addr vpn, uint64_t asid)
 }
 
 void
-TLB::flushAll()
+TLB::demapFenceLocal(FenceKind kind, Addr addr, uint16_t id,
+                     uint16_t cur_vmid, bool all_addr, bool all_id)
 {
-    size_t i;
-    if (is_L1tlb)
-        sharedL2()->advanceTranslationGen();
-    if (isStage2 || isTheSharedL2)
-        advanceTranslationGen();
-    if (is_L1tlb) {
-        for (i = 0; i < size; i++) {
-            if (tlb[i].trieHandle)
-                remove(i);
+    const Addr norm_addr = tlbKeyComparableVaddr(addr);
+    for (size_t i = 0; i < size; i++) {
+        const auto &entry = tlb[i];
+        if (!entry.trieHandle)
+            continue;
+
+        bool match = false;
+        switch (kind) {
+          case FenceKind::SfenceHS: {
+            if (entry.translateMode != direct)
+                break;
+            if (!all_id && (entry.pte.g || entry.asid != id))
+                break;
+            if (all_addr) {
+                match = true;
+            } else if (entry.isCompressed) {
+                match = tlbKeyComparablePageBase(addr, entry.logBytes) ==
+                        tlbKeyComparablePageBase(entry.vaddr, entry.logBytes);
+            } else {
+                const Addr mask = ~(entry.size() - 1);
+                match = (norm_addr & mask) ==
+                        (tlbKeyComparableVaddr(entry.vaddr) & mask);
+            }
+            break;
+          }
+          case FenceKind::SfenceVS:
+          case FenceKind::HfenceVVMA: {
+            // Align with XiangShan L1 TLBStorage: match allstage entries of
+            // current VMID; ignore VA in L1 to safely cover VS-large + G-small
+            // merged entries, while preserving global VS entries on specific ASID.
+            if (entry.translateMode != allstage || entry.vmid != cur_vmid)
+                break;
+            if (!all_id && (entry.pteVS.g || entry.asid != id))
+                break;
+            match = true;
+            break;
+          }
+          case FenceKind::HfenceGVMA: {
+            if (entry.translateMode != gstage && entry.translateMode != allstage)
+                break;
+            if (!all_id && entry.vmid != id)
+                break;
+            match = true;
+            break;
+          }
+        }
+
+        if (match)
+            remove(i);
+    }
+    notifyInvalidation();
+}
+
+static bool
+l2LineIsGlobal(const TlbEntry *head, unsigned ptes_per_entry)
+{
+    bool any_valid = false;
+    for (unsigned k = 0; k < ptes_per_entry; ++k) {
+        if (head[k].pte.v) {
+            any_valid = true;
+            if (!head[k].pte.g)
+                return false;
         }
     }
+    return any_valid;
+}
+
+void
+TLB::demapFenceL2(FenceKind kind, Addr addr, uint16_t id,
+                  uint16_t cur_vmid, bool all_addr, bool all_id)
+{
+    advanceTranslationGen();
+    if (!(isStage2 || isTheSharedL2))
+        return;
+
+    const Addr norm_addr = tlbKeyComparableVaddr(addr);
+    const Addr l0_line_mask =
+        ~((static_cast<Addr>(1) << (PageShift + L2TLB_BLK_OFFSET)) - 1);
+
+    // Physical L2 banks: L3, L2, L1, L0, and unified SP (L_L2sp3 aliases tlbL2Sp).
+    static constexpr std::array<int, 5> physical_banks = {
+        L_L2L3, L_L2L2, L_L2L1, L_L2L0, L_L2sp3
+    };
+
+    for (const int bank : physical_banks) {
+        // Align with XiangShan PageTableCache: single-address fences only flush
+        // leaf entries (L0/SP) and preserve upper non-leaf pointers (L3/L2/L1).
+        if (!all_addr && (bank == L_L2L3 || bank == L_L2L2 || bank == L_L2L1))
+            continue;
+
+        const int bank_idx = bank - 1;
+        const unsigned ptes_per_entry = l2tlbPtesPerEntry(bank);
+        const size_t total_slots = l2TlbSize[bank_idx] * ptes_per_entry;
+        auto *slots = l2Tlb[bank_idx];
+
+        for (size_t i = 0; i < total_slots; i += ptes_per_entry) {
+            const TlbEntry *head = slots + i;
+            if (!head->trieHandle)
+                continue;
+
+            bool match = false;
+            switch (kind) {
+              case FenceKind::SfenceHS: {
+                if (head->translateMode != direct)
+                    break;
+                if (!all_id &&
+                    (l2LineIsGlobal(head, ptes_per_entry) || head->asid != id))
+                    break;
+                match = true;
+                break;
+              }
+              case FenceKind::SfenceVS:
+              case FenceKind::HfenceVVMA: {
+                // Guest sfence.vma / hfence.vvma only invalidates VS-stage
+                // (onlyStage1) entries of current VMID; never G-stage entries.
+                if (head->translateMode != vsstage || head->vmid != cur_vmid)
+                    break;
+                if (!all_id &&
+                    (l2LineIsGlobal(head, ptes_per_entry) || head->asid != id))
+                    break;
+                match = true;
+                break;
+              }
+              case FenceKind::HfenceGVMA: {
+                if (all_addr) {
+                    if (head->translateMode != gstage &&
+                        head->translateMode != vsstage)
+                        break;
+                } else {
+                    if (head->translateMode != gstage)
+                        break;
+                }
+                if (!all_id && head->vmid != id)
+                    break;
+                match = true;
+                break;
+              }
+            }
+
+            if (!match)
+                continue;
+
+            if (!all_addr) {
+                const Addr entry_norm = tlbKeyComparableVaddr(head->vaddr);
+                if (bank == L_L2L0) {
+                    if ((norm_addr & l0_line_mask) != (entry_norm & l0_line_mask))
+                        continue;
+                } else {
+                    const Addr sp_mask = ~(head->size() - 1);
+                    if ((norm_addr & sp_mask) != (entry_norm & sp_mask))
+                        continue;
+                }
+            }
+
+            l2TLBRemove(i, bank);
+        }
+    }
+}
+
+void
+TLB::flushLocal()
+{
+    for (size_t i = 0; i < size; i++) {
+        if (tlb[i].trieHandle)
+            remove(i);
+    }
+    notifyInvalidation();
+}
+
+void
+TLB::flushAll()
+{
+    if (is_L1tlb) {
+        flushLocal();
+        if (sharedL2() != this)
+            sharedL2()->advanceTranslationGen();
+    }
     if (isStage2 || isTheSharedL2) {
+        advanceTranslationGen();
         for (int i_type = 0; i_type < L2PageTypeNum; i_type++) {
             const unsigned ptesPerEntry = l2tlbPtesPerEntry(i_type + 1);
-            for (i = 0; i < l2TlbSize[i_type] * ptesPerEntry; i += ptesPerEntry) {
+            for (size_t i = 0; i < l2TlbSize[i_type] * ptesPerEntry; i += ptesPerEntry) {
                 if ((l2Tlb[i_type] + i)->trieHandle) {
                     l2TLBRemove(i, i_type + 1);
                 }
@@ -1205,6 +1310,7 @@ void
 TLB::remove(size_t idx)
 {
     assert(tlb[idx].trieHandle);
+    l1Replacement.invalidate(idx);
     if (tlb[idx].used) {
         stats.l1tlbUsedRemove++;
     } else {
@@ -1212,7 +1318,6 @@ TLB::remove(size_t idx)
     }
     trie.remove(tlb[idx].trieHandle);
     tlb[idx].trieHandle = nullptr;
-    freeList.push_back(&tlb[idx]);
     stats.l1tlbRemove++;
 }
 
@@ -1248,41 +1353,37 @@ TLB::removeBackPre(size_t idx)
     freeListBackPre.push_back(&backPre[idx]);
 }
 void
-TLB::l2tlbRemoveIn(EntryList *List, TlbEntryTrie *Trie_l2, std::vector<TlbEntry> &tlb, size_t idx, int choose)
-{
-    DPRINTF(TLB, "remove tlb %d idx %d\n", choose, idx);
-    DPRINTF(TLB, "remove tlb (vpn=%#x, asid=%#x): ppn=%#x pte=%#x size=%#x\n", tlb[idx].vaddr, tlb[idx].asid,
-            tlb[idx].paddr, tlb[idx].pte, tlb[idx].size());
-    assert(tlb[idx].trieHandle);
-    (*Trie_l2).remove(tlb[idx].trieHandle);
-    tlb[idx].trieHandle = nullptr;
-    (*List).push_back(&tlb[idx]);
-}
-
-void
 TLB::l2TLBRemove(size_t idx, int choose)
 {
-    const unsigned ptesPerEntry = l2tlbPtesPerEntry(choose);
-    idx -= idx % ptesPerEntry;
-    stats.l2tlbRemove[choose]++;
-    if ((l2Tlb[choose - 1] + idx)->used){
-        stats.l2tlbUsedRemove[choose]++;
-    } else{
-        stats.l2tlbUnusedRemove[choose]++;
-    }
-    for (unsigned i = 0; i < ptesPerEntry; i++) {
-        DPRINTF(TLB, "remove l2_tlb level %d idx %d idx+i %d\n", choose - 1, idx, idx + i);
-        DPRINTF(TLB, "remove tlb %d idx %d\n", choose, idx);
-        DPRINTF(TLB, "remove tlb (vpn=%#x, asid=%#x): ppn=%#x pte=%#x size=%#x\n",
-                (l2Tlb[choose - 1] + idx + i)->vaddr, (l2Tlb[choose - 1] + idx + i)->asid,
-                (l2Tlb[choose - 1] + idx + i)->paddr, (l2Tlb[choose - 1] + idx + i)->pte,
-                (l2Tlb[choose - 1] + idx + i)->size());
-        assert((l2Tlb[choose - 1] + idx + i)->trieHandle);
-        (*l2Trie[choose - 1]).remove((l2Tlb[choose - 1] + idx + i)->trieHandle);
-        (l2Tlb[choose - 1] + idx + i)->trieHandle = nullptr;
-        (*l2Freelist[choose - 1]).push_back((l2Tlb[choose - 1] + idx + i));
-    }
+    const unsigned ptes_per_entry = l2tlbPtesPerEntry(choose);
+    const size_t line = idx / ptes_per_entry;
+    auto *head = l2Tlb[choose - 1] + line * ptes_per_entry;
+    auto &bank_trie = *l2Trie[choose - 1];
 
+    l2ReplacementFor(choose).invalidate(line);
+    stats.l2tlbRemove[choose]++;
+    bool line_used = false;
+    for (unsigned i = 0; i < ptes_per_entry; ++i) {
+        if (head[i].used) {
+            line_used = true;
+            break;
+        }
+    }
+    if (line_used)
+        stats.l2tlbUsedRemove[choose]++;
+    else
+        stats.l2tlbUnusedRemove[choose]++;
+
+    for (unsigned i = 0; i < ptes_per_entry; ++i) {
+        auto &entry = head[i];
+        DPRINTF(TLB, "remove L2 TLB bank %d line %d pte %d "
+                "(vpn=%#x, asid=%#x): ppn=%#x pte=%#x size=%#x\n",
+                choose, line, i, entry.vaddr, entry.asid,
+                entry.paddr, entry.pte, entry.size());
+        assert(entry.trieHandle);
+        bank_trie.remove(entry.trieHandle);
+        entry.trieHandle = nullptr;
+    }
 }
 
 Fault
@@ -1329,6 +1430,12 @@ TLB::checkGPermissions(STATUS status,Addr vaddr,Addr gpaddr,BaseMMU::Mode mode, 
     return std::make_pair(continuePtw,NoFault);
 }
 
+bool
+TLB::pteNeedsADUpdate(const PTE &pte, BaseMMU::Mode mode)
+{
+    return !pte.a || (mode == BaseMMU::Write && !pte.d);
+}
+
 Fault
 TLB::createPagefault(Addr vaddr, Addr gPaddr,BaseMMU::Mode mode,bool G)
 {
@@ -1369,6 +1476,14 @@ TLB::getEntryPaddr(const TlbEntry *entry, Addr vaddr) const
     const Addr ppn =
         (entry->paddr << L2TLB_BLK_OFFSET) | entry->ppnLow[sub_idx];
     return (ppn << PageShift) | (vaddr & mask(PageShift));
+}
+
+static inline Addr
+twoStageCanonVaddr(SATP vsatp, HGATP hgatp, Addr raw_vaddr)
+{
+    return (vsatp.mode == AddrXlateMode::BARE) ?
+        VADDR_SEXT(hgatp.mode, raw_vaddr) :
+        VADDR_SEXT(vsatp.mode, raw_vaddr);
 }
 
 bool
@@ -1414,7 +1529,7 @@ TLB::refillHintMaySatisfy(const RequestPtr &req, ThreadContext *tc,
 
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = twoStageCanonVaddr(vsatp, hgatp, req->getVaddr());
 
     switch (translateMode) {
       case allstage:
@@ -1574,7 +1689,7 @@ TLB::prepareL1CompressedInsert(const TlbEntry &entry, uint8_t translateMode)
             old_entry.validIdx |= new_valid_idx;
             old_entry.pteIdx |= entry.pteIdx & old_entry.validIdx;
             old_entry.pte = entry.pte;
-            old_entry.lruSeq = nextSeq();
+            touchL1(old_entry);
             if (!old_entry.l1CompressedNarrow)
                 merged_entry = &old_entry;
             continue;
@@ -1893,7 +2008,7 @@ TLB::sendPreHitOnHitRequest(TlbEntry *e_pre_1, TlbEntry *e_pre_2, const RequestP
     Fault pre_fault = L2TLBCheck(e_pre->pte, check_level, status, pmode, pre_block, mode, req, forward, !forward);
     if ((pre_fault == NoFault) && (!hitInSp) && pre_precision) {
         DPRINTF(TLBGPre, "pre_vaddr %#x\n", pre_block);
-        walker->start(e_pre->pte.ppn, tc, translation, req, mode, forward, !forward, check_level - 1, true,
+        walker->start(*this, e_pre->pte.ppn, tc, translation, req, mode, forward, !forward, check_level - 1, true,
                       e_pre->asid);
     }
 }
@@ -1909,7 +2024,7 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
     if (hitInSp) {
         if (fault == NoFault) {
             paddr = e_l2tlb->paddr << PageShift | (vaddr & mask(e_l2tlb->logBytes));
-            walker->doL2TLBHitSchedule(req, tc, translation, mode, paddr, *e_l2tlb,
+            walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, paddr, *e_l2tlb,
                                        direct, captureTranslationContext(tc, req, mode), 1);
             delayed = true;
             return std::make_pair(true, fault);
@@ -1917,17 +2032,17 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
     } else {
         if (translation != nullptr && !from_miss_queue && !is_prefetch &&
             walker->hasPendingPtwMiss()) {
-            walker->enqueuePtwMiss(tc, translation, req, mode, false);
+            walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
             delayed = true;
             return std::make_pair(true, fault);
         }
         if (translation != nullptr &&
             !walker->canStartPtwLevel(level, false, false, is_prefetch)) {
-            walker->enqueuePtwMiss(tc, translation, req, mode, from_miss_queue);
+            walker->enqueuePtwMiss(*this, tc, translation, req, mode, from_miss_queue);
             delayed = true;
             return std::make_pair(true, fault);
         }
-        fault = walker->start(e_l2tlb->pte.ppn, tc, translation, req, mode,
+        fault = walker->start(*this, e_l2tlb->pte.ppn, tc, translation, req, mode,
                               false, false, level, true, e_l2tlb->asid);
         if (translation != nullptr || fault != NoFault) {
             delayed = true;
@@ -2081,6 +2196,33 @@ lookupSingleStageL2(TLB *l2tlb, Addr addr, uint16_t id, BaseMMU::Mode mode,
     return best;
 }
 
+bool
+TLB::checkGTableReadPerm(STATUS status, const PTE &pte)
+{
+    // Implicit guest page-table reads check V, U, A, and read permission
+    // (R or MXR&&X), independent of the original Execute/Write/isHInst mode.
+    if (!pte.v || (!pte.r && pte.w) || !pte.u || !pte.a)
+        return false;
+    return pte.r || (status.mxr && pte.x);
+}
+
+TlbEntry *
+TLB::lookupGStageL2(Addr gpa, uint16_t vmid, uint8_t hgatp_mode)
+{
+    return lookupSingleStageL2(this, gpa, vmid, BaseMMU::Read, gstage,
+                               hgatp_mode);
+}
+
+Tick
+TLB::reserveMidGLookupTick(Tick now, Tick period)
+{
+    if (gMidLookupCycles == 0)
+        return now;
+    const Tick start = nextMidGLookupTick > now ? nextMidGLookupTick : now;
+    nextMidGLookupTick = start + period;
+    return start + period * gMidLookupCycles;
+}
+
 
 std::pair<int, Fault>
 TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
@@ -2088,7 +2230,7 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = twoStageCanonVaddr(vsatp, hgatp, req->getVaddr());
     STATUS status = tc->readMiscReg(MISCREG_STATUS);
     STATUS vstatus = tc->readMiscReg(MISCREG_VSSTATUS);
     Fault fault = NoFault;
@@ -2096,9 +2238,10 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
         (PrivilegeMode)(RegVal)req->get_twoStageTranslateMode();
     bool continuePtw = false;
     const bool is_prefetch = req->isPrefetch();
+    const bool g_only = vsatp.mode == AddrXlateMode::BARE;
 
     TlbEntry *e = nullptr;
-    if (vsatp.mode != 0) {
+    if (!g_only) {
         e = lookup(vaddr, vsatp.asid, mode, false, true, allstage, is_prefetch);
 
         if (e && e->vmid != hgatp.vmid)
@@ -2111,8 +2254,8 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
         return std::make_pair(H_L1miss, NoFault);
     }
 
-    DPRINTF(TLB, "l1tlb hit in %s\n", vsatp.mode != 0 ? "Allstage" : "Gstage");
-    if (vsatp.mode != 0) {
+    DPRINTF(TLB, "l1tlb hit in %s\n", !g_only ? "Allstage" : "Gstage");
+    if (!g_only) {
         // VS-stage permissions from the VS leaf; a/d included.
         if ((mode == BaseMMU::Write && !e->pteVS.d) || (!e->pteVS.a))
             fault = createPagefault(vaddr, 0, mode, false);
@@ -2129,6 +2272,11 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
     if (fault != NoFault)
         return std::make_pair(h_l1AllstageHit, fault);
 
+    if (g_only && pteNeedsADUpdate(e->pte, mode)) {
+        return std::make_pair(h_l1AllstageHit,
+                              createPagefault(vaddr, fault_gpaddr, mode, true));
+    }
+
     req->setPaddr(e->paddr << PageShift | (vaddr & mask(e->logBytes)));
     return std::make_pair(h_l1AllstageHit, NoFault);
 }
@@ -2139,7 +2287,7 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = twoStageCanonVaddr(vsatp, hgatp, req->getVaddr());
     STATUS status = tc->readMiscReg(MISCREG_STATUS);
     STATUS vstatus = tc->readMiscReg(MISCREG_VSSTATUS);
     Fault fault = NoFault;
@@ -2160,9 +2308,51 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
         nullptr :
         lookupSingleStageL2(l2tlb, vaddr, vsatp.asid, mode, vsstage, vsatp.mode);
     if (!e_vs) {
-        req->setTwoPtwWalk(false, PTW_TOP_LEVEL(vsatp.mode), PTW_TOP_LEVEL(hgatp.mode),
-                           0, false);
-        req->setgPaddr(0);
+        if (vsatp.mode == AddrXlateMode::BARE) {
+            // G-only mode starts from HGATP root.
+            req->setTwoPtwWalk(true, PTW_TOP_LEVEL(vsatp.mode),
+                               PTW_TOP_LEVEL(hgatp.mode), 0, false);
+            req->setgPaddr(0);
+            return std::make_pair(false, NoFault);
+        }
+
+        // Align with XiangShan RTL: on VS root miss, look up vsatp.ppn's GPA
+        // in the shared L2TLB G-stage cache before walking HGATP.
+        const int vs_top_level = PTW_TOP_LEVEL(vsatp.mode);
+        const Addr root_shift = PageShift + LEVEL_BITS * vs_top_level;
+        const Addr root_idx = (vaddr >> root_shift) & LEVEL_MASK;
+        const Addr root_pte_gpa = (vsatp.ppn << PageShift) + (root_idx * PTESIZE);
+        req->setgPaddr(root_pte_gpa);
+        if ((root_pte_gpa & ~H_VADDR_MASK(hgatp.mode)) != 0) {
+            return std::make_pair(false,
+                                  createPagefault(vaddr, root_pte_gpa, mode, true));
+        }
+        TlbEntry *e_g = lookupSingleStageL2(l2tlb, root_pte_gpa, hgatp.vmid,
+                                            BaseMMU::Read, gstage, hgatp.mode);
+        if (!e_g) {
+            req->setTwoPtwWalk(true, vs_top_level, PTW_TOP_LEVEL(hgatp.mode),
+                               0, false);
+            return std::make_pair(false, NoFault);
+        }
+        if (!e_g->pte.v || (!e_g->pte.r && e_g->pte.w)) {
+            return std::make_pair(false,
+                                  createPagefault(vaddr, root_pte_gpa, mode, true));
+        }
+        if (!(e_g->pte.r || e_g->pte.x || e_g->pte.w)) {
+            if (e_g->level == 0) {
+                return std::make_pair(false,
+                                      createPagefault(vaddr, root_pte_gpa, mode, true));
+            }
+            req->setTwoPtwWalk(true, vs_top_level, e_g->level - 1,
+                               e_g->pte.ppn, false);
+            return std::make_pair(false, NoFault);
+        }
+        if ((e_g->pte.ppn & mask(e_g->level * LEVEL_BITS)) != 0 ||
+            !checkGTableReadPerm(status, e_g->pte)) {
+            return std::make_pair(false,
+                                  createPagefault(vaddr, root_pte_gpa, mode, true));
+        }
+        req->setTwoPtwWalk(false, vs_top_level, e_g->level, e_g->pte.ppn, false);
         return std::make_pair(false, NoFault);
     }
 
@@ -2201,6 +2391,10 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
             return std::make_pair(false, fault);
         }
         if (continuePtw) {
+            if (e_g->level == 0) {
+                return std::make_pair(false,
+                                      createPagefault(vaddr, gpa, mode, true));
+            }
             req->setTwoPtwWalk(true, vs_leaf.level, e_g->level - 1, e_g->pte.ppn,
                                true);
             return std::make_pair(false, NoFault);
@@ -2211,12 +2405,17 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
                                   createPagefault(vaddr, gpa, mode, true));
         }
 
+        if (pteNeedsADUpdate(e_g->pte, mode)) {
+            return std::make_pair(false,
+                                  createPagefault(vaddr, gpa, mode, true));
+        }
+
         StageLeaf g_leaf(e_g->pte, e_g->level);
         Addr hpa = stageTranslate(gpa, g_leaf);
         TlbEntry final_entry =
             buildAllStageEntry(vaddr, gpa, hpa, vs_leaf, g_leaf, vsatp.asid,
                                hgatp.vmid);
-        walker->doL2TLBHitSchedule(req, tc, translation, mode, hpa, final_entry,
+        walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, hpa, final_entry,
                                    allstage, captureTranslationContext(tc, req, mode), 4);
         return std::make_pair(true, NoFault);
     }
@@ -2242,20 +2441,22 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
 
     DPRINTF(TLB, "l2tlb hit in Gstage for pt-page gpa %#x: level %d, ppn %#x\n",
             pte_gpa, e_g->level, e_g->pte.ppn);
-    std::pair<bool, Fault> g_result =
-        checkGPermissions(status, vaddr, pte_gpa, mode, e_g->pte, req->get_h_inst());
-    continuePtw = g_result.first;
-    fault = g_result.second;
-    if (fault != NoFault) {
-        return std::make_pair(false, fault);
+    if (!e_g->pte.v || (!e_g->pte.r && e_g->pte.w)) {
+        return std::make_pair(false,
+                              createPagefault(vaddr, pte_gpa, mode, true));
     }
-    if (continuePtw) {
+    if (!(e_g->pte.r || e_g->pte.x || e_g->pte.w)) {
+        if (e_g->level == 0) {
+            return std::make_pair(false,
+                                  createPagefault(vaddr, pte_gpa, mode, true));
+        }
         req->setTwoPtwWalk(true, vs_next_level, e_g->level - 1, e_g->pte.ppn,
                            false);
         return std::make_pair(false, NoFault);
     }
 
-    if ((e_g->pte.ppn & mask(e_g->level * LEVEL_BITS)) != 0) {
+    if ((e_g->pte.ppn & mask(e_g->level * LEVEL_BITS)) != 0 ||
+        !checkGTableReadPerm(status, e_g->pte)) {
         return std::make_pair(false,
                               createPagefault(vaddr, pte_gpa, mode, true));
     }
@@ -2271,7 +2472,7 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
-    Addr vaddr = VADDR_SEXT(hgatp.mode, req->getVaddr());
+    Addr vaddr = twoStageCanonVaddr(vsatp, hgatp, req->getVaddr());
     Fault fault = NoFault;
     int virt = 0;
     PrivilegeMode two_stage_pmode = PrivilegeMode::PRV_M;
@@ -2335,7 +2536,7 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
         }
         if (translation != nullptr && !from_miss_queue && !is_prefetch &&
             walker->hasPendingPtwMiss()) {
-            walker->enqueuePtwMiss(tc, translation, req, mode, false);
+            walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
             delayed = true;
             return fault;
         }
@@ -2344,13 +2545,13 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
         if (translation != nullptr &&
             !walker->canStartPtwLevel(walk_level, false, false,
                                       is_prefetch)) {
-            walker->enqueuePtwMiss(tc, translation, req, mode,
+            walker->enqueuePtwMiss(*this, tc, translation, req, mode,
                                    from_miss_queue);
             delayed = true;
             return fault;
         }
         DPRINTFR(TLB, "doTwoStageTranslate: walker start\n");
-        fault = walker->start(0, tc, translation, req, mode, false, false, 0, false, 0);
+        fault = walker->start(*this, 0, tc, translation, req, mode, false, false, 0, false, 0);
         if (translation != nullptr || fault != NoFault) {
             delayed = true;
             return fault;
@@ -2481,7 +2682,7 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
                 if (fault == NoFault) {
                     paddr = e[0]->paddr << PageShift | (vaddr & mask(e[0]->logBytes));
                     DPRINTF(TLBVerbosel2, "vaddr %#x,paddr %#x,pc %#x\n", vaddr, paddr, req->getPC());
-                    walker->doL2TLBHitSchedule(req, tc, translation, mode, paddr,
+                    walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, paddr,
                                                *e[L_L2L0], direct,
                                                captureTranslationContext(tc, req, mode), 1);
                     DPRINTF(TLBVerbosel2, "finish Schedule\n");
@@ -2593,18 +2794,18 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
             int walk_level = satp.mode == AddrXlateMode::SV48 ? 3 : 2;
             if (translation != nullptr && !from_miss_queue && !is_prefetch &&
                 walker->hasPendingPtwMiss()) {
-                walker->enqueuePtwMiss(tc, translation, req, mode, false);
+                walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
                 delayed = true;
                 return fault;
             }
             if (translation != nullptr &&
                 !walker->canStartPtwLevel(walk_level, false, false,
                                           is_prefetch)) {
-                walker->enqueuePtwMiss(tc, translation, req, mode, from_miss_queue);
+                walker->enqueuePtwMiss(*this, tc, translation, req, mode, from_miss_queue);
                 delayed = true;
                 return fault;
             }
-            fault = walker->start(0, tc, translation, req, mode, false, false, walk_level, false, 0);
+            fault = walker->start(*this, 0, tc, translation, req, mode, false, false, walk_level, false, 0);
             DPRINTF(TLB, "finish start\n");
             if (translation != nullptr || fault != NoFault) {
                 // This gets ignored in atomic mode.
@@ -2922,7 +3123,7 @@ TLB::configVmodeInTLB(const RequestPtr &req, ThreadContext *tc,
     if (v_mode != 0) {
         req->setVsatp0Mode(vsatp.mode == 0);
         req->setTwoStageState(true, v_mode, two_stage_pmode);
-        req->setTwoPtwWalk(false, PTW_TOP_LEVEL(vsatp.mode),
+        req->setTwoPtwWalk(true, PTW_TOP_LEVEL(vsatp.mode),
                            PTW_TOP_LEVEL(hgatp.mode), 0, false);
         req->setgPaddr(0);
     }
@@ -2974,7 +3175,7 @@ TLB::translateFunctional(const RequestPtr &req, ThreadContext *tc,
             unsigned logBytes;
             configFunctional(req, tc, mode);
             Fault fault = walker->startFunctional(
-                    req, tc, paddr, logBytes, mode);
+                    *this, req, tc, paddr, logBytes, mode);
             if (fault != NoFault)
                 return fault;
 
@@ -3022,12 +3223,30 @@ TLB::finalizePhysical(const RequestPtr &req,
     return NoFault;
 }
 
+Fault
+TLB::checkPhysicalAccess(const RequestPtr &req,
+                         ThreadContext *tc, BaseMMU::Mode mode)
+{
+    if (!FullSystem) {
+        return NoFault;
+    }
+    pma->check(req);
+    return pmp->pmpCheck(
+        req, mode,
+        static_cast<MMU *>(tc->getMMUPtr())->getMemPriv(tc, mode), tc);
+}
+
 void
 TLB::serialize(CheckpointOut &cp) const
 {
+    // Shared L2 tables start cold on restore.
+    if (!is_L1tlb)
+        return;
+
     // Only store the entries in use.
     printf("serialize\n");
-    uint32_t _size = size - freeList.size();
+    const uint32_t _size = std::count_if(tlb.begin(), tlb.end(),
+        [](const TlbEntry &entry) { return entry.trieHandle != nullptr; });
     SERIALIZE_SCALAR(_size);
     SERIALIZE_SCALAR(lruSeq);
 
@@ -3041,6 +3260,9 @@ TLB::serialize(CheckpointOut &cp) const
 void
 TLB::unserialize(CheckpointIn &cp)
 {
+    if (!is_L1tlb)
+        return;
+
     // Do not allow to restore with a smaller tlb.
     printf("unserialize\n");
     uint32_t _size;
@@ -3052,8 +3274,8 @@ TLB::unserialize(CheckpointIn &cp)
     UNSERIALIZE_SCALAR(lruSeq);
 
     for (uint32_t x = 0; x < _size; x++) {
-        TlbEntry *newEntry = freeList.front();
-        freeList.pop_front();
+        // Checkpoints store valid entries in way order without the holes.
+        TlbEntry *newEntry = &tlb[x];
 
         newEntry->unserializeSection(cp, csprintf("Entry%d", x));
         Addr key_vaddr = newEntry->vaddr;
@@ -3068,6 +3290,7 @@ TLB::unserialize(CheckpointIn &cp)
         }
         Addr key = buildKey(key_vaddr, newEntry->asid, 0);
         newEntry->trieHandle = trie.insert(key, trie_width, newEntry);
+        l1Replacement.reset(x, newEntry->lruSeq);
     }
 }
 
@@ -3118,6 +3341,20 @@ TLB::TlbStats::TlbStats(statistics::Group *parent)
                "write hits in l2tlb"),
       ADD_STAT(ReadL2Tlbl0Hits, statistics::units::Count::get(),
                "read hits in l2tlb"),
+      ADD_STAT(l2TlbReadHits, statistics::units::Count::get(),
+               "non-hidden non-write hits by L2 TLB bank"),
+      ADD_STAT(l2TlbReadMisses, statistics::units::Count::get(),
+               "non-hidden non-write misses by L2 TLB bank"),
+      ADD_STAT(l2TlbReadAccesses, statistics::units::Count::get(),
+               "non-hidden non-write accesses by L2 TLB bank"),
+      ADD_STAT(l2TlbWriteHits, statistics::units::Count::get(),
+               "non-hidden write hits by L2 TLB bank"),
+      ADD_STAT(l2TlbWriteMisses, statistics::units::Count::get(),
+               "non-hidden write misses by L2 TLB bank"),
+      ADD_STAT(l2TlbWriteAccesses, statistics::units::Count::get(),
+               "non-hidden write accesses by L2 TLB bank"),
+      ADD_STAT(l2TlbEvictions, statistics::units::Count::get(),
+               "capacity evictions by L2 TLB bank"),
       ADD_STAT(squashedInsertL2, statistics::units::Count::get(),
                "number of l2 squashe pte insert"),
       ADD_STAT(ALLInsertL2, statistics::units::Count::get(),
@@ -3128,6 +3365,8 @@ TLB::TlbStats::TlbStats(statistics::Group *parent)
                "l2 read squashed hits"),
       ADD_STAT(l1tlbRemove, statistics::units::Count::get(),
                "l1tlb remove num"),
+      ADD_STAT(l1tlbEvictions, statistics::units::Count::get(),
+               "valid L1 TLB entries evicted on refill"),
       ADD_STAT(l1tlbUsedRemove, statistics::units::Count::get(),
                "l1tlb used remove"),
       ADD_STAT(l1tlbUnusedRemove, statistics::units::Count::get(),
@@ -3185,6 +3424,27 @@ TLB::TlbStats::TlbStats(statistics::Group *parent)
                "Total TLB (read and write) accesses",
                readAccesses + writeAccesses)
 {
+    l2TlbReadHits.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbReadMisses.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbReadAccesses.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbWriteHits.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbWriteMisses.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbWriteAccesses.init(L_L2SUM).flags(gem5::statistics::total);
+    l2TlbEvictions.init(L_L2SUM).flags(gem5::statistics::total);
+
+    const std::array<const char *, L_L2sp3 + 1> l2BankNames = {
+        "unused", "L3", "L2", "L1", "L0", "SP"};
+    for (int level = L_L2L3; level <= L_L2sp3; ++level) {
+        const char *bank = l2BankNames[level];
+        l2TlbReadHits.subname(level, bank);
+        l2TlbReadMisses.subname(level, bank);
+        l2TlbReadAccesses.subname(level, bank);
+        l2TlbWriteHits.subname(level, bank);
+        l2TlbWriteMisses.subname(level, bank);
+        l2TlbWriteAccesses.subname(level, bank);
+        l2TlbEvictions.subname(level, bank);
+    }
+
     l2tlbRemove
         .init(L_L2SUM)
         .flags(gem5::statistics::total);

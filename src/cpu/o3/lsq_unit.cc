@@ -372,20 +372,16 @@ LSQUnit::completeDataAccess(PacketPtr pkt)
     cpu->ppDataAccessComplete->notify(std::make_pair(inst, pkt));
 
     // Trace-mode: If this is a load, replace returning data with trace value.
-    // KISS: only if metadata exists and value present; DRY: reuse CPU API.
-    if (!cpu->switchedOut() && cpu->isTraceMode() && inst->isLoad()) {
-        const o3::TraceInstruction* ti = cpu->getTraceInstMetadata(inst->seqNum);
-        if (ti && ti->getLoad() && !ti->getLoadValues().empty()) {
-            // Use the first value; respect packet size to avoid overruns.
-            const auto &vals = ti->getLoadValues();
-            const size_t copy_sz = std::min<size_t>(pkt->getSize(), sizeof(uint64_t));
-            uint8_t *dst = pkt->getPtr<uint8_t>();
-            // Values recorded are per-access; reinterpret as little-endian bytes.
-            uint64_t v = vals[0];
-            std::memcpy(dst, &v, copy_sz);
-            DPRINTF(LoadPipeline, "[sn:%llu] Trace overrides load data to 0x%llx (bytes=%zu)\n",
-                    inst->seqNum, (unsigned long long)v, copy_sz);
-        }
+    // Fast path uses metadata cached on DynInst at fetch bind time.
+    if (!cpu->switchedOut() && cpu->isTraceMode() && inst->isLoad() &&
+        inst->hasTraceFirstLoadValue()) {
+        const size_t copy_sz = std::min<size_t>(pkt->getSize(), sizeof(uint64_t));
+        uint8_t *dst = pkt->getPtr<uint8_t>();
+        // Values recorded are per-access; reinterpret as little-endian bytes.
+        uint64_t v = inst->getTraceFirstLoadValue();
+        std::memcpy(dst, &v, copy_sz);
+        DPRINTF(LoadPipeline, "[sn:%llu] Trace overrides load data to 0x%llx (bytes=%zu)\n",
+                inst->seqNum, (unsigned long long)v, copy_sz);
     }
 
     assert(!cpu->switchedOut());
@@ -396,7 +392,7 @@ LSQUnit::completeDataAccess(PacketPtr pkt)
             assert(inst->effSize <= sizeof(cpu->diffInfo.amoOldGoldenValue));
             if (system->params().golden_mem_at_write) {
                 panic_if(!inst->xsMeta->difftestAmo,
-                         "Missing Classic AMO observation at %#x", pkt->getAddr());
+                         "Missing write-time AMO observation at %#x", pkt->getAddr());
             } else {
                 // Response-accounted protocols update golden memory in completeStore.
                 std::memcpy(inst->getAmoOldGoldenValuePtr(),
@@ -983,13 +979,13 @@ LSQUnit::checkSnoop(PacketPtr pkt)
 
     DPRINTF(LSQUnit, "Got snoop for address %#x\n", pkt->getAddr());
 
-    for (int x = 0; x < cpu->numContexts(); x++) {
-        gem5::ThreadContext *tc = cpu->getContext(x);
-        bool no_squash = cpu->thread[x]->noSquashFromTC;
-        cpu->thread[x]->noSquashFromTC = true;
-        tc->getIsaPtr()->handleLockedSnoop(pkt, cacheBlockMask);
-        cpu->thread[x]->noSquashFromTC = no_squash;
-    }
+    // LSQ dispatches a snoop to each affected hart's unit. A sibling's
+    // local-write snoop must not clear the originating hart's reservation.
+    auto *tc = cpu->getContext(lsqID);
+    bool no_squash = cpu->thread[lsqID]->noSquashFromTC;
+    cpu->thread[lsqID]->noSquashFromTC = true;
+    tc->getIsaPtr()->handleLockedSnoop(pkt, cacheBlockMask);
+    cpu->thread[lsqID]->noSquashFromTC = no_squash;
 
     if (loadQueue.empty())
         return;
@@ -2322,10 +2318,8 @@ LSQUnit::commitStores(InstSeqNum &youngest_inst)
 bool
 LSQUnit::hasStoresToWBBefore(InstSeqNum seq_num) const
 {
-    if (storesToWB == 0) {
-        return false;
-    }
-
+    // Commit can reach a fence before IEW marks the preceding store canWB.
+    // That store is still outstanding even if storesToWB is currently zero.
     for (auto it = storeQueue.begin(); it != storeQueue.end(); ++it) {
         if (!it->valid() || !it->instruction()) {
             continue;
@@ -2336,7 +2330,7 @@ LSQUnit::hasStoresToWBBefore(InstSeqNum seq_num) const
             break;
         }
 
-        if (it->canWB() && !it->completed()) {
+        if (!it->completed()) {
             return true;
         }
     }
@@ -2535,7 +2529,8 @@ LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_f
                 assert(offset + req->getSize() <= storeWBIt->size());
                 bool success = insertStoreBuffer(
                     vaddr, paddr, (uint8_t *)storeWBIt->data() + offset,
-                    req->getSize(), req->getByteEnable(), inst->seqNum);
+                    req->getSize(), req->getByteEnable(), inst->seqNum,
+                    inst->pcState().instAddr());
                 if (success) {
                     request->_numOutstandingPackets++;
                 } else {
@@ -2566,7 +2561,8 @@ LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_f
             }
             bool success = insertStoreBuffer(
                 vaddr, paddr, data, request->_size,
-                request->mainReq()->getByteEnable(), inst->seqNum);
+                request->mainReq()->getByteEnable(), inst->seqNum,
+                inst->pcState().instAddr());
             if (!success) {
                 offload_fail[lsqID] = true;
                 break;
@@ -2582,7 +2578,7 @@ LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_f
 bool
 LSQUnit::insertStoreBuffer(Addr vaddr, Addr paddr, uint8_t* datas,
                            uint64_t size, const std::vector<bool>& mask,
-                           InstSeqNum store_seq)
+                           InstSeqNum store_seq, Addr store_pc)
 {
     auto &storeBuffer = lsq->getStoreBuffer();
     // access range must in a cache block
@@ -2613,8 +2609,8 @@ LSQUnit::insertStoreBuffer(Addr vaddr, Addr paddr, uint8_t* datas,
                 stats.sbufferNewline++;
                 stats.sbufferCreateVice++;
                 auto vice = storeBuffer.createVice(entry);
-                vice->reset(lsqID, store_seq, blockVaddr, blockPaddr, offset,
-                            datas, size, mask);
+                vice->reset(lsqID, store_seq, store_pc, blockVaddr, blockPaddr,
+                            offset, datas, size, mask);
                 DPRINTF(StoreBuffer, "Create new vice entry[%#x] for addr %#x\n",
                         blockPaddr, paddr);
             }
@@ -2638,8 +2634,8 @@ LSQUnit::insertStoreBuffer(Addr vaddr, Addr paddr, uint8_t* datas,
         // insert
         stats.sbufferNewline++;
         auto entry = storeBuffer.getEmpty();
-        entry->reset(lsqID, store_seq, blockVaddr, blockPaddr, offset, datas,
-                     size, mask);
+        entry->reset(lsqID, store_seq, store_pc, blockVaddr, blockPaddr, offset,
+                     datas, size, mask);
         storeBuffer.insert(entry);
         DPRINTF(StoreBuffer, "Create new entry[%#x] for addr %#x\n",
                 blockPaddr, paddr);
@@ -3165,7 +3161,10 @@ LSQUnit::trySendPacket(bool isLoad, PacketPtr data_pkt, bool &bank_conflict, boo
         }
     }
 
-    if (!lsq->cacheBlocked() && lsq->cachePortAvailable(isLoad)) {
+    const bool retry_load_hit_while_cache_blocked =
+        isLoad && lsq->enableLdHitUnderCacheBlock();
+    if ((!lsq->cacheBlocked() || retry_load_hit_while_cache_blocked) &&
+        lsq->cachePortAvailable(isLoad)) {
         if (bank_conflict) {
             ++stats.bankConflictTimes;
             if (!isLoad) {

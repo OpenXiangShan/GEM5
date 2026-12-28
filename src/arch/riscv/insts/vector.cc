@@ -31,8 +31,10 @@
 #include <sstream>
 #include <string>
 
+#include "arch/riscv/decoder.hh"
 #include "arch/riscv/insts/static_inst.hh"
 #include "arch/riscv/utility.hh"
+#include "cpu/o3/dyn_inst.hh"
 #include "cpu/static_inst.hh"
 
 namespace gem5
@@ -40,6 +42,101 @@ namespace gem5
 
 namespace RiscvISA
 {
+
+RegVal
+readVectorLength(ExecContext *xc, const StaticInst *inst, int src)
+{
+    if (dynamic_cast<o3::DynInst *>(xc))
+        return xc->getRegOperand(inst, src);
+    return xc->readMiscReg(MISCREG_VL);
+}
+
+RegVal
+readVectorStart(ExecContext *xc)
+{
+    const RegVal vstart = xc->readMiscReg(MISCREG_VSTART);
+    if (vstart == 0)
+        return 0;
+
+    // Vector configuration instructions clear vstart at commit. Their
+    // consumers can execute while an older instruction delays retirement.
+    if (auto *inst = dynamic_cast<o3::DynInst *>(xc)) {
+        const auto begin = inst->cpu->instList.begin();
+        for (auto it = inst->getInstListIt(); it != begin;) {
+            const auto &older = *--it;
+            if (older->threadNumber == inst->threadNumber &&
+                !older->isSquashed() && older->staticInst->isVectorConfig()) {
+                return 0;
+            }
+        }
+    }
+    return vstart;
+}
+
+VTYPE
+VConfOp::decodedVtype() const
+{
+    VTYPE vtype = 0;
+    vtype.vtype8 = machInst.vtype8;
+    vtype.vill = machInst.vill;
+    return vtype;
+}
+
+constexpr RegVal IllegalVtype = 1ULL << (XLEN - 1);
+
+VTYPE
+VConfOp::legalizeVtype(VTYPE requested)
+{
+    const float lmul = getVflmul(requested.vlmul);
+    if ((requested >> 8) != 0 || requested.vsew > 3 ||
+        lmul < 0.125f || getSew(requested.vsew) > std::min(lmul, 1.0f) * ELEN) {
+        return IllegalVtype;
+    }
+    return requested;
+}
+
+VTYPE
+VConfOp::vtypeForKeepVl(VTYPE old_vtype, VTYPE requested)
+{
+    if (old_vtype.vill || vtype_VLMAX(old_vtype) != vtype_VLMAX(requested))
+        return IllegalVtype;
+    return requested;
+}
+
+RegVal
+VConfOp::setVectorConfig(ExecContext *xc, VTYPE vtype, RegVal avl) const
+{
+    auto *dyn_inst = dynamic_cast<o3::DynInst *>(xc);
+    if (vlsrcIdx >= 0) {
+        // O3 carries the preceding speculative VTYPE with the instruction.
+        const VTYPE old_vtype = dyn_inst ?
+            decodedVtype() : VTYPE(xc->readMiscReg(MISCREG_VTYPE));
+        vtype = vtypeForKeepVl(old_vtype, vtype);
+    }
+
+    xc->setMiscReg(MISCREG_VSTART, 0);
+    xc->setMiscReg(MISCREG_VTYPE, vtype);
+    RegVal vl = 0;
+    if (vlDestIdx >= 0) {
+        if (vlsrcIdx >= 0 && !vtype.vill) {
+            // The keep-VL form forwards the old length without clamping it.
+            vl = readVectorLength(xc, this, vlsrcIdx);
+        } else if (!vtype.vill) {
+            const uint32_t vlen = xc->readMiscReg(MISCREG_VLENB) * 8;
+            vl = std::min<RegVal>(avl, getVlmax(vtype, vlen));
+        }
+        xc->setMiscReg(MISCREG_VL, vl);
+        if (dyn_inst)
+            dyn_inst->setRegOperand(this, vlDestIdx, vl);
+    }
+    if (dyn_inst) {
+        dyn_inst->setRegOperand(this, numDestRegs() - 1, vtype);
+    } else if (!vtypeIsImm) {
+        // The register-sourced VTYPE first becomes available at execution.
+        xc->tcBase()->getDecoderPtr()->as<Decoder>().setVtype(vtype);
+    }
+    return vl;
+}
 
 std::string
 VConfOp::generateDisassembly(Addr pc, const loader::SymbolTable *symtab) const
@@ -64,6 +161,10 @@ VConfOp::generateZimmDisassembly() const
     // VSETIVLI uses ZIMM10 and VSETVLI uses ZIMM11
     uint64_t zimm = (bit31 && bit30) ? zimm10 : zimm11;
 
+    if (earlyVtype.vill) {
+        s << csprintf("%#x", zimm);
+        return s.str();
+    }
     bool frac_lmul = bits(zimm, 2);
     int sew = 1 << (bits(zimm, 5, 3) + 3);
     int lmul = bits(zimm, 1, 0);
@@ -402,8 +503,9 @@ VleffEndMicroInst::VleffEndMicroInst(ExtMachInst extMachInst, uint8_t _numSrcs)
     for (uint8_t i = 0; i < _numSrcs; i++) {
         setSrcRegIdx(_numSrcRegs++, RegId(VecRegClass, VecTempReg0 + i));
     }
+    setDestRegIdx(_numDestRegs++, VecRenamedVLReg);
+    _numTypedDestRegs[RMiscRegClass]++;
     this->numSrcs = _numSrcs;
-    // printf("VleffEndMicroInst numSrc: %hhu, numDestRegs: %hhu\n", this->numSrcs, _numDestRegs);
 
     flags[IsNonSpeculative] = true;
     flags[IsSerializeAfter] = true;
@@ -412,40 +514,29 @@ VleffEndMicroInst::VleffEndMicroInst(ExtMachInst extMachInst, uint8_t _numSrcs)
 Fault
 VleffEndMicroInst::execute(ExecContext* xc, Trace::InstRecord* traceData) const
 {
-    // printf("VleffEndMicroInst::execute begin\n");
     vreg_t cnt[8];
     for (uint8_t i = 0; i < this->numSrcs; i++) {
         xc->getRegOperand(this, i, cnt + i);
     }
 
-    // printf("VleffEndMicroInst::execute getRegOperand done\n");
-
-    // [[maybe_unused]]uint64_t vl = *(uint64_t*)xc->getWritableRegOperand(this, 0);
-    // printf("VleffEndMicroInst::execute getWritableRegOperand done\n");
-
     uint64_t new_vl = 0;
     for (uint8_t i = 0; i < this->numSrcs; i++) {
         new_vl += cnt[i].as<uint64_t>()[0];
     }
-    // printf("VleffEndMicroInst::execute new_vl sum done\n");
-
-    // xc->setRegOperand(this, 0, new_vl);
+    // Publish the renamed value to O3 consumers and retain the CSR for commit.
+    if (dynamic_cast<o3::DynInst *>(xc))
+        xc->setRegOperand(this, 0, new_vl);
     xc->setMiscReg(MISCREG_VL, new_vl);
-
-    // printf("VleffEndMicroInst::execute setRegOperand done\n");
 
     if (traceData)
         traceData->setData(new_vl);
-    // printf("VleffEndMicroInst::execute end\n");
     return NoFault;
 }
 
 std::string
 VleffEndMicroInst::generateDisassembly(Addr pc, const loader::SymbolTable *symtab) const
 {
-    std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(destRegIdx(0));
-    return ss.str();
+    return mnemonic;
 }
 
 } // namespace RiscvISA

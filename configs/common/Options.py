@@ -174,6 +174,15 @@ def addNoISAOptions(parser, configure_xiangshan=False):
                         action="store_true", help="L1 icache hardware prefetcher")
     parser.add_argument("--l1i-hwp-type", default=None,
                         choices=ObjectList.hwp_list.get_names(), help="L1 icache hardware prefetcher")
+    parser.add_argument("--enable-fdip", default=False,
+                        action="store_true",
+                        help="Enable RTL-aligned FDIP L1 icache prefetcher")
+    parser.add_argument("--fdip-lookahead-entries", type=int, default=32,
+                        help="Maximum FTQ entries FDIP may run ahead of demand fetch")
+    parser.add_argument("--disable-fdip-drop-stale-refill",
+                        dest="fdip_drop_stale_refill",
+                        action="store_false", default=True,
+                        help="Keep returned pure-FDIP fills from squashed generations")
     parser.add_argument("--l1d-hwp-type", default='XSCompositePrefetcher',
                         choices=ObjectList.hwp_list.get_names(), help="L1 dcache hardware prefetcher")
     parser.add_argument("--l2-hwp-type", default='PrefetcherForwarder',
@@ -257,6 +266,9 @@ def addNoISAOptions(parser, configure_xiangshan=False):
 def addCommonOptions(parser, configure_xiangshan=False):
     # start by adding the base options that do not assume an ISA
     addNoISAOptions(parser,configure_xiangshan=configure_xiangshan)
+
+    parser.add_argument("--matrix", action="store_true",
+                        help="Configure the RISC-V Matrix backend and scheduler")
 
     # system options
     parser.add_argument("--list-cpu-types",
@@ -717,11 +729,21 @@ def addXiangshanTraceOptions(parser):
     # Add trace-specific arguments for trace-driven simulation
     parser.add_argument('--enable-trace-mode', action='store_true',
                        help='Enable trace-driven simulation mode (alternative to checkpoints)')
-    parser.add_argument('--trace-timing-ptw', action='store_true',
-                       help='In trace mode, use timing TLB/PTW (static page table; default: off)')
-    parser.add_argument('--trace-ptw-reserved-bytes', type=int,
-                       default=64 * 1024 * 1024,
-                       help='Bytes reserved at top of trace-mapped memory for page tables (default: 64MiB)')
+    ptw_group = parser.add_mutually_exclusive_group()
+    ptw_group.add_argument(
+        '--trace-timing-ptw', dest='trace_timing_ptw', action='store_true',
+        default=False,
+        help='In trace mode, use timing TLB/PTW with static SV39 page table '
+             '(default: off)')
+    ptw_group.add_argument(
+        '--no-trace-timing-ptw', dest='trace_timing_ptw', action='store_false',
+        help='In trace mode, disable timing TLB/PTW and use functional '
+             'address translation instead')
+    parser.add_argument(
+        '--trace-ptw-reserved-bytes', type=int, default=None,
+        help='Bytes reserved at top of trace-mapped memory for static SV39 '
+             'page tables (default: auto-sized from memory size and leaf page '
+             'size)')
     parser.add_argument('--trace-ptw-page-size', type=str, default='4k',
                        choices=['4k', '2m'],
                        help='Synthetic mapping page size for trace timing PTW (default: 4k)')
@@ -732,9 +754,8 @@ def addXiangshanTraceOptions(parser):
                        help='Trace format (default: champsim; "nemu" is an '
                             'alias of "tracertl")')
     parser.add_argument('--trace-use-synthetic-enc', action='store_true',
-                       help='Force synthetic instruction encoding even when '
-                            'the trace carries the real encoding (tracertl '
-                            'A/B diagnostic; default: use real encoding)')
+                       help='Force metadata-only TraceStaticInst even when '
+                            'TraceRTL records contain valid instruction bits')
     # Use the common --maxinsts option provided by common Options; no trace-specific max
 
     # Decoupled branch predictor options for trace mode

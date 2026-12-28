@@ -50,6 +50,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <set>
 #include <string>
@@ -169,6 +170,7 @@ class LSQ
         InstSeqNum seqNum = 0;
         Addr blockVaddr;
         Addr blockPaddr;
+        Addr storePC;
         std::vector<uint8_t> blockDatas;
         std::vector<bool> validMask;
         bool sending;
@@ -189,7 +191,8 @@ class LSQ
             validMask.resize(size, false);
         }
 
-        void reset(ThreadID tid, InstSeqNum seq_num, uint64_t block_vaddr,
+        void reset(ThreadID tid, InstSeqNum seq_num, Addr store_pc,
+                   uint64_t block_vaddr,
                    uint64_t block_paddr, uint64_t offset, uint8_t *datas,
                    uint64_t size, const std::vector<bool> &mask);
 
@@ -639,6 +642,7 @@ class LSQ
         }
 
         void sendFragmentToTranslation(int i);
+        Fault checkMisalignedDeviceAccess(const RequestPtr &req) const;
         bool
         isComplete()
         {
@@ -773,7 +777,6 @@ class LSQ
     class SingleDataRequest : public LSQRequest
     {
       public:
-        static std::list<SingleDataRequest*> singleList;
         SingleDataRequest(LSQUnit* port, const DynInstPtr& inst,
                 bool isLoad, const Addr& addr, const uint32_t& size,
                 const Request::Flags& flags_, PacketDataPtr data=nullptr,
@@ -1381,6 +1384,10 @@ class LSQ
     RequestPort &getDataPort() { return dcachePort; }
 
     bool enableLdMissReplay() const { return _enableLdMissReplay; }
+    bool enableLdHitUnderCacheBlock() const
+    {
+        return _enableLdHitUnderCacheBlock;
+    }
     bool enablePipeNukeCheck() const { return _enablePipeNukeCheck; }
     bool enableReplayBasedMDP() const { return _enableReplayBasedMDP; }
     int storeWbStage() const { return _storeWbStage; }
@@ -1394,6 +1401,7 @@ class LSQ
     enum class DcacheMainPipeSource : unsigned
     {
         Refill,
+        Prefetch,
         StoreBuffer
     };
 
@@ -1429,6 +1437,11 @@ class LSQ
         bool isStoreBuffer() const
         {
             return source == DcacheMainPipeSource::StoreBuffer;
+        }
+
+        bool isPrefetch() const
+        {
+            return source == DcacheMainPipeSource::Prefetch;
         }
     };
 
@@ -1475,20 +1488,20 @@ class LSQ
         const StoreBufferEntry &entry,
         DcacheMainPipeS2Callback on_s2_issue = {}) const;
 
-    void markDcacheMainPipeBusyBanks();
+    void snapshotDcacheMainPipeBanksForLoadPipe(
+        const DcacheMainPipeBufferedPipe &current);
 
     bool dcacheBankMaskAny(const DcacheBankMask &mask) const;
     bool dcacheBankMaskOverlap(const DcacheBankMask &lhs,
                                const DcacheBankMask &rhs) const;
 
     bool hasDcacheMainPipeDataArrayConflict() const;
-    bool isDcacheMainPipeSetBlocked(uint64_t set_key) const;
     bool canEnterDcacheMainPipe(
         const DcacheMainPipeRequest &request,
         const DcacheMainPipeBufferedPipe &next_pipe);
-    bool canEnterStoreBufferDcacheMainPipe(const StoreBufferEntry &entry);
+    void tryIssueDcacheMainPipeSkid(DcacheMainPipeBufferedPipe &pipe);
 
-    // Put a StoreBuffer request into fake S1 and attach its fake S2 issue hook.
+    // Accept a StoreBuffer request at the shared input and attach its S2 hook.
     void enterStoreBufferDcacheMainPipe(StoreBufferEntry &entry,
                                         PacketPtr data_pkt);
 
@@ -1500,8 +1513,22 @@ class LSQ
         Addr addr, bool need_data_read = true,
         DcacheMainPipeCompleteCallback on_complete = {});
 
+    void setDcachePrefetchSource(
+        std::function<bool()> ready,
+        std::function<DcacheMainPipeRequest()> take);
+    bool readyDcachePrefetch() const;
+    bool hasDcacheMainPipeWork() const;
+
     std::queue<DcacheMainPipeRequest> dcacheMainPipeRefillQ;
     DcacheMainPipeBufferedPipe dcacheMainPipe = {};
+    DcacheMainPipeSlot dcacheMainPipeSkid;
+    bool dcacheMainPipeInputOpen = false;
+    bool dcacheMainPipeInputUsedByRefill = false;
+    bool dcacheMainPipeS0TagWrite = false;
+    // StoreBuffer offers its request after advanceDcacheMainPipe().
+    std::array<std::optional<uint64_t>, 3> dcacheMainPipeS0BusySets;
+    std::function<bool()> dcachePrefetchReady;
+    std::function<DcacheMainPipeRequest()> takeDcachePrefetch;
 
     bool isDcacheRefillTagWrite() const
     {
@@ -1509,8 +1536,6 @@ class LSQ
             dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite);
         return stage.valid && stage.req.isRefill() && stage.req.needTagWrite;
     }
-
-    bool willDcacheRefillTagWriteNextCycle() const;
 
   protected:
     /** D-cache is blocked */
@@ -1563,6 +1588,7 @@ class LSQ
     const unsigned dcacheSetBankBits;
 
     bool _enableLdMissReplay;
+    bool _enableLdHitUnderCacheBlock;
     bool _enablePipeNukeCheck;
     bool _enableReplayBasedMDP;
 
@@ -1655,6 +1681,7 @@ class LSQ
         statistics::Scalar dcacheMainPipeStoreBlockedByTagWrite;
         statistics::Scalar dcacheMainPipeRefillBlocked;
         statistics::Scalar dcacheMainPipeRefillBlockedByPipeResource;
+        statistics::Scalar dcacheMainPipeRefillBlockedBySkid;
         statistics::Scalar dcacheMainPipeBlockedByDataConflict;
         statistics::Scalar dcacheMainPipeStoreS2IssueBlocked;
         statistics::Scalar dcacheMainPipeStoreS2MissExit;

@@ -15,6 +15,7 @@ sys.path.insert(
     0, str(Path(__file__).resolve().parents[3] / "util/xs_scripts")
 )
 from ci import benchmarks as MODULE
+from ci.perf_analysis import comparison_args
 from ci.run_perf_ci import prepare_command
 from ci.perf_archive import (
     complete_stats,
@@ -160,6 +161,10 @@ class CustomBenchmarkTest(unittest.TestCase):
             checkpoint_path=str(self.root),
             config_path="kmhv3.py",
             gcbv_ref_so=str(self.image),
+            enable_dip=True,
+            enable_tea=False,
+            enable_bpu_profiler=True,
+            extra_args="--enable-dip --enable-dynamic-pf=True",
         )
         outputs = self.base / "outputs"
         stdout = subprocess.check_output(
@@ -198,6 +203,11 @@ class CustomBenchmarkTest(unittest.TestCase):
         )
         self.assertIn(f"Archiving performance data to {directory}", stdout)
         self.assertTrue(directory.name.endswith("_kmhv3_run42"))
+        self.assertIn(
+            "extra_args: --enable-dip --enable-dynamic-pf=True "
+            "--enable-bpu-profiler\n",
+            (directory / "metadata.txt").read_text(),
+        )
         self.assertEqual(
             (directory / "passed.lst").read_text(), "gcc_input_42\n"
         )
@@ -583,6 +593,9 @@ class RunnerTest(unittest.TestCase):
             build_type="fast",
             gcbv_ref_so="",
             extra_args="",
+            enable_dip=False,
+            enable_tea=False,
+            enable_bpu_profiler=False,
         )
         with patch.dict(
             os.environ, dict.fromkeys(CHECKPOINT_ENV, "stale")
@@ -601,8 +614,18 @@ class RunnerTest(unittest.TestCase):
                     "--smt",
                     {"GCBV_REF_SO": str(ref)},
                 ),
-                ("h-spec06-0.3c", config.name, "", {"GCBH_REF_SO": str(ref)}),
-                ("h-spec06-1.0c", config.name, "", {"GCBH_REF_SO": str(ref)}),
+                (
+                    "spec06-gcc16-rv64gcb-h-0.3c",
+                    config.name,
+                    "",
+                    {"GCBH_REF_SO": str(ref)},
+                ),
+                (
+                    "spec06-gcc16-rv64gcb-h-1.0c",
+                    config.name,
+                    "",
+                    {"GCBH_REF_SO": str(ref)},
+                ),
                 ("gcc12-spec06-smt-0.3c", config.name, "", multi),
                 ("gcc12-spec06-1.0c", "smt_idealkmhv3.py", "", multi),
             ]:
@@ -620,6 +643,41 @@ class RunnerTest(unittest.TestCase):
                         any(f.startswith("--gcpt-restorer") for f in flags)
                     )
 
+    def test_profiler_switches_respect_smt_and_ruby(self):
+        ref = self.root / "ref.so"
+        ref.touch()
+        args = Namespace(
+            build_type="fast",
+            gcbv_ref_so="",
+            enable_dip=True,
+            enable_tea=True,
+            enable_bpu_profiler=True,
+        )
+        single = MODULE.resolve_benchmark("gcc12-spec06-1.0c")
+        smt = MODULE.resolve_benchmark("gcc12-spec06-smt-1.0c")
+        with patch(
+            "ci.run_perf_ci.subprocess.check_output", return_value=str(ref)
+        ), patch("sys.stderr") as warnings:
+            for profile, config, extra in (
+                (smt, "smt_idealkmhv3.py", ""),
+                (single, "smt_idealkmhv3.py", ""),
+                (single, "kmhv3.py", "--smt"),
+                (single, "kmhv3.py", "--ruby"),
+            ):
+                with self.subTest(config=config, extra=extra):
+                    (self.root / config).touch()
+                    args.config_path = config
+                    args.extra_args = extra
+                    _, flags, _, _ = prepare_command(self.root, profile, args)
+                    self.assertNotIn("--enable-dip", flags)
+                    self.assertEqual("--enable-tea" in flags, extra != "--ruby")
+                    self.assertIn("--enable-bpu-profiler", flags)
+                    warnings.write.assert_any_call(
+                        "::warning::Skipping --enable-dip for "
+                        + ("Ruby" if extra == "--ruby" else "SMT")
+                    )
+                    warnings.reset_mock()
+
     def test_weekly_profiles_keep_ref_and_memory_paired(self):
         config = self.root / "kmhv3.py"
         config.touch()
@@ -630,6 +688,9 @@ class RunnerTest(unittest.TestCase):
             build_type="fast",
             gcbv_ref_so="",
             extra_args="",
+            enable_dip=False,
+            enable_tea=False,
+            enable_bpu_profiler=False,
         )
         xscc = MODULE.resolve_benchmark("xscc-spec06-1.0c")
         mode = MODULE.CHECKPOINT_MODES[xscc.mode]
@@ -674,6 +735,21 @@ class RunnerTest(unittest.TestCase):
 
 
 class ArchiveTest(unittest.TestCase):
+    def test_h_comparison_uses_dram_settings_across_runners(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def args(runner, settings):
+                ini = Path(tmp) / runner / "dram.ini"
+                ini.parent.mkdir(exist_ok=True)
+                ini.write_text(settings)
+                return comparison_args(
+                    f"--mem-size=16GB --dramsim3-ini='{ini}'"
+                )
+
+            baseline = args("runner A", "tCL=16")
+            self.assertEqual(baseline, args("runner B", "tCL=16"))
+            self.assertNotEqual(baseline, args("runner B", "tCL=18"))
+            self.assertIn("--mem-size=16GB", baseline)
+
     def test_statistics_must_have_finished_dump(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "stats.txt"
@@ -707,6 +783,32 @@ class ArchiveTest(unittest.TestCase):
             self.assertFalse(runs[1].exists())
             self.assertTrue(all(run.exists() for run in runs[2:]))
             self.assertTrue(other.exists())
+
+    def test_baseline_retention_uses_directory_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # The oldest baseline has the largest SHA.
+            baselines = [root / f"{i:040x}" for i in reversed(range(201))]
+            now = int(time.time())
+            for i, directory in enumerate(baselines):
+                directory.mkdir()
+                os.utime(directory, (now - 300 + i,) * 2)
+
+            prune(root, baselines=True)
+            self.assertTrue(all(p.is_dir() for p in baselines))
+
+            for i, directory in enumerate(baselines):
+                os.utime(directory, (now - 90000 + i,) * 2)
+            notes = root / "notes"
+            notes.mkdir()
+            link = root / ("f" * 40)
+            link.symlink_to(notes, target_is_directory=True)
+            os.utime(notes, (0, 0))
+            prune(root, baselines=True)
+            self.assertFalse(baselines[0].exists())
+            self.assertTrue(all(p.is_dir() for p in baselines[1:]))
+            self.assertTrue(notes.is_dir())
+            self.assertTrue(link.is_symlink())
 
 
 if __name__ == "__main__":

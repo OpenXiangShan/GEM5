@@ -396,11 +396,10 @@ class RMiscRegOperand(RegOperand):
     def makeDecl(self):
         return ''
     def makeRead(self):
-        return """
-        uint64_t %s = 0;
+        return f"""
         assert(vlsrcIdx > 0);
-        %s = xc->getRegOperand(this, vlsrcIdx);
-        """ % (self.base_name, self.base_name)
+        uint64_t {self.base_name} = readVectorLength(xc, this, vlsrcIdx);
+        """
     def makeWrite(self):
         return ''
     def finalize(self):

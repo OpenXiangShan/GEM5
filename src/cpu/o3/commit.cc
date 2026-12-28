@@ -47,15 +47,16 @@
 #include <set>
 #include <string>
 
-#include "arch/riscv/decoder.hh"
 #include "arch/riscv/faults.hh"
 #include "arch/riscv/insts/static_inst.hh"
+#include "arch/riscv/isa.hh"
 #include "arch/riscv/pcstate.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "base/compiler.hh"
 #include "base/loader/symtab.hh"
 #include "base/logging.hh"
 #include "base/output.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "config/the_isa.hh"
 #include "cpu/base.hh"
 #include "cpu/checker/cpu.hh"
@@ -101,7 +102,7 @@ Commit::processTrapEvent(ThreadID tid)
     // time of this event processing.
     trapSquash[tid] = true;
     // update priv mode
-    toIEW->commitInfo[0].clearInterrupt = true;
+    toIEW->commitInfo[tid].clearInterrupt = true;
 }
 
 Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUParams &params)
@@ -110,7 +111,8 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
         static std::vector<DynInstPtr> debug_insts;
 
         for (ThreadID tid = 0; tid < numThreads; tid++) {
-            if (cpu->curCycle() - this->lastCommitCycle[tid] > 40000) {
+            if (cpu->getContext(tid)->status() == gem5::ThreadContext::Active &&
+                cpu->curCycle() - this->lastCommitCycle[tid] > 40000) {
                 if (traceMaybeExitOnPipelineDrainFromStuckCheck()) {
                     return;
                 }
@@ -162,8 +164,6 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
       drainPending(false),
       drainImminent(false),
       trapLatency(params.trapLatency),
-      canHandleInterrupts(true),
-      avoidQuiesceLiveLock(false),
       stats(_cpu, this),
       archDBer(params.arch_db),
       mlpPredictor(nullptr)
@@ -212,14 +212,15 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
         htmStarts[tid] = 0;
         htmStops[tid] = 0;
         traceCommitIndex[tid] = 0;
+        committedPC[tid] = 0;
         committedTargetId[tid] = 1;
         committedLoopIter[tid] = 0;
         traceLastHeartbeatIndex[tid] = 0;
         const unsigned capacity = renameWidth *
             (numPreDispatchThreads > 1 ? 2 : 1);
-        fixedbuffer[tid] = boost::circular_buffer<DynInstPtr>(capacity);
+        fixedbuffer[tid] = boost::circular_buffer<RenameInput>(capacity);
     }
-    interrupt = NoFault;
+    canHandleInterrupts.fill(true);
 
     registerExitCallback([this]() {
         auto out_handle = simout.create("misPredIndirect.txt", false, true);
@@ -620,6 +621,7 @@ Commit::clearStates(ThreadID tid)
     curSquashCause[tid] = SquashCause::None;
     pc[tid].reset(cpu->tcBase(tid)->getIsaPtr()->newPCState());
     lastCommitedSeqNum[tid] = 0;
+    committedPC[tid] = 0;
     squashAfterInst[tid] = NULL;
     clearCommittedFetchBlock(tid);
     committedBranchHistory[tid].clear();
@@ -673,7 +675,8 @@ Commit::isDrained() const
      * checkpoint with a different CPU should have the same timing.
      */
     return rob->isEmpty() &&
-        interrupt == NoFault;
+        std::all_of(interrupt.begin(), interrupt.end(),
+                    [](const Fault &fault) { return fault == NoFault; });
 }
 
 void
@@ -688,11 +691,35 @@ Commit::takeOverFrom()
         trapSquash[tid] = false;
         tcSquash[tid] = false;
         curSquashCause[tid] = SquashCause::None;
+        committedPC[tid] = 0;
         squashAfterInst[tid] = NULL;
         clearCommittedFetchBlock(tid);
         committedBranchHistory[tid].clear();
     }
     rob->takeOverFrom();
+}
+
+bool
+Commit::readyToWait(ThreadID tid) const
+{
+    // With no younger instructions, the ROB can empty before Fetch
+    // receives the WFI redirect. Only active threads consume squashes.
+    return commitStatus[tid] == Running && rob->isEmpty(tid) &&
+           !trapSquash[tid] && !tcSquash[tid] &&
+           cpu->getFetch()->hasProcessedSquash(tid, localSquashVer[tid]);
+}
+
+void
+Commit::activateThread(ThreadID tid)
+{
+    lastCommitCycle[tid] = cpu->curCycle();
+    changedROBNumEntries[tid] = true;
+    checkEmptyROB[tid] = true;
+    if (commitPolicy == CommitPolicy::RoundRobin &&
+        std::find(priority_list.begin(), priority_list.end(), tid) ==
+            priority_list.end()) {
+        priority_list.push_back(tid);
+    }
 }
 
 void
@@ -892,6 +919,11 @@ Commit::squashFromTrap(ThreadID tid)
 
     toIEW->commitInfo[tid].isTrapSquash = true;
     toIEW->commitInfo[tid].committedPC = committedPC[tid];
+    if (committedFetchBlockValid[tid] &&
+        committedFetchBlocks[tid].ftqId == committedTargetId[tid]) {
+        toIEW->commitInfo[tid].trapCommittedBranches =
+            committedFetchBlocks[tid].branches;
+    }
 
     DPRINTF(Commit, "Squashing from trap, restarting at PC %s\n", *pc[tid]);
 
@@ -970,20 +1002,6 @@ Commit::squashAfter(ThreadID tid, const DynInstPtr &head_inst)
     commitStatus[tid] = SquashAfterPending;
     curSquashCause[tid] = SquashCause::SquashAfter;
     squashAfterInst[tid] = head_inst;
-}
-
-bool
-Commit::hasExecutedYoungerInst(ThreadID tid, InstSeqNum seq_num) const
-{
-    for (const auto &inst : rob->getInstList(tid)) {
-        if (!inst || inst->isSquashed()) {
-            continue;
-        }
-        if (inst->seqNum > seq_num && inst->isExecuted()) {
-            return true;
-        }
-    }
-    return false;
 }
 
 void
@@ -1082,30 +1100,27 @@ Commit::tick()
 }
 
 void
-Commit::handleInterrupt()
+Commit::handleInterrupt(ThreadID tid)
 {
     // Verify that we still have an interrupt to handle
-    if (!cpu->checkInterrupts(0)) {
+    if (!cpu->checkInterrupts(tid)) {
         DPRINTF(Commit, "Pending interrupt is cleared by requestor before "
                 "it got handled. Restart fetching from the orig path.\n");
-        toIEW->commitInfo[0].clearInterrupt = true;
-        interrupt = NoFault;
-        avoidQuiesceLiveLock = true;
+        toIEW->commitInfo[tid].clearInterrupt = true;
+        interrupt[tid] = NoFault;
+        avoidQuiesceLiveLock[tid] = true;
         return;
     }
 
-    // Wait until all in flight instructions are finished before enterring
-    // the interrupt.
-    if (canHandleInterrupts && cpu->instList.empty()) {
+    // Sibling threads may keep retiring while this hart drains.
+    const bool inflight = cpu->hasInFlightInsts(tid);
+    if (canHandleInterrupts[tid] && !inflight) {
         // Squash or record that I need to squash this cycle if
         // an interrupt needed to be handled.
         DPRINTF(Commit, "Interrupt detected.\n");
 
-        // Clear the interrupt now that it's going to be handled
-        // toIEW->commitInfo[0].clearInterrupt = true;
-
-        assert(!thread[0]->noSquashFromTC);
-        thread[0]->noSquashFromTC = true;
+        assert(!thread[tid]->noSquashFromTC);
+        thread[tid]->noSquashFromTC = true;
 
         if (cpu->checker) {
             cpu->checker->handlePendingInt();
@@ -1114,69 +1129,56 @@ Commit::handleInterrupt()
         // CPU will handle interrupt. Note that we ignore the local copy of
         // interrupt. This is because the local copy may no longer be the
         // interrupt that the interrupt controller thinks is being handled.
-        const Fault pending_interrupt = cpu->getInterrupts();
+        const Fault pending_interrupt = cpu->getInterrupts(tid);
         if (cpu->difftestEnabled()) {
-            cpu->difftestRaiseIntr(pending_interrupt);
+            cpu->difftestRaiseIntr(pending_interrupt, tid);
         }
         traceLogHandleInterrupt(pending_interrupt);
-        cpu->mmu->setOldPriv(cpu->getContext(0));
-        cpu->processInterrupts(pending_interrupt);
+        cpu->mmu->setOldPriv(cpu->getContext(tid));
+        cpu->processInterrupts(pending_interrupt, tid);
 
-        thread[0]->noSquashFromTC = false;
+        thread[tid]->noSquashFromTC = false;
 
-        commitStatus[0] = TrapPending;
+        commitStatus[tid] = TrapPending;
 
-        interrupt = NoFault;
+        interrupt[tid] = NoFault;
 
         // Generate trap squash event.
         if (auto *tea = cpu->getTea()) {
-            tea->setFlush(0, 0, 0, false);
+            tea->setFlush(tid, 0, 0, false);
         }
         if (auto *dip = cpu->getDip()) {
             dip->setFlushCause(nullptr, Dip::UnknownFlush, SquashCause::Trap);
         }
-        generateTrapEvent(0, interrupt);
+        generateTrapEvent(tid, pending_interrupt);
 
-        avoidQuiesceLiveLock = false;
+        avoidQuiesceLiveLock[tid] = false;
     } else {
-        DPRINTF(Commit, "Interrupt pending: instruction is %sin "
-                "flight, ROB is %sempty\n",
-                canHandleInterrupts ? "not " : "",
-                cpu->instList.empty() ? "" : "not " );
+        DPRINTF(Commit, "[tid:%i] Interrupt pending, can handle %d, "
+                "in flight %d\n", tid, canHandleInterrupts[tid], inflight);
     }
 }
 
 void
-Commit::propagateInterrupt()
+Commit::propagateInterrupt(ThreadID tid)
 {
-    // Don't propagate intterupts if we are currently handling a trap or
-    // in draining and the last observable instruction has been committed.
-    if (commitStatus[0] == TrapPending || interrupt || trapSquash[0] ||
-            tcSquash[0] || drainImminent)
+    if (interrupt[tid] || drainImminent ||
+        commitStatus[tid] == TrapPending || trapSquash[tid] || tcSquash[tid]) {
         return;
-
-    // Process interrupts if interrupts are enabled, not in PAL
-    // mode, and no other traps or external squashes are currently
-    // pending.
-    // @todo: Allow other threads to handle interrupts.
-
-    // Get any interrupt that happened
-    interrupt = cpu->getInterrupts();
-
-    // Tell fetch that there is an interrupt pending.  This
-    // will make fetch wait until it sees a non PAL-mode PC,
-    // at which point it stops fetching instructions.
-    if (interrupt != NoFault)
-        toIEW->commitInfo[0].interruptPending = true;
+    }
+    interrupt[tid] = cpu->getInterrupts(tid);
+    if (interrupt[tid] != NoFault)
+        toIEW->commitInfo[tid].interruptPending = true;
 }
 
 void
 Commit::commit()
 {
     if (FullSystem) {
-        // Check if we have a interrupt and get read to handle it
-        if (cpu->checkInterrupts(0))
-            propagateInterrupt();
+        for (ThreadID tid : *activeThreads) {
+            if (cpu->checkInterrupts(tid))
+                propagateInterrupt(tid);
+        }
     }
 
     ////////////////////////////////////
@@ -1465,13 +1467,6 @@ Commit::recordCommittedInst(const DynInstPtr &inst)
 }
 
 void
-Commit::updateMstatusSd(ThreadID tid){
-    RiscvISA::STATUS mstatus = cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_STATUS, tid);
-    mstatus.sd = (mstatus.fs == 3) || (mstatus.vs == 3);
-    cpu->setMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_STATUS, (RegVal)mstatus, tid);
-}
-
-void
 Commit::updateCommittedBranchHistory(ThreadID tid, const DynInstPtr &inst)
 {
     if (!inst->isControl() ||
@@ -1597,17 +1592,17 @@ Commit::commitInsts()
 
     DPRINTF(Commit, "Trying to commit instructions in the ROB.\n");
 
-    // Interrupt delivery must also run after the pipeline drains, when no
-    // commit group remains to enter the retirement loop. Interrupts currently
-    // target thread 0, so use its transaction state even in SMT mode.
-    if (interrupt != NoFault) {
-        if (executingHtmTransaction(0)) {
-            cpu->clearInterrupts(0);
-            toIEW->commitInfo[0].clearInterrupt = true;
-            interrupt = NoFault;
-            avoidQuiesceLiveLock = true;
+    // Deliver each hart's interrupt after its own pipeline drains.
+    for (ThreadID tid : *activeThreads) {
+        if (interrupt[tid] == NoFault)
+            continue;
+        if (executingHtmTransaction(tid)) {
+            cpu->clearInterrupts(tid);
+            toIEW->commitInfo[tid].clearInterrupt = true;
+            interrupt[tid] = NoFault;
+            avoidQuiesceLiveLock[tid] = true;
         } else {
-            handleInterrupt();
+            handleInterrupt(tid);
         }
     }
 
@@ -1739,31 +1734,23 @@ Commit::commitInsts()
                         stats.hybridCommittedEntries++;
                     }
                     recordCommittedInst(head_inst);
-                    cpu->perfCCT->updateInstPos(head_inst->seqNum,
-                                                PerfRecord::AtCommit);
-                    auto res = head_inst->getResult();
-                    if (res.is<RegVal>()) {
-                        cpu->perfCCT->updateInstMeta(
-                            head_inst->seqNum, InstDetail::Result,
-                            res.as<RegVal>());
+                    if (cpu->perfCCT->enabled()) {
+                        cpu->perfCCT->updateInstPos(head_inst->seqNum,
+                                                    PerfRecord::AtCommit);
+                        auto res = head_inst->getResult();
+                        if (res.is<RegVal>()) {
+                            cpu->perfCCT->updateInstMeta(
+                                head_inst->seqNum, InstDetail::Result,
+                                res.as<RegVal>());
+                        }
+                        cpu->perfCCT->commitMeta(head_inst->seqNum);
                     }
-                    cpu->perfCCT->commitMeta(head_inst->seqNum);
 
                     DPRINTF(CommitTrace, "CT [tid:%d]: %s\n",
                             head_inst->threadNumber,
                             head_inst->genDisassembly());
 
-                    if (ismispred[tid]) {
-                        ismispred[tid] = false;
-                        stats.recovery_bubble[tid] +=
-                            (cpu->curCycle() - lastCommitCycle[tid]) *
-                            renameWidth;
-                    }
-                    if (head_inst->mispredicted()) {
-                        ismispred[tid] = true;
-                    }
-
-                    lastCommitCycle[tid] = cpu->curCycle();
+                    recordRetirementCycle(tid, head_inst->mispredicted());
                     const auto &head_rv_pc =
                         head_inst->pcState().as<RiscvISA::PCState>();
                     if (bp->isBTB()) {
@@ -1787,52 +1774,16 @@ Commit::commitInsts()
                         }
                         dbbtb->notifyInstCommit(head_inst);
                     }
-                        if (traceMaybeExitOnLastTraceInst(head_inst)) {
-                            return;
-                        }
-
-                      // Vector loads write architectural vector registers.
-                      // Mark mstatus.VS dirty when the instruction commits.
-                      if (head_inst->isVector() && head_inst->isLoad()) {
-                          RiscvISA::STATUS status =
-                              cpu->readMiscRegNoEffect(
-                                  RiscvISA::MiscRegIndex::MISCREG_STATUS,
-                                  tid);
-                          status.sd = 1;
-                          status.vs = 3;
-                          cpu->setMiscRegNoEffect(
-                              RiscvISA::MiscRegIndex::MISCREG_STATUS,
-                              (RegVal)status, tid);
-                      }
-
-                    if (head_inst->isUpdateVsstatusSd()) {
-                        auto v = cpu->readMiscRegNoEffect(
-                            RiscvISA::MiscRegIndex::MISCREG_VIRMODE, tid);
-                        RiscvISA::HSTATUS hstatus =
-                            cpu->readMiscRegNoEffect(
-                                RiscvISA::MiscRegIndex::MISCREG_HSTATUS, tid);
-                        RiscvISA::VSSTATUS vsstatus =
-                            cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_VSSTATUS, tid);
-                        RiscvISA::VSSTATUS32 vsstatus32 =
-                            cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_VSSTATUS, tid);
-
-                        if (v) {
-                            if (hstatus.vsxl ==1) {
-                                vsstatus32.sd = (vsstatus32.fs == 3) || (vsstatus32.vs == 3);
-                                cpu->setMiscRegNoEffect(
-                                    RiscvISA::MiscRegIndex::MISCREG_VSSTATUS,
-                                    (RegVal)vsstatus32, tid);
-                            } else {
-                                vsstatus.sd = (vsstatus.fs == 3) || (vsstatus.vs == 3);
-                                cpu->setMiscRegNoEffect(
-                                    RiscvISA::MiscRegIndex::MISCREG_VSSTATUS,
-                                    (RegVal)vsstatus, tid);
-                            }
-                        }
-
+                    if (traceMaybeExitOnLastTraceInst(head_inst)) {
+                        return;
                     }
-                    if (head_inst->isUpdateMstatusSd()) {
-                        updateMstatusSd(tid);
+
+                    // Keep the vector load update before commit probes and
+                    // the instruction's deferred misc register writes.
+                    if (head_inst->isVector() && head_inst->isLoad()) {
+                        auto *isa = static_cast<RiscvISA::ISA *>(
+                            cpu->tcBase(tid)->getIsaPtr());
+                        isa->markStatusDirty(RiscvISA::DirtyState::VS);
                     }
 
                     ++num_committed;
@@ -1861,6 +1812,7 @@ Commit::commitInsts()
 
                     // Set the doneSeqNum to the youngest committed instruction.
                     toIEW->commitInfo[tid].doneSeqNum = head_inst->seqNum;
+                    toIEW->commitInfo[tid].retiredSeqNum = head_inst->seqNum;
 
                     if (head_inst->getFtqId() > 1) {
                         toIEW->commitInfo[tid].doneFtqId = head_inst->getFtqId() - 1;
@@ -1868,8 +1820,7 @@ Commit::commitInsts()
                     committedTargetId[tid] = head_inst->getFtqId();
                     committedLoopIter[tid] = head_inst->getLoopIteration();
 
-                    if (tid == 0)
-                        canHandleInterrupts = !head_inst->isDelayedCommit();
+                    canHandleInterrupts[tid] = !head_inst->isDelayedCommit();
 
                     // at this point store conditionals should either have
                     // been completed or predicated false
@@ -1879,61 +1830,6 @@ Commit::commitInsts()
 
                     // Updates misc. registers.
                     head_inst->updateMiscRegs();
-                    if (head_inst->staticInst->isVectorConfig()) {
-                        auto vset = static_cast<RiscvISA::VConfOp *>(
-                            head_inst->staticInst.get());
-                        if (!(vset->vtypeIsImm)) {
-                            auto tc = head_inst->tcBase();
-                            RiscvISA::VTYPE new_vtype =
-                                head_inst->readMiscReg(
-                                    RiscvISA::MISCREG_VTYPE);
-                            tc->getDecoderPtr()->as<RiscvISA::Decoder>().setVtype(new_vtype);
-                        }
-                        if (hasExecutedYoungerInst(tid, head_inst->seqNum)) {
-                            DPRINTF(Commit,
-                                    "[tid:%i] [sn:%llu] Vector config "
-                                    "committed with executed younger "
-                                    "instructions in ROB, squash younger "
-                                    "instructions.\n",
-                                    tid, head_inst->seqNum);
-                            squashAfter(tid, head_inst);
-                        }
-                    }
-                    if (head_inst->isFloating() && head_inst->isLoad()) {
-                        RiscvISA::STATUS status = cpu->readMiscRegNoEffect(
-                            RiscvISA::MiscRegIndex::MISCREG_STATUS, tid);
-                        status.sd = 1;
-                        status.fs = 3;
-                        cpu->setMiscRegNoEffect(
-                            RiscvISA::MiscRegIndex::MISCREG_STATUS,
-                            (RegVal)status, tid);
-                    }
-                    if (head_inst->isUpdateVsstatusSd()) {
-                        auto v = cpu->readMiscRegNoEffect(
-                            RiscvISA::MiscRegIndex::MISCREG_VIRMODE, tid);
-                        RiscvISA::HSTATUS hstatus =
-                            cpu->readMiscRegNoEffect(
-                                RiscvISA::MiscRegIndex::MISCREG_HSTATUS, tid);
-                        RiscvISA::VSSTATUS vsstatus =
-                            cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_VSSTATUS, tid);
-                        RiscvISA::VSSTATUS32 vsstatus32 =
-                            cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_VSSTATUS, tid);
-
-                        if (v) {
-                            if (hstatus.vsxl ==1) {
-                                vsstatus32.sd = (vsstatus32.fs == 3) || (vsstatus.vs == 3);
-                                cpu->setMiscRegNoEffect(
-                                    RiscvISA::MiscRegIndex::MISCREG_VSSTATUS,
-                                    (RegVal)vsstatus32, tid);
-                            } else {
-                                vsstatus.sd = (vsstatus.fs == 3) || (vsstatus.vs == 3);
-                                cpu->setMiscRegNoEffect(
-                                    RiscvISA::MiscRegIndex::MISCREG_VSSTATUS,
-                                    (RegVal)vsstatus, tid);
-                            }
-                        }
-
-                    }
 
                     if (cpu->difftestEnabled()) {
                         diffInst(tid, head_inst);
@@ -1989,6 +1885,8 @@ Commit::commitInsts()
                     traceOnCommit(tid, head_inst);
 
                     head_inst->staticInst->advancePC(*pc[tid]);
+                    if (head_inst->wfiPending())
+                        cpu->waitAfterCommit(tid);
 
                     // Keep track of the last sequence number commited
                     lastCommitedSeqNum[tid] = head_inst->seqNum;
@@ -1999,7 +1897,7 @@ Commit::commitInsts()
                         squashAfter(tid, head_inst);
 
                     if (drainPending) {
-                        if (pc[tid]->microPC() == 0 && interrupt == NoFault &&
+                        if (pc[tid]->microPC() == 0 && interrupt[tid] == NoFault &&
                             !thread[tid]->trapPending) {
                             // Last architectually committed instruction.
                             // Squash the pipeline, stall fetch, and use
@@ -2044,14 +1942,15 @@ Commit::commitInsts()
                     //
                     // If we don't do this, we might end up in a live lock
                     // situation.
-                    if (!interrupt && avoidQuiesceLiveLock &&
-                        onInstBoundary && cpu->checkInterrupts(0))
+                    if (!interrupt[tid] && avoidQuiesceLiveLock[tid] &&
+                        onInstBoundary && cpu->checkInterrupts(tid))
                         squashAfter(tid, head_inst);
                 } else {
                     if (auto *tea = cpu->getTea()) {
                         tea->stall(tid, head_inst);
                     }
                     if (logical_trace_record_retired) {
+                        recordRetirementCycle(tid, false);
                         ++num_committed;
                         ++num_committed_per_thread[tid];
                     }
@@ -2080,6 +1979,10 @@ Commit::commitInsts()
         toIEW->commitInfo[tid].robheadSeqNum = robheadSeqNum;
     }
 
+#if GEM5_ENABLE_MATRIX
+    rob->issueMatrixAmu();
+
+#endif
     DPRINTF(CommitRate, "%i\n", num_committed);
     stats.numCommittedDist.sample(num_committed);
 
@@ -2124,6 +2027,9 @@ Commit::diffInst(ThreadID tid, const DynInstPtr &inst) {
                     inst->getAmoOldGoldenValuePtr(), size);
     }
     cpu->difftestStep(tid, inst->seqNum);
+#if GEM5_ENABLE_MATRIX
+    cpu->checkMatrixCommit(tid, inst);
+#endif
 }
 
 
@@ -2167,6 +2073,7 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
             !head_inst->isNonSpeculative();
         const bool needs_store_drain =
             head_inst->isMemRef() || head_inst->isReturn() ||
+            head_inst->isQuiesce() ||
             (is_ordering_barrier && !is_amo_fence_microop);
         const bool stores_drained =
             !needs_store_drain || iewStage->flushStores(tid, head_inst->seqNum);
@@ -2429,6 +2336,9 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
     if (head_inst->isHtmStart())
         iewStage->setLastRetiredHtmUid(tid, head_inst->getHtmTransactionUid());
 
+#if GEM5_ENABLE_MATRIX
+    cpu->commitMatrixResetToken(head_inst);
+#endif
     if (valuePred && head_inst->canLVP() && (inst_fault == NoFault)) {
         // essential trainning info for all value predictors
         valuepred::VPUpdateInfo updateInfo;
@@ -2552,6 +2462,9 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
         }
     }
 
+#if GEM5_ENABLE_MATRIX
+    rob->noteMatrixAmuCommit(head_inst);
+#endif
     // Finally clear the head ROB entry.
     if (auto *tea = cpu->getTea()) {
         tea->commit(head_inst);
@@ -2597,7 +2510,7 @@ Commit::moveInstsToBuffer()
                 panic_if(fixedbuffer[tid].full(),
                          "Commit rename-input buffer overflow for SMT "
                          "thread %u", tid);
-                fixedbuffer[tid].push_back(inst);
+                fixedbuffer[tid].push_back({inst, fromRename->insts[0]->seqNum});
             }
         }
     }
@@ -2621,17 +2534,34 @@ Commit::moveInstsToBuffer()
         rob->setBorrowingDonor(i, donor, this);
     }
 
+    const auto &rab = cpu->getRename()->getRAB();
+    const auto &input = fixedbuffer[0];
+    unsigned window = std::min<unsigned>(renameWidth, input.size());
+    if (rab.capacity() && !input.empty()) {
+        window = 0;
+        unsigned writes = 0;
+        const auto group = input.front().group;
+        for (const auto &lane : input) {
+            if (lane.group != group)
+                break;
+            ++window;
+            if (!lane.inst->isSquashed())
+                writes += lane.inst->rabMappings;
+        }
+        assert(window <= renameWidth);
+        assert(rab.fitsWritePorts(writes) && writes <= rab.reserved());
+    }
+
     // Hybrid is single-threaded. The plan lives only for this invocation:
     // failed admission leaves the window intact and retries reclassify it.
     // Count positions before filtering squash marks; never refill the window.
-    const unsigned hybrid_window = rob->isHybrid() ?
-        std::min<unsigned>(fixedbuffer[0].size(), renameWidth) : 0;
+    const unsigned hybrid_window = rob->isHybrid() ? window : 0;
     std::vector<DynInstPtr> hybrid_insts;
     ROB::HybridPlan hybrid_plan;
     if (rob->isHybrid()) {
         hybrid_insts.reserve(hybrid_window);
         for (unsigned pos = 0; pos < hybrid_window; ++pos) {
-            const auto &inst = fixedbuffer[0][pos];
+            const auto &inst = fixedbuffer[0][pos].inst;
             if (!inst->isSquashed()) {
                 hybrid_insts.push_back(inst);
             }
@@ -2651,9 +2581,21 @@ Commit::moveInstsToBuffer()
     for (int i = 0; i < numThreads; i++) {
         bool robblock = commitStatus[i] == ROBSquashing ||
                         commitStatus[i] == TrapPending;
-        const unsigned allocation = rob->isHybrid() ? hybrid_plan.size() :
+        const unsigned lanes = i == 0 ? window :
             std::min<unsigned>(fixedbuffer[i].size(), renameWidth);
+        const unsigned allocation = rob->isHybrid() ? hybrid_plan.size() : lanes;
         bool block = !rob->canAllocate(i, allocation) || robblock;
+#if GEM5_ENABLE_MATRIX
+        if (!block && cpu->isMatrixBackendEnabled()) {
+            const auto first = fixedbuffer[i].cbegin();
+            const unsigned demand = std::count_if(
+                first, first + lanes, [this](const RenameInput &lane) {
+                    return rob->shouldTrackMatrixAmu(lane.inst) &&
+                           !lane.inst->isSquashed();
+                });
+            block = !rob->canAllocateMatrixAmu(i, demand);
+        }
+#endif
         bool active = !block && !fixedbuffer[i].empty();
         StallReason block_reason = StallReason::NoStall;
         if (robblock) {
@@ -2662,7 +2604,7 @@ Commit::moveInstsToBuffer()
             if (auto *dip = cpu->getDip()) {
                 dip->upstreamStall(Dip::ROB);
                 if (!fixedbuffer[i].empty()) {
-                    dip->block(fixedbuffer[i].front(), Dip::ROB);
+                    dip->block(fixedbuffer[i].front().inst, Dip::ROB);
                 }
             }
             block_reason = robInfoFromIEW->iewInfo[i].robHeadStallReason;
@@ -2715,7 +2657,7 @@ Commit::moveInstsToBuffer()
     }
 
     for (const ThreadID tid : selected_tids) {
-        const unsigned insts_to_process =
+        const unsigned insts_to_process = tid == 0 ? window :
             std::min<unsigned>(fixedbuffer[tid].size(), renameWidth);
         const unsigned required_groups = rob->isHybrid() ?
             hybrid_plan.size() : insts_to_process;
@@ -2740,7 +2682,7 @@ Commit::moveInstsToBuffer()
             }
         } else {
             for (unsigned inst_num = 0; inst_num < insts_to_process; ++inst_num) {
-                const DynInstPtr &inst = fixedbuffer[tid].front();
+                const DynInstPtr &inst = fixedbuffer[tid].front().inst;
                 if (!inst->isSquashed() &&
                     commitStatus[tid] != ROBSquashing &&
                     commitStatus[tid] != TrapPending) {
@@ -2797,7 +2739,7 @@ Commit::squashInflightAndUpdateVersion(ThreadID tid)
     {
         InstSeqNum squash_seq = toIEW->commitInfo[tid].doneSeqNum;
         for (auto it = fixedbuffer[tid].begin(); it != fixedbuffer[tid].end(); ) {
-            if ((*it)->seqNum > squash_seq) {
+            if (it->inst->seqNum > squash_seq) {
                 it = fixedbuffer[tid].erase(it);
             } else {
                 ++it;
@@ -2831,6 +2773,9 @@ Commit::markCompletedInsts()
             // Mark the instruction as ready to commit.
             fromIEW->insts[inst_num]->setCanCommit();
             auto &inst = fromIEW->insts[inst_num];
+#if GEM5_ENABLE_MATRIX
+            rob->noteMatrixAmuWriteback(inst);
+#endif
 
             panic_if(!inst->isInROB(),
                      "[tid:%i] [sn:%llu] Committed instruction not found in ROB",
@@ -2838,6 +2783,18 @@ Commit::markCompletedInsts()
                      inst->seqNum);
         }
     }
+}
+
+void
+Commit::recordRetirementCycle(ThreadID tid, bool mispredicted)
+{
+    const auto cycle = cpu->curCycle();
+    if (ismispred[tid]) {
+        stats.recovery_bubble[tid] +=
+            (cycle - lastCommitCycle[tid]) * renameWidth;
+    }
+    ismispred[tid] = mispredicted;
+    lastCommitCycle[tid] = cycle;
 }
 
 void

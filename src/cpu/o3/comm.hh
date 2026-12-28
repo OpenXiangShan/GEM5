@@ -111,6 +111,7 @@ enum StallReason {
     ROBFull,  // B
     RegFull,  // B
     OtherStall,  // B
+    RABFull,  // B
     NumStallReasons
 };
 
@@ -359,6 +360,9 @@ struct TimeStruct
         /// retired or squashed sequence number.
         InstSeqNum doneSeqNum; // *F, I
 
+        /// Youngest instruction retired this cycle, even on a squash.
+        InstSeqNum retiredSeqNum = 0; // *R
+
         InstSeqNum doneMemSeqNum;
 
         InstSeqNum robheadSeqNum;
@@ -367,6 +371,9 @@ struct TimeStruct
         /** Complete FetchBlocks produced at the doneFtqId boundary. */
         std::vector<branch_prediction::btb_pred::CommittedFetchBlock>
             committedFetchBlocks; // *F
+        /** Branches committed in the trap-squashed FetchTarget. */
+        std::vector<branch_prediction::btb_pred::BranchOutcome>
+            trapCommittedBranches; // *F
         uint64_t squashedTargetId; // F
         unsigned squashedLoopIter; // F
 

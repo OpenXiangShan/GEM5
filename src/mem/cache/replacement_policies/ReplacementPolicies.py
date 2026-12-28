@@ -162,5 +162,6 @@ class XSDRRIPRP(BaseReplacementPolicy):
 
     # Working mode: 0=SRRIP, 1=BRRIP, 2=DRRIP
     mode = Param.Int(2, "Mode: 0=SRRIP, 1=BRRIP, 2=DRRIP (Set Dueling)")
-    num_sets = Param.Int(0, "Number of sets in the cache (required for DRRIP mode)")
+    num_sets = Param.Int(0, "Number of sets per slice (required for DRRIP mode)")
+    num_slices = Param.Unsigned(1, "Interleaved slices with independent PSEL counters")
     num_ways = Param.Int(Parent.assoc, "Number of ways in each set")

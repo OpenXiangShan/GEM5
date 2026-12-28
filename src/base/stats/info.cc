@@ -42,6 +42,7 @@
 #include "base/stats/info.hh"
 
 #include <cctype>
+#include <unordered_set>
 
 #include "base/cprintf.hh"
 #include "base/debug.hh"
@@ -55,6 +56,32 @@ namespace gem5
 GEM5_DEPRECATED_NAMESPACE(Stats, statistics);
 namespace statistics
 {
+
+const std::string &
+LabelVector::intern(const std::string &label)
+{
+    // Rehashing preserves references to the stored strings.
+    static std::unordered_set<std::string> pool;
+    return *pool.insert(label).first;
+}
+
+void
+LabelVector::assign(const std::vector<std::string> &values)
+{
+    resize(values.size());
+    for (size_t i = 0; i < values.size(); ++i)
+        set(i, values[i]);
+}
+
+std::vector<std::string>
+LabelVector::values() const
+{
+    std::vector<std::string> result;
+    result.reserve(size());
+    for (const auto *label : labels)
+        result.push_back(*label);
+    return result;
+}
 
 std::string Info::separatorString = "::";
 

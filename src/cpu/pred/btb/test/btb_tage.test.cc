@@ -580,7 +580,7 @@ int findTableWithEntry(BTBTAGE* tage, Addr startPC, Addr branchPC) {
     auto meta = std::static_pointer_cast<BTBTAGE::TageMeta>(tage->getPredictionMeta());
     // use meta to find the table, predicted info
     for (int t = 0; t < tage->numPredictors; t++) {
-        Addr index = tage->getTageIndex(startPC, t, meta->indexFoldedHist[t].get());
+        Addr index = tage->getTageIndex(startPC, t, meta->indexFoldedHist[t].get(), 0);
         for (unsigned way = 0; way < tage->numWays[t]; way++) {
             auto &entry = tage->tageTable[t][index][way];
             if (entry.valid && entry.pc == branchPC) {
@@ -604,6 +604,31 @@ protected:
     boost::dynamic_bitset<> history;
     std::vector<FullBTBPrediction> stagePreds;
 };
+
+TEST_F(BTBTAGETest, SamePcUsesThreadTagsOnlyInSharedStorage)
+{
+    const Addr pc = 0x1000;
+    const auto entry = createBTBEntry(pc, true, true, -1);
+    for (bool partitioned : {false, true}) {
+        tage->setSmtTidPartitioned(partitioned);
+        const Addr row0 = tage->getTageIndex(pc, 0, 0, 0);
+        const Addr row1 = tage->getTageIndex(pc, 0, 0, 1);
+        const Addr tag0 = tage->getTageTag(pc, 0, 0, 0, 0, 0);
+        const Addr tag1 = tage->getTageTag(pc, 0, 0, 0, 0, 1);
+        EXPECT_EQ(row0 == row1, !partitioned);
+        EXPECT_EQ(tag0 == tag1, partitioned);
+        auto &provider = tage->tageTable[0][row1][0];
+        provider = BTBTAGE::TageEntry(tag1, 3, pc);
+        for (ThreadID tid : {0, 1}) {
+            for (auto &stage : stagePreds) {
+                stage.tid = tid;
+            }
+            EXPECT_EQ(predictTAGE(tage, pc, {entry}, history, stagePreds),
+                      tid == 1);
+        }
+        provider.valid = false;
+    }
+}
 
 // Test basic prediction functionality
 TEST_F(BTBTAGETest, BasicPrediction) {
@@ -1581,6 +1606,11 @@ TEST_F(BTBTAGEUpperBoundPathHashTest, PredictionUsesPathHashHistorySnapshot) {
     bool predicted = predictTAGE(tage, 0x1000, {entry}, outcomeHistory, stagePreds);
 
     EXPECT_TRUE(predicted);
+
+    BTBTAGE *base = tage;
+    EXPECT_TRUE(base->usesPathHistory());
+    base->checkFoldedHist(pathHistoryB, 0, "base pointer path hash check");
+    base->checkFoldedHist(pathHistoryB, "base pointer two-arg check");
 }
 
 TEST_F(BTBTAGEUpperBoundPathHashTest, PredictionUsesIndirectOverridePathHashSnapshot) {
@@ -1661,6 +1691,16 @@ TEST_F(BTBTAGEUpperBoundPathHashTest, RecoverPHistUsesTakenControlPath) {
     tage->recoverPHist(
         pathHistoryBefore, HistoryRecoveryContext(stream), phist);
     tage->checkFoldedHist(pathHistoryAfter, "recover taken control path");
+}
+
+TEST_F(BTBTAGEUpperBoundTest, BasePointerUsesOutcomeHistoryCheck)
+{
+    BTBTAGE *base = tage;
+    EXPECT_FALSE(base->usesPathHistory());
+
+    boost::dynamic_bitset<> outcomeHistory(128, 0);
+    outcomeHistory[0] = true;
+    base->checkFoldedHist(outcomeHistory, 0, "base pointer outcome check");
 }
 
 

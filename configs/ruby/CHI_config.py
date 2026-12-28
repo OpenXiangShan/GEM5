@@ -498,11 +498,14 @@ class CHI_RNF(CHI_Node):
 
         # First creates L1 caches and sequencers
         for cpu in self._cpus:
+            cpu_endpoint = isinstance(cpu, BaseCPU)
             cpu.inst_sequencer = RubySequencer(
                 version=Versions.getSeqId(), ruby_system=ruby_system
             )
-            cpu.data_sequencer = RubySequencer(
-                version=Versions.getSeqId(), ruby_system=ruby_system, is_data_sequencer=True
+            data_seq = XSSequencer if isinstance(cpu, getattr(m5.objects, "BaseO3CPU", ())) else RubySequencer
+            cpu.data_sequencer = data_seq(
+                version=Versions.getSeqId(), ruby_system=ruby_system,
+                is_data_sequencer=cpu_endpoint
             )
 
             self._seqs.append(
@@ -522,7 +525,7 @@ class CHI_RNF(CHI_Node):
             l1i_pf = NULL
 
             # create dcache prefetcher
-            l1d_pf = create_prefetcher(cpu, 'l1d', options)
+            l1d_pf = NULL if options.no_pf else create_prefetcher(cpu, 'l1d', options)
             if l1d_pf != NULL and options.cpu_type == 'DerivO3CPU':
                     cpu.add_pf_downstream(l1d_pf)
 
@@ -532,7 +535,8 @@ class CHI_RNF(CHI_Node):
             )
 
             cpu.l1d = CHI_L1Controller(
-                ruby_system, cpu.data_sequencer, l1d_cache, l1d_pf, is_dcache=True, enable_difftest = True
+                ruby_system, cpu.data_sequencer, l1d_cache, l1d_pf,
+                is_dcache=cpu_endpoint, enable_difftest=cpu_endpoint
             )
 
             cpu.inst_sequencer.dcache = NULL
@@ -545,6 +549,8 @@ class CHI_RNF(CHI_Node):
                 self._cntrls.append(c)
                 self.connectController(c)
                 self._ll_cntrls.append(c)
+            if options.chi_l1d_refill_hint and isinstance(cpu.data_sequencer, XSSequencer):
+                cpu.data_sequencer.refill_hint_queue = cpu.l1d.datIn
 
     def getSequencers(self):
         return self._seqs
@@ -576,11 +582,33 @@ class CHI_RNF(CHI_Node):
                 start_index_bit=self._block_size_bits, is_icache=False
             )
 
-            l2_pf = create_prefetcher(NULL, 'l2', options)
-            if l2_pf != NULL and options.l1_to_l2_pf_hint:
+            if (options.chi_l2_replacement == "xs-drrip" or
+                    (options.chi_l2_replacement is None and options.chi_kmhv3_timing)):
+                slices = options.l2_slices
+                ways = int(l2_cache.assoc)
+                slice_bytes = (1 << self._block_size_bits) * ways * slices
+                if ways < 1 or slices < 1 or slices & (slices - 1) or int(l2_cache.size) % slice_bytes:
+                    m5.fatal("XS-DRRIP requires equal power-of-two interleaved slices")
+                sets = int(l2_cache.size) // slice_bytes
+                min_sets = 8 if slices > 1 else 4
+                if sets < min_sets or sets & (sets - 1):
+                    m5.fatal(f"XS-DRRIP requires a power of two and at least {min_sets} sets per slice")
+                l2_cache.replacement_policy = XSDRRIPRP(
+                    mode=2, num_sets=sets, num_ways=ways, num_slices=slices)
+
+            l2_pf = NULL if options.no_pf else create_prefetcher(NULL, 'l2', options)
+            if (options.l1_to_l2_pf_hint and l2_pf != NULL and
+                    cpu.l1d.prefetcher != NULL):
                 cpu.l1d.prefetcher.add_pf_downstream(l2_pf)
 
             cpu.l2 = CHI_L2Controller(self._ruby_system, l2_cache, l2_pf)
+            if options.chi_l2_adapter != "off":
+                l2_cache.xs_adapter = XSMicroArchAdapter(
+                    slices=options.l2_slices,
+                    time_demand_issue=(options.chi_l2_adapter == "issue"))
+            if options.chi_l2_back_invalidate:
+                cpu.l2.dealloc_backinv_unique = True
+                cpu.l2.dealloc_backinv_shared = True
 
             self._cntrls.append(cpu.l2)
             self.connectController(cpu.l2)
@@ -592,7 +620,8 @@ class CHI_RNF(CHI_Node):
 
     def addLLCPrefetcherDownstream(self, llc_pf):
         for cpu in self._cpus:
-            cpu.l2.prefetcher.add_pf_downstream(llc_pf)
+            if llc_pf != NULL and cpu.l2.prefetcher != NULL:
+                cpu.l2.prefetcher.add_pf_downstream(llc_pf)
 
 
 class CHI_HNF(CHI_Node):
@@ -643,7 +672,7 @@ class CHI_HNF(CHI_Node):
         # All ranges should have the same interleaving
         assert len(addr_ranges) >= 1
 
-        llc_pf = create_prefetcher(NULL, 'l3', options)
+        llc_pf = NULL if options.no_pf else create_prefetcher(NULL, 'l3', options)
 
         ll_cache = llcache_type(start_index_bit=intlvHighBit + 1)
         self._cntrl = CHI_HNFController(

@@ -36,6 +36,7 @@
 #include "arch/riscv/types.hh"
 #include "base/logging.hh"
 #include "base/types.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "cpu/static_inst.hh"
 #include "debug/Decode.hh"
 #include "params/RiscvDecoder.hh"
@@ -54,12 +55,16 @@ class Decoder : public InstDecoder
     ExtMachInst emi;
     uint32_t machInst;
 
-    bool vtypeReady = true;
-    VTYPE machVtype;
+#if GEM5_ENABLE_MATRIX
+    const ISA *isa;
+#endif
+    // Use the VTYPE CSR reset value (vill=1) until setVtype() is called.
+    VTYPE machVtype = 1ULL << (XLEN - 1);
 
     /// A cache of decoded instruction objects.
-    static GenericISA::BasicDecodeCache<Decoder, ExtMachInst> defaultCache;
-    friend class GenericISA::BasicDecodeCache<Decoder, ExtMachInst>;
+    // Compressed and uncompressed instructions are both halfword aligned.
+    static GenericISA::BasicDecodeCache<Decoder, ExtMachInst, 1> defaultCache;
+    friend class GenericISA::BasicDecodeCache<Decoder, ExtMachInst, 1>;
 
     StaticInstPtr decodeInst(ExtMachInst mach_inst);
 
@@ -69,12 +74,10 @@ class Decoder : public InstDecoder
     StaticInstPtr decode(ExtMachInst mach_inst, Addr addr);
 
   public:
-    Decoder(const RiscvDecoderParams &p) : InstDecoder(p, &machInst)
-    {
-        reset();
-    }
+    Decoder(const RiscvDecoderParams &p);
 
     void reset() override;
+    void syncFromTC(const ThreadContext &tc) override;
 
     inline bool compressed(ExtMachInst inst) { return (inst & 0x3) < 0x3; }
     inline bool vconf(ExtMachInst inst) {
@@ -92,10 +95,6 @@ class Decoder : public InstDecoder
                                   PCStateBase &pc) override;
 
     void setVtype(VTYPE vtype);
-
-    void clearVtype();
-
-    bool stall() override;
 };
 
 } // namespace RiscvISA

@@ -56,12 +56,13 @@ hashBitset(const boost::dynamic_bitset<> &bits)
 }
 
 uint64_t
-hashFoldedHistVec(const std::vector<TageFoldedHist> &folded)
+hashFoldedHistVec(const std::vector<FoldedHistSnapshot> &folded,
+                  HistoryType historyType)
 {
     uint64_t seed = mixTraceHash(folded.size());
     for (size_t i = 0; i < folded.size(); ++i) {
-        uint64_t value = folded[i].get();
-        value ^= static_cast<uint64_t>(folded[i].getHistoryType()) << 56;
+        uint64_t value = folded[i].get() ^
+            (static_cast<uint64_t>(historyType) << 56);
         seed ^= mixTraceHash(value + static_cast<uint64_t>(i) * 0x9e3779b97f4a7c15ULL +
                              (seed << 6) + (seed >> 2));
     }
@@ -301,8 +302,7 @@ BTBTAGE::generateSinglePrediction(const BranchInfo &btb_entry,
                                  const Addr &startPC,
                                  bool baseTaken,
                                  std::shared_ptr<TageMeta> predMeta,
-                                 ThreadID tid,
-                                 uint8_t asidHash) const
+                                 ThreadID tid) const
 {
     DPRINTF(TAGE, "generateSinglePrediction for btbEntry: %#lx\n", btb_entry.pc);
     const auto &state = historyState(tid);
@@ -320,15 +320,14 @@ BTBTAGE::generateSinglePrediction(const BranchInfo &btb_entry,
     for (int i = numPredictors - 1; i >= 0; --i) {
         // Calculate index and tag: use snapshot if provided, otherwise use current folded history
         // Tag includes position XOR (like RTL: tag = tempTag ^ cfiPosition)
-        Addr index = predMeta ? getTageIndex(
-            startPC, i, predMeta->indexFoldedHist[i].get(), asidHash, tid)
-                              : getTageIndex(
-            startPC, i, state.indexFoldedHist[i].get(), asidHash, tid);
+        const auto foldedIndex = predMeta ? predMeta->indexFoldedHist[i].get() :
+                                           state.indexFoldedHist[i].get();
+        Addr index = getTageIndex(startPC, i, foldedIndex, tid);
         Addr tag = predMeta ? getTageTag(startPC, i,
                             predMeta->tagFoldedHist[i].get(), predMeta->altTagFoldedHist[i].get(),
-                            position, asidHash)
+                            position, tid)
                         : getTageTag(startPC, i, state.tagFoldedHist[i].get(),
-                                     state.altTagFoldedHist[i].get(), position, asidHash);
+                                     state.altTagFoldedHist[i].get(), position, tid);
 
         bool match = false; // for each table, only one way can be matched
         TageEntry matching_entry;
@@ -422,7 +421,7 @@ BTBTAGE::generateSinglePrediction(const BranchInfo &btb_entry,
  */
 void
 BTBTAGE::lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEntries,
-                      std::unordered_map<Addr, TageInfoForMGSC> &tageInfoForMgscs, ThreadID tid, uint8_t asidHash)
+                      std::unordered_map<Addr, TageInfoForMGSC> &tageInfoForMgscs, ThreadID tid)
 {
     DPRINTF(TAGE, "lookupHelper startAddr: %#lx\n", startPC);
 
@@ -432,13 +431,14 @@ BTBTAGE::lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEnt
         if (btb_entry.branch.isCond && btb_entry.valid) {
             auto pred = generateSinglePrediction(
                 btb_entry.branch, startPC, btb_entry.baseTaken, nullptr,
-                tid, asidHash);
+                tid);
             threadMeta[tid]->preds[btb_entry.branch.pc] = pred;
             tageStats.updateStatsWithTagePrediction(pred, true);
             btb_entry.taken = pred.taken;
+            tageInfoForMgscs[btb_entry.branch.pc].tage_final_provider_table = pred.finalProviderTable;
             tageInfoForMgscs[btb_entry.branch.pc].tage_pred_taken = pred.taken;
             tageInfoForMgscs[btb_entry.branch.pc].tage_main_taken =
-                pred.mainInfo.found ? pred.mainInfo.taken() : false;
+                pred.mainInfo.found ? pred.mainInfo.taken() : pred.taken;
             tageInfoForMgscs[btb_entry.branch.pc].tage_pred_conf_high = pred.mainInfo.found &&
                                          abs(pred.mainInfo.entry.counter*2 + 1) == 7; // counter saturated, -4 or 3
             tageInfoForMgscs[btb_entry.branch.pc].tage_pred_conf_mid = pred.mainInfo.found &&
@@ -456,13 +456,12 @@ BTBTAGE::lookupHelper(const Addr &startPC, std::vector<BranchPrediction> &btbEnt
 void
 BTBTAGE::lookupNoSideEffect(const Addr &startPC,
                             std::vector<BranchPrediction> &btbEntries,
-                            ThreadID tid,
-                            uint8_t asidHash) const
+                            ThreadID tid) const
 {
     for (auto &btb_entry : btbEntries) {
         if (btb_entry.branch.isCond && btb_entry.valid) {
             auto pred = generateSinglePrediction(
-                btb_entry.branch, startPC, btb_entry.baseTaken, nullptr, tid, asidHash);
+                btb_entry.branch, startPC, btb_entry.baseTaken, nullptr, tid);
             btb_entry.taken = pred.taken;
         }
     }
@@ -493,7 +492,6 @@ BTBTAGE::dryRunCycle(Addr startPC) {
 void
 BTBTAGE::putPCHistory(Addr startPC, const bitset &history, std::vector<FullBTBPrediction> &stagePreds) {
     const ThreadID tid = predictorTid(stagePreds);
-    const uint8_t asidHash = stagePreds.empty() ? 0 : stagePreds.front().asidHash;
     const auto &state = historyState(tid);
     // Record prediction bank for next tick's conflict detection
     lastPredBankId = getBankId(startPC);
@@ -511,16 +509,16 @@ BTBTAGE::putPCHistory(Addr startPC, const bitset &history, std::vector<FullBTBPr
 
     // Clear old prediction metadata and save current history state
     threadMeta[tid] = std::make_shared<TageMeta>();
-    threadMeta[tid]->tagFoldedHist = state.tagFoldedHist;
-    threadMeta[tid]->altTagFoldedHist = state.altTagFoldedHist;
-    threadMeta[tid]->indexFoldedHist = state.indexFoldedHist;
+    threadMeta[tid]->tagFoldedHist = snapshotFoldedHist(state.tagFoldedHist);
+    threadMeta[tid]->altTagFoldedHist = snapshotFoldedHist(state.altTagFoldedHist);
+    threadMeta[tid]->indexFoldedHist = snapshotFoldedHist(state.indexFoldedHist);
     threadMeta[tid]->history = history;
 
     for (int s = getDelay(); s < stagePreds.size(); s++) {
         // TODO: only lookup once for one btb entry in different stages
         auto &stage_pred = stagePreds[s];
         lookupHelper(startPC, stage_pred.btbEntries, stage_pred.tageInfoForMgscs,
-                     tid, asidHash);
+                     tid);
     }
 
 }
@@ -533,6 +531,20 @@ BTBTAGE::getPredictionMeta(ThreadID tid) {
     return threadMeta[tid];
 }
 
+TimedBaseBTBPredictor::SpeculativeCheckpoint
+BTBTAGE::saveSpeculativeState(ThreadID tid)
+{
+    const auto &state = historyState(tid);
+    TageMeta snapshot;
+    snapshot.tagFoldedHist = snapshotFoldedHist(state.tagFoldedHist);
+    snapshot.altTagFoldedHist = snapshotFoldedHist(state.altTagFoldedHist);
+    snapshot.indexFoldedHist = snapshotFoldedHist(state.indexFoldedHist);
+    return [this, tid, snapshot = std::move(snapshot), meta = threadMeta[tid]] {
+        recoverFoldedHist(tid, snapshot);
+        threadMeta[tid] = meta;
+    };
+}
+
 void
 BTBTAGE::refreshPredictionMeta(Addr startPC,
                                const bitset &history,
@@ -541,9 +553,9 @@ BTBTAGE::refreshPredictionMeta(Addr startPC,
     auto &state = historyState(pred.tid);
     threadMeta[pred.tid] = std::make_shared<TageMeta>();
     auto &meta = threadMeta[pred.tid];
-    meta->tagFoldedHist = state.tagFoldedHist;
-    meta->altTagFoldedHist = state.altTagFoldedHist;
-    meta->indexFoldedHist = state.indexFoldedHist;
+    meta->tagFoldedHist = snapshotFoldedHist(state.tagFoldedHist);
+    meta->altTagFoldedHist = snapshotFoldedHist(state.altTagFoldedHist);
+    meta->indexFoldedHist = snapshotFoldedHist(state.indexFoldedHist);
     meta->history = history;
 
     pred.tageInfoForMgscs.clear();
@@ -553,13 +565,14 @@ BTBTAGE::refreshPredictionMeta(Addr startPC,
         }
 
         auto tage_pred = generateSinglePrediction(
-            btb_entry.branch, startPC, btb_entry.baseTaken, nullptr, pred.tid, pred.asidHash);
+            btb_entry.branch, startPC, btb_entry.baseTaken, nullptr, pred.tid);
         meta->preds[btb_entry.branch.pc] = tage_pred;
 
         auto &tage_info = pred.tageInfoForMgscs[btb_entry.branch.pc];
+        tage_info.tage_final_provider_table = tage_pred.finalProviderTable;
         tage_info.tage_pred_taken = tage_pred.taken;
         tage_info.tage_main_taken =
-            tage_pred.mainInfo.found ? tage_pred.mainInfo.taken() : false;
+            tage_pred.mainInfo.found ? tage_pred.mainInfo.taken() : tage_pred.taken;
         tage_info.tage_pred_conf_high = tage_pred.mainInfo.found &&
             abs(tage_pred.mainInfo.entry.counter * 2 + 1) == 7;
         tage_info.tage_pred_conf_mid = tage_pred.mainInfo.found &&
@@ -638,16 +651,13 @@ BTBTAGE::updatePredictorStateAndCheckAllocation(const BranchInfo &entry,
             main_info.table, main_info.index, main_info.way);
 
         auto &way = tageTable[main_info.table][main_info.index][main_info.way];
-
-        // Update prediction counter
-        updateCounter(actual_taken, 3, way.counter);
-
-        // Match RTL behavior: useful only increases when the provider proves
-        // itself against the alternative prediction. There is no local
-        // decrement/reset path tied to weak counters or "humility" cases.
-        bool main_is_correct = main_info.taken() == actual_taken;
-        if (main_info.taken() != alt_taken && main_is_correct) {
-            way.useful = 1;
+        const bool main_is_correct = main_info.taken() == actual_taken;
+        // A delayed update can outlive the provider in a shared SRAM way.
+        if (way.valid && way.tag == main_info.tag) {
+            updateCounter(actual_taken, 3, way.counter);
+            if (main_info.taken() != alt_taken && main_is_correct) {
+                way.useful = 1;
+            }
         }
         DPRINTF(TAGE, "useful bit is now %d\n", way.useful);
 
@@ -657,7 +667,9 @@ BTBTAGE::updatePredictorStateAndCheckAllocation(const BranchInfo &entry,
     // Update alternative prediction provider
     if (used_alt && alt_info.found) {
         auto &way = tageTable[alt_info.table][alt_info.index][alt_info.way];
-        updateCounter(actual_taken, 3, way.counter);
+        if (way.valid && way.tag == alt_info.tag) {
+            updateCounter(actual_taken, 3, way.counter);
+        }
         // No LRU maintenance
     }
 
@@ -740,7 +752,6 @@ BTBTAGE::updatePredictorStateAndCheckAllocation(const BranchInfo &entry,
  * @param actual_taken The actual outcome of the branch
  * @param start_table The starting table for allocation
  * @param meta The metadata of the predictor
- * @param asidHash The ASID hash used in TAGE index/tag calculation
  * @return true if allocation is successful
  */
 bool
@@ -749,7 +760,6 @@ BTBTAGE::handleNewEntryAllocation(const Addr &startPC,
                                  bool actual_taken,
                                  unsigned start_table,
                                  std::shared_ptr<TageMeta> meta,
-                                 uint8_t asidHash,
                                  ThreadID tid,
                                  AllocationTraceInfo &allocInfo) {
     int &resetCnt = usesTidPartitionedStorage() ?
@@ -764,9 +774,9 @@ BTBTAGE::handleNewEntryAllocation(const Addr &startPC,
 
     for (unsigned ti = start_table; ti < numPredictors; ++ti) {
         Addr newIndex = getTageIndex(
-            startPC, ti, meta->indexFoldedHist[ti].get(), asidHash, tid);
+            startPC, ti, meta->indexFoldedHist[ti].get(), tid);
         Addr newTag = getTageTag(startPC, ti,
-            meta->tagFoldedHist[ti].get(), meta->altTagFoldedHist[ti].get(), position, asidHash);
+            meta->tagFoldedHist[ti].get(), meta->altTagFoldedHist[ti].get(), position, tid);
 
         auto &set = tageTable[ti][newIndex];
 
@@ -940,7 +950,7 @@ BTBTAGE::update(
         if (updateOnRead) {
             // Re-read providers using snapshot (do not rely on prediction-time main/alt)
             recomputed = generateSinglePrediction(btb_entry, startAddr, original_pred.basePred, predMeta,
-                                                 stream.tid, stream.asidHash);
+                                                 stream.tid);
             // Track differences for statistics
             auto it = predMeta->preds.find(btb_entry.pc);
             if (it != predMeta->preds.end() &&
@@ -969,7 +979,7 @@ BTBTAGE::update(
                 start_table = main_info.table + 1; // start from the table after the main prediction table
             }
             handleNewEntryAllocation(startAddr, btb_entry, actual_taken,
-                                     start_table, predMeta, stream.asidHash,
+                                     start_table, predMeta,
                                      stream.tid,
                                      allocInfo);
         }
@@ -994,12 +1004,14 @@ BTBTAGE::update(
             auto alt_info = trace_pred.altInfo;
             const uint64_t history_hash = hashBitset(predMeta->history);
             const uint64_t phistory_hash = hashBitset(stream.phistory);
+            const auto history_type =
+                usePathHistory ? HistoryType::PATH : HistoryType::GLOBAL;
             const uint64_t index_folded_hist_hash =
-                hashFoldedHistVec(predMeta->indexFoldedHist);
+                hashFoldedHistVec(predMeta->indexFoldedHist, history_type);
             const uint64_t tag_folded_hist_hash =
-                hashFoldedHistVec(predMeta->tagFoldedHist);
+                hashFoldedHistVec(predMeta->tagFoldedHist, history_type);
             const uint64_t alt_tag_folded_hist_hash =
-                hashFoldedHistVec(predMeta->altTagFoldedHist);
+                hashFoldedHistVec(predMeta->altTagFoldedHist, history_type);
             t.set(startAddr, btb_entry.pc, main_info.way,
                 main_info.found, main_info.entry.counter, main_info.entry.useful,
                 main_info.table, main_info.index, main_info.entry.tag,
@@ -1082,7 +1094,7 @@ BTBTAGE::updateCounter(bool taken, unsigned width, short &counter) {
 // Calculate TAGE tag with folded history - optimized version using bitwise operations
 Addr
 BTBTAGE::getTageTag(Addr pc, int t, uint64_t foldedHist, uint64_t altFoldedHist,
-                    Addr position, uint8_t asidHash) const
+                    Addr position, ThreadID tid) const
 {
     // Create mask for tableTagBits[t] to limit result size
     Addr mask = (1ULL << tableTagBits[t]) - 1;
@@ -1098,21 +1110,19 @@ BTBTAGE::getTageTag(Addr pc, int t, uint64_t foldedHist, uint64_t altFoldedHist,
     Addr altTagBits = (altFoldedHist << 1) & mask;
 
     // XOR all components together, including position (like RTL)
-    return injectAsidHashIntoTag(pcBits ^ foldedBits ^ altTagBits ^ position,
-                                 tableTagBits[t], asidHash);
+    return taggedKey(pcBits ^ foldedBits ^ altTagBits ^ position, tid) & mask;
 }
 
 Addr
-BTBTAGE::getTageTag(Addr pc, int t, Addr position, uint8_t asidHash) const
+BTBTAGE::getTageTag(Addr pc, int t, Addr position, ThreadID tid) const
 {
-    const auto &state = historyState(0);
+    const auto &state = historyState(tid);
     return getTageTag(pc, t, state.tagFoldedHist[t].get(),
-                      state.altTagFoldedHist[t].get(), position, asidHash);
+                      state.altTagFoldedHist[t].get(), position, tid);
 }
 
 Addr
-BTBTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist,
-                      uint8_t asidHash, ThreadID tid) const
+BTBTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist, ThreadID tid) const
 {
     const unsigned localIndexBits = partitionIndexBits(tableIndexBits[t]);
     Addr mask = (1ULL << localIndexBits) - 1;
@@ -1121,16 +1131,14 @@ BTBTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist,
     Addr pcBits = (pc >> pcShift) & mask;
     Addr foldedBits = foldedHist & mask;
 
-    Addr localIndex = xorAsidHashIntoIndex(
-        pcBits ^ foldedBits, localIndexBits, asidHash);
+    Addr localIndex = pcBits ^ foldedBits;
     return partitionIndex(localIndex, tableSizes[t], tid);
 }
 
 Addr
-BTBTAGE::getTageIndex(Addr pc, int t, uint8_t asidHash, ThreadID tid) const
+BTBTAGE::getTageIndex(Addr pc, int t, ThreadID tid) const
 {
-    return getTageIndex(pc, t, historyState(tid).indexFoldedHist[t].get(),
-                        asidHash, tid);
+    return getTageIndex(pc, t, historyState(tid).indexFoldedHist[t].get(), tid);
 }
 
 bool
@@ -1262,13 +1270,20 @@ BTBTAGE::recoverFoldedHist(const HistoryRecoveryContext &context)
     auto predMeta =
         std::static_pointer_cast<TageMeta>(
             context.predMetas[getComponentIdx()]);
+    recoverFoldedHist(context.tid, *predMeta);
+}
+
+void
+BTBTAGE::recoverFoldedHist(ThreadID tid, const TageMeta &meta)
+{
+    assert(meta.tagFoldedHist.size() == numPredictors);
+    assert(meta.altTagFoldedHist.size() == numPredictors);
+    assert(meta.indexFoldedHist.size() == numPredictors);
+    auto &state = historyState(tid);
     for (int i = 0; i < numPredictors; i++) {
-        threadHistory[context.tid].tagFoldedHist[i].recover(
-            predMeta->tagFoldedHist[i]);
-        threadHistory[context.tid].altTagFoldedHist[i].recover(
-            predMeta->altTagFoldedHist[i]);
-        threadHistory[context.tid].indexFoldedHist[i].recover(
-            predMeta->indexFoldedHist[i]);
+        state.tagFoldedHist[i].recover(meta.tagFoldedHist[i]);
+        state.altTagFoldedHist[i].recover(meta.altTagFoldedHist[i]);
+        state.indexFoldedHist[i].recover(meta.indexFoldedHist[i]);
     }
 }
 

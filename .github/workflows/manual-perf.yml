@@ -17,6 +17,7 @@ on:
         options:
           - 'kmhv2.py'
           - 'kmhv3.py'
+          - 'kmhv5_forward.py'
           - 'idealkmhv3.py'
           - 'smt_idealkmhv3.py'
       benchmark_type:
@@ -30,8 +31,8 @@ on:
           - gcc12-spec06-smt-0.3c
           - gcc12-spec06-smt-1.0c
           - gcc12-spec06-smt-int-1.0c
-          - h-spec06-0.3c
-          - h-spec06-1.0c
+          - spec06-gcc16-rv64gcb-h-0.3c
+          - spec06-gcc16-rv64gcb-h-1.0c
           - gcc12-spec06-0.8c
           - gcc12-spec06-1.0c
           - xscc-spec06-1.0c
@@ -64,6 +65,18 @@ on:
         required: false
         type: string
         default: ''
+      enable_dip:
+        description: 'Enable DIP dispatch profiling (single-thread Classic only)'
+        type: boolean
+        default: false
+      enable_tea:
+        description: 'Enable TEA timing attribution (Classic only)'
+        type: boolean
+        default: false
+      enable_bpu_profiler:
+        description: 'Enable BPU profiler (detailed CSV profiles and phase histories)'
+        type: boolean
+        default: false
       extra_args:
         description: 'Extra gem5 args appended to config runs, e.g. --l1d-enable-lldp, --l2-enable-lldp, --l1d-hwp-type=MultiPrefetcher, or --enable-dynamic-pf=True'
         required: false
@@ -98,6 +111,9 @@ jobs:
       checkpoint_path: ${{ inputs.checkpoint_path }}
       json_path: ${{ inputs.json_path }}
       specific_benchmarks: ${{ inputs.specific_benchmarks }}
+      enable_dip: ${{ inputs.enable_dip }}
+      enable_tea: ${{ inputs.enable_tea }}
+      enable_bpu_profiler: ${{ inputs.enable_bpu_profiler }}
       extra_args: ${{ inputs.extra_args }}
       gcbv_ref_so: ${{ inputs.gcbv_ref_so }}
       distributed_servers: ${{ inputs.distributed_servers }}

@@ -85,6 +85,8 @@ namespace RiscvISA
         friend class WalkerPort;
         WalkerPort port;
 
+        bool portBlocked = false;
+
         // State to track each walk of the page table
         class WalkerState
         {
@@ -136,6 +138,7 @@ namespace RiscvISA
 
           protected:
             Walker *walker;
+            TLB *source = nullptr;
             RequestPtr mainReq;  // req is renamed to main req
             State state;
             State nextState;
@@ -197,6 +200,7 @@ namespace RiscvISA
 
             Request::Flags tlbflags;
             bool waitingForPtwLevel;
+            bool midGStagePending = false;
             int reservedPtwLevel;
             int blockedPtwLevel;
             Addr blockedPtwRead;
@@ -227,7 +231,7 @@ namespace RiscvISA
             {
                 requestors.emplace_back(nullptr, _req, _translation);
             }
-            void initState(ThreadContext *_tc, const RequestPtr &_req,BaseMMU::Mode _mode,
+            void initState(TLB &source, ThreadContext *_tc, const RequestPtr &_req,BaseMMU::Mode _mode,
                            bool _isTiming = false, bool _from_forward_pre_req = false,
                            bool _from_back_pre_req = false);
 
@@ -263,6 +267,8 @@ namespace RiscvISA
             Fault startTwoStageWalk(Addr ppn, Addr vaddr);
             Fault startTwoStageWalkFromTLBNotInG(Addr ppn, Addr vaddr);
             Fault startTwoStageWalkFromTLBInG(Addr ppn, Addr vaddr);
+            bool queueMidGLookup();
+            Fault resumeMidGLookup();
 
             Fault twoStageStepWalk(PacketPtr &write);
             Fault twoStageWalk(PacketPtr &write);
@@ -287,6 +293,8 @@ namespace RiscvISA
 
         struct L2TlbState
         {
+              TLB *source;
+              Tick readyTick;
               RequestPtr req;
               ThreadContext *tc;
 
@@ -300,6 +308,7 @@ namespace RiscvISA
 
         struct MissQueueEntry
         {
+            TLB *source;
             ThreadContext *tc;
             BaseMMU::Translation *translation;
             RequestPtr req;
@@ -330,19 +339,25 @@ namespace RiscvISA
         struct WalkerSenderState : public Packet::SenderState
         {
             WalkerState * senderWalk;
-            WalkerSenderState(WalkerState * _senderWalk) :
-                senderWalk(_senderWalk) {}
+            Addr readAddr = 0;
+            unsigned readSize = 0;
+            std::vector<std::pair<WalkerState *, PacketPtr>> coalescedReads;
+
+            explicit WalkerSenderState(WalkerState *state) : senderWalk(state) {}
         };
+
+        // Outstanding L0 cache-line reads that may accept additional waiters.
+        std::list<WalkerSenderState *> l0ReadGroups;
 
       public:
         // Kick off the state machine.
-        Fault start(Addr ppn, ThreadContext *_tc,
+        Fault start(TLB &source, Addr ppn, ThreadContext *_tc,
                     BaseMMU::Translation *translation, const RequestPtr &req,
                     BaseMMU::Mode mode, bool from_forward_pre_req = false,
                     bool frm_back_pre_req = false, int f_level = 2,
                     bool from_l2tlb = false, Addr asid = 0);
 
-        void doL2TLBHitSchedule(const RequestPtr &req, ThreadContext *tc,
+        void doL2TLBHitSchedule(TLB &source, const RequestPtr &req, ThreadContext *tc,
                                 BaseMMU::Translation *translation,
                                 BaseMMU::Mode mode, Addr paddr,
                                 const TlbEntry &entry, uint8_t translateMode,
@@ -351,7 +366,7 @@ namespace RiscvISA
 
 
 
-        std::pair<bool, Fault> tryCoalesce(ThreadContext *_tc,
+        std::pair<bool, Fault> tryCoalesce(TLB &source, ThreadContext *_tc,
                                            BaseMMU::Translation *translation,
                                            const RequestPtr &req,
                                            BaseMMU::Mode mode, bool from_l2tlb,
@@ -360,14 +375,12 @@ namespace RiscvISA
 
         // Fault perm_check ();
 
-        Fault startFunctional(RequestPtr req, ThreadContext * _tc, Addr &addr,
+        Fault startFunctional(TLB &source, RequestPtr req, ThreadContext * _tc, Addr &addr,
                 unsigned &logBytes, BaseMMU::Mode mode);
         Port &getPort(const std::string &if_name,
                       PortID idx=InvalidPortID) override;
       protected:
-        // The TLB we're supposed to load.
-        TLB * tlb;
-        TLB * l2tlb;
+        TLB *l2tlb = nullptr;
         System * sys;
         PMAChecker * pma;
         PMP * pmp;
@@ -390,6 +403,8 @@ namespace RiscvISA
         bool ptwMissQueueHeadRequeued;
         /** Last tick at which PTW in-flight time accounting was updated. */
         Tick lastPtwMemCycleTick;
+        /** Exact cumulative ticks during which >=1 PTW mem req is in flight. */
+        Tick ptwMemBusyTicks;
         /** Number of PTW memory requests currently in flight. */
         unsigned outstandingPtwMemReqs;
 
@@ -425,6 +440,7 @@ namespace RiscvISA
 
         // Functions for dealing with packets.
         bool recvTimingResp(PacketPtr pkt);
+        void finishWalkerState(WalkerState *senderWalk, PacketPtr response);
         void recvReqRetry();
         bool sendTiming(WalkerState * sendingState, PacketPtr pkt);
         bool usePtwLevelLimitForStart(bool from_forward_pre_req,
@@ -433,24 +449,21 @@ namespace RiscvISA
         bool canStartPtwLevel(int level, bool from_forward_pre_req,
                               bool from_back_pre_req,
                               bool is_prefetch);
-        bool enqueuePtwMiss(ThreadContext *tc, BaseMMU::Translation *translation,
+        bool enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *translation,
                             const RequestPtr &req, BaseMMU::Mode mode, bool front = false);
         bool hasPendingPtwMiss() const
         {
             return !ptwMissQueue.empty() || !ptwMissQueueWaiters.empty();
         }
-        void notifyTlbRefillHint(const TlbEntry &entry, uint8_t translateMode);
+        void notifyTlbRefillHint(const TLB &source, const TlbEntry &entry, uint8_t translateMode);
         void retryPtwMissQueue();
         //bool pre_ptw;
 
       public:
 
-        void setTLB(TLB * _tlb)
-        {
-            tlb = _tlb;
-        }
         void setL2TLB(TLB * _l2tlb)
         {
+            assert(!l2tlb || l2tlb == _l2tlb);
             l2tlb = _l2tlb;
         }
 
@@ -458,7 +471,7 @@ namespace RiscvISA
 
         Walker(const Params &params) :
             ClockedObject(params), port(name() + ".port", this),
-            funcState(this, NULL, NULL, true), stats(this), tlb(NULL),
+            funcState(this, NULL, NULL, true), stats(this),
             sys(params.system),
             pma(params.pma_checker),
             pmp(params.pmp),
@@ -481,6 +494,7 @@ namespace RiscvISA
             processingPtwMissQueueHint(false),
             ptwMissQueueHeadRequeued(false),
             lastPtwMemCycleTick(0),
+            ptwMemBusyTicks(0),
             outstandingPtwMemReqs(0),
             doL2TLBHitEvent([this]{dol2TLBHit();},name())
         {

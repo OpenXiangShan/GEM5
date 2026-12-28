@@ -33,7 +33,7 @@
 - 如果包含 `vsetvli`/`vsetivli`，标志立即清除，但本周期不填充 `toDecode`，整批指令留在 IBuffer 中；下一周期恢复正常发送。
 - 标志按线程维护，并在启动、状态清理和重新初始化时复位，避免一个线程的 flush 恢复延迟影响其他线程。
 
-该规则只改变 flush 后首批指令的 Fetch→Decode 传递路径，不改变 `vsetvli`、`vsetivli` 或 `vsetvl` 的解码、执行、提交或 `waitForVsetvl` 语义。`vsetvl` 按原有路径在执行后重新取指。
+该规则只改变 flush 后首批指令的 Fetch→Decode 传递路径，不改变 `vsetvli`、`vsetivli` 或 `vsetvl` 的解码、执行或提交语义。寄存器型 `vsetvl` 提交后 squash younger instructions，并从下一条指令重新取指。
 
 ## 验证要点
 

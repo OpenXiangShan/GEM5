@@ -108,13 +108,17 @@ class BaseO3CPU(BaseCPU):
     type = 'BaseO3CPU'
     cxx_class = 'gem5::o3::CPU'
     cxx_header = 'cpu/o3/dyn_inst.hh'
+    if buildEnv['GEM5_ENABLE_MATRIX']:
+        matrix_mem_port = RequestPort("Matrix memory timing port")
     cxx_exports = [
         PyBindMethod("addHintDownStream"),
+        PyBindMethod("addFDIPPrefetcher"),
     ]
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._downstream_pf = []
+        self._fdip_prefetcher = None
 
     # Override the normal SimObject::regProbeListeners method and
     # register deferred event handlers.
@@ -123,12 +127,20 @@ class BaseO3CPU(BaseCPU):
         assert len(self._downstream_pf) <= 1
         if len(self._downstream_pf):
             self.getCCObject().addHintDownStream(self._downstream_pf[0].getCCObject())
+        if getattr(self, "_fdip_prefetcher", None) is not None:
+            self.getCCObject().addFDIPPrefetcher(
+                self._fdip_prefetcher.getCCObject())
         self.getCCObject().regProbeListeners()
 
     def add_pf_downstream(self, other_prefetcher):
         if not isinstance(other_prefetcher, SimObject):
             raise TypeError("other_prefetcher must be a SimObject type")
         self._downstream_pf.append(other_prefetcher)
+
+    def add_fdip_prefetcher(self, prefetcher):
+        if not isinstance(prefetcher, SimObject):
+            raise TypeError("prefetcher must be a SimObject type")
+        self._fdip_prefetcher = prefetcher
 
     @classmethod
     def memory_mode(cls):
@@ -193,6 +205,15 @@ class BaseO3CPU(BaseCPU):
     numDQEntries = VectorParam.Unsigned([32, 16, 16], "Number of entries in the dispQue, (Int, Float/Vector, Mem)")
     dispWidth = VectorParam.Unsigned([8, 6, 6], "Each DispQue dispatch width")
 
+    if buildEnv['GEM5_ENABLE_MATRIX']:
+        enableMatrixBackend = Param.Bool(
+            False,
+            "Enable matrix backend timing, AMU shadow admission, and toAMU proxy")
+        enableMatrixMemPort = Param.Bool(
+            False, "Expose and connect the matrix memory timing port")
+        matrixCZeroLoadLatency = Param.Unsigned(
+            256, "CUTE C zero-load CML occupancy cycles")
+
     wbWidth = Param.Unsigned(20, "Writeback width")
     vectorMemCompletionDelay = Param.Cycles(0,
         "Extra delay from vector memory completion to IEW writeback")
@@ -209,7 +230,7 @@ class BaseO3CPU(BaseCPU):
     dipSamplePeriod = Param.Unsigned(1,
         "DIP sampling period in CPU cycles; zero samples every cycle")
 
-    enableTea = Param.Bool(True,
+    enableTea = Param.Bool(False,
         "Enable Timing Event Attribution sampling")
     teaSamplePeriod = Param.Unsigned(1,
         "TEA sampling period in CPU cycles; zero samples every cycle")
@@ -263,6 +284,14 @@ class BaseO3CPU(BaseCPU):
 
     StoreWbStage = Param.Unsigned(4, "Which PipeLine Stage store instruction writeback, 4 means S4")
 
+    if buildEnv['GEM5_ENABLE_MATRIX']:
+        matrixMlsVirtualQueueEntries = Param.Unsigned(
+            8, "Number of matrix MLS virtual queue entries")
+        matrixMlsReplayQueueEntries = Param.Unsigned(
+            8, "Number of matrix MLS replay queue entries")
+        # XSAI registers the TLB wakeup before selecting a replay.
+        matrixMlsReplaySelectLatency = Param.Cycles(
+            1, "CPU cycles from translation wakeup to Matrix replay selection")
     LSQDepCheckShift = Param.Unsigned(0,
             "Number of places to shift addr before check")
     LSQCheckLoads = Param.Bool(True,
@@ -310,6 +339,8 @@ class BaseO3CPU(BaseCPU):
     DcacheSetBits = Param.Unsigned(8, "Dcache set bits for LSQ bank conflict model")
     DcacheSetDivNum = Param.Unsigned(1, "Dcache set div num for LSQ bank conflict model (power of two)")
     EnableLdMissReplay = Param.Bool(True, "Replay Cache missed load instrution from ReplayQueue if True")
+    EnableLdHitUnderCacheBlock = Param.Bool(
+        False, "Allow loads to probe the cache while the D-cache rejects misses")
     EnablePipeNukeCheck = Param.Bool(True, "Replay load if Raw violation is detected in loadPipe if True")
     EnableReplayBasedMDP = Param.Bool(True,
         "Use replay-based mem dependency prediction (loads don't stall in IQ, "
@@ -336,6 +367,8 @@ class BaseO3CPU(BaseCPU):
     numROBEntries = Param.Unsigned(160, "Number of reorder buffer entries")
     CROB_instPerGroup = Param.Unsigned(6, "Max number of inst per group")
     phyregReleaseWidth = Param.Unsigned(6, "Physical register dealloc width")
+    numRABEntries = Param.Unsigned(
+        0, "Single-thread rename mapping capacity; 0 disables the limit")
 
     smtNumFetchingThreads = Param.Unsigned(1, "SMT Number of Fetching Threads")
     smtNumFetchTargetThreads = Param.Unsigned(

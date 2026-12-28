@@ -87,9 +87,6 @@ const int L2L2CheckLevel = 2;
 const int L2L1CheckLevel = 1;
 const int L2L0CheckLevel = 0;
 
-const int L2L1LRU_NUM = 2;
-const int L2L0LRU_NUM = 4;
-
 // L2L3 :L2TLB L3Page
 // L2L2 :L2TLB L2Page
 // L2L1 :L2TLB L1Page
@@ -216,15 +213,14 @@ struct TlbEntry : public Serializable
     uint8_t pteIdx;
     std::array<uint8_t, 8> ppnLow;
 
-    TlbEntryTrie::Handle trieHandle;
+    TlbEntryTrie::Handle trieHandle = nullptr;
 
-    // A sequence number to keep track of LRU.
+    // Compressed L1 lookups prefer the most recently accessed match.
+    // Prefetch buffers evict the least recently accessed entry.
     uint64_t lruSeq;
 
     uint64_t level;
     uint64_t VSlevel;
-
-    Addr index;
 
     bool isSquashed;
 
@@ -252,7 +248,6 @@ struct TlbEntry : public Serializable
           lruSeq(0),
           level(0),
           VSlevel(0),
-          index(0),
           isSquashed(false),
           used(false),
           isPre(false),

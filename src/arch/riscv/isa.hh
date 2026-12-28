@@ -38,11 +38,10 @@
 #include <vector>
 
 #include "arch/generic/isa.hh"
-#include "arch/riscv/insts/matrix.hh"
 #include "arch/riscv/pcstate.hh"
 #include "arch/riscv/types.hh"
 #include "base/types.hh"
-#include "cpu/exec_context.hh"
+#include "config/gem5_enable_matrix.hh"
 
 namespace gem5
 {
@@ -77,28 +76,38 @@ enum class VPUStatus
     DIRTY = 3,
 };
 
+enum class DirtyState : uint8_t { FS, VS };
+
 class ISA : public BaseISA
 {
   protected:
     std::vector<RegVal> miscRegFile;
-    uint32_t matrixTileM = 0;
-    uint32_t matrixTileK = 0;
-    uint32_t matrixTileN = 0;
-    std::vector<int8_t> matrixTileA;
-    std::vector<int8_t> matrixTileB;
-    std::vector<int32_t> matrixAcc;
+    void writeStatus(int misc_reg, RegVal val);
+    static void validateLegacyMatrixCheckpoint(CheckpointIn &cp);
+#if GEM5_ENABLE_MATRIX
+    bool matrixEnabled = false;
     std::vector<RegVal> matrixTokens;
-
-    RegVal &
-    matrixToken(size_t idx);
-
-    const RegVal &
-    matrixToken(size_t idx) const;
+    void resetMatrixState();
+    bool readMatrixMiscReg(int misc_reg, RegVal &val) const;
+    bool writeMatrixMiscReg(int misc_reg, RegVal val);
+    void serializeMatrixState(CheckpointOut &cp) const;
+    void unserializeMatrixState(CheckpointIn &cp);
+#endif
 
   public:
+    Fault checkMemoryAlignment(const RequestPtr &req, Addr addr,
+                               unsigned size, bool is_load) const override;
+
     using Params = RiscvISAParams;
 
     void clear();
+#if GEM5_ENABLE_MATRIX
+    void setMatrixEnabled(bool enable);
+    bool isMatrixEnabled() const { return matrixEnabled; }
+    void resetMatrixToken(RegVal token_idx);
+    void releaseMatrixToken(RegVal token_idx);
+    bool matrixTokenReady(RegVal token_idx, RegVal threshold) const;
+#endif
 
     PCStateBase *
     newPCState(Addr new_inst_addr=0) const override
@@ -112,6 +121,7 @@ class ISA : public BaseISA
     RegVal readMiscReg(int misc_reg);
     void setMiscRegNoEffect(int misc_reg, RegVal val);
     void setMiscReg(int misc_reg, RegVal val);
+    void markStatusDirty(DirtyState state);
 
     RegId flattenRegId(const RegId &regId) const { return regId; }
     int flattenIntIndex(int reg) const { return reg; }
@@ -124,28 +134,12 @@ class ISA : public BaseISA
 
     bool inUserMode() const override;
     void copyRegsFrom(ThreadContext *src) override;
+    void takeOverFrom(ThreadContext *new_tc, ThreadContext *old_tc) override;
 
     void serialize(CheckpointOut &cp) const override;
     void unserialize(CheckpointIn &cp) override;
 
     ISA(const Params &p);
-
-    void resetMatrixState();
-    void matrixSyncReset(uint64_t token_idx);
-    void matrixRelease(uint64_t token_idx);
-    void matrixAcquire(uint64_t token_idx, uint64_t target);
-    void setMatrixTileM(uint64_t value);
-    void setMatrixTileK(uint64_t value);
-    void setMatrixTileN(uint64_t value);
-    uint32_t getMatrixTileM() const { return matrixTileM; }
-    uint32_t getMatrixTileK() const { return matrixTileK; }
-    uint32_t getMatrixTileN() const { return matrixTileN; }
-    Fault matrixLoadA8(ExecContext *xc, Addr base, Addr stride);
-    Fault matrixLoadB8(ExecContext *xc, Addr base, Addr stride);
-    Fault matrixLoadC32(ExecContext *xc, Addr base, Addr stride);
-    Fault matrixStoreC32(ExecContext *xc, Addr base, Addr stride);
-    void matrixZeroAcc();
-    void matrixMMAccWB();
 
     void handleLockedRead(const RequestPtr &req) override;
 

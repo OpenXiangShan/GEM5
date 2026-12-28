@@ -5,26 +5,24 @@ implementation follows the per-slot attribution policy in Figure 3 of
 *Chips Need DIP: Time-Proportional Per-Instruction Cycle Stacks at Dispatch*
 (ASPLOS 2026, DOI 10.1145/3779212.3790139).
 
-DIP and TEA are enabled by default with the single-thread XiangShan
-configuration. DIP defaults off with `--smt`; explicitly enabling it with SMT
-is rejected because its dispatch-slot attribution currently supports one
-thread per CPU:
+DIP, TEA and detailed BPU profiling are off by default. Use
+`--enable-dip`, `--enable-tea` and `--enable-bpu-profiler` independently.
+To enable all three on a single-thread Classic run, use the following command.
 
 ```sh
 build/RISCV/gem5.opt configs/example/kmhv3.py \
-    --generic-rv-cpt=<checkpoint.zstd>
+    --generic-rv-cpt=/path/to/checkpoint.zstd \
+    --enable-dip --enable-tea --enable-bpu-profiler
 ```
 
 Difftest is enabled by default. Configure its reference model with
 `--difftest-ref-so=<reference.so>` or `GCBV_REF_SO`; use `--disable-difftest`
 when running without a reference model.
 
-DIP requires the classic memory system. With Ruby, pass both `--disable-dip`
-and `--disable-tea`, because Ruby does not supply the cache-depth metadata used
-for frontend events.
+DIP and TEA require the classic memory system because Ruby does not
+supply cache-depth metadata. DIP additionally requires a single thread
+per CPU and rejects `--smt`.
 
-Use `--disable-dip` to turn DIP off; `--enable-dip` explicitly turns it on
-for non-SMT runs.
 `--dip-sample-period=N` samples every N active CPU ticks;
 zero and one enumerate every tick. TEA and DIP can run together. DIP also
 preserves fetch cache-line miss metadata when TEA is disabled.
@@ -40,6 +38,9 @@ Each accepted uop tentatively receives one Base slot. Unused slots blocked by
 an instruction belong to the oldest blocked instruction, with the actual
 admission gate recorded as the cause. Upstream ROB and queue reservations and
 physical-register exhaustion retain the blocked rename instruction's identity.
+When the RAB rejects a whole group or its suffix, IEW attributes unused slots
+to the first rejected uop as S_REN once all older ROB residents have dispatched.
+If an older resident stalls at dispatch, its cause takes precedence.
 Empty frontend slots wait for the next admitted uop, whose supplying instruction
 cache/TLB events distinguish a miss from a bubble.
 
@@ -108,7 +109,7 @@ interrupts or claim the paper's BOOM hardware area, storage, or runtime overhead
 | 1 | S_ISB | Issue/dispatch queue capacity or admission bandwidth is blocked |
 | 2 | S_LDQ | Load queue capacity/reservation is blocked |
 | 3 | S_STQ | Store queue capacity/reservation is blocked |
-| 4 | S_REN | Physical register rename is blocked |
+| 4 | S_REN | Insufficient physical registers or RAB backpressure |
 | 5 | S_SER | A serializing instruction cannot enter |
 | 6 | F_BUB | Frontend bubble without an instruction cache/TLB miss event |
 | 7 | F_CTM | The next uop carries an instruction cache/TLB miss event |

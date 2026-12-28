@@ -1,7 +1,9 @@
 #ifndef __CPU_O3_ISSUE_QUEUE_HH__
 #define __CPU_O3_ISSUE_QUEUE_HH__
 
+#include <cassert>
 #include <cstdint>
+#include <iterator>
 #include <list>
 #include <map>
 #include <memory>
@@ -11,12 +13,12 @@
 #include <unordered_set>
 #include <vector>
 
-#include <boost/compute/detail/lru_cache.hpp>
 #include <boost/dynamic_bitset/dynamic_bitset.hpp>
 #include <boost/heap/priority_queue.hpp>
 
 #include "base/statistics.hh"
 #include "base/stats/group.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
@@ -176,8 +178,14 @@ class IssueQue : public SimObject
     // issueport : regfileport : priority
     std::vector<std::vector<std::pair<int, int>>> intRdRfTPI;
     std::vector<std::vector<std::pair<int, int>>> fpRdRfTPI;
+#if GEM5_ENABLE_MATRIX
+    std::vector<std::vector<std::pair<int, int>>> rMiscRdRfTPI;
+#endif
 
     std::vector<std::vector<std::pair<int, int>>> intWrRfTPI;
+#if GEM5_ENABLE_MATRIX
+    std::vector<std::vector<std::pair<int, int>>> rMiscWrRfTPI;
+#endif
 
     std::vector<int64_t> portBusy;
 
@@ -217,6 +225,7 @@ class IssueQue : public SimObject
     EventFunctionWrapper vectorReadyQEvent;
 
     CPU* cpu = nullptr;
+    bool orderedDispatch = false;
     Scheduler* scheduler = nullptr;
     BaseSelector* selector = nullptr;
 
@@ -270,7 +279,8 @@ class IssueQue : public SimObject
     void scheduleVectorReadyQEvent();
     void releaseVectorDelayedReadyQ();
     void issueToFu();
-    void wakeUpDependents(const DynInstPtr& inst, bool speculative);
+    void wakeUpDependents(const DynInstPtr& inst, bool speculative,
+                          bool update_reg_cache = true);
     void selectInst();
     void scheduleInst();
     void addIfReady(const DynInstPtr& inst);
@@ -466,9 +476,67 @@ class Scheduler : public SimObject
     // typePortId : [inst : priority : time]
     std::vector<std::tuple<DynInstPtr, int, uint32_t>> wrRfPortOccupancy;
 
-    struct NullStruct {};
+    /**
+     * The scheduler only caches membership and recency. Physical register
+     * indices are dense, so each register can point directly to its LRU node.
+     * A repeated producer broadcast does not refresh the register. Only an
+     * actual read promotes a resident entry.
+     */
+    class RegCache
+    {
+      private:
+        const unsigned capacity;
+        std::list<unsigned> order;
+        std::vector<std::list<unsigned>::iterator> positions;
 
-    using RegCache = boost::compute::detail::lru_cache<int, NullStruct>;
+      public:
+        explicit RegCache(unsigned entries) : capacity(entries)
+        {
+            assert(capacity > 0);
+        }
+
+        // The iterators, including end(), belong to this instance.
+        RegCache(const RegCache &) = delete;
+        RegCache &operator=(const RegCache &) = delete;
+
+        void
+        init(unsigned num_regs)
+        {
+            assert(order.empty());
+            positions.assign(num_regs, order.end());
+        }
+
+        bool
+        contains(unsigned reg) const
+        {
+            return reg < positions.size() && positions[reg] != order.end();
+        }
+
+        void
+        insert(unsigned reg)
+        {
+            assert(reg < positions.size());
+            if (contains(reg))
+                return;
+
+            if (order.size() == capacity) {
+                // Reuse the evicted node once the cache is full.
+                positions[order.back()] = order.end();
+                order.back() = reg;
+                order.splice(order.begin(), order, std::prev(order.end()));
+            } else {
+                order.push_front(reg);
+            }
+            positions[reg] = order.begin();
+        }
+
+        void
+        touch(unsigned reg)
+        {
+            assert(contains(reg));
+            order.splice(order.begin(), order, positions[reg]);
+        }
+    };
     static constexpr unsigned RegCacheEntries = 28;
 
     // Legacy SMT shares one cache. Strict SpMT statically splits its total

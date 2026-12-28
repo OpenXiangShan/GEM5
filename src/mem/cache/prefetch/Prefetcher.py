@@ -162,6 +162,7 @@ class PrefetcherForwarder(BasePrefetcher):
 
 
 class QueuedPrefetcher(BasePrefetcher):
+    prefetch_tlb = Param.BaseTLB(NULL, "Optional L1 for selected VA producers")
     type = "QueuedPrefetcher"
     abstract = True
     cxx_class = 'gem5::prefetch::Queued'
@@ -259,6 +260,30 @@ class LLDPrefetcher(QueuedPrefetcher):
     immediate_threshold = Param.Unsigned(3, "Load immediate stability threshold")
 
 
+class FDIPPrefetcher(BasePrefetcher):
+    type = 'FDIPPrefetcher'
+    cxx_class = 'gem5::prefetch::FDIPPrefetcher'
+    cxx_header = "mem/cache/prefetch/fdip.hh"
+
+    use_virtual_addresses = True
+    prefetch_on_access = False
+    prefetch_on_pf_hit = False
+    on_read = False
+    on_write = False
+    on_data = False
+    on_inst = False
+    # Total S0->S2 pipeline latency is 1 cycle (next-cycle S1 ITLB) + latency.
+    latency = Param.Unsigned(1, "Cycles from S1 ITLB completion to S2 issue")
+    queue_size = Param.Unsigned(32, "Maximum number of queued FDIP lines")
+    max_prefetch_requests_with_pending_translation = Param.Unsigned(
+        32, "Maximum number of FDIP entries awaiting ITLB translation")
+    # Match KMHv3 RTL PrefetchDepth = 32 FTQ entries ahead of demand fetch.
+    lookahead_entries = Param.Unsigned(32,
+        "Maximum FTQ entries FDIP may run ahead of demand fetch")
+    drop_stale_refill = Param.Bool(True,
+        "Drop returned pure-FDIP fills from squashed generations")
+
+
 class XSStridePrefetcher(QueuedPrefetcher):
     type = 'XSStridePrefetcher'
     cxx_class = 'gem5::prefetch::XSStridePrefetcher'
@@ -339,8 +364,14 @@ class XsStreamPrefetcher(QueuedPrefetcher):
         640,
         "L2 stream lookahead in cache blocks; zero derives from depth << 2"
     )
+    xs_stream_l3_depth = Param.Unsigned(
+        0, "L3 stream lookahead in cache blocks; zero uses eight times the L1 depth"
+    )
     enable_auto_depth = Param.Bool(False, "enable autp depth.")
     enable_l3_stream_pre = Param.Bool(False, "enable l3 stream pre.")
+    allow_cross_region = Param.Bool(
+        False, "Allow a stream prefetch to span multiple target regions per level"
+    )
     strict_active = Param.Bool(
         True,
         "Require neighboring active regions to exceed the active threshold"
@@ -413,7 +444,7 @@ class WorkerPrefetcher(QueuedPrefetcher):
     cxx_header = "mem/cache/prefetch/worker.hh"
 
     on_inst = False
-    on_data = True
+    on_data = False
     on_miss = False
 
     prefetch_on_access = True

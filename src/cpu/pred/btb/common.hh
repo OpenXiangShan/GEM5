@@ -8,6 +8,7 @@
 #include <boost/dynamic_bitset.hpp>
 
 // #include "arch/generic/pcstate.hh"
+#include "arch/riscv/page_size.hh"
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/pred/btb/branch_outcome.hh"
@@ -20,48 +21,13 @@ namespace branch_prediction {
 
 namespace btb_pred {
 
-inline uint8_t
-foldAsidHash16To4(uint16_t asid)
-{
-    return (asid & 0xf) ^ ((asid >> 4) & 0xf) ^
-           ((asid >> 8) & 0xf) ^ ((asid >> 12) & 0xf);
-}
-
+// Prediction blocks are half-width aligned and stay within one page.
 inline Addr
-expandAsidHash(uint8_t asid_hash, unsigned bits)
+predictionBlockEnd(Addr start, Addr width)
 {
-    if (bits == 0) {
-        return 0;
-    }
-
-    Addr expanded = 0;
-    for (unsigned shift = 0; shift < bits; shift += 4) {
-        expanded |= static_cast<Addr>(asid_hash) << shift;
-    }
-    return expanded & mask(bits);
-}
-
-inline Addr
-injectAsidHashIntoTag(Addr base_tag, unsigned tag_bits, uint8_t asid_hash)
-{
-    if (tag_bits == 0) {
-        return 0;
-    }
-
-    const unsigned hash_bits = std::min<unsigned>(4, tag_bits);
-    const Addr hash_mask = mask(hash_bits);
-    return (base_tag ^ (static_cast<Addr>(asid_hash) & hash_mask)) &
-           mask(tag_bits);
-}
-
-inline Addr
-xorAsidHashIntoIndex(Addr base_index, unsigned index_bits, uint8_t asid_hash)
-{
-    if (index_bits == 0) {
-        return 0;
-    }
-
-    return (base_index ^ expandAsidHash(asid_hash, index_bits)) & mask(index_bits);
+    const Addr end = (start + width) & ~mask(floorLog2(width) - 1);
+    const Addr in_page = RiscvISA::PageBytes - start % RiscvISA::PageBytes;
+    return start + std::min(end - start, in_page);
 }
 
 enum EndType
@@ -162,6 +128,7 @@ struct TageInfoForMGSC
     bool tage_pred_conf_mid;
     bool tage_pred_conf_low;
     bool tage_pred_alt_diff;
+    int tage_final_provider_table = -1;
 
     // Addr offset; // retrived from lowest bits of pc
     TageInfoForMGSC()
@@ -183,6 +150,7 @@ struct TageInfoForMGSC
             tage_pred_alt_diff(tage_pred_alt_diff)
     {
     }
+
 };
 
 struct LFSR64
@@ -221,6 +189,15 @@ struct PathHistoryUpdate
     Addr target = 0;
 };
 
+// Which role this FTQ entry had when the predictor issued the pair.
+enum class TwoTakenBlockKind : uint8_t
+{
+    TwoTakenFirst,
+    TwoTakenSecond,
+    OrdinarySecond,
+    None
+};
+
 /**
  * @brief Fetch Stream representing a sequence of instructions with prediction info
  *
@@ -234,7 +211,6 @@ struct PathHistoryUpdate
 struct FetchTarget
 {
     ThreadID tid;
-    uint8_t asidHash;
     Addr startPC;       // start pc of the stream
     bool predTaken;     // whether the FetchTarget has taken branch
     Addr predEndPC;     // predicted stream end pc (fall through pc)
@@ -243,6 +219,8 @@ struct FetchTarget
     bool isHit;          // whether the predicted btb entry is hit
     bool falseHit;       // not used
     std::vector<Addr> predictedBranchPCs;
+    std::vector<Addr> h2pBranchPCs;
+    std::vector<Addr> h2pAllocateBranchPCs;
 
     unsigned predSource;   // source of the prediction(numStage)
     OverrideReason overrideReason; // reason of the override(for profiling)
@@ -262,17 +240,18 @@ struct FetchTarget
     int fetchInstNum;
     int commitInstNum;
     int commitInstBytes;
+    Addr committedEndPC{0}; // Actual next PC of the last retired instruction
     bool isTwoTakenBlock;  // second block enqueued with its first block
     bool isTwoFetchBlock;  // fetched in the same buffer as the previous block
     Tick enqTick;          // when this block entered FTQ
     Tick fetchTick;        // when fetch consumed this block
+    TwoTakenBlockKind twoTakenBlockKind{TwoTakenBlockKind::None};
 
     int s1Source; // which stage the prediction comes from
     int s3Source; // which stage the prediction comes from
 
    FetchTarget()
        : tid(0),
-         asidHash(0),
          startPC(0),
          predTaken(false),
          predEndPC(0),
@@ -357,6 +336,14 @@ struct FetchBlockPrediction
     bool taken = false;
     Addr controlPC = 0;
     Addr target = 0;
+    unsigned controlBytes = 0;
+
+    Addr demandEndPC() const
+    {
+        if (taken && startPC <= controlPC && controlPC < endPC)
+            return controlPC + (controlBytes == 2 ? 2 : 4);
+        return endPC;
+    }
 };
 
 /**
@@ -366,7 +353,6 @@ struct FetchBlockPrediction
 struct HistoryRecoveryContext
 {
     ThreadID tid;
-    uint8_t asidHash;
     Addr startPC;
 
     const std::array<std::shared_ptr<void>, 9> &predMetas;
@@ -377,7 +363,6 @@ struct HistoryRecoveryContext
 
     explicit HistoryRecoveryContext(const FetchTarget &target)
         : tid(target.tid),
-          asidHash(target.asidHash),
           startPC(target.startPC),
           predMetas(target.predMetas),
           history(target.history),
@@ -397,7 +382,6 @@ struct HistoryRecoveryContext
 struct PredictionUpdateContext
 {
     ThreadID tid;
-    uint8_t asidHash;
     Addr startPC;
     Tick predTick;
 
@@ -407,7 +391,6 @@ struct PredictionUpdateContext
 
     explicit PredictionUpdateContext(const FetchTarget &target)
         : tid(target.tid),
-          asidHash(target.asidHash),
           startPC(target.startPC),
           predTick(target.predTick),
           predMetas(target.predMetas),
@@ -488,7 +471,6 @@ struct FullBTBPrediction
     // A completed prediction may be valid even with no branch candidates.
     bool valid{false};
     ThreadID tid;
-    uint8_t asidHash;
     Addr bbStart;
     std::vector<BranchPrediction> btbEntries; // for BTB, only assigned when hit, sorted by inst order
     std::unordered_map<Addr, TageInfoForMGSC> tageInfoForMgscs;
@@ -502,7 +484,6 @@ struct FullBTBPrediction
     int s3Source;
     FullBTBPrediction() :
         tid(0),
-        asidHash(0),
         bbStart(0),
         btbEntries(),
         tageInfoForMgscs(),
@@ -527,9 +508,8 @@ struct FullBTBPrediction
         return getTakenEntry().valid;   // if find a taken entry, return true
     }
 
-    Addr getFallThrough(Addr predictWidth) {
-        // max 64 byte block, 32 byte aligned
-        return (bbStart + predictWidth) & ~mask(floorLog2(predictWidth) - 1);
+    Addr getFallThrough(Addr predictWidth) const {
+        return predictionBlockEnd(bbStart, predictWidth);
     }
 
     Addr getTarget(Addr predictWidth) {

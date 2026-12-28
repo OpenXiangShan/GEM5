@@ -143,6 +143,11 @@ class AbstractController : public ClockedObject, public Consumer, public HasDown
                                WriteMask &mask)
     { panic("functionalRead(Addr,PacketPtr,WriteMask) not implemented"); }
 
+    virtual bool pendingDemandRead(const Addr &, const RequestPtr &)
+    { return false; }
+
+    void recordCoherentWrite(const RequestPtr &req, DataBlock &data,
+                             bool atomic);
     void functionalMemoryRead(PacketPtr);
     //! The return value indicates the number of messages written with the
     //! data from the packet.

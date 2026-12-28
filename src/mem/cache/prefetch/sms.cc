@@ -959,7 +959,7 @@ XSCompositePrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std:
     // Count generated prefetch
     prefetchStats.pfGenerated++;
     Addr page_key = sharedFilterKey(pfi, regionAddress(addr));
-    Addr block_key = sharedFilterKey(pfi, addr);
+    Addr block_key = sharedBlockFilterKey(pfi, addr);
 
     if (ahead_level < 2 && pfPageLRUFilter.contains(page_key)) {
         DPRINTF(XSCompositePrefetcher, "Skip recently L1 prefetched page: %lx\n", regionAddress(addr));
@@ -1071,7 +1071,7 @@ XSCompositePrefetcher::notifyFill(const PacketPtr &pkt)
         ContextID context_id = pkt->req->hasContextId() ?
             pkt->req->contextId() : InvalidContextID;
         pfBlockLRUFilter.insert(
-            contextKey(pkt->req->getVaddr(), context_id), 0);
+            sharedBlockFilterKey(pkt->req->getVaddr(), context_id), 0);
     }
 }
 

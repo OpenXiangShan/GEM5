@@ -48,12 +48,25 @@ class RiscvMMU(BaseMMU):
     cxx_class = 'gem5::RiscvISA::MMU'
     cxx_header = 'arch/riscv/mmu.hh'
 
-    l2_shared = RiscvTLBL2(entry_type="unified")
-
+    l2_shared = Param.RiscvTLB(RiscvTLBL2(entry_type="unified"),
+                               "Shared second-level TLB")
     itb = RiscvTLB(entry_type="instruction",
     next_level=Parent.l2_shared)
-    dtb = RiscvTLB(entry_type="data",
+    dtb = RiscvTLB(entry_type="data", size=48,
                    next_level=Parent.l2_shared, is_dtlb=True)
+    stb = Param.RiscvTLB(
+        RiscvTLB(entry_type="data", size=48,
+                 next_level=Parent.l2_shared, is_dtlb=True,
+                 walker=Parent.dtb.walker),
+        "Optional store L1 TLB")
+    ptb = Param.RiscvTLB(
+        RiscvTLB(entry_type="data", size=48,
+                 next_level=Parent.l2_shared, is_dtlb=True,
+                 walker=Parent.dtb.walker),
+        "Optional prefetch L1 TLB")
+    stb.default.clear_child("walker")
+    ptb.default.clear_child("walker")
+
     pma_checker = Param.PMAChecker(PMAChecker(), "PMA Checker")
     pmp = Param.PMP(PMP(), "Physical Memory Protection Unit")
 

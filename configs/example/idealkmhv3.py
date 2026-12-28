@@ -36,6 +36,7 @@ def setKmhV3IdealParams(args, system):
         #cpu.mmu.dtb.enable_l1_direct_compression = args.enable_l1_direct_compression
         setPtwLevelLimitParams(args, cpu.mmu.itb)
         setPtwLevelLimitParams(args, cpu.mmu.dtb)
+        cpu.mmu.l2_shared.g_mid_lookup_cycles = args.g_mid_lookup_cycles
         cpu.fetchWidth = 32
         cpu.iewToFetchDelay = 2 # for resolved update, should train branch after squash
         cpu.commitToFetchDelay = 4  # maybe we need to change iewToFetchDelay to 4, but now we use commit update bpu
@@ -72,6 +73,7 @@ def setKmhV3IdealParams(args, system):
         cpu.squashWidth = 8
         cpu.phyregReleaseWidth = 8
         configure_kmhv3_rob(cpu, args)
+        cpu.numRABEntries = 352
         cpu.smtBorrowDonorReserveEntries = args.smt_rob_donor_entry
         cpu.smtBorrowBaseReserveEntries = args.smt_rob_base_entry
         cpu.smtBorrowDonorHoldCycles = args.smt_rob_donor_hold_cycles
@@ -127,7 +129,8 @@ def setKmhV3IdealParams(args, system):
             # TAGE table sizes and numWays tunning
             cpu.branchPred.tage.tableSizes = [2048, 2048, 8192, 8192, 8192, 8192, 8192, 2048]
             cpu.branchPred.tage.numWays = [2, 2, 4, 2, 2, 2, 2, 2]
-            cpu.branchPred.microtage.usingS3Pred = True
+            cpu.branchPred.microtage.trainingStage = "Resolve"
+            cpu.branchPred.microtage.usingS3Pred = False
             # Enable 2 Taken on ideal KMHv3 config
             cpu.branchPred.pairtage.enabled = True
             cpu.branchPred.pairtage.enableTwoTaken = True
@@ -135,6 +138,7 @@ def setKmhV3IdealParams(args, system):
         # l1 cache per core
         if args.caches:
             cpu.icache.size = '64kB'
+            cpu.icache.icache_data_bank_bytes = 8
             cpu.dcache.size = '64kB'
             cpu.dcache.tag_load_read_ports = 100
             cpu.dcache.mshrs = 16
@@ -198,6 +202,7 @@ if __name__ == '__m5_main__':
     args.bp_type = 'DecoupledBPUWithBTB'
     args.l2_size = '2MB'
     args.l3_size = '32MB'
+    args.l2_wrapper_prefetch_train = True
     args.l1d_enable_lldp = True
     args.l2_enable_lldp = True
     # Match the memories with the CPUs, based on the options for the test system

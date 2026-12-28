@@ -152,6 +152,7 @@ BaseCPU::BaseCPU(const Params &p, bool is_checker)
       _switchedOut(p.switched_out),
       _cacheLineSize(p.system->cacheLineSize()),
       interrupts(p.interrupts),
+      waitingForInterrupt(p.numThreads, false),
       numThreads(p.numThreads),
       system(p.system),
       previousCycle(0),
@@ -282,9 +283,21 @@ BaseCPU::~BaseCPU()
 }
 
 void
+BaseCPU::waitForInterrupt(ThreadID tid)
+{
+    // Recheck at retirement: an interrupt may arrive after WFI executes.
+    if (!interrupts[tid]->checkWfiWakeup()) {
+        waitingForInterrupt[tid] = true;
+        threadContexts[tid]->suspend();
+    }
+}
+
+void
 BaseCPU::postInterrupt(ThreadID tid, int int_num, int index)
 {
     interrupts[tid]->post(int_num, index);
+    if (waitingForInterrupt[tid] && !interrupts[tid]->checkWfiWakeup())
+        return;
     // Only wake up syscall emulation if it is not waiting on a futex.
     // This is to model the fact that instructions such as ARM SEV
     // should wake up a WFE sleep, but not a futex syscall WAIT.
@@ -592,6 +605,7 @@ BaseCPU::findContext(ThreadContext *tc)
 void
 BaseCPU::activateContext(ThreadID thread_num)
 {
+    waitingForInterrupt[thread_num] = false;
     DPRINTF(Thread, "activate contextId %d\n",
             threadContexts[thread_num]->contextId());
     // Squash enter power gating event while cpu gets activated
@@ -703,6 +717,7 @@ BaseCPU::takeOverFrom(BaseCPU *oldCPU)
         }
     }
 
+    waitingForInterrupt = oldCPU->waitingForInterrupt;
     interrupts = oldCPU->interrupts;
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         interrupts[tid]->setThreadContext(threadContexts[tid]);
@@ -754,6 +769,8 @@ BaseCPU::serialize(CheckpointOut &cp) const
         // Serialize the threads, this is done by the CPU implementation.
         for (ThreadID i = 0; i < numThreads; ++i) {
             ScopedCheckpointSection sec(cp, csprintf("xc.%i", i));
+            const bool wfi_wait = waitingForInterrupt[i];
+            SERIALIZE_SCALAR(wfi_wait);
             interrupts[i]->serialize(cp);
             serializeThread(cp, i);
         }
@@ -771,6 +788,9 @@ BaseCPU::unserialize(CheckpointIn &cp)
         // Unserialize the threads, this is done by the CPU implementation.
         for (ThreadID i = 0; i < numThreads; ++i) {
             ScopedCheckpointSection sec(cp, csprintf("xc.%i", i));
+            bool wfi_wait = false;
+            optParamIn(cp, "wfi_wait", wfi_wait, false);
+            waitingForInterrupt[i] = wfi_wait;
             interrupts[i]->unserialize(cp);
             unserializeThread(cp, i);
         }

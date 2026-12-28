@@ -229,7 +229,7 @@ OptPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<
     }
     InsertPFRequestToBuffer(pf_req);
     // origin prefetch
-    Addr filter_key = sharedFilterKey(pfi, addr);
+    Addr filter_key = sharedBlockFilterKey(pfi, addr);
     if (filter->contains(filter_key)) {
         DPRINTF(OptPrefetcher, "Skip recently prefetched: %lx\n", addr);
         return false;

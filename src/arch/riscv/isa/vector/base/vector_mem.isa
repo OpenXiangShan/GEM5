@@ -55,7 +55,7 @@ def VMemBase(name, Name, ea_code, memacc_code, mem_flags, inst_flags,
         decoder_output  += constructTemplate.subst(iop)
     else:
         header_output   += constructTemplate.subst(iop)
-    decode_block    = decode_template.subst(iop)
+    decode_block    = VMemCheckGroups.subst(iop) + decode_template.subst(iop)
     exec_output     = ''
     if not is_macroop:
         return (header_output, decoder_output, decode_block, exec_output)

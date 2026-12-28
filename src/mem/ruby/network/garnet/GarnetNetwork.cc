@@ -64,6 +64,8 @@ namespace garnet
 GarnetNetwork::GarnetNetwork(const Params &p)
     : Network(p)
 {
+    fatal_if(p.control_msg_size <= 0,
+             "Garnet requires a positive control_msg_size to inject a flit");
     m_num_rows = p.num_rows;
     m_ni_flit_size = p.ni_flit_size;
     m_max_vcs_per_vnet = 0;

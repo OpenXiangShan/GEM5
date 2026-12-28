@@ -141,7 +141,7 @@ void
 UBTB::PredStatistics(const TickedUBTBEntry entry, Addr startAddr)
 {
     if (entry.valid) {
-        Addr mbtb_end = (startAddr + predictWidth) & ~mask(floorLog2(predictWidth) - 1);
+        Addr mbtb_end = predictionBlockEnd(startAddr, predictWidth);
         assert(entry.branch.pc >= startAddr && entry.branch.pc < mbtb_end);
         DPRINTF(UBTB, "UBTB: lookup hit: \n");
         ubtbStats.predHit += 1;
@@ -178,8 +178,7 @@ UBTB::putPCHistory(Addr startAddr, const boost::dynamic_bitset<> &history, std::
     const ThreadID tid = stagePreds.empty() ? 0 : stagePreds.front().tid;
     assert(tid < threadMeta.size());
     threadMeta[tid] = std::make_shared<UBTBMeta>();
-    const uint8_t asidHash = stagePreds.empty() ? 0 : stagePreds.front().asidHash;
-    auto it = lookup(startAddr, tid, asidHash);
+    auto it = lookup(startAddr, tid);
     auto& entry = threadMeta[tid]->hit_entry;
     entry = (it != ubtb.end()) ? *it : TickedUBTBEntry();
 
@@ -202,18 +201,18 @@ UBTB::refreshPredictionMeta(Addr startAddr,
     threadMeta[pred.tid] = std::make_shared<UBTBMeta>();
     auto &meta = threadMeta[pred.tid];
     meta->hit_entry = lookupNoSideEffect(
-        startAddr, pred.tid, pred.asidHash);
+        startAddr, pred.tid);
 }
 
 UBTB::UBTBIter
-UBTB::lookup(Addr startAddr, ThreadID tid, uint8_t asidHash)
+UBTB::lookup(Addr startAddr, ThreadID tid)
 {
     if (startAddr & 0x1) {
         return ubtb.end();  // ignore false hit when lowest bit is 1
     }
 
-    Addr current_tag = getTag(startAddr, asidHash);
-    Addr block_end = (startAddr + predictWidth) & ~mask(floorLog2(predictWidth) - 1);
+    Addr current_tag = getTag(startAddr, tid);
+    Addr block_end = predictionBlockEnd(startAddr, predictWidth);
 
     DPRINTF(UBTB, "UBTB: Doing tag comparison for tag %#lx\n", current_tag);
 
@@ -245,16 +244,14 @@ UBTB::lookup(Addr startAddr, ThreadID tid, uint8_t asidHash)
 }
 
 UBTB::TickedUBTBEntry
-UBTB::lookupNoSideEffect(Addr startAddr, ThreadID tid,
-                         uint8_t asidHash) const
+UBTB::lookupNoSideEffect(Addr startAddr, ThreadID tid) const
 {
     if (startAddr & 0x1) {
         return TickedUBTBEntry();
     }
 
-    Addr current_tag = getTag(startAddr, asidHash);
-    Addr block_end = (startAddr + predictWidth) &
-        ~mask(floorLog2(predictWidth) - 1);
+    Addr current_tag = getTag(startAddr, tid);
+    Addr block_end = predictionBlockEnd(startAddr, predictWidth);
     auto range_begin = ubtb.begin() + partitionBegin(numEntries, tid);
     auto range_end = ubtb.begin() + partitionEnd(numEntries, tid);
     auto it = std::find_if(range_begin, range_end,
@@ -271,7 +268,7 @@ UBTB::lookupNoSideEffect(Addr startAddr, ThreadID tid,
 
 void
 UBTB::replaceOldEntry(UBTBIter oldEntryIter, const BTBEntry &newTakenEntry,
-                      Addr startAddr, uint8_t asidHash)
+                      Addr startAddr, ThreadID tid)
 {
     assert(newTakenEntry.valid);
     TickedUBTBEntry newEntry = TickedUBTBEntry(newTakenEntry, curTick());
@@ -279,7 +276,7 @@ UBTB::replaceOldEntry(UBTBIter oldEntryIter, const BTBEntry &newTakenEntry,
     newEntry.branch.target = newTakenEntry.branch.target;
     newEntry.ctr = 0; // have a bug here:ubtb will accept ctr from mbtb, reset it to 0 at here
     // important: update tag (mbtb and ubtb have different tags, even diffferent tag length)
-    newEntry.tag = getTag(startAddr, asidHash);
+    newEntry.tag = getTag(startAddr, tid);
     *oldEntryIter = newEntry;
 }
 
@@ -301,18 +298,24 @@ UBTB::updateUsingS3Pred(FullBTBPrediction &s3Pred)
     }
     auto startAddr = s3Pred.bbStart;
     const ThreadID tid = s3Pred.tid;
+    const Addr block_end = predictionBlockEnd(startAddr, predictWidth);
     UBTBIter oldEntryIter = lastPred[tid].hit_entry;
+    if (oldEntryIter != ubtb.end() &&
+        (!oldEntryIter->valid ||
+         oldEntryIter->tag != getTag(startAddr, tid) ||
+         oldEntryIter->branch.pc < startAddr ||
+         oldEntryIter->branch.pc >= block_end)) {
+        oldEntryIter = ubtb.end();
+    }
     takenEntry.source = getComponentIdx();
-    updateNewEntry(oldEntryIter, takenEntry, startAddr, tid,
-                   s3Pred.asidHash);
+    updateNewEntry(oldEntryIter, takenEntry, startAddr, tid);
 
 }
 
 
 
 void UBTB::updateNewEntry(UBTBIter oldEntryIter, const BTBEntry &takenEntry,
-                          const Addr startAddr, ThreadID tid,
-                          uint8_t asidHash)
+                          const Addr startAddr, ThreadID tid)
 {
     auto [rangeBegin, rangeEnd] = threadRange(tid);
     //using the FB final taken branch to update uBTB
@@ -356,7 +359,7 @@ void UBTB::updateNewEntry(UBTBIter oldEntryIter, const BTBEntry &takenEntry,
             }
 
             // Replace the entry with the new prediction
-            replaceOldEntry(toBeReplacedIter, takenEntry, startAddr, asidHash);
+            replaceOldEntry(toBeReplacedIter, takenEntry, startAddr, tid);
 
         } else if (oldEntryIter != ubtb.end() && takenEntry.valid) {
             ubtbStats.s1Hits3Taken++;
@@ -367,7 +370,7 @@ void UBTB::updateNewEntry(UBTBIter oldEntryIter, const BTBEntry &takenEntry,
                 updateUCtr(oldEntryIter->uctr, false);
                 if (oldEntryIter->uctr == 0) {
                     // replace the old entry with the new one
-                    replaceOldEntry(oldEntryIter, takenEntry, startAddr, asidHash);
+                    replaceOldEntry(oldEntryIter, takenEntry, startAddr, tid);
                 }
             } else {
                 // S0 and S3 predict the same (brpc and target)
@@ -392,8 +395,8 @@ UBTB::update(
     const bool actualTaken = update.outcome.valid && update.outcome.taken;
     BTBEntry takenEntry = actualTaken ? BTBEntry(actualBranch) : BTBEntry();
     auto startAddr = stream.getRealStartPC();
-    Addr oldtag = getTag(startAddr, stream.asidHash);
-    Addr block_end = (startAddr + predictWidth) & ~mask(floorLog2(predictWidth) - 1);
+    Addr oldtag = getTag(startAddr, stream.tid);
+    Addr block_end = predictionBlockEnd(startAddr, predictWidth);
 
     auto [rangeBegin, rangeEnd] = threadRange(stream.tid);
     UBTBIter oldEntryIter = ubtb.end();
@@ -420,8 +423,7 @@ UBTB::update(
     // Verify uBTB state
     assert(ubtb.size() <= numEntries);
     if (!usingS3Pred) {
-        updateNewEntry(oldEntryIter, takenEntry, startAddr, stream.tid,
-                       stream.asidHash);
+        updateNewEntry(oldEntryIter, takenEntry, startAddr, stream.tid);
     }
 }
 

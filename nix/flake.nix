@@ -2,7 +2,7 @@
   description = "gem5 - a modular platform for computer-system architecture research";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
@@ -13,11 +13,10 @@
           inherit system;
         };
 
-        python = pkgs.python310;
+        python = pkgs.python3;
         pythonPackages = python.pkgs;
 
-        # Create a scons based on python310
-        # pybind used in current version of gem5 need python <= 3.10
+        # Keep scons on the same interpreter as the rest of the build inputs
         scons = pkgs.scons.override {
           python3Packages = pythonPackages;
         };
@@ -118,6 +117,15 @@
 
             # Disable hardening, FORTIFY is causing problem when building debug version without optimization
             hardeningDisable = [ "all" ];
+
+            # gem5 compiles with -Werror. glibc 2.44 raises the defaults of
+            # _POSIX_C_SOURCE and _XOPEN_SOURCE, and translation units that
+            # include standard headers before Python.h then meet CPython's
+            # pyconfig.h redefining both to older values. clang diagnoses that
+            # redefinition, so keep the warning but stop treating it as an
+            # error. gcc does not know this warning name, so the flag is only
+            # valid for this clang shell; the package below does not need it.
+            NIX_CFLAGS_COMPILE = "-Wno-error=macro-redefined";
 
             # Prebuilt NEMU need libstdc++, give it libstdc++
             shellHook = ''

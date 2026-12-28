@@ -239,21 +239,27 @@ def neutralize_mentions(text):
     return re.sub(r"(?<![A-Za-z0-9_@])@(?=[A-Za-z0-9])", "@\u200b", text)
 
 
-def summarize(data, key):
+def deepseek(prompt, content, key, max_tokens=3000):
     payload = {
         "model": "deepseek-flash",
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": content},
         ],
         "stream": False,
         "thinking": {"type": "disabled"},
-        "max_tokens": 3000,
+        "max_tokens": max_tokens,
         "temperature": 0.2,
     }
     print("DeepSeek request 1/1 (no tools, no retries)", flush=True)
-    response = request_json(
+    return request_json(
         "https://api.deepseek.com/chat/completions", key, payload, timeout=180
+    )
+
+
+def summarize(data, key):
+    response = deepseek(
+        SYSTEM_PROMPT, json.dumps(data, ensure_ascii=False), key
     )
     choice = response["choices"][0]
     body = (choice["message"].get("content") or "").strip()

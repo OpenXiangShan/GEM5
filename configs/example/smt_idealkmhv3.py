@@ -49,7 +49,7 @@ def setSharedLSQParams(args, system):
         cpu.branchPred.smtFTQPolicy = 'Partitioned'
 
 
-def setDualFrontendProbeParams(system):
+def setDualFrontendProbeParams(system, *, ruby=False):
     for cpu in system.cpu:
         # Upper-bound probe: predict and start fetching one FTQ target from
         # each SMT thread in the same cycle. Each target creates two I-cache
@@ -64,15 +64,12 @@ def setDualFrontendProbeParams(system):
         # widths from the command line.
         cpu.decodeWidth = 5
         cpu.renameWidth = 5
-        cpu.icache.tag_load_read_ports = 4
-        # Serve clean read hits while icache is blocked (MSHR-exhausted /
-        # downstream backpressure); misses still NAK+retry. Lets B-thread
-        # fetch hits proceed during A's MSHR exhaustion (hit-under-blocked).
-        cpu.icache.hit_under_block = True
-        # Also serve clean read hits on dcache while blocked (MSHR-exhausted /
-        # downstream backpressure); misses still NAK+retry. Same probeHit gate
-        # (clean read, valid+readable) -> safe for dcache reads.
-        cpu.dcache.hit_under_block = True
+        if not ruby:
+            cpu.icache.tag_load_read_ports = 4
+            # Classic lets clean hits proceed under MSHR or downstream
+            # pressure. Ruby schedules both L1s' accesses in CHI.
+            cpu.icache.hit_under_block = True
+            cpu.dcache.hit_under_block = True
 
         # Keep early-predictor training on the existing resolve/commit path.
         # Their per-thread ahead state is preserved while the shared tables
@@ -132,7 +129,7 @@ if __name__ == '__m5_main__':
 
     test_sys = build_xiangshan_system(args)
     setSharedLSQParams(args, test_sys)
-    setDualFrontendProbeParams(test_sys)
+    setDualFrontendProbeParams(test_sys, ruby=args.ruby)
     setTidPartitionedPredictorParams(test_sys)
 
     root = Root(full_system=True, system=test_sys)

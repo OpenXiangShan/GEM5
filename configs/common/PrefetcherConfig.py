@@ -26,6 +26,7 @@ PF_SOURCE_NAMES = [
     "SOpt",
     "DespacitoStream",
     "LLDP",
+    "FDIP",
 ]
 
 
@@ -287,7 +288,7 @@ def _parse_source_pct_table(spec, path):
             raw_source, raw_pct = pair.split('=', 1)
             items.append((raw_source.strip(), raw_pct.strip()))
     elif isinstance(spec, (list, tuple)):
-        if len(spec) == len(PF_SOURCE_NAMES):
+        if len(spec) in (len(PF_SOURCE_NAMES), len(PF_SOURCE_NAMES) - 1):
             for idx, pct in enumerate(spec):
                 table[idx] = _validate_source_pct(pct, f"{path}.{idx}")
             return table
@@ -420,6 +421,40 @@ def _apply_pf_adaptive(prefetcher, cache_level, config):
         adaptive, 'max_source_step', 10, "adaptive.max_source_step")
 
 
+def validate_fdip_options(options, error_fn=fatal, require_caches=False,
+                          is_ruby=False):
+    enable_fdip = getattr(options, 'enable_fdip', False)
+    l1i_hwp = getattr(options, 'l1i_hwp_type', None)
+    fdip_requested = enable_fdip or l1i_hwp == 'FDIPPrefetcher'
+
+    lookahead = getattr(options, 'fdip_lookahead_entries', 32)
+    if lookahead < 0:
+        error_fn(f"--fdip-lookahead-entries must be >= 0 (got {lookahead})")
+
+    if not fdip_requested:
+        return False
+
+    if getattr(options, 'no_pf', False):
+        error_fn(
+            "--enable-fdip / --l1i-hwp-type=FDIPPrefetcher cannot be "
+            "combined with --no-pf"
+        )
+    if enable_fdip and l1i_hwp not in (None, 'FDIPPrefetcher'):
+        error_fn(
+            f"--enable-fdip conflicts with --l1i-hwp-type={l1i_hwp}"
+        )
+    if is_ruby or getattr(options, 'ruby', False):
+        error_fn(
+            "--enable-fdip / --l1i-hwp-type=FDIPPrefetcher is not supported "
+            "with --ruby (classic L1I cache only)"
+        )
+    if require_caches and not getattr(options, 'caches', False):
+        error_fn(
+            "--enable-fdip / --l1i-hwp-type=FDIPPrefetcher requires --caches"
+        )
+    return True
+
+
 def is_pf_buffer_enabled(options):
     # Enabled by default; --disable-pf-buffer is the only CLI override.
     return getattr(options, 'enable_pf_buffer', True)
@@ -435,9 +470,28 @@ def _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled):
     if hasattr(prefetcher, 'queue_filter'):
         prefetcher.queue_filter = not pf_buffer_enabled
 
-def _register_prefetcher_tlb(prefetcher, cpu):
-    if cpu != NULL:
-        prefetcher.registerTLB(cpu.mmu.dtb, cpu.mmu.functional)
+def _set_prefetch_tlb(prefetcher, ptb):
+    if isinstance(prefetcher, QueuedPrefetcher):
+        prefetcher.prefetch_tlb = ptb
+    elif isinstance(prefetcher, MultiPrefetcher):
+        # Multi::addTLB forwards the DTB; each queue owns its PTB parameter.
+        for child in prefetcher.prefetchers:
+            _set_prefetch_tlb(child, ptb)
+
+def _register_prefetcher_tlb(prefetcher, cpu, cache_level):
+    if cpu == NULL:
+        return
+
+    mmu = cpu.mmu
+    if cache_level == 'l1i' and isinstance(prefetcher, FDIPPrefetcher):
+        prefetcher.registerTLB(mmu.itb, mmu.functional)
+        return
+
+    prefetcher.registerTLB(mmu.dtb, mmu.functional)
+
+    ptb = getattr(mmu, 'ptb', NULL)
+    if ptb != NULL:
+        _set_prefetch_tlb(prefetcher, ptb)
 
 def _configure_xs_composite_common(prefetcher, options):
     # Keep only option/profile-dependent overrides here. Stable model defaults
@@ -564,6 +618,8 @@ def _configure_l2_wrapper_prefetcher(prefetcher, prefetcher_name, options,
     if not options.classic_l2:
         _configure_l2_composite(prefetcher, prefetcher_name, options)
         _set_pf_buffer_training_policy(prefetcher, pf_buffer_enabled)
+        if getattr(options, 'l2_wrapper_prefetch_train', False):
+            prefetcher.prefetch_train = True
         if options.l1_to_l2_pf_hint:
             prefetcher.queue_size = 128
             prefetcher.max_prefetch_requests_with_pending_translation = 128
@@ -600,14 +656,6 @@ def create_prefetcher(cpu, cache_level, options):
     _apply_pf_control(prefetcher, pf_control_config)
     _apply_pf_adaptive(prefetcher, cache_level, pf_control_config)
 
-    _register_prefetcher_tlb(prefetcher, cpu)
-
-    if prefetcher_name == 'LLDPrefetcher':
-        prefetcher.use_pf_buffer = False
-        if cache_level == 'l1d':
-            prefetcher.training_cpu = cpu
-        return prefetcher
-
     if prefetcher_name == 'MultiPrefetcher':
         enable_lldp = (
             getattr(options, 'l1d_enable_lldp', False)
@@ -630,6 +678,27 @@ def create_prefetcher(cpu, cache_level, options):
             lldp.training_cpu = training_cpu
             prefetcher.prefetchers = list(prefetcher.prefetchers) + [lldp]
 
+    _register_prefetcher_tlb(prefetcher, cpu, cache_level)
+
+    if prefetcher_name == 'FDIPPrefetcher':
+        if cache_level != 'l1i':
+            fatal(
+                "FDIPPrefetcher is only supported on the L1 instruction "
+                "cache (l1i)"
+            )
+        lookahead = getattr(options, 'fdip_lookahead_entries', 32)
+        if lookahead < 0:
+            fatal(f"--fdip-lookahead-entries must be >= 0 (got {lookahead})")
+        prefetcher.lookahead_entries = lookahead
+        prefetcher.drop_stale_refill = getattr(
+            options, 'fdip_drop_stale_refill', True)
+        return prefetcher
+
+    if prefetcher_name == 'LLDPrefetcher':
+        prefetcher.use_pf_buffer = False
+        if cache_level == 'l1d':
+            prefetcher.training_cpu = cpu
+        return prefetcher
 
     if prefetcher_name == 'XSCompositePrefetcher':
         _configure_xs_composite(prefetcher, options, pf_buffer_enabled)

@@ -56,6 +56,7 @@
 #include "base/refcnt.hh"
 #include "base/trace.hh"
 #include "base/types.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "config/the_isa.hh"
 #include "cpu/checker/cpu.hh"
 #include "cpu/exec_context.hh"
@@ -66,6 +67,11 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/dyn_inst_xsmeta.hh"
 #include "cpu/o3/lsq_unit.hh"
+
+#if GEM5_ENABLE_MATRIX
+#include "cpu/o3/matrix_pipeline.hh"
+
+#endif
 #include "cpu/o3/replay_events.hh"
 #include "cpu/op_class.hh"
 #include "cpu/reg_class.hh"
@@ -237,6 +243,7 @@ class DynInst : public ExecContext, public RefCounted
         PinnedRegsWritten,       /// Pinned registers are written back
         PinnedRegsSquashDone,    /// Regs pinning status updated after squash
         RecoverInst,             /// Is a recover instruction
+        WfiPending,              /// Wait after architectural retirement
         BlockingInst,            /// Is a blocking instruction
         ThreadsyncWait,          /// Is a thread synchronization instruction
         SerializeBefore,         /// Needs to serialize on
@@ -289,6 +296,10 @@ class DynInst : public ExecContext, public RefCounted
     /** The status of this BaseDynInst.  Several bits can be set. */
     std::bitset<NumStatus> status;
 
+#if GEM5_ENABLE_MATRIX
+    MatrixDynInstState matrixState;
+
+#endif
     /* replay type of this instruction */
     std::optional<LdStReplayType> replayType;
     std::bitset<LdStReplayTypeCount> replayFlags;
@@ -298,6 +309,10 @@ class DynInst : public ExecContext, public RefCounted
     bool _hasProducerStorePC = false;
     Addr _producerStorePC = 0;
 
+#if GEM5_ENABLE_MATRIX
+    void initMatrixInstInfo();
+
+#endif
   protected:
     /** The result of the instruction; assumes an instruction can have many
      *  destination registers.
@@ -847,6 +862,72 @@ class DynInst : public ExecContext, public RefCounted
     bool traceIsReturn() const { return traceIsReturnValue; }
     bool traceIsIndirect() const { return traceIsIndirectValue; }
 
+    // Cached hot trace metadata to avoid per-instruction metadata lookups
+    // in Execute, LSQ, and Commit.
+    uint64_t traceRecordIndexValue = 0;
+    Addr traceMetaPCValue = 0;
+    Addr traceCtrlFlowTargetValue = 0;
+    Addr traceFirstLoadAddrValue = 0;
+    Addr traceFirstStoreAddrValue = 0;
+    uint64_t traceFirstLoadValueData = 0;
+    bool traceMetaBoundFlag = false;
+    bool traceMetaValidFlag = false;
+    bool traceMetaCtrlFlowChangeFlag = false;
+    bool traceFirstLoadValueValid = false;
+    uint8_t traceInstTypeRawValue = 11; // TraceInstruction::InstType::UNDEFINED
+    uint8_t traceInstSizeBytesValue = 4;
+
+    void setTraceMetadataCache(uint64_t record_idx, Addr meta_pc,
+                               bool meta_valid, uint8_t inst_type_raw,
+                               uint8_t inst_size_bytes,
+                               bool meta_ctrl_flow_change,
+                               Addr ctrl_flow_target,
+                               Addr first_load_addr, Addr first_store_addr,
+                               bool has_load_val, uint64_t first_load_val)
+    {
+        traceRecordIndexValue = record_idx;
+        traceMetaPCValue = meta_pc;
+        traceCtrlFlowTargetValue = ctrl_flow_target;
+        traceFirstLoadAddrValue = first_load_addr;
+        traceFirstStoreAddrValue = first_store_addr;
+        traceFirstLoadValueData = first_load_val;
+        traceMetaBoundFlag = true;
+        traceMetaValidFlag = meta_valid;
+        traceMetaCtrlFlowChangeFlag = meta_ctrl_flow_change;
+        traceFirstLoadValueValid = has_load_val;
+        traceInstTypeRawValue = inst_type_raw;
+        traceInstSizeBytesValue = inst_size_bytes;
+    }
+
+    void copyTraceMetadataCacheFrom(const DynInst &src)
+    {
+        traceRecordIndexValue = src.traceRecordIndexValue;
+        traceMetaPCValue = src.traceMetaPCValue;
+        traceCtrlFlowTargetValue = src.traceCtrlFlowTargetValue;
+        traceFirstLoadAddrValue = src.traceFirstLoadAddrValue;
+        traceFirstStoreAddrValue = src.traceFirstStoreAddrValue;
+        traceFirstLoadValueData = src.traceFirstLoadValueData;
+        traceMetaBoundFlag = src.traceMetaBoundFlag;
+        traceMetaValidFlag = src.traceMetaValidFlag;
+        traceMetaCtrlFlowChangeFlag = src.traceMetaCtrlFlowChangeFlag;
+        traceFirstLoadValueValid = src.traceFirstLoadValueValid;
+        traceInstTypeRawValue = src.traceInstTypeRawValue;
+        traceInstSizeBytesValue = src.traceInstSizeBytesValue;
+    }
+
+    bool hasTraceMetadata() const { return traceMetaBoundFlag; }
+    bool hasTraceMetaValid() const { return traceMetaValidFlag; }
+    bool hasTraceMetaCtrlFlowChange() const { return traceMetaCtrlFlowChangeFlag; }
+    uint64_t getTraceRecordIndex() const { return traceRecordIndexValue; }
+    Addr getTraceMetaPC() const { return traceMetaPCValue; }
+    uint8_t getTraceInstTypeRaw() const { return traceInstTypeRawValue; }
+    uint8_t getTraceInstSizeBytes() const { return traceInstSizeBytesValue; }
+    Addr getTraceCtrlFlowTarget() const { return traceCtrlFlowTargetValue; }
+    Addr getTraceFirstLoadAddr() const { return traceFirstLoadAddrValue; }
+    Addr getTraceFirstStoreAddr() const { return traceFirstStoreAddrValue; }
+    bool hasTraceFirstLoadValue() const { return traceFirstLoadValueValid; }
+    uint64_t getTraceFirstLoadValue() const { return traceFirstLoadValueData; }
+
     // 标记并查询该动态指令是否对应 trace 流中的最后一条，用于
     // 在 commit 阶段识别“最后一条 trace 指令已提交”，实现自然退出。
     void setLastTraceInst(bool v) { lastTraceInstFlag = v; }
@@ -883,12 +964,16 @@ class DynInst : public ExecContext, public RefCounted
     bool isInteger()      const { return staticInst->isInteger(); }
     bool isFloating()     const { return staticInst->isFloating(); }
     bool isVector()       const { return staticInst->isVector(); }
+#if GEM5_ENABLE_MATRIX
+    bool isMatrixInst()   const { return matrixState.matrixInst.valid; }
+#endif
 
     /** TEA hooks are called only when CPU::getTea() is non-null. */
     void teaSetEvent(TeaEvent::Event event);
     uint16_t teaPSV() const { return teaPsv; }
     std::array<DynInst *, 2> teaFusionMembers() const;
     const DynInst *teaFirstMember() const;
+
     bool isControl()      const
     {
         return traceBranchInfoValid || staticInst->isControl();
@@ -944,8 +1029,6 @@ class DynInst : public ExecContext, public RefCounted
     bool isReadBarrier() const { return staticInst->isReadBarrier(); }
     bool isWriteBarrier() const { return staticInst->isWriteBarrier(); }
     bool isNonSpeculative() const { return staticInst->isNonSpeculative(); }
-    bool isUpdateVsstatusSd() const {return staticInst->isUpdateVsstatusSd(); }
-    bool isUpdateMstatusSd() const {return staticInst->isUpdateMstatusSd(); }
     bool isQuiesce() const { return staticInst->isQuiesce(); }
     bool isUnverifiable() const { return staticInst->isUnverifiable(); }
     bool isSyscall() const { return staticInst->isSyscall(); }
@@ -959,6 +1042,11 @@ class DynInst : public ExecContext, public RefCounted
     bool isHtmStop() const { return staticInst->isHtmStop(); }
     bool isHtmCancel() const { return staticInst->isHtmCancel(); }
     bool isHtmCmd() const { return staticInst->isHtmCmd(); }
+#if GEM5_ENABLE_MATRIX
+    MatrixDynInstState &matrixData() { return matrixState; }
+    const MatrixDynInstState &matrixData() const
+    { return matrixState; }
+#endif
 
     uint64_t
     getHtmTransactionUid() const override
@@ -1075,6 +1163,10 @@ class DynInst : public ExecContext, public RefCounted
 
     /** Returns the number of destination registers. */
     size_t numDestRegs() const { return numDests(); }
+
+    // Destination mappings cached at Rename input, or counted during renaming
+    // when the single-thread RAB has unlimited capacity.
+    unsigned rabMappings = 0;
 
     size_t
     numDestRegs(RegClassType type) const
@@ -1546,6 +1638,9 @@ class DynInst : public ExecContext, public RefCounted
     /** Returns the thread context. */
     gem5::ThreadContext *tcBase() const override { return thread->getTC(); }
 
+    void waitForInterrupt() override { status[WfiPending] = true; }
+    bool wfiPending() const { return status[WfiPending]; }
+
   public:
     /** Is this instruction's memory access strictly ordered? */
     bool strictlyOrdered() const { return instFlags[IsStrictlyOrdered]; }
@@ -1670,6 +1765,15 @@ class DynInst : public ExecContext, public RefCounted
         _destMiscRegVal.push_back(val);
     }
 
+#if GEM5_ENABLE_MATRIX
+    RegVal readMatrixConfig(unsigned index) override;
+    void freezeMatrixConfig();
+    bool stageMatrixRequest(const matrix::CuteRequest &request) override;
+    bool stageMatrixTokenReset(RegVal token_idx) override;
+    bool readStagedMatrixTokenReady(RegVal token_idx, RegVal threshold,
+                                   bool &ready) override;
+
+#endif
     /** Reads a misc. register, including any side-effects the read
      * might have as defined by the architecture.
      */
@@ -1870,8 +1974,8 @@ class DynInst : public ExecContext, public RefCounted
 
     unsigned getInstBytes()
     {
-        RiscvISA::PCState rpc = pc->as<RiscvISA::PCState>();
-        return rpc.compressed() ? 2 : 4;
+        const auto &rpc = pc->as<RiscvISA::PCState>();
+        return rpc.sizeBytes();
     }
 
   protected:
@@ -1917,8 +2021,20 @@ class DynInst : public ExecContext, public RefCounted
     bool vpMisprediction = false;
     bool vpSupported = false;
 
-    bool canLVP(){
-        return isLoad() && !isVector() && !isLoadReserved();
+    bool canLVP() const {
+        if (!isLoad() || isVector() || isLoadReserved()) {
+            return false;
+        }
+        // Native fusion retains the first load's predictor update. Trace
+        // metadata loads can have arbitrary register dependencies.
+        if (!cpu->isTraceMode()) {
+            return true;
+        }
+        if (numDestRegs() != 1) {
+            return false;
+        }
+        const RegId &dst = staticInst->destRegIdx(0);
+        return dst.is(IntRegClass) || dst.is(FloatRegClass);
     }
 };
 

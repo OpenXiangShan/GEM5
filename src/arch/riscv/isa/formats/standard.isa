@@ -334,6 +334,16 @@ def template CSRConstructor {{
     {
         %(set_reg_idx_arr)s;
         %(constructor)s;
+        if (isVectorLengthRead()) {
+            resetOpClass(IntAluOp);
+            flags[IsSerializeAfter] = false;
+            flags[IsNonSpeculative] = false;
+            _numSrcRegs = 0;
+            if (csr == CSR_VL)
+                setSrcRegIdx(_numSrcRegs++, VecRenamedVLReg);
+            return;
+        }
+
         // Apply the CSR policy after the decoder initializes the flags.
         const auto policy = ordering();
         if (policy != Ordering::Serialized) {
@@ -356,7 +366,6 @@ def template CSRExecute {{
         DPRINTF(RiscvMisc, "Executing inst: %s\n", disassemble(0));
 
         %(op_decl)s;
-        %(op_rd)s;
 
         RegVal data, olddata;
         auto lowestAllowedMode = (PrivilegeMode)bits(csr, 9, 8);
@@ -410,6 +419,33 @@ def template CSRExecute {{
             }
             break;
           }
+#if GEM5_ENABLE_MATRIX
+          case CSR_XMCSR:
+          case CSR_XMXRM:
+          case CSR_XMSAT:
+          case CSR_XMFFLAGS:
+          case CSR_XMFRM:
+          case CSR_XMSATEN: {
+            const STATUS status = xc->readMiscReg(MISCREG_STATUS);
+            if (status.ms == 0) {
+                return std::make_shared<IllegalInstFault>(
+                    "Matrix CSR access with MS off", machInst);
+            }
+            if (xc->readMiscReg(MISCREG_VIRMODE)) {
+                STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
+                if (vsstatus.ms == 0) {
+                    return std::make_shared<IllegalInstFault>(
+                        "Matrix CSR access with guest MS off", machInst);
+                }
+                // CSRRW[I] writes even when rs1 or zimm is zero.
+                if (bits(machInst, 13, 12) == 1 || machInst.rs1 != 0) {
+                    vsstatus.ms = 3;
+                    xc->setMiscReg(MISCREG_VSSTATUS, vsstatus);
+                }
+            }
+            break;
+          }
+#endif
           case CSR_SATP: {
             STATUS status = xc->readMiscReg(MISCREG_STATUS);
             HSTATUS hstatus = xc->readMiscReg(MISCREG_HSTATUS);
@@ -468,18 +504,43 @@ def template CSRExecute {{
             break;
         }
 
+        if (isVectorLengthRead()) {
+            Rd = readVectorLength(xc);
+            %(op_wb)s;
+            return NoFault;
+        }
+
+        %(op_rd)s;
         RegIndex effectiveMiscReg = midx;
         RegVal visibleMask = maskVal;
         const bool guestInterruptCsr =
             (csr == CSR_SIE || csr == CSR_SIP) &&
             xc->readMiscReg(MISCREG_VIRMODE) == 1;
 
-        if (guestInterruptCsr) {
+        if (csr == CSR_SSTATUS) {
+            if (xc->readMiscReg(MISCREG_VIRMODE)) {
+                effectiveMiscReg = MISCREG_VSSTATUS;
+                visibleMask = NEMU_SSTATUS_RMASK;
+            }
+#if GEM5_ENABLE_MATRIX
+            if (machInst.matrixEnabled)
+                visibleMask |= NEMU_MSTATUS_WMASK_RV_AME;
+#endif
+        } else if (guestInterruptCsr) {
             effectiveMiscReg =
                 (csr == CSR_SIE) ? MISCREG_VSIE : MISCREG_VSIP;
             visibleMask = SI_MASK;
         } else if (csr == CSR_SIE) {
             visibleMask = SI_MASK & xc->readMiscReg(MISCREG_MIDELEG);
+        }
+
+        // Direct vsstatus and guest sstatus accesses both use VSXLEN.
+        if (effectiveMiscReg == MISCREG_VSSTATUS) {
+            const HSTATUS hstatus = xc->readMiscReg(MISCREG_HSTATUS);
+            if (hstatus.vsxl == 1) {
+                // RV32 exposes SD at bit 31 and hides the saved upper bits.
+                visibleMask = (visibleMask & mask(32)) | (1ULL << 31);
+            }
         }
 
         if (csr == CSR_FCSR) {
@@ -565,6 +626,8 @@ def format ROp(code, *opt_flags) {{
 
 def format MopOp(code) {{
     iop = InstObjParams(name, Name, 'MopOp', code, ['IntAluOp'])
+    # MOP results are zero, so a writable destination can use move elimination.
+    iop.constructor += '\n\tflags[IsMov] = RD != 0;'
     header_output = BasicDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
@@ -663,6 +726,8 @@ def format SystemOp(code, *opt_flags) {{
 
 def format CSROp(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'CSROp', code, opt_flags)
+    if iop.operands.numSrcRegs == 0:
+        iop.padSrcRegIdx(1)
     header_output = BasicDeclare.subst(iop)
     decoder_output = CSRConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)

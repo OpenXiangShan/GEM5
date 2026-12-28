@@ -73,10 +73,13 @@ buildPfControlSourceAdmitPct(const std::vector<int> &values)
         return table;
     }
 
-    panic_if(values.size() != NUM_PF_SOURCES,
+    // Accept legacy 16-entry tables (pre-FDIP) by leaving trailing FDIP at -1.
+    panic_if(values.size() != NUM_PF_SOURCES &&
+             values.size() != NUM_PF_SOURCES - 1,
              "pf_control_source_admit_pcts must be empty or have "
-             "%u entries, got %zu",
-             unsigned(NUM_PF_SOURCES), values.size());
+             "%u (or legacy %u) entries, got %zu",
+             unsigned(NUM_PF_SOURCES), unsigned(NUM_PF_SOURCES - 1),
+             values.size());
 
     for (size_t idx = 0; idx < values.size(); ++idx) {
         const int pct = values[idx];
@@ -165,6 +168,9 @@ Queued::DeferredPacket::startTranslation(BaseTLB *tlb)
     assert(translationRequest != nullptr);
     if (!ongoingTranslation) {
         ongoingTranslation = true;
+        DPRINTFS(HWPrefetch, owner, "VA translation %s vaddr %#x target %s\n",
+                prefetchSourceTypeName(translationRequest->getPFSource()),
+                translationRequest->getVaddr(), tlb->name());
         // Prefetchers only operate in Timing mode
         if (owner->functionalTLB) {
             tlb->translateFunctional(translationRequest, tc, this, BaseMMU::Read);
@@ -236,6 +242,7 @@ Queued::Queued(const QueuedPrefetcherParams &p)
       pfControlWindowCandidatesBySource{},
       pfControlWindowAdmittedBySource{},
       pfControlCurrentAdmitPctBySource{},
+      prefetchTlb(p.prefetch_tlb),
       tlbReqEvent(
           [this]{ processMissingTranslations(queueSize); },
           name()),
@@ -1317,6 +1324,13 @@ Queued::QueuedStats::QueuedStats(statistics::Group *parent)
 }
 
 
+bool
+Queued::usePrefetchTlb(PrefetchSourceType source) const
+{
+    return source == SPht || source == Berti || source == CDP ||
+           source == DespacitoStream;
+}
+
 void
 Queued::processMissingTranslations(unsigned max)
 {
@@ -1327,7 +1341,12 @@ Queued::processMissingTranslations(unsigned max)
         // Increase the iterator first because dp.startTranslation can end up
         // calling finishTranslation, which will erase "it"
         it++;
-        dp.startTranslation(tlb);
+        // Use the producer on the actual VA candidate, not the target cache.
+        // A PA hint never enters this missing-translation queue.
+        BaseTLB *target = prefetchTlb &&
+            usePrefetchTlb(dp.translationRequest->getPFSource()) ?
+            prefetchTlb : tlb;
+        dp.startTranslation(target);
         count += 1;
     }
 }
@@ -1358,8 +1377,8 @@ Queued::translationComplete(DeferredPacket *dp, bool failed)
     }
     if (!in_squash){
         if (!failed) {
-            DPRINTF(HWPrefetch, "%s Translation of vaddr %#x succeeded: "
-                    "paddr %#x \n", tlb->name(),
+            DPRINTF(HWPrefetch, "Translation of vaddr %#x succeeded: "
+                    "paddr %#x \n",
                     it->translationRequest->getVaddr(),
                     it->translationRequest->getPaddr());
             Addr target_paddr = it->translationRequest->getPaddr();
@@ -1379,8 +1398,8 @@ Queued::translationComplete(DeferredPacket *dp, bool failed)
                 addToQueue(pfq, *it);
             }
         } else {
-            DPRINTF(HWPrefetch, "%s Translation of vaddr %#x failed, dropping "
-                    "prefetch request %#x \n", tlb->name(),
+            DPRINTF(HWPrefetch, "Translation of vaddr %#x failed, dropping "
+                    "prefetch request %#x \n",
                     it->translationRequest->getVaddr());
         }
         pfqMissingTranslation.erase(it);

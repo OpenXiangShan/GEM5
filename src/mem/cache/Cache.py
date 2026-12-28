@@ -92,6 +92,10 @@ class BaseCache(ClockedObject):
 
     mshrs = Param.Unsigned("Number of MSHRs (max outstanding requests)")
     demand_mshr_reserve = Param.Unsigned(1, "MSHRs reserved for demand access")
+    demand_fetch_mshrs = Param.Unsigned(0,
+        "Max L1I MSHRs owned by demand fetches (0 disables partitioning)")
+    inst_prefetch_mshrs = Param.Unsigned(0,
+        "Max L1I MSHRs owned by instruction prefetches (0 disables partitioning)")
     tgts_per_mshr = Param.Unsigned("Max number of accesses per MSHR")
     # Per-cycle limit for MSHR arbitration (allocations or target merges).
     # -1 means unlimited (no arbitration limit). Set per cache instance in
@@ -161,6 +165,9 @@ class BaseCache(ClockedObject):
     arch_db = Param.ArchDBer(Parent.any, "Arch DB")
 
     cache_level = Param.Unsigned(0, "Cache level (L1 is 1, L2 is 2, etc.)")
+
+    icache_data_bank_bytes = Param.Unsigned(0,
+        "ICache Data SRAM bank width in bytes; zero disables pair conflicts")
 
     tag_load_read_ports = Param.Unsigned(3, "Total tag read ports for load/prefetcher(in L1 Cache)")
 

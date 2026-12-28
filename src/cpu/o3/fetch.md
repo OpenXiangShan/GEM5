@@ -573,7 +573,7 @@ void fetch(bool &status_change) {
 void performInstructionFetch(ThreadID tid, Addr fetch_addr, bool &status_change) {
     // 主循环: 处理直到fetch宽度或其他限制
     while (numInst < fetchWidth && fetchQueue[tid].size() < fetchQueueSize &&
-           !predictedBranch && !ftqEmpty() && !waitForVsetvl) {
+           !predictedBranch && !ftqEmpty()) {
         
         // 1. 检查内存需求并供给decoder
         stall = checkMemoryNeeds(tid, this_pc, curMacroop);
@@ -633,11 +633,6 @@ DynInstPtr processInstructionDecoding(ThreadID tid, PCStateBase &this_pc,
     
     // 2. 动态指令创建: 调用buildInst()创建DynInst
     DynInstPtr instruction = buildInst(tid, staticInst, curMacroop, this_pc, *next_pc, true);
-    
-    // 3. RISC-V特殊处理: vector配置指令处理
-    if (staticInst->isVectorConfig()) {
-        waitForVsetvl = decoder->stall();
-    }
     
     return instruction;
 }

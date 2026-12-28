@@ -133,7 +133,8 @@ BertiPrefetcher::updateHistoryTable(const PrefetchInfo &pfi)
                 statsBerti.entryEvicts++;
                 evictedDeltas[blk_delta] = evictedDeltas.count(blk_delta) ? evictedDeltas[blk_delta] + 1 : 1;
             }
-            // only when hysteresis is false
+            entry->resetLearningState();
+            entry->hysteresis = false;
             entry->pc = pfi.getPC();
             entry->contextId = context_id;
             entry->history.clear();
@@ -288,7 +289,7 @@ BertiPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vecto
     // buffered prefetch
     InsertPFRequestToBuffer(AddrPriority(addr, prio, src, pfi.trigger_info));
 
-    Addr filter_key = sharedFilterKey(pfi, addr);
+    Addr filter_key = sharedBlockFilterKey(pfi, addr);
     if (filter->contains(filter_key)) {
         DPRINTF(BertiPrefetcher, "Skip recently prefetched: %lx\n", addr);
         return false;

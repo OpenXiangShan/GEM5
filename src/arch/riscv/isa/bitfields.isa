@@ -33,6 +33,7 @@
 // Bitfield definitions.
 //
 
+def bitfield CINST16 <15:0>;
 def bitfield QUADRANT <1:0>;
 def bitfield OPCODE <6:2>;
 

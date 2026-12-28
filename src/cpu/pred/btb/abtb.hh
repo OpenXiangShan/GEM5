@@ -260,13 +260,11 @@ class AheadBTB : public TimedBaseBTBPredictor
         return folded & mask(AbtbHashBits);
     }
 
-    inline Addr getIndex(Addr instPC, uint8_t asidHash, ThreadID tid,
+    inline Addr getIndex(Addr instPC, ThreadID tid,
                          Addr phrHash = 0) const {
         Addr baseIndex = (instPC >> idxShiftAmt) & idxMask;
         baseIndex ^= phrHash & idxMask;
-        Addr index = xorAsidHashIntoIndex(
-            baseIndex, floorLog2(numSets), asidHash);
-        return partitionIndex(index, numSets, tid);
+        return partitionIndex(baseIndex, numSets, tid);
     }
 
     /** Returns the tag bits of a given address.
@@ -275,11 +273,10 @@ class AheadBTB : public TimedBaseBTBPredictor
      *  @param inst_PC The branch's address.
      *  @return Returns the tag bits.
      */
-    inline Addr getTag(Addr instPC, uint8_t asidHash) const {
+    inline Addr getTag(Addr instPC, ThreadID tid) const {
         const unsigned shift = tagShiftAmt -
             (usesTidPartitionedStorage() ? 1 : 0);
-        Addr baseTag = (instPC >> shift) & tagMask;
-        return injectAsidHashIntoTag(baseTag, tagBits, asidHash);
+        return taggedKey(instPC >> shift, tid) & tagMask;
     }
 
     /** Update the 2-bit saturating counter for conditional branches
@@ -432,10 +429,9 @@ class AheadBTB : public TimedBaseBTBPredictor
      *  @return Returns all hit BTB entries.
      */
     std::vector<TickedBTBEntry> lookup(Addr block_pc, ThreadID tid,
-                                       uint8_t asidHash,
                                        Addr indexPhrHash);
     std::vector<TickedBTBEntry> lookupNoSideEffect(
-        Addr block_pc, ThreadID tid, uint8_t asidHash,
+        Addr block_pc, ThreadID tid,
         Addr indexPhrHash) const;
 
     /** Helper function to lookup entries in a single block
@@ -443,10 +439,9 @@ class AheadBTB : public TimedBaseBTBPredictor
      * @return Vector of matching BTB entries
      */
     std::vector<TickedBTBEntry> lookupSingleBlock(Addr block_pc, ThreadID tid,
-                                                  uint8_t asidHash,
                                                   Addr indexPhrHash);
     std::vector<TickedBTBEntry> lookupSingleBlockNoSideEffect(
-        Addr block_pc, ThreadID tid, uint8_t asidHash,
+        Addr block_pc, ThreadID tid,
         Addr indexPhrHash) const;
 
     /** The BTB structure:

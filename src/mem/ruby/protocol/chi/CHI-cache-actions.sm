@@ -45,9 +45,9 @@ action(AllocateTBE_Request, desc="") {
     // reserve a slot for this request
     storTBEs.incrementReserved();
 
-    // Move request to rdy queue
     peek(reqInPort, CHIRequestMsg) {
-      enqueue(reqRdyOutPort, CHIRequestMsg, allocation_latency) {
+      Cycles delay := requestAdmissionDelay(in_msg);
+      enqueue(reqRdyOutPort, CHIRequestMsg, delay) {
         assert(in_msg.addr == address);
         assert(in_msg.is_local_pf == false);
         out_msg := in_msg;
@@ -77,7 +77,8 @@ action(AllocateTBE_Request_WithCredit, desc="") {
   // Move request to rdy queue
   peek(reqInPort, CHIRequestMsg) {
     assert(in_msg.allowRetry == false);
-    enqueue(reqRdyOutPort, CHIRequestMsg, allocation_latency) {
+    Cycles delay := requestAdmissionDelay(in_msg);
+    enqueue(reqRdyOutPort, CHIRequestMsg, delay) {
       assert(in_msg.addr == address);
       out_msg := in_msg;
     }
@@ -266,7 +267,7 @@ action(Initiate_Request, desc="") {
     was_retried := in_msg.allowRetry == false;
   }
   DirEntry dir_entry := getDirEntry(address);
-  copyCacheAndDir(cache_entry, dir_entry, tbe, initial);
+  copyCacheAndDir(cache_entry, dir_entry, tbe, initial, true);
 
   tbe.use_DMT := is_HN && enable_DMT;
   tbe.use_DCT := enable_DCT;
@@ -304,7 +305,7 @@ action(Initiate_Request_Stale, desc="") {
     set_tbe(allocateRequestTBE(address, in_msg));
     was_retried := in_msg.allowRetry == false;
   }
-  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial);
+  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial, false);
 
   // usually we consider data locally invalid on RU states even if we
   // have a copy; so it override it to valid so we can comeback to UD_RU/UC_RU
@@ -324,7 +325,7 @@ action(Initiate_Snoop, desc="") {
   peek(snpRdyPort, CHIRequestMsg) {
     set_tbe(allocateSnoopTBE(address, in_msg));
   }
-  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial);
+  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial, false);
 
   // if we end up with valid data drop it if no entry allocated
   tbe.dataToBeInvalid := is_invalid(cache_entry);
@@ -363,6 +364,9 @@ action(Initiate_Snoop_Hazard, desc="") {
 
 action(RestoreFromHazard, desc="") {
   TBE hazard_tbe := getHazardTBE(tbe);
+  bool invalidating_snoop := (tbe.reqType == CHIRequestType:SnpCleanInvalid) ||
+                             (tbe.reqType == CHIRequestType:SnpUnique) ||
+                             (tbe.reqType == CHIRequestType:SnpUniqueFwd);
 
   // update
   setDataToBeStates(tbe);
@@ -377,16 +381,15 @@ action(RestoreFromHazard, desc="") {
 
   // if the pending request is a WB or Evict then it becomes a stale request
   // if data is no longer in the expected state
-  if (tbe.pendReqType == CHIRequestType:WriteBackFull) {
-    tbe.is_stale := (tbe.dataValid && tbe.dataDirty) == false;
-  } else if (tbe.pendReqType == CHIRequestType:WriteCleanFull) {
-    tbe.is_stale := (tbe.dataValid && tbe.dataDirty) == false;
-  } else if (hazard_tbe.pendReqType == CHIRequestType:WriteEvictFull) {
-    tbe.is_stale := (tbe.dataValid && tbe.dataUnique) == false;
-  } else if (hazard_tbe.pendReqType == CHIRequestType:Evict) {
-    tbe.is_stale := tbe.dataValid == false;
-  } else if (hazard_tbe.pendReqType == CHIRequestType:CleanUnique) {
-    tbe.is_stale := tbe.dataValid == false;
+  if ((tbe.pendReqType == CHIRequestType:WriteBackFull) ||
+      (tbe.pendReqType == CHIRequestType:WriteCleanFull)) {
+    tbe.is_stale := tbe.is_stale || !(tbe.dataValid && tbe.dataDirty);
+  } else if (tbe.pendReqType == CHIRequestType:WriteEvictFull) {
+    tbe.is_stale := tbe.is_stale || !(tbe.dataValid && tbe.dataUnique);
+  } else if ((tbe.pendReqType == CHIRequestType:Evict) ||
+             (tbe.pendReqType == CHIRequestType:CleanUnique)) {
+    // A directory-only requester may already lack local data before the snoop.
+    tbe.is_stale := tbe.is_stale || invalidating_snoop;
   }
 
   // a pending action from the original request may have been stalled during
@@ -406,7 +409,7 @@ action(Initiate_Replacement, desc="") {
     set_tbe(allocateReplacementTBE(address));
     DPRINTF(RubySlicc, "Allocated replacement TBE on new slot %d\n", tbe.storSlot);
   }
-  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial);
+  copyCacheAndDir(cache_entry, getDirEntry(address), tbe, initial, false);
 
   // UD_RU line needs to be written back because the upstream may be in UC state.
   if (initial == State:UD_RU) {
@@ -1485,7 +1488,12 @@ action(Initiate_Replacement_JustDrop, desc="") {
 
 action(Initiate_Replacement_WB_BackInvalidate, desc="") {
   assert(tbe.dataDirty || tbe.dataUnique || tbe.dataMaybeDirtyUpstream);
-  tbe.actions.push(Event:SendSnpCleanInvalid);
+  if (!tbe.dataValid && tbe.dir_ownerExists && tbe.dir_ownerIsExcl) {
+    // Even a clean owner must return the bytes for the pending copyback.
+    tbe.actions.push(Event:SendSnpUniqueRetToSrc);
+  } else {
+    tbe.actions.push(Event:SendSnpCleanInvalid);
+  }
   tbe.actions.push(Event:WriteFEPipe);
   if (is_HN) {
     if (tbe.dataDirty || tbe.dataMaybeDirtyUpstream) {
@@ -2119,6 +2127,7 @@ action(ExpectComp, desc="") {
 action(WriteZero, desc="") {
   tbe.dataBlkValid.fillMask();
   tbe.dataBlk.clear();
+  recordCoherentWrite(tbe.seqReq, tbe.dataBlk, false);
 }
 
 action(Receive_ReqDataResp, desc="") {
@@ -2157,11 +2166,13 @@ action(Receive_ReqDataResp, desc="") {
         tbe.dataBlkValid.clear();
       }
       tbe.dataBlk.copyPartial(in_msg.dataBlk, in_msg.bitMask);
-      if (is_dcache && enable_difftest) {
-        sequencer.checkL1DRefill(tbe.addr, in_msg.dataBlk, in_msg.bitMask);
-      }
       assert(tbe.dataBlkValid.isOverlap(in_msg.bitMask) == false);
       tbe.dataBlkValid.orMask(in_msg.bitMask);
+      // The refill checker compares one complete line, before the CPU
+      // callback can modify it. A data message can contain just one beat.
+      if (is_dcache && enable_difftest && tbe.dataBlkValid.isFull()) {
+        sequencer.checkL1DRefill(tbe.addr, tbe.dataBlk, tbe.dataBlkValid);
+      }
     }
   }
 }
@@ -2448,6 +2459,10 @@ action(UpdateDataState_FromWUDataResp, desc="") {
     peek(datInPort, CHIDataMsg) {
       assert(in_msg.type == CHIDataType:NCBWrData);
       tbe.dataDirty := true;
+      // A forwarding cache only stages the payload for the next level.
+      if (is_HN || !tbe.dataToBeInvalid) {
+        recordCoherentWrite(tbe.seqReq, tbe.dataBlk, false);
+      }
       if (tbe.reqType == CHIRequestType:WriteUniquePtl) {
         // we are just updating any valid data we already had
         tbe.dataValid := tbe.dataValid || (tbe.accSize == blockSize);
@@ -2468,6 +2483,7 @@ action(UpdateDataState_FromADataResp, desc="") {
 
     tbe.oldDataBlk := tbe.dataBlk;
     tbe.dataBlk.atomicPartial(tbe.dataBlk, tbe.atomic_op);
+    recordCoherentWrite(tbe.seqReq, tbe.dataBlk, true);
     tbe.dataBlk.clearAtomicLogEntries();
     tbe.dataDirty := true;
 
@@ -3123,17 +3139,22 @@ action(Send_RespSepData, desc="") {
 action(Send_CompI, desc="") {
   assert(is_valid(tbe));
 
+  bool stale := false;
   if (!isStashReqType(tbe.reqType)) {
-    // Used to ack Evict request
-    assert(tbe.dir_sharers.isElement(tbe.requestor));
-    assert((tbe.dir_ownerExists == false) || (tbe.dir_owner != tbe.requestor));
-
-    tbe.dir_sharers.remove(tbe.requestor);
+    assert(tbe.reqType == CHIRequestType:Evict);
+    assert(!tbe.dir_ownerExists || (tbe.dir_owner != tbe.requestor));
+    // While waiting on our downstream Evict, a snoop can invalidate the
+    // last upstream sharer. Its Evict still needs a completion.
+    stale := !tbe.dir_sharers.isElement(tbe.requestor);
+    if (!stale) {
+      tbe.dir_sharers.remove(tbe.requestor);
+    }
   }
 
   enqueue(rspOutPort, CHIResponseMsg, response_latency) {
     out_msg.addr := address;
     out_msg.type := CHIResponseType:Comp_I;
+    out_msg.stale := stale;
     out_msg.responder := machineID;
     out_msg.Destination.add(tbe.requestor);
     out_msg.txnId := tbe.txnId;
@@ -3198,6 +3219,7 @@ action(Send_CompI_Stale, desc="") {
     out_msg.type := CHIResponseType:Comp_I;
     out_msg.responder := machineID;
     out_msg.Destination.add(tbe.requestor);
+    out_msg.txnId := tbe.txnId;
     out_msg.dbid := tbe.txnId;
     // We don't know if this is a stale writeback or a bug, so flag the
     // reponse so the requestor can make further checks
@@ -3429,7 +3451,9 @@ action(CheckCacheFill, desc="") {
 
   } else if (need_fill && cache.cacheAvail(address)) {
     // don't have a cache block, but there is space to allocate one
-    set_cache_entry(cache.allocate(address, new CacheEntry));
+    set_cache_entry(cache.allocate(address, new CacheEntry, tbe.is_req_tbe,
+                                   isRelease(tbe.reqType),
+                                   tbe.is_local_pf || tbe.is_remote_pf));
     tbe.actions.pushFront(Event:DataArrayWriteOnFill);
     tbe.actions.pushFront(Event:FillPipe);
 
@@ -3655,9 +3679,10 @@ action(Callback_AtomicHit, desc="") {
   DataBlock oldDataBlk;
   oldDataBlk := tbe.dataBlk;
   tbe.dataBlk.atomicPartial(tbe.dataBlk, tbe.atomic_op);
+  recordCoherentWrite(tbe.seqReq, tbe.dataBlk, true);
   tbe.dataBlk.clearAtomicLogEntries();
 
-  sequencer.atomicCallback(tbe.addr, oldDataBlk, false);
+  sequencer.localAtomicCallback(tbe.addr, oldDataBlk);
   DPRINTF(RubySlicc, "Atomic after %s\n", tbe.dataBlk);
   tbe.dataDirty := true;
 }
@@ -3723,9 +3748,10 @@ action(Callback_Miss, desc="") {
     DataBlock oldDataBlk;
     oldDataBlk := tbe.dataBlk;
     tbe.dataBlk.atomicPartial(tbe.dataBlk, tbe.atomic_op);
+    recordCoherentWrite(tbe.seqReq, tbe.dataBlk, true);
     tbe.dataBlk.clearAtomicLogEntries();
 
-    sequencer.atomicCallback(tbe.addr, oldDataBlk, false);
+    sequencer.localAtomicCallback(tbe.addr, oldDataBlk);
     DPRINTF(RubySlicc, "Atomic after %s\n", tbe.dataBlk);
     tbe.dataDirty := true;
   } else if (tbe.dataValid && tbe.dataAMOValid && (tbe.reqType == CHIRequestType:AtomicLoad)) {

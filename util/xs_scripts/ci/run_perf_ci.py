@@ -25,8 +25,13 @@ def run(args):
     profile = resolve_benchmark(
         args.benchmark_type, args.checkpoint_path, args.json_path
     )
+    if args.workload_list:
+        profile = replace(profile, listing=args.workload_list)
     selected = list(workloads(profile, args.specific_benchmarks))
     cmd, extra, env, ref = prepare_command(repo, profile, args)
+    if args.report_simulator_speed:
+        # The last argument is the gem5 configuration script.
+        cmd.insert(-1, str(Path(__file__).resolve().with_name("perf_stat.py")))
     if min(args.distributed_jobs_per_server, args.local_jobs) < 1:
         raise ValueError("parallelism must be positive")
     servers = args.distributed_servers.strip()
@@ -102,6 +107,25 @@ def prepare_command(repo, profile, args):
         a.replace("${GEM5_HOME}", str(repo)).replace("$GEM5_HOME", str(repo))
         for a in shlex.split(args.extra_args)
     ]
+    smt = (
+        profile.mode == "smt"
+        or config.name == "smt_idealkmhv3.py"
+        or "--smt" in extra
+    )
+    ruby = "--ruby" in extra
+    for flag, enabled, supported in (
+        ("--enable-dip", args.enable_dip, not smt and not ruby),
+        ("--enable-tea", args.enable_tea, not ruby),
+        ("--enable-bpu-profiler", args.enable_bpu_profiler, True),
+    ):
+        if not enabled or flag in extra:
+            continue
+        if supported:
+            extra.append(flag)
+        else:
+            reason = "Ruby" if ruby else "SMT"
+            print(f"::warning::Skipping {flag} for {reason}", file=sys.stderr)
+
     env = simulation_env()
     env.update(GEM5_HOME=str(repo), GEM5_BUILD_TYPE=args.build_type)
     for key in CHECKPOINT_ENV:
@@ -157,6 +181,8 @@ def main():
         "distributed-servers",
     ):
         parser.add_argument("--" + flag, default="")
+    for flag in ("--enable-dip", "--enable-tea", "--enable-bpu-profiler"):
+        parser.add_argument(flag, action="store_true")
     parser.add_argument(
         "--check-result", action=argparse.BooleanOptionalAction, default=True
     )
@@ -167,8 +193,14 @@ def main():
         default=int(os.getenv("xsgem5_para_jobs", 63)),
     )
     parser.add_argument("--repo", type=Path, default=Path.cwd())
+    parser.add_argument(
+        "--workload-list",
+        type=Path,
+        help="Run the exact rows in this workload list",
+    )
     parser.add_argument("--archive-root", type=Path, default=ARCHIVES)
     parser.add_argument("--build-type", default="fast")
+    parser.add_argument("--report-simulator-speed", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.set_defaults(**json.loads(os.getenv("PERF_INPUTS", "{}")))
     return run(parser.parse_args())

@@ -68,6 +68,7 @@
 #include "debug/Drain.hh"
 #include "debug/Fetch.hh"
 #include "debug/Hint.hh"
+#include "debug/HWPrefetch.hh"
 #include "debug/HtmCpu.hh"
 #include "debug/LSQ.hh"
 #include "debug/PacketSender.hh"
@@ -90,10 +91,8 @@ LSQ::DcachePort::DcachePort(LSQ *_lsq, CPU *_cpu) :
     RequestPort(_cpu->name() + ".dcache_port"), lsq(_lsq), cpu(_cpu)
 {}
 
-std::list<LSQ::SingleDataRequest*> LSQ::SingleDataRequest::singleList;
-
 void
-LSQ::StoreBufferEntry::reset(ThreadID tid, InstSeqNum seq_num,
+LSQ::StoreBufferEntry::reset(ThreadID tid, InstSeqNum seq_num, Addr store_pc,
                              uint64_t block_vaddr, uint64_t block_paddr,
                              uint64_t offset, uint8_t *datas, uint64_t size,
                              const std::vector<bool> &mask)
@@ -111,6 +110,7 @@ LSQ::StoreBufferEntry::reset(ThreadID tid, InstSeqNum seq_num,
     this->seqNum = seq_num;
     this->blockVaddr = block_vaddr;
     this->blockPaddr = block_paddr;
+    this->storePC = store_pc;
     this->sending = false;
     this->inDcacheMainPipe = false;
     this->replayQueued = false;
@@ -471,7 +471,7 @@ LSQ::LSQStats::LSQStats(statistics::Group *parent, unsigned num_threads)
                "Number of store buffer requests accepted by fake dcache mainpipe"),
       ADD_STAT(dcacheMainPipeStoreBlockedByRefill,
                statistics::units::Count::get(),
-               "Number of store buffer requests blocked by pending refill priority"),
+               "Number of store buffer offers blocked by a refill using the input"),
       ADD_STAT(dcacheMainPipeStoreBlockedBySet,
                statistics::units::Count::get(),
                "Number of store buffer requests blocked by fake dcache mainpipe set conflict"),
@@ -489,10 +489,13 @@ LSQ::LSQStats::LSQStats(statistics::Group *parent, unsigned num_threads)
                "Number of store buffer requests blocked by fake dcache mainpipe tag write"),
       ADD_STAT(dcacheMainPipeRefillBlocked,
                statistics::units::Count::get(),
-               "Number of pending refill requests blocked before fake dcache mainpipe entry"),
+               "Number of failed MainPipe S0 admission attempts by a refill in the skid"),
       ADD_STAT(dcacheMainPipeRefillBlockedByPipeResource,
                statistics::units::Count::get(),
-               "Number of pending refill requests blocked by fake dcache mainpipe resources"),
+               "Number of refill attempts from the skid blocked by MainPipe S0 resources"),
+      ADD_STAT(dcacheMainPipeRefillBlockedBySkid,
+               statistics::units::Cycle::get(),
+               "Cycles with a queued refill waiting for an occupied input skid"),
       ADD_STAT(dcacheMainPipeBlockedByDataConflict,
                statistics::units::Count::get(),
                "Number of fake dcache mainpipe S1 data reads blocked by S4 data writes"),
@@ -645,6 +648,7 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       dcacheBankIndexBits(numBank ? floorLog2(numBank) : 0),
       dcacheSetBankBits(params.DcacheSetBits + dcacheBankIndexBits),
       _enableLdMissReplay(params.EnableLdMissReplay),
+      _enableLdHitUnderCacheBlock(params.EnableLdHitUnderCacheBlock),
       _enablePipeNukeCheck(params.EnablePipeNukeCheck),
       _enableReplayBasedMDP(params.EnableReplayBasedMDP),
       _storeWbStage(params.StoreWbStage),
@@ -907,6 +911,11 @@ LSQ::isDrained() const
         drained = false;
     }
 
+    if (hasDcacheMainPipeWork()) {
+        DPRINTF(Drain, "Not drained, DCache MainPipe work pending.\n");
+        drained = false;
+    }
+
     return drained;
 }
 
@@ -979,8 +988,10 @@ LSQ::tick()
 void
 LSQ::clearAddresses()
 {
+    // Record MainPipe S1 reads and S4 writes before advancing, so LoadPipe
+    // S1 checks the Bank occupancy of the current cycle.
+    snapshotDcacheMainPipeBanksForLoadPipe(dcacheMainPipe);
     advanceDcacheMainPipe();
-    markDcacheMainPipeBusyBanks();
     recentlyloadAddr.clear();
 }
 
@@ -1006,6 +1017,20 @@ LSQ::advanceDcacheMainPipe()
         next_pipe.at(dcacheMainPipeIndex(DcacheMainPipeStage::S3TagWrite));
     auto &next_s4_data_write =
         next_pipe.at(dcacheMainPipeIndex(DcacheMainPipeStage::S4DataWrite));
+
+    // S0 observes the same pre-edge state for all three sources.
+    const DcacheMainPipeSlot *older[] = {
+        &s1_data_read, &s2_data_resp, &s3_tag_write
+    };
+    for (unsigned i = 0; i < dcacheMainPipeS0BusySets.size(); ++i) {
+        const auto &slot = *older[i];
+        auto &set = dcacheMainPipeS0BusySets[i];
+        set.reset();
+        if (slot.valid && !slot.req.isPrefetch())
+            set = slot.req.setKey;
+    }
+    dcacheMainPipeS0TagWrite = s3_tag_write.valid &&
+        s3_tag_write.req.needTagWrite;
 
     // S4 resources are modeled as always ready for now. Keeping the local
     // variable makes later resource backpressure additions contained here.
@@ -1042,9 +1067,10 @@ LSQ::advanceDcacheMainPipe()
         next_s4_data_write = s4_data_write;
     }
 
+    // A prefetch hit completes in S3 and has no work in S4.
     if (s3_tag_write.valid && !s3_can_go) {
         next_s3_tag_write = s3_tag_write;
-    } else if (s3_tag_write.valid) {
+    } else if (s3_tag_write.valid && !s3_tag_write.req.isPrefetch()) {
         next_s4_data_write = s3_tag_write;
     }
 
@@ -1064,18 +1090,28 @@ LSQ::advanceDcacheMainPipe()
         }
     }
 
-    if (!dcacheMainPipeRefillQ.empty()) {
-        const auto &queued_refill = dcacheMainPipeRefillQ.front();
-        if (canEnterDcacheMainPipe(queued_refill, next_pipe)) {
-            next_s1_data_read.valid = true;
-            next_s1_data_read.req = queued_refill;
+    auto &skid = dcacheMainPipeSkid;
+    // RTL in.ready is low for the whole cycle if the skid starts full.
+    if (skid.valid) {
+        if (!dcacheMainPipeRefillQ.empty())
+            ++stats.dcacheMainPipeRefillBlockedBySkid;
+    } else {
+        if (!dcacheMainPipeRefillQ.empty()) {
+            skid = {true, std::move(dcacheMainPipeRefillQ.front())};
             dcacheMainPipeRefillQ.pop();
-            ++stats.dcacheMainPipeRefillEnter;
-        } else {
-            ++stats.dcacheMainPipeRefillBlocked;
-            ++stats.dcacheMainPipeRefillBlockedByPipeResource;
+        } else if (readyDcachePrefetch()) {
+            skid = {true, takeDcachePrefetch()};
+            skid.req.setKey = getDcacheSetKey(skid.req.addr);
         }
     }
+
+    // StoreBuffer is the last source to offer. Draining does not reopen
+    // the input, and a bypass has already used it for this cycle.
+    dcacheMainPipeInputOpen = !skid.valid;
+    // Keep the source for later StoreBuffer offers even if the skid drains.
+    dcacheMainPipeInputUsedByRefill = skid.valid && skid.req.isRefill();
+    if (skid.valid)
+        tryIssueDcacheMainPipeSkid(next_pipe);
 
     dcacheMainPipe = next_pipe;
 }
@@ -1090,35 +1126,6 @@ const LSQ::DcacheMainPipeSlot &
 LSQ::dcacheMainPipeStage(DcacheMainPipeStage stage) const
 {
     return dcacheMainPipe.at(dcacheMainPipeIndex(stage));
-}
-
-bool
-LSQ::willDcacheRefillTagWriteNextCycle() const
-{
-    const auto &s2_data_resp =
-        dcacheMainPipeStage(DcacheMainPipeStage::S2DataResp);
-    const auto &s3_tag_write =
-        dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite);
-    const auto &s4_data_write =
-        dcacheMainPipeStage(DcacheMainPipeStage::S4DataWrite);
-
-    // Keep these readiness rules aligned with advanceDcacheMainPipe().
-    const bool s4_can_go = true;
-    const bool s4_ready = !s4_data_write.valid || s4_can_go;
-    const bool s3_can_go = s4_ready;
-    const bool s3_ready = !s3_tag_write.valid || s3_can_go;
-    const bool s2_can_go = s3_ready;
-
-    const DcacheMainPipeSlot *next_s3 = nullptr;
-    if (s3_tag_write.valid && !s3_can_go) {
-        next_s3 = &s3_tag_write;
-    } else if (s2_data_resp.valid && s2_can_go) {
-        next_s3 = &s2_data_resp;
-    }
-
-    return next_s3 &&
-        next_s3->req.isRefill() &&
-        next_s3->req.needTagWrite;
 }
 
 LSQ::DcacheBankMask
@@ -1203,7 +1210,8 @@ LSQ::makeStoreBufferMainPipeRequest(
 }
 
 void
-LSQ::markDcacheMainPipeBusyBanks()
+LSQ::snapshotDcacheMainPipeBanksForLoadPipe(
+    const DcacheMainPipeBufferedPipe &current)
 {
     for (unsigned div = 0; div < dcacheSetDivNum; ++div) {
         std::fill(bankOccupied.at(div).begin(), bankOccupied.at(div).end(),
@@ -1220,9 +1228,9 @@ LSQ::markDcacheMainPipeBusyBanks()
     };
 
     const auto &s1_data_read =
-        dcacheMainPipeStage(DcacheMainPipeStage::S1DataRead);
+        current.at(dcacheMainPipeIndex(DcacheMainPipeStage::S1DataRead));
     const auto &s4_data_write =
-        dcacheMainPipeStage(DcacheMainPipeStage::S4DataWrite);
+        current.at(dcacheMainPipeIndex(DcacheMainPipeStage::S4DataWrite));
 
     if (s1_data_read.valid && s1_data_read.req.needDataRead) {
         mark_banks(s1_data_read.req, s1_data_read.req.readBanks);
@@ -1269,34 +1277,16 @@ LSQ::hasDcacheMainPipeDataArrayConflict() const
 }
 
 bool
-LSQ::isDcacheMainPipeSetBlocked(uint64_t set_key) const
-{
-    // S4 only models data write resource usage; it does not block S0 tag/meta
-    // reads by same-set conflict.
-    for (unsigned stage = static_cast<unsigned>(DcacheMainPipeStage::S1DataRead);
-         stage <= static_cast<unsigned>(DcacheMainPipeStage::S3TagWrite);
-         ++stage) {
-        const auto &pipe_stage =
-            dcacheMainPipeStage(static_cast<DcacheMainPipeStage>(stage));
-        if (pipe_stage.valid && pipe_stage.req.setKey == set_key) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool
 LSQ::canEnterDcacheMainPipe(
     const DcacheMainPipeRequest &request,
     const DcacheMainPipeBufferedPipe &next_pipe)
 {
-    const bool s0_tag_read_blocked =
-        dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite).valid &&
-        dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite).req.needTagWrite;
     const bool s1_backpressured =
         next_pipe.at(dcacheMainPipeIndex(DcacheMainPipeStage::S1DataRead)).valid;
+    const bool set_blocked = std::find(
+        dcacheMainPipeS0BusySets.begin(), dcacheMainPipeS0BusySets.end(),
+        request.setKey) != dcacheMainPipeS0BusySets.end();
 
-    bool blocked = false;
     if (s1_backpressured) {
         ++stats.dcacheMainPipeBlockedByS1Backpressure;
         if (request.isStoreBuffer()) {
@@ -1304,77 +1294,54 @@ LSQ::canEnterDcacheMainPipe(
         } else if (request.isRefill()) {
             ++stats.dcacheMainPipeRefillBlockedByS1Backpressure;
         }
-        blocked = true;
     }
-    if (s0_tag_read_blocked) {
-        if (request.isStoreBuffer()) {
+    if (request.isStoreBuffer()) {
+        if (dcacheMainPipeS0TagWrite)
             ++stats.dcacheMainPipeStoreBlockedByTagWrite;
-        }
-        blocked = true;
+        if (set_blocked)
+            ++stats.dcacheMainPipeStoreBlockedBySet;
     }
-    if (blocked) {
-        return false;
-    }
-    return !isDcacheMainPipeSetBlocked(request.setKey);
+    return !s1_backpressured && !dcacheMainPipeS0TagWrite && !set_blocked;
 }
 
-bool
-LSQ::canEnterStoreBufferDcacheMainPipe(const StoreBufferEntry &entry)
+void
+LSQ::tryIssueDcacheMainPipeSkid(DcacheMainPipeBufferedPipe &pipe)
 {
-    const auto req = makeStoreBufferMainPipeRequest(entry);
-    const bool s1_backpressured =
-        dcacheMainPipeStage(DcacheMainPipeStage::S1DataRead).valid;
-    const bool s0_tag_read_blocked =
-        dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite).valid &&
-        dcacheMainPipeStage(DcacheMainPipeStage::S3TagWrite).req.needTagWrite;
-
-    if (!dcacheMainPipeRefillQ.empty()) {
-        if (s1_backpressured) {
-            ++stats.dcacheMainPipeStoreBlockedByS1Backpressure;
+    auto &skid = dcacheMainPipeSkid;
+    const auto &req = skid.req;
+    assert(skid.valid && !dcacheMainPipeInputOpen);
+    if (!canEnterDcacheMainPipe(req, pipe)) {
+        if (req.isRefill()) {
+            ++stats.dcacheMainPipeRefillBlocked;
+            ++stats.dcacheMainPipeRefillBlockedByPipeResource;
         }
-        if (s0_tag_read_blocked) {
-            ++stats.dcacheMainPipeStoreBlockedByTagWrite;
-        }
-        ++stats.dcacheMainPipeStoreBlockedByRefill;
-        return false;
+        return;
     }
 
-    bool blocked = false;
-    if (s1_backpressured) {
-        ++stats.dcacheMainPipeBlockedByS1Backpressure;
-        ++stats.dcacheMainPipeStoreBlockedByS1Backpressure;
-        blocked = true;
-    }
-    if (s0_tag_read_blocked) {
-        ++stats.dcacheMainPipeStoreBlockedByTagWrite;
-        blocked = true;
-    }
-    if (isDcacheMainPipeSetBlocked(req.setKey)) {
-        ++stats.dcacheMainPipeStoreBlockedBySet;
-        blocked = true;
-    }
-    if (blocked) {
-        return false;
-    }
+    if (req.isRefill())
+        ++stats.dcacheMainPipeRefillEnter;
+    else if (req.isStoreBuffer())
+        ++stats.dcacheMainPipeStoreEnter;
 
-    return true;
+    if (req.isPrefetch())
+        DPRINTF(HWPrefetch, "MainPipe S0 accepted %#x\n", req.addr);
+
+    auto &s1 = pipe.at(dcacheMainPipeIndex(DcacheMainPipeStage::S1DataRead));
+    s1 = std::exchange(skid, {});
 }
 
 void
 LSQ::enterStoreBufferDcacheMainPipe(StoreBufferEntry &entry, PacketPtr data_pkt)
 {
-    const auto req = makeStoreBufferMainPipeRequest(
+    assert(dcacheMainPipeInputOpen && !dcacheMainPipeSkid.valid);
+    dcacheMainPipeInputOpen = false;
+    dcacheMainPipeSkid = {true, makeStoreBufferMainPipeRequest(
         entry,
         [this, data_pkt](Tick tick) {
             return issueSbufferPacketFromDcacheMainPipe(data_pkt, tick);
-        });
-    auto &s1_data_read =
-        dcacheMainPipeStage(DcacheMainPipeStage::S1DataRead);
-    assert(!s1_data_read.valid);
-    s1_data_read.valid = true;
-    s1_data_read.req = req;
+        })};
     entry.inDcacheMainPipe = true;
-    ++stats.dcacheMainPipeStoreEnter;
+    tryIssueDcacheMainPipeSkid(dcacheMainPipe);
 }
 
 unsigned
@@ -1466,6 +1433,30 @@ LSQ::notifyDcacheRefill(
             addr, need_data_read, std::move(on_complete)));
     cpu->wakeCPU();
     cpu->activityThisCycle();
+}
+
+bool
+LSQ::readyDcachePrefetch() const
+{
+    return dcachePrefetchReady && !cpu->switchedOut() &&
+        cpu->drainState() == DrainState::Running && dcachePrefetchReady();
+}
+
+bool
+LSQ::hasDcacheMainPipeWork() const
+{
+    return !dcacheMainPipeRefillQ.empty() || dcacheMainPipeSkid.valid ||
+        std::any_of(dcacheMainPipe.begin(), dcacheMainPipe.end(),
+                    [](const auto &slot) { return slot.valid; });
+}
+
+void
+LSQ::setDcachePrefetchSource(
+    std::function<bool()> ready, std::function<DcacheMainPipeRequest()> take)
+{
+    panic_if(dcachePrefetchReady, "LSQ already has an L1D prefetch source");
+    dcachePrefetchReady = std::move(ready);
+    takeDcachePrefetch = std::move(take);
 }
 
 unsigned
@@ -1986,7 +1977,9 @@ LSQ::sbufferEnterDcacheMainPipe(PacketPtr data_pkt)
     assert(!request->sbuffer_entry->sending);
     assert(!request->sbuffer_entry->inDcacheMainPipe);
 
-    if (!canEnterStoreBufferDcacheMainPipe(*request->sbuffer_entry)) {
+    if (!dcacheMainPipeInputOpen) {
+        if (dcacheMainPipeInputUsedByRefill)
+            ++stats.dcacheMainPipeStoreBlockedByRefill;
         lastSbufferSendBlockedByMainPipe = true;
         ++stats.sbufferDcacheReqBlocked[request->sbuffer_entry->tid];
         ++stats.sbufferDcacheReqBlockedByMainPipe[
@@ -2314,10 +2307,7 @@ LSQ::recvReqRetry()
     iewStage->cacheUnblocked();
     cacheBlocked(false);
 
-    if (!retryReplayStoreBuffer()) {
-        retryBlockedStoreBuffer();
-    }
-
+    // StoreBuffer retries at writeback, after this cycle's input arbitration.
     for (ThreadID tid : *activeThreads) {
         thread[tid].recvRetry();
     }
@@ -3262,7 +3252,8 @@ LSQ::numStoresToSbuffer(ThreadID tid)
 bool
 LSQ::willWB()
 {
-    if (!dcacheMainPipeRefillQ.empty()) {
+    if (dcacheMainPipeSkid.valid || readyDcachePrefetch() ||
+        !dcacheMainPipeRefillQ.empty()) {
         return true;
     }
     for (const auto &stage : dcacheMainPipe) {
@@ -3365,6 +3356,14 @@ LSQ::dumpStoreBuffer(ThreadID tid) const
 bool
 LSQ::isMisaligned(const DynInstPtr& inst, Addr vaddr, int size)
 {
+    // Trace-driven records represent already-retired non-faulting memory ops
+    // (including AArch64/x86 unaligned 1..16B accesses). Do not inject fake
+    // RISC-V alignment faults; LSQ::pushRequest handles cross-line splits via
+    // SplitDataRequest natively.
+    if (cpu && cpu->isTraceMode()) {
+        return false;
+    }
+
     auto code = inst->isLoad() ? RiscvISA::ExceptionCode::LOAD_ADDR_MISALIGNED
                                               : RiscvISA::ExceptionCode::STORE_ADDR_MISALIGNED;
     if (!inst->isVector() && size > 1 &&
@@ -3374,6 +3373,10 @@ LSQ::isMisaligned(const DynInstPtr& inst, Addr vaddr, int size)
             if (fusedInst->correctMisalign(vaddr)) {
                 return false;
             }
+        } else if (size <= 8 && !inst->isAtomic() &&
+                   !inst->isLoadReserved() && !inst->isStoreConditional()) {
+            // Translation supplies the memory attributes needed to reject MMIO.
+            return false;
         }
         DPRINTF(LSQUnit, "[sn:%lld] misaligned: size: %u, Addr: %#lx, code: %d\n",
                 inst->seqNum, size, vaddr, code);
@@ -3503,20 +3506,31 @@ LSQ::SingleDataRequest::SingleDataRequest(
     LSQRequest(port, inst, isLoad, addr, size, flags_, data, res,
                 std::move(amo_op)) {
     port->numSingleRequest++;
-    singleList.push_back(this);
     assert(port->numSingleRequest <= 500);
 }
 
 LSQ::SingleDataRequest::~SingleDataRequest(){
     assert(_port.numSingleRequest > 0);
     _port.numSingleRequest--;
-    singleList.remove(this);
+}
+
+Fault
+LSQ::LSQRequest::checkMisalignedDeviceAccess(const RequestPtr &req) const
+{
+    if (_inst->isVector() || _size <= 1 || _addr % _size == 0)
+        return NoFault;
+
+    return _inst->tcBase()->getIsaPtr()->checkMemoryAlignment(
+        req, _addr, _size, isLoad());
 }
 
 void
-LSQ::SingleDataRequest::finish(const Fault &fault, const RequestPtr &request,
-        gem5::ThreadContext* tc, BaseMMU::Mode mode)
+LSQ::SingleDataRequest::finish(const Fault &translation_fault,
+                               const RequestPtr &request,
+                               gem5::ThreadContext* tc, BaseMMU::Mode mode)
 {
+    const Fault fault = translation_fault != NoFault ?
+        translation_fault : checkMisalignedDeviceAccess(request);
     _fault.push_back(fault);
     numInTranslationFragments = 0;
     numTranslatedFragments = 1;
@@ -3582,7 +3596,7 @@ LSQ::SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
     int i;
     for (i = 0; i < _reqs.size() && _reqs[i] != req; i++);
     assert(i < _reqs.size());
-    _fault[i] = fault;
+    _fault[i] = fault != NoFault ? fault : checkMisalignedDeviceAccess(req);
 
     numInTranslationFragments--;
     numTranslatedFragments++;
@@ -3600,7 +3614,8 @@ LSQ::SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
             _inst->translationCompleted(true);
 
             for (i = 0; i < _fault.size() && _fault[i] == NoFault; i++);
-            if (i > 0) {
+            // Only vectors can access the prefix before a faulting fragment.
+            if (i == _fault.size() || (i > 0 && _inst->isVector())) {
                 _inst->physEffAddr = LSQRequest::req()->getPaddr();
                 _inst->memReqFlags = _mainReq->getFlags();
                 if (_mainReq->isCondSwap()) {
@@ -3616,7 +3631,7 @@ LSQ::SplitDataRequest::finish(const Fault &fault, const RequestPtr &req,
                   setState(State::PartialFault);
                 }
             } else {
-                _inst->fault = _fault[0];
+                _inst->fault = _fault[i];
                 setState(State::Fault);
             }
         }
@@ -3757,10 +3772,12 @@ void
 LSQ::SbufferRequest::addReq(Addr blockVaddr, Addr blockPaddr, const std::vector<bool> byteEnable)
 {
     assert(sbuffer_entry);
+    // Keep the original store VA and PC for L2 prefetch training.
     auto req = std::make_shared<Request>(
-        blockPaddr, _port.cacheLineSize(), Request::Flags(),
-        cpu->dataRequestorId());
-    req->setContext(cpu->getContext(_port.lsqID)->contextId());
+        blockVaddr, _port.cacheLineSize(), Request::Flags(),
+        cpu->dataRequestorId(), sbuffer_entry->storePC,
+        cpu->getContext(_port.lsqID)->contextId());
+    req->setPaddr(blockPaddr);
     req->setReqInstSeqNum(sbuffer_entry->seqNum);
     req->setByteEnable(byteEnable);
 

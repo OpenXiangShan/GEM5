@@ -144,6 +144,8 @@ class CustomMesh(SimpleTopology):
         # and the mesh router
         node_router = self._Router(router_id = len(self._routers),
                                     latency = 0)
+        if self._rnf_ext_routing_latency is not None:
+            node_router.ext_routing_latency = self._rnf_ext_routing_latency
         self._routers.append(node_router)
 
         # connect node_router <-> mesh router
@@ -227,6 +229,11 @@ class CustomMesh(SimpleTopology):
         self._IntLink = IntLink
         self._ExtLink = ExtLink
         self._Router = Router
+        # SimpleNetwork models output routing separately from link traversal.
+        self._rnf_ext_routing_latency = (
+            getattr(options, 'rnf_ext_routing_latency', None)
+            if options.network == 'simple' else None
+        )
 
         if hasattr(options, 'router_link_latency'):
             self._router_link_latency = options.router_link_latency

@@ -1,0 +1,18 @@
+name: gem5 H SPEC06 Performance Test (0.3c)
+
+on:
+  push:
+    branches: [ xs-dev ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  perf_test:
+    uses: ./.github/workflows/gem5-perf-template.yml
+    with:
+      config_path: configs/example/kmhv3.py
+      benchmark_type: "spec06-gcc16-rv64gcb-h-0.3c"
+      export_perf_metrics: ${{ github.event_name == 'push' && github.ref == 'refs/heads/xs-dev' }}

@@ -50,7 +50,9 @@
 #include "debug/RubyResourceStalls.hh"
 #include "debug/RubyStats.hh"
 #include "mem/cache/replacement_policies/weighted_lru_rp.hh"
+#include "mem/cache/replacement_policies/xs_drrip_rp.hh"
 #include "mem/ruby/protocol/AccessPermission.hh"
+#include "mem/ruby/structures/XSMicroArchAdapter.hh"
 #include "mem/ruby/system/RubySystem.hh"
 
 namespace gem5
@@ -69,13 +71,14 @@ operator<<(std::ostream& out, const CacheMemory& obj)
 
 CacheMemory::CacheMemory(const Params &p)
     : SimObject(p),
+    xsReplacement(dynamic_cast<replacement_policy::XSDRRIP*>(p.replacement_policy)),
     dataArray(p.dataArrayBanks, p.dataAccessLatency,
               p.start_index_bit, p.ruby_system),
     tagArray(p.tagArrayBanks, p.tagAccessLatency,
              p.start_index_bit, p.ruby_system),
     atomicALUArray(p.atomicALUs, p.atomicLatency *
              p.ruby_system->clockPeriod()),
-    cacheMemoryStats(this)
+    xsAdapter(p.xs_adapter), cacheMemoryStats(this)
 {
     m_level = p.level;
     m_cache_size = p.size;
@@ -282,6 +285,28 @@ CacheMemory::cacheAvail(Addr address) const
 AbstractCacheEntry*
 CacheMemory::allocate(Addr address, AbstractCacheEntry *entry)
 {
+    installEntry(address, entry);
+    m_replacementPolicy_ptr->reset(entry->replacementData);
+    return entry;
+}
+
+AbstractCacheEntry*
+CacheMemory::allocate(Addr address, AbstractCacheEntry *entry,
+                      bool request, bool release, bool prefetch)
+{
+    if (!xsReplacement)
+        return allocate(address, entry);
+
+    installEntry(address, entry);
+    const auto access = request ? xsReplacement->classify(release, prefetch) :
+                                  replacement_policy::XSDRRIP::Access::Unknown;
+    xsReplacement->reset(entry->replacementData, access);
+    return entry;
+}
+
+void
+CacheMemory::installEntry(Addr address, AbstractCacheEntry *entry)
+{
     assert(address == makeLineAddress(address));
     assert(!isTagPresent(address));
     assert(cacheAvail(address));
@@ -309,12 +334,7 @@ CacheMemory::allocate(Addr address, AbstractCacheEntry *entry)
             set[i]->setPosition(cacheSet, i);
             set[i]->replacementData = replacement_data[cacheSet][i];
             set[i]->setLastAccess(curTick());
-
-            // Call reset function here to set initial value for different
-            // replacement policies.
-            m_replacementPolicy_ptr->reset(entry->replacementData);
-
-            return entry;
+            return;
         }
     }
     panic("Allocate didn't find an available entry");
@@ -374,6 +394,22 @@ CacheMemory::lookup(Addr address) const
 }
 
 // Sets the most recently used bit for a cache block
+void
+CacheMemory::touchTransaction(AbstractCacheEntry *entry, bool normal_request,
+                              bool release, bool prefetch)
+{
+    if (xsReplacement) {
+        // Snoop, stale writeback and victim processing are not new accesses.
+        if (normal_request) {
+            xsReplacement->touch(entry->replacementData,
+                                 xsReplacement->classify(release, prefetch));
+            entry->setLastAccess(curTick());
+        }
+    } else if (!prefetch) {
+        setMRU(entry);
+    }
+}
+
 void
 CacheMemory::setMRU(Addr address)
 {
@@ -632,6 +668,9 @@ CacheMemoryStats::CacheMemoryStats(statistics::Group *parent)
 void
 CacheMemory::recordRequestType(CacheRequestType requestType, Addr addr)
 {
+    if (xsAdapter)
+        xsAdapter->observe(requestType, addr >> floorLog2(m_block_size));
+
     DPRINTF(RubyStats, "Recorded statistic: %s\n",
             CacheRequestType_to_string(requestType));
     switch(requestType) {
@@ -664,6 +703,13 @@ CacheMemory::recordRequestType(CacheRequestType requestType, Addr addr)
         warn("CacheMemory access_type not found: %s",
              CacheRequestType_to_string(requestType));
     }
+}
+
+Cycles
+CacheMemory::xsDemandIssueDelay(Addr addr)
+{
+    return xsAdapter ? xsAdapter->acceptDemand(addr >> floorLog2(m_block_size))
+                     : Cycles(0);
 }
 
 bool

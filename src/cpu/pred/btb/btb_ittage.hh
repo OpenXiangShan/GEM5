@@ -131,22 +131,21 @@ class BTBITTAGE : public TimedBaseBTBPredictor
   private:
 
     // return provided
-    void lookupHelper(Addr stream_start, std::vector<BranchPrediction> &btbEntries, ThreadID tid, uint8_t asidHash);
+    void lookupHelper(Addr stream_start, std::vector<BranchPrediction> &btbEntries, ThreadID tid);
 
     // use blockPC
-    Addr getTageIndex(Addr pc, int table, uint8_t asidHash = 0,
+    Addr getTageIndex(Addr pc, int table,
                       ThreadID tid = 0);
 
     // use blockPC (uint64_t version for performance)
-    Addr getTageIndex(Addr pc, int table, uint64_t foldedHist,
-                      uint8_t asidHash = 0, ThreadID tid = 0);
+    Addr getTageIndex(Addr pc, int table, uint64_t foldedHist, ThreadID tid);
 
     // use blockPC
-    Addr getTageTag(Addr pc, int table, uint8_t asidHash = 0);
+    Addr getTageTag(Addr pc, int table, ThreadID tid = 0);
 
     // use blockPC (uint64_t version for performance)
     Addr getTageTag(Addr pc, int table, uint64_t foldedHist, uint64_t altFoldedHist,
-                    uint8_t asidHash = 0);
+                    ThreadID tid = 0);
 
     Addr getOffset(Addr pc) {
         return (pc & (blockSize - 1)) >> 1;
@@ -254,33 +253,14 @@ class BTBITTAGE : public TimedBaseBTBPredictor
 
     IttageStats ittageStats;
 
-    typedef struct TageMeta
+    struct TageMeta
     {
         std::unordered_map<Addr, TagePrediction> preds;
         bitset usefulMask;
-        std::vector<PathFoldedHist> tagFoldedHist;
-        std::vector<PathFoldedHist> altTagFoldedHist;
-        std::vector<PathFoldedHist> indexFoldedHist;
-        TageMeta(std::unordered_map<Addr, TagePrediction> preds, bitset usefulMask,
-                 std::vector<PathFoldedHist> tagFoldedHist, std::vector<PathFoldedHist> altTagFoldedHist,
-                 std::vector<PathFoldedHist> indexFoldedHist)
-            : preds(preds),
-              usefulMask(usefulMask),
-              tagFoldedHist(tagFoldedHist),
-              altTagFoldedHist(altTagFoldedHist),
-              indexFoldedHist(indexFoldedHist)
-        {
-        }
-        TageMeta() {}
-        TageMeta(const TageMeta &other)
-        {
-            preds = other.preds;
-            usefulMask = other.usefulMask;
-            tagFoldedHist = other.tagFoldedHist;
-            altTagFoldedHist = other.altTagFoldedHist;
-            indexFoldedHist = other.indexFoldedHist;
-        }
-    } TageMeta;
+        std::vector<FoldedHistSnapshot> tagFoldedHist;
+        std::vector<FoldedHistSnapshot> altTagFoldedHist;
+        std::vector<FoldedHistSnapshot> indexFoldedHist;
+    };
 
     std::vector<std::shared_ptr<TageMeta>> threadMeta;
     ThreadID predictorTid(const std::vector<FullBTBPrediction> &stagePreds) const;

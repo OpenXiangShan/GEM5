@@ -55,6 +55,14 @@ FoldedHistBase::recover(const FoldedHistBase &other)
     _folded = other._folded;
 }
 
+void
+FoldedHistBase::recover(FoldedHistSnapshot snapshot)
+{
+    const auto folded = snapshot.get();
+    assert((folded >> foldedLen) == 0);
+    _folded = folded;
+}
+
 /**
  * Verify that folded history matches with what would be computed from GHR.
  *
@@ -288,13 +296,12 @@ TageFoldedHist::update(const boost::dynamic_bitset<> &history, int shamt,
 }
 
 void
-TageFoldedHist::recover(const TageFoldedHist &other)
+TageFoldedHist::recover(FoldedHistSnapshot snapshot)
 {
-    assert(historyType == other.historyType);
     if (isPathBased()) {
-        pathHist.recover(other.pathHist);
+        pathHist.recover(snapshot);
     } else {
-        directionHist.recover(other.directionHist);
+        directionHist.recover(snapshot);
     }
 }
 

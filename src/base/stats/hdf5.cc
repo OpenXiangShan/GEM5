@@ -51,8 +51,8 @@ namespace gem5
 template<typename T>
 bool emptyStrings(const T &labels)
 {
-    for (const auto &s : labels) {
-        if (!s.empty())
+    for (size_t i = 0; i < labels.size(); ++i) {
+        if (!labels[i].empty())
             return false;
     }
     return true;
@@ -171,13 +171,13 @@ Hdf5::visit(const Vector2dInfo &info)
 
     if (dumpCount == 0) {
         if (!info.subnames.empty() && !emptyStrings(info.subnames))
-            addMetaData(data_set, "subnames", info.subnames);
+            addMetaData(data_set, "subnames", info.subnames.values());
 
         if (!info.y_subnames.empty() && !emptyStrings(info.y_subnames))
-            addMetaData(data_set, "y_subnames", info.y_subnames);
+            addMetaData(data_set, "y_subnames", info.y_subnames.values());
 
         if (!info.subdescs.empty() && !emptyStrings(info.subdescs))
-            addMetaData(data_set, "subdescs", info.subdescs);
+            addMetaData(data_set, "subdescs", info.subdescs.values());
     }
 }
 
@@ -211,10 +211,10 @@ Hdf5::appendVectorInfo(const VectorInfo &info)
 
     if (dumpCount == 0) {
         if (!info.subnames.empty() && !emptyStrings(info.subnames))
-            addMetaData(data_set, "subnames", info.subnames);
+            addMetaData(data_set, "subnames", info.subnames.values());
 
         if (!info.subdescs.empty() && !emptyStrings(info.subdescs))
-            addMetaData(data_set, "subdescs", info.subdescs);
+            addMetaData(data_set, "subdescs", info.subdescs.values());
     }
 
     return data_set;

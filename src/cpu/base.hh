@@ -299,8 +299,11 @@ class BaseCPU : public ClockedObject
 
   protected:
     std::vector<BaseInterrupts*> interrupts;
+    std::vector<bool> waitingForInterrupt;
 
   public:
+    void waitForInterrupt(ThreadID tid);
+
     BaseInterrupts *
     getInterruptController(ThreadID tid)
     {

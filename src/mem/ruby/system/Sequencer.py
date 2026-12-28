@@ -145,6 +145,14 @@ class RubySequencer(RubyPort):
         self.pio_response_port = piobus.mem_side_ports
 
 
+class XSSequencer(RubySequencer):
+    type = "XSSequencer"
+    cxx_class = "gem5::ruby::XSSequencer"
+    cxx_header = "mem/ruby/system/XSSequencer.hh"
+    refill_hint_queue = Param.MessageBuffer(NULL, "L1D inbound data queue for early wakeup")
+    refill_bus_hold_cycles = Param.Cycles(5, "CPU cycles to hold the refill data bus after completion")
+
+
 class RubyHTMSequencer(RubySequencer):
     type = "RubyHTMSequencer"
     cxx_class = "gem5::ruby::HTMSequencer"

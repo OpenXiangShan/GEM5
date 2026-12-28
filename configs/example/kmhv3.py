@@ -31,14 +31,20 @@ def setPtwLevelLimitParams(args, tlb):
     tlb.walker.ptw_level3_limit = args.ptw_level3_limit
     tlb.walker.ptw_miss_queue_size = args.ptw_miss_queue_size
 
-def setKmhV3Params(args, system):
+
+def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
     for cpu in system.cpu:
 
         # fetch (idealfetch not care)
         cpu.mmu.itb.enable_l1_direct_compression = args.enable_l1_direct_compression
         cpu.mmu.dtb.enable_l1_direct_compression = args.enable_l1_direct_compression
+        if cpu.mmu.stb != NULL:
+            cpu.mmu.stb.enable_l1_direct_compression = args.enable_l1_direct_compression
+        if cpu.mmu.ptb != NULL:
+            cpu.mmu.ptb.enable_l1_direct_compression = args.enable_l1_direct_compression
         setPtwLevelLimitParams(args, cpu.mmu.itb)
         setPtwLevelLimitParams(args, cpu.mmu.dtb)
+        cpu.mmu.l2_shared.g_mid_lookup_cycles = args.g_mid_lookup_cycles
         cpu.fetchWidth = 32
         cpu.iewToFetchDelay = 4 # for resolved update, should train branch after squash
         cpu.commitToFetchDelay = 4
@@ -69,7 +75,7 @@ def setKmhV3Params(args, system):
         if args.enable_spmt:
             cpu.scheduler = KMHV3SpMTScheduler()
         else:
-            cpu.scheduler = KMHV3Scheduler()
+            cpu.scheduler = scheduler_cls()
 
         cpu.scheduler.disableAllRegArb()
         for iq in cpu.scheduler.IQs:
@@ -110,6 +116,7 @@ def setKmhV3Params(args, system):
         cpu.squashWidth = 8
         cpu.phyregReleaseWidth = 8
         configure_kmhv3_rob(cpu, args)
+        cpu.numRABEntries = 352
         cpu.robWalkPolicy = args.rob_walk_policy
 
         if args.enable_value_prediction:
@@ -148,6 +155,8 @@ def setKmhV3Params(args, system):
             cpu.branchPred.ftq_size = 64
             cpu.branchPred.fsq_size = 64
 
+            cpu.branchPred.enable_h2p_table = True
+
             if args.btb_tage_upper_bound:
                 cpu.branchPred.tage = BTBTAGEUpperBound(
                     usePathHashHistory=True)
@@ -159,7 +168,8 @@ def setKmhV3Params(args, system):
             cpu.branchPred.ubtb.enabled = True
             cpu.branchPred.abtb.enabled = True
             cpu.branchPred.microtage.enabled = True
-            cpu.branchPred.microtage.usingS3Pred = True
+            cpu.branchPred.microtage.trainingStage = "Resolve"
+            cpu.branchPred.microtage.usingS3Pred = False
             cpu.branchPred.mbtb.enabled = True
             cpu.branchPred.tage.enabled = True
             cpu.branchPred.ittage.enabled = True
@@ -176,13 +186,23 @@ def setKmhV3Params(args, system):
         # l1 cache per core
         if args.caches:
             cpu.icache.size = '64kB'
+            cpu.icache.icache_data_bank_bytes = 8
             cpu.dcache.size = '64kB'
             cpu.dcache.tag_load_read_ports = 100
             cpu.dcache.mshrs = 16
+            # Let the cache distinguish read hits from blocked read misses.
+            cpu.EnableLdHitUnderCacheBlock = True
+            cpu.dcache.hit_under_block = True
             cpu.dcache.do_fast_writeline = True
             cpu.dcache.simulate_dcache_refill = True
             cpu.dcache.prefetch_can_offload = False
             set_lsq_bank_conflict_cache_params(cpu, system)
+            prefetcher = cpu.dcache.prefetcher
+            if isinstance(prefetcher, XSCompositePrefetcher):
+                stream = prefetcher.xsstream
+                if args.l3cache:
+                    stream.enable_l3_stream_pre = True
+                    stream.xs_stream_l3_depth = 960
 
     # l2 caches
     if args.l2cache:
@@ -197,8 +217,8 @@ def setKmhV3Params(args, system):
                 system.l2_caches[i].replacement_policy = XSDRRIPRP(mode=2, num_sets=4096)
             else:
                 l2_wrapper = system.l2_wrappers[i]
-                l2_wrapper.data_sram_banks = 1
-                l2_wrapper.dir_sram_banks = 1
+                l2_wrapper.data_sram_banks = 2
+                l2_wrapper.dir_sram_banks = 2
                 l2_wrapper.pipe_dir_write_stage = 3
                 l2_wrapper.dir_read_bypass = False
                 for j in range(args.l2_slices):
@@ -227,7 +247,8 @@ def setKmhV3Params(args, system):
         system.l3.prefetch_can_offload = False
         system.l3.num_slices = 4
 
-if __name__ == '__m5_main__':
+
+def main(set_params=setKmhV3Params):
     FutureClass = None
 
     args = xiangshan_system_init()
@@ -240,6 +261,7 @@ if __name__ == '__m5_main__':
     args.l2_size = '2MB'
     args.l3_size = '32MB'
     args.kmh_align = True   # align prefetcher in RTL, spec06 decrease 1 score
+    args.l2_wrapper_prefetch_train = True
     args.cdp_use_dynamic_degree = False
     args.cdp_accuracy_threshold = 0.05
     args.cdp_use_accuracy_dependent_alignment = False
@@ -251,11 +273,16 @@ if __name__ == '__m5_main__':
     test_sys = build_xiangshan_system(args)
     if args.raw_cpt and args.generic_rv_cpt and os.path.basename(args.generic_rv_cpt) == "linux.bin":
         configure_xiangshan_linux_workload(test_sys, args)
-    # Set ideal parameters here with the highest priority, over command-line arguments
-    setKmhV3Params(args, test_sys)
+    set_params(args, test_sys)
 
     root = Root(full_system=True, system=test_sys)
     if maybe_handle_solver_runtime(root, args):
         sys.exit(0)
 
     Simulation.run_vanilla(args, root, test_sys, FutureClass)
+    # Keep the configured system accessible in the gem5 -i console.
+    return args, root, test_sys
+
+
+if __name__ == '__m5_main__':
+    args, root, test_sys = main()
