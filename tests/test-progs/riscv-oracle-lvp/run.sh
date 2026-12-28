@@ -351,3 +351,43 @@ for key in ("VPpredicted", "VPcorrected"):
                             if (p := line.split()) and p[0] == "system.cpu.valuePred." + key)
 print("Held-out stride maps passed with an unseen PC and a single-slice benchmark")
 PY
+
+for mode in perfect_context context_change perfect_stride; do
+    name=context
+    if [[ $mode == perfect_stride ]]; then name=stride; fi
+    "${prefix}gcc" -nostdlib -static -fno-pic -march=rv64gc -mabi=lp64d \
+        -Wl,-Ttext=0x80000000,--build-id=none,--no-relax \
+        "tests/test-progs/riscv-oracle-lvp/$name.S" -o "$out/$name.elf"
+    "${prefix}objcopy" -O binary "$out/$name.elf" "$out/$name.bin"
+    "$gem5" --outdir="$out/$mode" configs/example/kmhv3.py \
+        --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+        --difftest-ref-so="$ref" --oracle-lvp --oracle-lvp-classes="$mode" \
+        --warmup-insts-no-switch=512 --oracle-lvp-window-size=128 --raw-cpt --generic-rv-cpt="$out/$name.bin" \
+        --maxinsts=50000 > "$out/$mode.log" 2>&1 || { tail -40 "$out/$mode.log"; exit 1; }
+    grep -q 'because m5_exit instruction encountered' "$out/$mode.log"
+done
+python3 - "$out" <<'PY'
+import csv
+from pathlib import Path
+import sys
+
+for mode in ("perfect_context", "context_change", "perfect_stride"):
+    path = Path(sys.argv[1]) / mode
+    with (path / "oracle_lvp_successor.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert sum(int(r["issued"]) for r in rows if r["kind"] == "base") == 8
+    for row in rows:
+        skip = mode == "context_change" and row["kind"] == "same"
+        assert int(row["issued"]) == (0 if skip else int(row["hits"]))
+    changes = [r for r in rows if r["kind"] == "change"]
+    assert len(changes) == (4 if mode == "perfect_stride" else 3)
+    assert sum(int(r["trials"]) - int(r["hits"]) for r in changes) == (
+        2 if mode == "perfect_stride" else 1)
+    assert min(int(r["hits"]) for r in changes) > 350
+    roi = (path / "stats.txt").read_text().split("Begin Simulation Statistics")[-1]
+    stats = {p[0]: p[1] for line in roi.splitlines() if len(p := line.split()) >= 2}
+    for key in ("VPpredicted", "VPcorrected"):
+        assert sum(int(r["issued"]) for r in rows) == int(stats["system.cpu.valuePred." + key])
+    assert int(stats["system.cpu.commit.squashDueToValuePrediction"]) == 0
+print("Perfect confidence passed for stride, context and context changes")
+PY

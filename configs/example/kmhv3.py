@@ -148,7 +148,7 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         if deferred and (stride or not pc_windows or not args.warmup_insts_no_switch
                          or args.warmup_insts_no_switch < 0):
             m5.util.fatal("Deferred PC windows need a PC map and positive warmup length")
-        if stride:
+        if stride or classes in ("perfect_stride", "perfect_context", "context_change"):
             deferred = bool(args.warmup_insts_no_switch and args.warmup_insts_no_switch > 0)
         if getattr(args, "oracle_lvp_sample", False):
             if (args.num_cpus != 1 or args.smt or args.enable_spmt or

@@ -13,6 +13,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/load_pattern_sampler.hh"
 #include "cpu/o3/stride_window_sampler.hh"
+#include "cpu/o3/successor_sampler.hh"
 #include "sim/system.hh"
 
 namespace gem5::o3
@@ -84,7 +85,15 @@ OracleLVP::OracleLVP(const Params &p)
       oracleStats(this)
 {
     fatal_if(sampleOnly && !p.classes.empty(), "Sampling cannot issue Oracle values");
-    if (p.classes == "constant_stride") {
+    if (p.classes == "perfect_stride" || p.classes == "perfect_context" ||
+        p.classes == "context_change") {
+        fatal_if(!p.windowPCs.empty() || !p.pcWindows.empty(),
+                 "Successor prediction does not use PC maps");
+        auto model = std::make_unique<SuccessorSampler>(
+            p.classes, p.windowSize, p.pcWindowWarmup);
+        successor = model.get();
+        sampler = std::move(model);
+    } else if (p.classes == "constant_stride") {
         sampler = std::make_unique<StrideWindowSampler>(
             p.windowSize, p.pcWindowWarmup, p.windowPCs, p.pcWindows);
     } else if (p.classes == "selective_constant") {
@@ -264,6 +273,8 @@ OracleLVP::step(const DynInstPtr &inst, InstSeqNum seq)
             if (last == lastCommitted.end() || last->second != entry.value)
                 return;
         }
+        if (successor)
+            successor->bind(pc, inst->vpRecord.get(), entry.value);
         if (sampler && !sampler->selected(inst->vpRecord.get()))
             return;
         if (!sampler)
@@ -304,13 +315,18 @@ OracleLVP::rewind(InstSeqNum through, bool reset)
     if (sampleOnly)
         return;
     if (reset) {
+        if (successor)
+            successor->clearPending();
         trace.clear();
         bound = diverged = serializing = 0;
         syncRegs = syncMemory = true;
         return;
     }
-    while (bound && trace[bound - 1].seq > through)
+    while (bound && trace[bound - 1].seq > through) {
         --bound;
+        if (successor && trace[bound].predicted)
+            successor->release(trace[bound].pc);
+    }
     if (diverged > through)
         diverged = 0;
     if (serializing > through)
@@ -323,6 +339,8 @@ OracleLVP::commitInstruction(const valuepred::VPCommitInfo &info)
     fatal_if(diverged && info.seqNo >= diverged,
              "OracleLVP lost the architectural path at sn=%llu", diverged);
     while (bound && trace.front().seq <= info.seqNo) {
+        if (successor && trace.front().predicted)
+            successor->release(trace.front().pc);
         trace.pop_front();
         --bound;
     }

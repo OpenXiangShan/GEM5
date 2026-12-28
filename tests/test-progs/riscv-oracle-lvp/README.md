@@ -105,3 +105,22 @@ Unlisted PCs keep Constant 512 and have stride disabled.
 
 A held-out map excludes the evaluation slice. It can still use other
 slices of the same input, so the result measures cross-slice transfer.
+
+### Perfect confidence experiments
+
+Use `--oracle-lvp --oracle-lvp-classes=perfect_context --oracle-lvp-window-size=128`
+with a positive `--warmup-insts-no-switch` shorter than the run (or zero for
+no warmup). All three modes prioritize the W512 constant Oracle and use it
+alone during warmup. Once the per-PC committed window fills, perfect_context
+looks up the most recent successor of the last pair within the window.
+It recursively applies the same table once per outstanding instance plus
+one, abstaining on missing pairs. context_change additionally rejects final
+candidates equal to the last committed value. perfect_stride always uses
+two committed values and a nonzero delta, ignoring the window parameter.
+Outstanding counts track the bound NEMU prefix and are checked at retirement.
+NEMU gates candidates on exact equality. This assumes perfect confidence.
+
+In `oracle_lvp_successor.csv`, base counts constant Oracle issues (hits
+include any Oracle corrections). For same/change, trials count available
+candidates before filtering, hits count exact matches, and issued counts
+accepted predictions. Sum issued across all rows to check VPpredicted.

@@ -1000,7 +1000,7 @@ def xiangshan_system_init(*, smt=False):
                         type=float, default=0.95,
                         help="Minimum window score for pattern membership (0, 1]")
     parser.add_argument("--oracle-lvp-classes", default=None,
-                        help="Comma-separated Oracle patterns, last_value, selective_constant, or constant_stride")
+                        help="Comma-separated Oracle patterns, last_value, selective_constant, constant_stride, perfect_stride, perfect_context, or context_change")
     parser.add_argument(
         "--oracle-lvp-pc-windows", metavar="PATH",
         help="JSON PC-to-window map or directory of maps. selective_constant "
