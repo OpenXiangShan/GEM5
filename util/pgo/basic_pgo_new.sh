@@ -55,13 +55,18 @@ baiyang=/nfs/home/luchao/ddr_project/review/baiyang/final/bundle
 export GIT_CONFIG_COUNT=1
 export GIT_CONFIG_KEY_0=safe.directory
 export GIT_CONFIG_VALUE_0="$baiyang/YuQuan"
+runtime=/nfs/home/luchao/mcsim_gem5_project/results/yuquan-mcsim-controlled/verilator-5.052-runtime
+(cd "$runtime" && sha256sum --quiet -c SHA256SUMS)
+check $?
+sha256sum "$runtime/SHA256SUMS"
+check $?
 cat "$baiyang/model/provenance.txt"
 check $?
 sha256sum "$baiyang/model/VYuQuanDualChannel__ALL.a"
 check $?
 
 # build gem5 with pgo instrumentation
-CC=clang CXX=clang++ scons build/RISCV/gem5.fast -j $build_threads --gold-linker MCSIM_DIR="$model" BAIYANG_DIR="$baiyang" --pgo-prof
+CC=clang CXX=clang++ scons build/RISCV/gem5.fast -j $build_threads --gold-linker MCSIM_DIR="$model" BAIYANG_DIR="$baiyang" BAIYANG_VERILATOR_RUNTIME="$runtime" --pgo-prof
 check $?
 
 # run gem5 with pgo instrumentation
@@ -84,7 +89,7 @@ check $?
 cd ..
 
 # build gem5 with pgo instrumentation
-CC=clang CXX=clang++ scons build/RISCV/gem5.fast -j $build_threads --gold-linker MCSIM_DIR="$model" BAIYANG_DIR="$baiyang" --pgo-use=llvm-pgo/gem5_single.profdata
+CC=clang CXX=clang++ scons build/RISCV/gem5.fast -j $build_threads --gold-linker MCSIM_DIR="$model" BAIYANG_DIR="$baiyang" BAIYANG_VERILATOR_RUNTIME="$runtime" --pgo-use=llvm-pgo/gem5_single.profdata
 check $?
 
 sha256sum "$gem5_home/build/RISCV/gem5.fast"

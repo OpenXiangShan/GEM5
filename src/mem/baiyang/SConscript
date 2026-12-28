@@ -18,9 +18,14 @@ try:
     sha = check_output(['git', '-C', str(yuquan), 'rev-parse', 'HEAD'],
                        text=True).strip()
     check_output(['git', '-C', str(yuquan), 'diff', '--quiet', 'HEAD', '--'])
-    version = check_output(['verilator', '--version'], text=True).strip()
-    verilator = Path(check_output(['verilator', '--getenv', 'VERILATOR_ROOT'],
-                                  text=True).strip())
+    runtime_dir = ARGUMENTS.get('BAIYANG_VERILATOR_RUNTIME')
+    if runtime_dir:
+        verilator = Path(runtime_dir)
+        version = (verilator / 'version.txt').read_text().strip()
+    else:
+        version = check_output(['verilator', '--version'], text=True).strip()
+        verilator = Path(check_output(['verilator', '--getenv', 'VERILATOR_ROOT'],
+                                      text=True).strip())
     stamp = (model / 'provenance.txt').read_text().splitlines()
 except (OSError, CalledProcessError) as err:
     raise UserError(f'Invalid BAIYANG_DIR or Verilator: {err}')
