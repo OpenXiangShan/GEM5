@@ -200,6 +200,7 @@ namespace RiscvISA
 
             Request::Flags tlbflags;
             bool waitingForPtwLevel;
+            bool midGStagePending = false;
             int reservedPtwLevel;
             int blockedPtwLevel;
             Addr blockedPtwRead;
@@ -266,6 +267,8 @@ namespace RiscvISA
             Fault startTwoStageWalk(Addr ppn, Addr vaddr);
             Fault startTwoStageWalkFromTLBNotInG(Addr ppn, Addr vaddr);
             Fault startTwoStageWalkFromTLBInG(Addr ppn, Addr vaddr);
+            bool queueMidGLookup();
+            Fault resumeMidGLookup();
 
             Fault twoStageStepWalk(PacketPtr &write);
             Fault twoStageWalk(PacketPtr &write);
@@ -400,6 +403,8 @@ namespace RiscvISA
         bool ptwMissQueueHeadRequeued;
         /** Last tick at which PTW in-flight time accounting was updated. */
         Tick lastPtwMemCycleTick;
+        /** Exact cumulative ticks during which >=1 PTW mem req is in flight. */
+        Tick ptwMemBusyTicks;
         /** Number of PTW memory requests currently in flight. */
         unsigned outstandingPtwMemReqs;
 
@@ -435,6 +440,7 @@ namespace RiscvISA
 
         // Functions for dealing with packets.
         bool recvTimingResp(PacketPtr pkt);
+        void finishWalkerState(WalkerState *senderWalk, PacketPtr response);
         void recvReqRetry();
         bool sendTiming(WalkerState * sendingState, PacketPtr pkt);
         bool usePtwLevelLimitForStart(bool from_forward_pre_req,
@@ -488,6 +494,7 @@ namespace RiscvISA
             processingPtwMissQueueHint(false),
             ptwMissQueueHeadRequeued(false),
             lastPtwMemCycleTick(0),
+            ptwMemBusyTicks(0),
             outstandingPtwMemReqs(0),
             doL2TLBHitEvent([this]{dol2TLBHit();},name())
         {

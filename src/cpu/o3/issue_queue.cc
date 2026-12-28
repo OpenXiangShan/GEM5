@@ -936,9 +936,9 @@ IssueQue::issueToFu()
         }
 
         if (inst->isLoad()) {
-            // Loads selected here enter loadpipe S0 next cycle, so block on
-            // the mainpipe tag-write state predicted for that admission point.
-            if (scheduler->lsq->willDcacheRefillTagWriteNextCycle()) {
+            // A reissued load reaches S0 next cycle. MainPipe has already
+            // advanced to that cycle's state.
+            if (scheduler->lsq->isDcacheRefillTagWrite()) {
                 incTagRefillBlockStats = true;
                 break;
             }
@@ -967,9 +967,9 @@ IssueQue::issueToFu()
             continue;
         }
         // Loads selected here enter loadpipe S0 next cycle, so block on
-        // the mainpipe tag-write state predicted for that admission point.
+        // the MainPipe next state, already advanced for that admission point.
         bool blockLoad = inst->isLoad() &&
-            scheduler->lsq->willDcacheRefillTagWriteNextCycle();
+            scheduler->lsq->isDcacheRefillTagWrite();
         if (blockLoad) {
             incTagRefillBlockStats = true;
         }
@@ -2063,6 +2063,9 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
 void
 Scheduler::resetDepGraph(uint64_t numPhysRegs)
 {
+    regCache.init(numPhysRegs);
+    spmtRegCache0.init(numPhysRegs);
+    spmtRegCache1.init(numPhysRegs);
     scoreboard.resize(numPhysRegs, true);
     bypassScoreboard.resize(numPhysRegs, true);
     earlyScoreboard.resize(numPhysRegs, true);
@@ -2549,7 +2552,7 @@ void
 Scheduler::insertRegCache(const DynInstPtr& inst, PhysRegIdPtr reg)
 {
     if (!enableSpMT || reg->isIntReg())
-        regCacheFor(inst->threadNumber).insert(reg->flatIndex(), {});
+        regCacheFor(inst->threadNumber).insert(reg->flatIndex());
 }
 
 bool
@@ -2566,7 +2569,7 @@ Scheduler::accessRegCache(const DynInstPtr& inst, PhysRegIdPtr reg)
     auto &cache = regCacheFor(inst->threadNumber);
     if (!cache.contains(reg->flatIndex()))
         return false;
-    cache.get(reg->flatIndex());
+    cache.touch(reg->flatIndex());
     return true;
 }
 

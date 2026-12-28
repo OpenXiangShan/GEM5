@@ -29,6 +29,9 @@
 
 def format CROp(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'CompRegOp', code, opt_flags)
+    if 'IsMov' in opt_flags:
+        # A zero destination is a hint and must not be move-eliminated.
+        iop.constructor += '\n\tflags[IsMov] = RC1 != 0;'
     header_output = BasicDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
