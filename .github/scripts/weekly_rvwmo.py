@@ -3,11 +3,29 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import mmap
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 
 from check import check_observations  # litmus-tests-riscv/platforms/xs-gem5
+
+failure_lock = threading.Lock()
+
+
+def failure_excerpt(log):
+    # Keep the last UART marker and attached host output, even if a long
+    # traceback follows. Avoid copying a large timeout log into memory.
+    if not log.stat().st_size:
+        return b""
+    with log.open("rb") as stream:
+        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            marker = data.rfind(b"LITMUS_")
+            if marker < 0:
+                return data[-1024:]
+            start = data.find(b"LITMUS_", max(0, marker - 512))
+            return data[start : marker + 512]
 
 
 def run_image(gem5, corpus, image, model, topology):
@@ -52,7 +70,15 @@ def run_image(gem5, corpus, image, model, topology):
             reason = "simulation timed out"
         except ValueError as error:
             reason = str(error)
-        print(f"FAIL {topology} {image}: {reason}", flush=True)
+        label = f"{topology} {image}"
+        message = f"FAIL {label}: {reason}"
+        try:
+            message += f"\nConsole {label}: {failure_excerpt(log)!r}"
+        except (OSError, ValueError):
+            # Keep the original failure even if the log cannot be mapped.
+            pass
+        with failure_lock:
+            print(message, flush=True)
         return False
 
 

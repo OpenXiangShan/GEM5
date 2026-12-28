@@ -687,9 +687,8 @@ BTBITTAGE::checkFoldedHist(const boost::dynamic_bitset<> &hist, ThreadID tid,
         DPRINTF(ITTAGE, "history:\t%s\n", hist_str.c_str());
     }
     for (int t = 0; t < numPredictors; t++) {
-        for (int type = 0; type < 2; type++) {
+        for (int type = 0; type < 3; type++) {
             DPRINTF(ITTAGE, "t: %d, type: %d\n", t, type);
-            std::string buf2, buf3;
             auto &foldedHist = type == 0 ? state.indexFoldedHist[t]
                                          : type == 1 ? state.tagFoldedHist[t]
                                                      : state.altTagFoldedHist[t];

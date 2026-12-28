@@ -417,7 +417,8 @@ Walker::updatePtwMemCycleStats()
 {
     const Tick now = curTick();
     if (outstandingPtwMemReqs != 0 && now > lastPtwMemCycleTick) {
-        stats.ptwMemCycle += ticksToCycles(now - lastPtwMemCycleTick);
+        ptwMemBusyTicks += (now - lastPtwMemCycleTick);
+        stats.ptwMemCycle = ptwMemBusyTicks / clockPeriod();
     }
     lastPtwMemCycleTick = now;
 }
@@ -434,6 +435,7 @@ Walker::resetStats()
 {
     ClockedObject::resetStats();
     lastPtwMemCycleTick = curTick();
+    ptwMemBusyTicks = 0;
 }
 
 std::pair<bool, Fault>
@@ -2680,8 +2682,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                         squashed_num++;
                     }
                     request_num++;
-                    TLB *req_src = r.source ? r.source : source;
-                    Addr paddr = req_src->translateWithTLB(vaddr, satp.asid, mode, direct);
+                    Addr paddr = entry.paddr << PageShift | (vaddr & mask(entry.logBytes));
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 
@@ -2758,8 +2759,7 @@ Walker::WalkerState::recvPacket(PacketPtr pkt)
                         squashed_num++;
                     }
                     request_num++;
-                    TLB *req_src = r.source ? r.source : source;
-                    Addr paddr = req_src->translateWithTLB(vaddr, satp.asid, mode, direct);
+                    Addr paddr = entry.paddr << PageShift | (vaddr & mask(entry.logBytes));
                     r.req->setPaddr(paddr);
                     walker->pma->check(r.req);
 

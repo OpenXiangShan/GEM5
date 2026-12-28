@@ -4,10 +4,6 @@ on:
   # Tier 2: Post-Merge testing
   push:
     branches: [ xs-dev, '*-perf' ]  # xs-dev for post-merge CI, *-perf for auto performance testing
-  # Label-triggered PR performance testing
-  pull_request_target:
-    types: [labeled]
-
   # Support manual trigger
   workflow_dispatch:
 
@@ -17,32 +13,8 @@ permissions:
 
 jobs:
   perf_test:
-    if: |
-      github.event_name != 'pull_request_target' ||
-      (github.event.label.name == 'perf' &&
-       github.event.pull_request.base.ref == 'xs-dev' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
     uses: ./.github/workflows/gem5-perf-template.yml
     with:
       config_path: configs/example/idealkmhv3.py
       benchmark_type: "spec06-rva23-novec-gcc16-0.3c"
-      pr_sha: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
-      pr_03c_summary: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'push' && github.ref == 'refs/heads/xs-dev') }}
-
-  report:
-    needs: perf_test
-    if: >-
-      !cancelled() && github.event_name == 'pull_request_target' &&
-      needs.perf_test.result != 'skipped'
-    uses: ./.github/workflows/gem5-pr-spec06-report.yml
-    with:
-      perf_result: ${{ needs.perf_test.result }}
-      baseline_workflow: gem5-ideal-btb-perf.yml
-      artifact_name: score-ideal-spec06-rva23-novec-gcc16-0.3c
-      report_title: SPEC06 GCC16 0.3c · Ideal (`idealkmhv3.py`)
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: write
-    secrets:
-      deepseek_api_key: ${{ secrets.DEEPSEEK_API_KEY }}
+      export_perf_metrics: ${{ github.event_name == 'push' && github.ref == 'refs/heads/xs-dev' }}

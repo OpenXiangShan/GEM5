@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <list>
+#include <map>
 
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
@@ -58,6 +59,14 @@ namespace gem5
 
 namespace o3
 {
+
+static bool
+canFoldAddImm(const CPU &cpu, const DynInst &inst)
+{
+    return inst.isAddImm() &&
+        (cpu.enableConstantFolding ||
+         (cpu.enableMovImmElimination && inst.srcRegIdx(0).isZeroReg()));
+}
 
 Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
     : ratSnapshotActive(params.robWalkPolicy == ROBWalkPolicy::NaiveCpt),
@@ -473,9 +482,11 @@ Rename::tick()
         toDecode->renameInfo[tid].blockReason =
             stallSig->decodeBlockReason[tid];
     };
+    std::array<RegDemand, MaxThreads> demand;
     regFullThisCycle = false;
     for (int i = 0; i < numThreads; i++) {
-        bool can_rename = canRename(i, group.slots);
+        demand[i] = regDemand(i, group.slots);
+        const bool can_rename = canRename(i, demand[i]);
         const bool rab_full = !rab.canReserve(group.mappings);
         bool block = stallSig->blockRename[i] || !can_rename || rab_full;
         bool active = !block && !fixedbuffer[i].empty();
@@ -486,17 +497,7 @@ Rename::tick()
             block_reason = checkRenameStallFromIEW(i);
             if (block_reason == StallReason::NoStall) {
                 block_reason = StallReason::RegFull;
-                ++stats.fullRegistersEvents[i];
-                regFullThisCycle = true;
-                // Check if this is per-thread quota exhaustion
-                // (global free list has regs but thread hit its limit)
-                for (int rc = 0; rc <= RMiscRegClass; rc++) {
-                    if (freeList->isPerThreadExhausted(
-                            (RegClassType)rc, i, renameWidth)) {
-                        ++stats.perThreadPregFullEvents[i];
-                        break;
-                    }
-                }
+                recordRegFull(i, demand[i]);
             }
         } else if (rab_full) {
             block_reason = StallReason::RABFull;
@@ -553,8 +554,6 @@ Rename::tick()
             blocked_tid = i;
         }
     }
-    if (regFullThisCycle)
-        stats.stallEvents[RegFull]++;
     const ThreadID primary_tid = active_arbiter.selected();
 
     if (primary_tid == InvalidThreadID) {
@@ -594,7 +593,9 @@ Rename::tick()
 
         // The first thread may consume shared physical registers, so recheck
         // the next thread against the updated free-list state.
-        if (!canRename(tid, group.slots)) {
+        if (tid != primary_tid && !canRename(tid, demand[tid])) {
+            recordRegFull(tid, demand[tid]);
+            stats.smtStallEvents[RegFull].sample(tid);
             stallSig->blockDecode[tid] = true;
             stallSig->decodeBlockReason[tid] = StallReason::RegFull;
             toDecode->renameInfo[tid].blockReason = StallReason::RegFull;
@@ -603,7 +604,26 @@ Rename::tick()
         }
 
         DPRINTF(Rename, "Processing [tid:%i]\n", tid);
+#ifndef NDEBUG
+        const bool checkDemand = TRACING_ON && debug::Rename;
+        RegDemand expectedFree;
+        if (GEM5_UNLIKELY(checkDemand)) {
+            for (unsigned rc = 0; rc < expectedFree.size(); ++rc) {
+                const auto type = static_cast<RegClassType>(rc);
+                expectedFree[rc] =
+                    freeList->numFreeRegs(type) - demand[tid][rc];
+            }
+        }
+#endif
         const unsigned renamed = renameInsts(tid, group);
+#ifndef NDEBUG
+        if (GEM5_UNLIKELY(checkDemand)) {
+            for (unsigned rc = 0; rc < expectedFree.size(); ++rc) {
+                const auto type = static_cast<RegClassType>(rc);
+                assert(freeList->numFreeRegs(type) == expectedFree[rc]);
+            }
+        }
+#endif
         renamed_this_cycle += renamed;
         threads_renamed += renamed != 0;
 
@@ -700,54 +720,79 @@ Rename::planRABGroup() const
     return group;
 }
 
-bool
-Rename::canRename(ThreadID tid, unsigned slots)
+Rename::RegDemand
+Rename::regDemand(ThreadID tid, unsigned slots) const
 {
-    std::vector<int> demand_phy_regs(RMiscRegClass + 1, 0);
-    auto& insts_to_rename = fixedbuffer[tid];
-    int num_insts = std::min<unsigned>(insts_to_rename.size(), slots);
-
-    // calculate physical registers needed by these `num_insts` instructions
-    for (int i = 0; i < num_insts; i++) {
-        DynInstPtr inst = insts_to_rename.at(i);
-        if (inst->isSquashed()) {
+    RegDemand demand{};
+    const auto &input = fixedbuffer[tid];
+    const unsigned count = std::min<unsigned>(slots, input.size());
+    // Successive writes to a pinned destination consume the same physical
+    // register. Only destinations with pinned writes need group-local state.
+    std::map<RegId, int> pinnedWrites;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &inst = input[i];
+        if (inst->isSquashed() ||
+            (cpu->enableMoveElimination && inst->isMov()) ||
+            canFoldAddImm(*cpu, *inst)) {
             continue;
         }
 
-        for (int j = 0; j < RMiscRegClass + 1 ; j++) {
-            demand_phy_regs[j] += inst->numDestRegs((RegClassType)j);
+        auto *tc = inst->tcBase();
+        for (unsigned d = 0; d < inst->numDestRegs(); ++d) {
+            const RegId &dest = inst->destRegIdx(d);
+            const RegId flat = tc->flattenRegId(dest);
+            if (!flat.isRenameable())
+                continue;
+
+            const auto pin = pinnedWrites.find(flat);
+            const int remaining = pin == pinnedWrites.end() ?
+                renameMap[tid]->numPinnedWrites(flat) : pin->second;
+            if (remaining > 0) {
+                pinnedWrites[flat] = remaining - 1;
+            } else {
+                ++demand[flat.classValue()];
+                if (dest.getNumPinnedWrites())
+                    pinnedWrites[flat] = dest.getNumPinnedWrites();
+            }
         }
     }
+    return demand;
+}
 
-    // if total demand registers are less than renameWidth,
-    // then set it to renameWidth.
-    // In actual hardware, due to timing constraints,
-    // we can only evaluate whether rename can be down in the worst-case scenario.
-    for (int i = 0; i < RMiscRegClass + 1; i++) {
-        switch (i) {
-            case IntRegClass:
-            case FloatRegClass:
-            case VecRegClass:
-            case RMiscRegClass:
-                demand_phy_regs[i] = std::max(demand_phy_regs[i], (int)renameWidth);
-                break;
-            default:
-                break;
-        }
-    }
-
-    // check if the demand registers can be satisfied or not
-    for (int i = 0; i < RMiscRegClass + 1; i++) {
-        if (demand_phy_regs[i] > renameMap[tid]->numFreeEntries((RegClassType)i)) {
-            DPRINTF(Rename,
-                    "[tid:%i] Cannot rename because demand for %s physical "
-                    "registers is %i, but only %i are free.\n",
-                    tid, RegId((RegClassType)i, 0).className(), demand_phy_regs[i],
-                    renameMap[tid]->numFreeEntries((RegClassType)i));
+bool
+Rename::canRename(ThreadID tid, const RegDemand &demand) const
+{
+    for (unsigned rc = 0; rc < demand.size(); ++rc) {
+        if (!demand[rc])
+            continue;
+        const auto type = static_cast<RegClassType>(rc);
+        const unsigned available = renameMap[tid]->numFreeEntries(type);
+        if (demand[rc] > available) {
+            DPRINTF(Rename, "[tid:%i] Need %u %s registers, "
+                    "only %u available\n",
+                    tid, demand[rc], RegId(type, 0).className(), available);
             return false;
         }
     }
     return true;
+}
+
+void
+Rename::recordRegFull(ThreadID tid, const RegDemand &demand)
+{
+    ++stats.fullRegistersEvents[tid];
+    if (!regFullThisCycle) {
+        ++stats.stallEvents[RegFull];
+        regFullThisCycle = true;
+    }
+    for (unsigned rc = 0; rc < demand.size(); ++rc) {
+        const auto type = static_cast<RegClassType>(rc);
+        if (demand[rc] &&
+            freeList->isPerThreadExhausted(type, tid, demand[rc])) {
+            ++stats.perThreadPregFullEvents[tid];
+            break;
+        }
+    }
 }
 
 void
@@ -811,13 +856,14 @@ Rename::renameInsts(ThreadID tid, const RABGroup &group)
 
     int renamed_insts = 0;
     assert(rab.canReserve(group.mappings));
+    assert(toIEW->size + std::min<unsigned>(insts_available, group.slots) <=
+           aggregateRenameWidth);
 
     std::queue<StallReason> rename_stalls;
 
     StallReason breakRename = StallReason::NoStall;
     unsigned processed_insts = 0;
-    while (insts_available > 0 && processed_insts < group.slots &&
-           toIEW->size < aggregateRenameWidth) {
+    while (insts_available > 0 && processed_insts < group.slots) {
 
         assert(!insts_to_rename.empty());
 
@@ -839,8 +885,6 @@ Rename::renameInsts(ThreadID tid, const RABGroup &group)
 
             continue;
         }
-
-        assert(renameMap[tid]->canRename(inst));
 
         DPRINTF(Rename, "[tid:%i] [sn:%llu] Renaming instruction with PC %s.\n",
             tid, inst->seqNum, inst->pcState());
@@ -877,31 +921,12 @@ Rename::renameInsts(ThreadID tid, const RABGroup &group)
     // If so then block.
     if (!fixedbuffer[tid].empty()) {
         stallSig->blockDecode[tid] = true;
-        if (breakRename == StallReason::NoStall) {
-            if (group.slots < renameWidth) {
-                breakRename = StallReason::RABFull;
-                ++stats.stallEvents[RABFull];
-                stats.smtStallEvents[RABFull].sample(tid);
-            } else if (processed_insts >= group.slots) {
-                breakRename = StallReason::OtherFragStall;
-            } else {
-                breakRename = checkRenameStallFromIEW(tid);
-            }
-            if (breakRename == StallReason::NoStall) {
-                breakRename = StallReason::RegFull;
-                ++stats.fullRegistersEvents[tid];
-                if (!regFullThisCycle) {
-                    stats.stallEvents[RegFull]++;
-                    regFullThisCycle = true;
-                }
-                for (int rc = 0; rc <= RMiscRegClass; rc++) {
-                    if (freeList->isPerThreadExhausted(
-                            (RegClassType)rc, tid, renameWidth)) {
-                        ++stats.perThreadPregFullEvents[tid];
-                        break;
-                    }
-                }
-            }
+        if (group.slots < renameWidth) {
+            breakRename = StallReason::RABFull;
+            ++stats.stallEvents[RABFull];
+            stats.smtStallEvents[RABFull].sample(tid);
+        } else {
+            breakRename = StallReason::OtherFragStall;
         }
         blockReason = breakRename;
         DPRINTF(Rename, "[tid:%i] Stalling because there are still instructions to "
@@ -916,18 +941,6 @@ Rename::renameInsts(ThreadID tid, const RABGroup &group)
     }
 
     stats.renamedInsts[tid] += renamed_insts;
-
-    if (breakRename == StallReason::ROBFull) {
-        stats.smtStallEvents[ROBFull].sample(tid);
-    } else if (breakRename == StallReason::RegFull) {
-        stats.smtStallEvents[RegFull].sample(tid);
-    } else if (breakRename == StallReason::SerializeStall) {
-        stats.smtStallEvents[SerializeInst].sample(tid);
-    } else if ( breakRename == StallReason::MemDQBandwidth ||
-                breakRename == StallReason::IntDQBandwidth ||
-                breakRename == StallReason::FVDQBandwidth) {
-        stats.smtStallEvents[BWFull].sample(tid);
-    }
 
     // If we wrote to the time buffer, record this.
     if (renamed_insts) {
@@ -1285,8 +1298,7 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
             DPRINTF(Rename, "[sn:%llu] Inst is nop: %i, is move: %i\n", inst->seqNum, inst->isNop(),
                     inst->isMov());
             stats.moveEliminated++;
-        } else if (inst->isAddImm() &&
-            (cpu->enableConstantFolding || (cpu->enableMovImmElimination && inst->srcRegIdx(0).isZeroReg()))) {
+        } else if (canFoldAddImm(*cpu, *inst)) {
             // Constant folding
             bypass_reg =
                 map->lookup(tc->flattenRegId(inst->srcRegIdx(0)));
