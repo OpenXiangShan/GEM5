@@ -367,7 +367,9 @@ class XsStreamPrefetcher(QueuedPrefetcher):
     xs_stream_l3_depth = Param.Unsigned(
         0, "L3 stream lookahead in cache blocks; zero uses eight times the L1 depth"
     )
-    enable_auto_depth = Param.Bool(False, "enable autp depth.")
+    enable_auto_depth = Param.Bool(
+        False, "Switch L1 lookahead between xs_stream_depth and half of it"
+    )
     enable_l3_stream_pre = Param.Bool(False, "enable l3 stream pre.")
     allow_cross_region = Param.Bool(
         False, "Allow a stream prefetch to span multiple target regions per level"
