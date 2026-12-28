@@ -31,9 +31,13 @@
 
 #include "arch/riscv/faults.hh"
 
+#include <algorithm>
+
 #include "arch/riscv/insts/static_inst.hh"
+#include "arch/riscv/insts/vector.hh"
 #include "arch/riscv/isa.hh"
 #include "arch/riscv/regs/misc.hh"
+#include "arch/riscv/regs/vector.hh"
 #include "arch/riscv/utility.hh"
 #include "cpu/base.hh"
 #include "cpu/thread_context.hh"
@@ -47,6 +51,32 @@ namespace gem5
 
 namespace RiscvISA
 {
+
+static RegVal
+vectorFaultIndex(ThreadContext *tc, const VectorMemMicroInst &inst, Addr addr)
+{
+    // Strided, indexed and segmented accesses issue one element or field
+    // per micro-op. All fields of a segment share the same restart index.
+    const auto &vmi = inst.vmi;
+    if (vmi.re == vmi.rs + 1)
+        return vmi.rs;
+
+    // A unit-stride request can fault partway through a micro-op. Use rs1
+    // so the index also includes any preceding whole-register transfers.
+    const Addr base = tc->getReg(inst.srcRegIdx(0));
+    const RegVal index = (addr - base) / (width_EEW(inst.machInst.width) / 8);
+    if (inst.vmsrcIdx >= 0) {
+        // The faulting fragment may start with masked-off elements.
+        vreg_t mask;
+        tc->getReg(inst.srcRegIdx(inst.vmsrcIdx), &mask);
+        const auto end = std::min<RegVal>(vmi.re, tc->readMiscReg(MISCREG_VL));
+        for (RegVal i = index; i < end; ++i) {
+            if (elem_mask(mask.as<uint8_t>(), i))
+                return i;
+        }
+    }
+    return index;
+}
 
 // Translate standard VS interrupt IDs to the causes visible in VS-mode.
 static ExceptionCode
@@ -243,6 +273,26 @@ RiscvFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
 
         // Preserve the faulting instruction encoding for illegal-instruction traps.
         tc->setMiscReg(tval, trap_value());
+
+        // A fetch fault can still carry the preceding instruction in SimpleCPU.
+        const bool data_fault = _fault_type == FaultType::OTHERS &&
+            (_code == LOAD_ADDR_MISALIGNED || _code == STORE_ADDR_MISALIGNED ||
+             _code == LOAD_ACCESS || _code == STORE_ACCESS ||
+             _code == LOAD_PAGE || _code == STORE_PAGE ||
+             _code == LOAD_G_PAGE || _code == STORE_G_PAGE);
+        const auto *mem = dynamic_cast<const VectorMemMicroInst *>(inst.get());
+        if (data_fault && mem) {
+            const RegVal index = vectorFaultIndex(tc, *mem, trap_value());
+            if (index != tc->readMiscReg(MISCREG_VSTART)) {
+                tc->setMiscReg(MISCREG_VSTART, index);
+                status.vs = 3;
+                if (vmode) {
+                    vsstatus.vs = 3;
+                    vsstatus.sd = 1;
+                }
+            }
+        }
+
         if (_code == INST_G_PAGE || _code == LOAD_G_PAGE || _code == STORE_G_PAGE) {
             if (prv == PRV_S && (g_trap_value() != 0)) {
                 tc->setMiscReg(MISCREG_HTVAL, g_trap_value() >> 2);
