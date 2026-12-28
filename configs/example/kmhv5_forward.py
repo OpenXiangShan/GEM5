@@ -9,9 +9,14 @@ from kmhv3 import main, setKmhV3Params
 
 
 def setKmhV5ForwardParams(args, system):
+    args.enable_value_prediction = True
     setKmhV3Params(args, system, scheduler_cls=KMHV5ForwardScheduler)
 
     for cpu in system.cpu:
+        if args.bp_type == "DecoupledBPUWithBTB":
+            cpu.branchPred.pairtage.enabled = True
+            cpu.branchPred.pairtage.enableTwoTaken = True
+
         cpu.decodeWidth = 10
         cpu.renameWidth = 10
         cpu.numPhysIntRegs = 272
