@@ -33,6 +33,7 @@
 #include <sstream>
 #include <vector>
 
+#include "arch/riscv/regs/misc.hh"
 #include "arch/riscv/regs/vector.hh"
 #include "base/cprintf.hh"
 #include "cpu/exec_context.hh"
@@ -383,6 +384,11 @@ TraceStaticInst::completeAcc(PacketPtr pkt, ExecContext *xc,
                     std::min<size_t>(pkt->getSize(), sizeof(scalar_val)));
         std::memcpy(vec_val.as<uint8_t>(), raw,
                     std::min<size_t>(pkt->getSize(), RiscvISA::VLENB));
+
+        // Defer dirtying FS without changing fflags, as in mem.isa.
+        if (isFloating()) {
+            xc->setMiscReg(RiscvISA::MISCREG_FFLAGS_EXE, 0);
+        }
     }
 
     for (int i = 0; i < _numDestRegs; ++i) {

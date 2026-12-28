@@ -1054,6 +1054,13 @@ def xiangshan_system_init(*, smt=False):
         help="PTW MissQueue size",
     )
     parser.add_argument(
+        "--g-mid-lookup-cycles",
+        type=int,
+        default=3,
+        help="Mid-walk G-stage L2TLB lookup latency in cycles "
+             "(0 for zero-cycle lookup)",
+    )
+    parser.add_argument(
         "--hptw-limit",
         type=int,
         default=1,
@@ -1360,6 +1367,10 @@ def xiangshan_system_init(*, smt=False):
         if _val < 2 or (_val & (_val - 1)) != 0:
             parser.error(f"{_name} must be a power of two >= 2, "
                           f"got {_val}")
+
+    if args.g_mid_lookup_cycles < 0:
+        parser.error(f"--g-mid-lookup-cycles must be >= 0, got "
+                     f"{args.g_mid_lookup_cycles}")
 
     if args.hptw_limit < 0:
         parser.error(f"--hptw-limit must be >= 0, got {args.hptw_limit}")

@@ -103,11 +103,6 @@ class StaticInstFlags(Enum):
 
         'IsSquashAfter',     # Squash all uncommitted state after executed
 
-        #update vsstatus
-        'IsUpdateVsstatusSd',
-        #update mstatussd
-        'IsUpdateMstatusSd',
-
         # hardware transactional memory
         'IsHtmStart',       # Starts a HTM transaction
         'IsHtmStop',        # Stops (commits) a HTM transaction

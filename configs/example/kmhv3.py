@@ -44,6 +44,7 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             cpu.mmu.ptb.enable_l1_direct_compression = args.enable_l1_direct_compression
         setPtwLevelLimitParams(args, cpu.mmu.itb)
         setPtwLevelLimitParams(args, cpu.mmu.dtb)
+        cpu.mmu.l2_shared.g_mid_lookup_cycles = args.g_mid_lookup_cycles
         cpu.fetchWidth = 32
         cpu.iewToFetchDelay = 4 # for resolved update, should train branch after squash
         cpu.commitToFetchDelay = 4

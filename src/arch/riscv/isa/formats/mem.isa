@@ -75,6 +75,13 @@ def LoadStoreBase(name, Name, offset_code, ea_code, memacc_code, mem_flags,
          'memacc_code': memacc_code, 'postacc_code': postacc_code },
         inst_flags)
 
+    if 'IsFloating' in iop.flags and 'IsLoad' in iop.flags:
+        # Both execute and completeAcc reach this after a successful load
+        # and the FS checks. Accruing zero flags dirties FS without clearing fflags.
+        iop.snippets['memacc_code'] += """
+        xc->setMiscReg(MISCREG_FFLAGS_EXE, 0);
+        """
+
     if mem_flags:
         mem_flags = [ 'Request::%s' % flag for flag in mem_flags ]
         s = '\n\tmemAccessFlags = ' + '|'.join(mem_flags) + ';'

@@ -534,6 +534,15 @@ def template CSRExecute {{
             visibleMask = SI_MASK & xc->readMiscReg(MISCREG_MIDELEG);
         }
 
+        // Direct vsstatus and guest sstatus accesses both use VSXLEN.
+        if (effectiveMiscReg == MISCREG_VSSTATUS) {
+            const HSTATUS hstatus = xc->readMiscReg(MISCREG_HSTATUS);
+            if (hstatus.vsxl == 1) {
+                // RV32 exposes SD at bit 31 and hides the saved upper bits.
+                visibleMask = (visibleMask & mask(32)) | (1ULL << 31);
+            }
+        }
+
         if (csr == CSR_FCSR) {
             olddata = xc->readMiscReg(MISCREG_FFLAGS) |
                       (xc->readMiscReg(MISCREG_FRM) << FRM_OFFSET);
