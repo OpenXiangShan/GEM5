@@ -33,10 +33,12 @@ def setPtwLevelLimitParams(args, tlb):
     tlb.walker.ptw_miss_queue_size = args.ptw_miss_queue_size
 
 
-def _oracle_pc_windows(path, checkpoint):
+def _oracle_pc_windows(path, checkpoint, per_slice=False):
     if os.path.isdir(path):
         # Normal GCPT layout: <workload>/<point>/<image>.zstd.
         workload = os.path.basename(os.path.dirname(os.path.dirname(checkpoint)))
+        if per_slice:
+            workload += "_" + os.path.basename(os.path.dirname(checkpoint))
         path = os.path.join(path, workload + ".json")
     with open(path) as stream:
         windows = json.load(stream)
@@ -136,13 +138,17 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
                                     or not classes.strip()):
             m5.util.fatal("--oracle-lvp-classes requires --oracle-lvp and a nonempty list")
         pc_windows = getattr(args, "oracle_lvp_pc_windows", None)
-        if pc_windows and (classes != "selective_constant" or args.oracle_lvp_window_size != 512):
-            m5.util.fatal("--oracle-lvp-pc-windows requires selective_constant and window size 512")
+        stride = classes == "constant_stride"
+        if pc_windows and not (
+            (classes == "selective_constant" and args.oracle_lvp_window_size == 512)
+            or (stride and args.oracle_lvp_window_size == 0)
+        ):
+            m5.util.fatal("PC maps require selective_constant W512 or constant_stride W0")
         deferred = getattr(args, "oracle_lvp_pc_after_warmup", False)
-        if deferred and (not pc_windows or not args.warmup_insts_no_switch
+        if deferred and (stride or not pc_windows or not args.warmup_insts_no_switch
                          or args.warmup_insts_no_switch < 0):
             m5.util.fatal("Deferred PC windows need a PC map and positive warmup length")
-        if classes == "constant_stride":
+        if stride:
             deferred = bool(args.warmup_insts_no_switch and args.warmup_insts_no_switch > 0)
         if getattr(args, "oracle_lvp_sample", False):
             if (args.num_cpus != 1 or args.smt or args.enable_spmt or
@@ -156,7 +162,11 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             if (args.num_cpus != 1 or args.smt or args.enable_spmt or
                     args.enable_h_gcpt or not args.enable_difftest):
                 m5.util.fatal("--oracle-lvp requires normal single-hart NEMU DiffTest")
-            pcs, windows = _oracle_pc_windows(pc_windows, args.generic_rv_cpt) if pc_windows else ([], [])
+            pcs, windows = [], []
+            if pc_windows:
+                pcs, windows = _oracle_pc_windows(
+                    pc_windows, args.generic_rv_cpt, per_slice=stride
+                )
             cpu.valuePred = OracleLVP(
                 classes=classes or "", windowSize=args.oracle_lvp_window_size,
                 windowPCs=pcs, pcWindows=windows,

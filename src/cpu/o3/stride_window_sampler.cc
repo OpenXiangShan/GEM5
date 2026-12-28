@@ -11,12 +11,21 @@
 namespace gem5::o3
 {
 
-StrideWindowSampler::StrideWindowSampler(unsigned size, Counter warmup)
-    : window(size), warmupUntil(warmup)
+StrideWindowSampler::StrideWindowSampler(
+    unsigned size, Counter warmup, const std::vector<Addr> &pcs,
+    const std::vector<unsigned> &windows)
+    : defaultWindow(size), warmupUntil(warmup)
 {
-    fatal_if(size && std::find(Windows.begin(), Windows.end(), size) ==
-                         Windows.end(),
-             "Unsupported stride window %u", size);
+    auto valid = [](unsigned w) {
+        return std::find(Windows.begin(), Windows.end(), w) != Windows.end();
+    };
+    fatal_if((size && (!valid(size) || !pcs.empty())) ||
+             pcs.size() != windows.size(), "Invalid stride window or PC map");
+    for (size_t i = 0; i < pcs.size(); ++i) {
+        fatal_if(!valid(windows[i]), "Invalid stride window %u", windows[i]);
+        const auto result = entries.try_emplace(pcs[i], windows[i]);
+        fatal_if(!result.second, "Duplicate stride PC %#lx", pcs[i]);
+    }
 }
 
 std::unique_ptr<LoadSampler::Record>
@@ -34,6 +43,7 @@ StrideWindowSampler::snapshot(Addr pc) const
     s->delta = e.delta;
     s->commits = e.commits;
     s->run = e.run;
+    s->window = e.window;
     return s;
 }
 
@@ -41,13 +51,13 @@ bool
 StrideWindowSampler::selected(const Record *record) const
 {
     const auto *s = static_cast<const Snapshot *>(record);
-    return s && (!s->delta || (window && s->run >= window));
+    return s && (!s->delta || (s->window && s->run >= s->window));
 }
 
 void
 StrideWindowSampler::commit(Addr pc, RegVal value, const Record *record)
 {
-    auto &e = entries[pc];
+    auto &e = entries.try_emplace(pc, defaultWindow).first->second;
     const RegVal delta = value - e.last;
     if (!e.commits)
         e.run = 1;
@@ -100,7 +110,7 @@ StrideWindowSampler::dump() const
     std::ofstream out(path);
     out << "pc,pattern,window,selected,trials,in_flight,one_step_wrong,wrong,broken\n";
     for (const auto &[pc, e] : entries) {
-        auto write = [&, addr = pc](const Counts &c, unsigned size, bool base) {
+        auto write = [&out, addr = pc, window = e.window](const Counts &c, unsigned size, bool base) {
             if (!c.trials)
                 return;
             out << "0x" << std::hex << addr << std::dec

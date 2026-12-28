@@ -295,3 +295,59 @@ for w in (0, 8):
 assert warmups[0] == warmups[1]
 print("W512 plus stride passed with warmup, phase change and concurrent loads")
 PY
+
+# Two disjoint training profiles. The held-out point must not select itself.
+python3 - "$out" <<'PY'
+import csv
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+archive = root / 'stride-cv'
+archive.mkdir(exist_ok=True)
+with (root / 'stride0/oracle_lvp_stride.csv').open() as stream:
+    rows = list(csv.DictReader(stream))
+pcs = sorted({r['pc'] for r in rows if r['pattern'] == 'stride'}, key=lambda pc: int(pc, 0))
+(archive / 'checkpoints.lst').write_text('toy_1 toy/1\ntoy_2 toy/2\nsolo_3 solo/3\n')
+for point, targets in [('toy_1', pcs[:1]), ('toy_2', pcs[1:]), ('solo_3', pcs)]:
+    dst = archive / 'spec_all' / point / 'm5out'
+    dst.mkdir(parents=True, exist_ok=True)
+    (dst.parent / 'completed').touch()
+    with (dst / 'oracle_lvp_stride.csv').open('w') as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(r for r in rows if r['pc'] in targets)
+PY
+python3 util/xs_scripts/select_stride_windows.py "$out/stride-cv" "$out/stride-maps"
+"$gem5" --outdir="$out/stride-map" configs/example/kmhv3.py \
+    --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+    --difftest-ref-so="$ref" --oracle-lvp --oracle-lvp-classes=constant_stride \
+    --oracle-lvp-window-size=0 --oracle-lvp-pc-windows="$out/stride-maps/toy_1.json" \
+    --warmup-insts-no-switch=512 --raw-cpt --generic-rv-cpt="$out/stride.bin" \
+    --maxinsts=50000 > "$out/stride-map.log" 2>&1 || { tail -40 "$out/stride-map.log"; exit 1; }
+grep -q 'because m5_exit instruction encountered' "$out/stride-map.log"
+python3 - "$out" <<'PY'
+import csv
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+maps = root / "stride-maps"
+with (root / "stride-map/oracle_lvp_stride.csv").open() as stream:
+    rows = list(csv.DictReader(stream))
+pos, neg, broken, tight = sorted({r["pc"] for r in rows if r["pattern"] == "stride"},
+                                 key=lambda pc: int(pc, 0))
+assert json.loads((maps / "toy_1.json").read_text()) == {neg: 128, tight: 128}
+assert json.loads((maps / "toy_2.json").read_text()) == {pos: 128}
+assert json.loads((maps / "solo_3.json").read_text()) == {}
+for row in rows:
+    assert int(row["selected"]) == (row["pattern"] == "constant" or
+                                    (row["pc"] in (neg, tight) and row["window"] == "128"))
+expected = sum(int(r["trials"]) for r in rows if int(r["selected"]))
+roi = (root / "stride-map/stats.txt").read_text().split("Begin Simulation Statistics")[-1]
+for key in ("VPpredicted", "VPcorrected"):
+    assert expected == next(int(p[1]) for line in roi.splitlines()
+                            if (p := line.split()) and p[0] == "system.cpu.valuePred." + key)
+print("Held-out stride maps passed with an unseen PC and a single-slice benchmark")
+PY

@@ -1003,8 +1003,9 @@ def xiangshan_system_init(*, smt=False):
                         help="Comma-separated Oracle patterns, last_value, selective_constant, or constant_stride")
     parser.add_argument(
         "--oracle-lvp-pc-windows", metavar="PATH",
-        help="For selective_constant, a JSON PC-to-window map or a directory "
-             "of <workload>.json maps. Unlisted PCs retain window 512.",
+        help="JSON PC-to-window map or directory of maps. selective_constant "
+             "uses <workload>.json with W512 fallback. constant_stride uses "
+             "<workload>_<point>.json with stride disabled for unlisted PCs.",
     )
     parser.add_argument(
         "--oracle-lvp-pc-after-warmup", action="store_true",

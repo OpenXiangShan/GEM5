@@ -3,6 +3,7 @@
 
 #include <array>
 #include <unordered_map>
+#include <vector>
 
 #include "cpu/o3/load_pattern_sampler.hh"
 
@@ -13,7 +14,9 @@ namespace gem5::o3
 class StrideWindowSampler final : public LoadSampler
 {
   public:
-    StrideWindowSampler(unsigned window, Counter warmup);
+    StrideWindowSampler(unsigned window, Counter warmup,
+                        const std::vector<Addr> &pcs,
+                        const std::vector<unsigned> &windows);
     std::unique_ptr<Record> snapshot(Addr pc) const override;
     bool selected(const Record *record) const override;
     void commit(Addr pc, RegVal value, const Record *record) override;
@@ -31,6 +34,7 @@ class StrideWindowSampler final : public LoadSampler
         RegVal delta;
         uint64_t commits;
         unsigned run;
+        unsigned window;
     };
 
     struct Counts
@@ -44,6 +48,8 @@ class StrideWindowSampler final : public LoadSampler
 
     struct Entry
     {
+        explicit Entry(unsigned size) : window(size) {}
+        unsigned window;
         RegVal last = 0;
         RegVal delta = 0;
         uint64_t commits = 0;
@@ -52,7 +58,7 @@ class StrideWindowSampler final : public LoadSampler
         std::array<Counts, Windows.size()> stride;
     };
 
-    const unsigned window;
+    const unsigned defaultWindow;
     Counter warmupUntil;
     std::unordered_map<Addr, Entry> entries;
 };

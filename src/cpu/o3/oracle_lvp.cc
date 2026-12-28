@@ -85,10 +85,8 @@ OracleLVP::OracleLVP(const Params &p)
 {
     fatal_if(sampleOnly && !p.classes.empty(), "Sampling cannot issue Oracle values");
     if (p.classes == "constant_stride") {
-        fatal_if(!p.windowPCs.empty() || !p.pcWindows.empty(),
-                 "Constant plus stride does not support PC maps");
         sampler = std::make_unique<StrideWindowSampler>(
-            p.windowSize, p.pcWindowWarmup);
+            p.windowSize, p.pcWindowWarmup, p.windowPCs, p.pcWindows);
     } else if (p.classes == "selective_constant") {
         sampler = std::make_unique<ConstantWindowSampler>(
             p.windowSize, p.windowPCs, p.pcWindows, p.pcWindowWarmup);

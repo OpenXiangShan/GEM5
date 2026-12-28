@@ -83,3 +83,25 @@ The distance-adjusted estimate uses the count of retired same-PC instances
 since Rename, including the current one. It estimates ideal tracking of
 outstanding instances and never controls the prediction. A new nonzero
 stride that already fills the window at Commit still qualifies as stride.
+
+### Held-out stride replay
+
+Generate a map per checkpoint from the W0 profiling archive. Each PC uses
+the smallest permitted stride window with positive support, zero
+distance-adjusted errors and zero pattern breaks in the other slices of
+the same benchmark. A single-slice benchmark receives an empty map.
+
+```sh
+python3 util/xs_scripts/select_stride_windows.py "$archive" cv128 --min-window 128
+```
+
+Use these options to replay. The directory contains one
+`<workload>_<point>.json` per slice. A single JSON file also works.
+Unlisted PCs keep Constant 512 and have stride disabled.
+
+```sh
+--oracle-lvp --oracle-lvp-classes=constant_stride --oracle-lvp-window-size=0 --oracle-lvp-pc-windows=/absolute/path/to/cv128
+```
+
+A held-out map excludes the evaluation slice. It can still use other
+slices of the same input, so the result measures cross-slice transfer.
