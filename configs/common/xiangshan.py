@@ -531,6 +531,9 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         cpu.mmu.pma_checker = PMAChecker(
             uncacheable=[AddrRange(0, size=0x80000000)])
         cpu.mmu.functional = args.functional_tlb
+        if hasattr(args, 'hptw_limit'):
+            cpu.mmu.itb.walker.hptw_limit = args.hptw_limit
+            cpu.mmu.dtb.walker.hptw_limit = args.hptw_limit
 
         if hasattr(args, 'enable_trace_mode') and args.enable_trace_mode:
             timing_ptw = bool(getattr(args, 'trace_timing_ptw', False))
@@ -1058,6 +1061,12 @@ def xiangshan_system_init(*, smt=False):
              "(0 for zero-cycle lookup)",
     )
     parser.add_argument(
+        "--hptw-limit",
+        type=int,
+        default=1,
+        help="Max concurrent G-stage HPTW walks (0=unlimited, 1=KMHv3 RTL, 4=h-perf-opt)",
+    )
+    parser.add_argument(
         "--smt-rob-donor-entry",
         type=int,
         default=64,
@@ -1362,6 +1371,9 @@ def xiangshan_system_init(*, smt=False):
     if args.g_mid_lookup_cycles < 0:
         parser.error(f"--g-mid-lookup-cycles must be >= 0, got "
                      f"{args.g_mid_lookup_cycles}")
+
+    if args.hptw_limit < 0:
+        parser.error(f"--hptw-limit must be >= 0, got {args.hptw_limit}")
 
     # Match the memories with the CPUs, based on the options for the test system
     TestMemClass = Simulation.setMemClass(args)
