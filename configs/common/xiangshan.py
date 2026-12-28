@@ -531,6 +531,9 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
         cpu.mmu.pma_checker = PMAChecker(
             uncacheable=[AddrRange(0, size=0x80000000)])
         cpu.mmu.functional = args.functional_tlb
+        if hasattr(args, 'hptw_limit'):
+            cpu.mmu.itb.walker.hptw_limit = args.hptw_limit
+            cpu.mmu.dtb.walker.hptw_limit = args.hptw_limit
 
         if hasattr(args, 'enable_trace_mode') and args.enable_trace_mode:
             timing_ptw = bool(getattr(args, 'trace_timing_ptw', False))
