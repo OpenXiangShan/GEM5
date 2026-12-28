@@ -9,11 +9,14 @@ namespace gem5
 
 OpenLLC::OpenLLC(const OpenLLCParams &p)
     : CacheWrapper(p), cache(p.cache), copybackDelay(p.copyback_delay),
+      setMask(p.conflict_sets - 1),
       issueEvent([this] { issue(); }, name()),
       retryEvent([this] { retry(); }, name()),
       dataEvent([this] { inner_cpu_port.sendRetryResp(); }, name()),
       stats(this)
 {
+    fatal_if(!p.conflict_sets || (p.conflict_sets & setMask),
+             "OpenLLC conflict_sets must be a power of two");
     if (cache->prefetcher)
         cache->openLLC = this;
     fatal_if(copybackDelay < Cycles(2),

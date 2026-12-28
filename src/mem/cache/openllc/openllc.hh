@@ -29,10 +29,11 @@ class OpenLLC : public CacheWrapper
     static constexpr unsigned Requests = 8;
     static constexpr unsigned Responses = 16;
     static unsigned sliceOf(Addr addr) { return (addr >> 6) & 3; }
-    static unsigned clientSet(Addr addr) { return (addr >> 8) & 2047; }
+    unsigned clientSet(Addr addr) const { return (addr >> 8) & setMask; }
 
     BaseCache *const cache;
     const Cycles copybackDelay;
+    const unsigned setMask;
     enum class Kind { Read, Stash, Header, Data, Refill };
 
     struct RequestSlot
