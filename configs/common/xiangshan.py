@@ -1000,7 +1000,7 @@ def xiangshan_system_init(*, smt=False):
                         type=float, default=0.95,
                         help="Minimum window score for pattern membership (0, 1]")
     parser.add_argument("--oracle-lvp-classes", default=None,
-                        help="Comma-separated Oracle patterns, last_value, or selective_constant")
+                        help="Comma-separated Oracle patterns, last_value, selective_constant, or constant_stride")
     parser.add_argument(
         "--oracle-lvp-pc-windows", metavar="PATH",
         help="For selective_constant, a JSON PC-to-window map or a directory "
@@ -1011,7 +1011,9 @@ def xiangshan_system_init(*, smt=False):
         help="Use W512 until the warmup stats reset, then enable the PC map",
     )
     parser.add_argument("--oracle-lvp-window-size", type=int, default=128,
-                        help="Committed history length. For selective_constant use 32, 64, 128, 256 or 512")
+                        help="Committed values. For selective_constant use 32, 64, 128, 256 or 512. "
+                             "For constant_stride use 0 (profile only), 3, or powers of two from "
+                             "4 to 1024. Constant stays at 512. Stride starts after warmup.")
     vp_group.add_argument(
         "--oracle-lvp",
         action="store_true",

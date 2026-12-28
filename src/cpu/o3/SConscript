@@ -63,6 +63,7 @@ if env['CONF']['TARGET_ISA'] != 'null':
     Source('oracle_lvp.cc')
     Source('load_pattern_sampler.cc')
     Source('constant_window_sampler.cc')
+    Source('stride_window_sampler.cc')
     Source('rename_map.cc')
     Source('rob.cc')
     Source('rob_hybrid.cc')

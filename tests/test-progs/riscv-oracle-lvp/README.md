@@ -56,3 +56,30 @@ learning costs, table conflicts or recovery from wrong constant predictions.
 
 Run the selector checks with `python3 tests/test-progs/riscv-oracle-lvp/test_windows.py`.
 Run the full RISC-V regression with `bash tests/test-progs/riscv-oracle-lvp/run.sh`.
+
+## Incremental stride experiment
+
+Use the same single-core setup with the options below. Constant requires
+512 identical committed scalar values per PC. A stride requires a nonzero
+common difference across the last N register values (unsigned 64-bit
+arithmetic, including floating-point bit patterns). Both gates use only
+history visible at Rename. NEMU supplies the value even at a phase change.
+
+```sh
+--oracle-lvp --oracle-lvp-classes=constant_stride --oracle-lvp-window-size=128
+```
+
+N can be 3 or a power of two from 4 through 1024. Use 0 to profile all
+stride windows while predicting only Constant. With a positive
+`--warmup-insts-no-switch`, only Constant predicts until the warmup reset.
+History and outstanding Rename decisions survive the reset.
+
+In `oracle_lvp_stride.csv`, sum the selected rows to reproduce the retired
+prediction count. Stride windows overlap each other but exclude Constant.
+Each row reports the number of trials, those with an older in-flight load
+at that PC, errors from adding the delta once, errors after accounting for
+the number of intervening commits, and failures of the pattern after Commit.
+The distance-adjusted estimate uses the count of retired same-PC instances
+since Rename, including the current one. It estimates ideal tracking of
+outstanding instances and never controls the prediction. A new nonzero
+stride that already fills the window at Commit still qualifies as stride.

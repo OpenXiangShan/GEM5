@@ -12,6 +12,7 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/load_pattern_sampler.hh"
+#include "cpu/o3/stride_window_sampler.hh"
 #include "sim/system.hh"
 
 namespace gem5::o3
@@ -83,7 +84,12 @@ OracleLVP::OracleLVP(const Params &p)
       oracleStats(this)
 {
     fatal_if(sampleOnly && !p.classes.empty(), "Sampling cannot issue Oracle values");
-    if (p.classes == "selective_constant") {
+    if (p.classes == "constant_stride") {
+        fatal_if(!p.windowPCs.empty() || !p.pcWindows.empty(),
+                 "Constant plus stride does not support PC maps");
+        sampler = std::make_unique<StrideWindowSampler>(
+            p.windowSize, p.pcWindowWarmup);
+    } else if (p.classes == "selective_constant") {
         sampler = std::make_unique<ConstantWindowSampler>(
             p.windowSize, p.windowPCs, p.pcWindows, p.pcWindowWarmup);
     } else {

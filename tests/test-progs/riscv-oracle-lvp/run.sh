@@ -245,3 +245,53 @@ assert sum(int(r["trials"]) for r in rows) == read(roi, "VPcorrected")
 assert 8 < read(roi, "VPpredicted") == read(roi, "VPcorrected") < 912
 print("W512 warmup and deferred PC windows passed")
 PY
+
+# Check both profile-only and active stride gates with identical W512 warmup.
+"${prefix}gcc" -nostdlib -static -fno-pic -march=rv64gc -mabi=lp64d \
+    -Wl,-Ttext=0x80000000,--build-id=none,--no-relax \
+    tests/test-progs/riscv-oracle-lvp/stride.S -o "$out/stride.elf"
+"${prefix}objcopy" -O binary "$out/stride.elf" "$out/stride.bin"
+for w in 0 8; do
+    "$gem5" --outdir="$out/stride$w" configs/example/kmhv3.py \
+        --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+        --difftest-ref-so="$ref" --oracle-lvp --oracle-lvp-classes=constant_stride \
+        --oracle-lvp-window-size="$w" --warmup-insts-no-switch=512 --raw-cpt \
+        --generic-rv-cpt="$out/stride.bin" --maxinsts=50000 \
+        > "$out/stride$w.log" 2>&1 || { tail -40 "$out/stride$w.log"; exit 1; }
+    grep -q 'because m5_exit instruction encountered' "$out/stride$w.log"
+done
+python3 - "$out" <<'PY'
+import csv
+from pathlib import Path
+import sys
+
+warmups = []
+for w in (0, 8):
+    path = Path(sys.argv[1]) / f"stride{w}"
+    _, warmup, roi = (path / "stats.txt").read_text().split("Begin Simulation Statistics")
+    def stat(block, key):
+        return next(int(p[1]) for line in block.splitlines()
+                    if (p := line.split()) and p[0] == "system.cpu." + key)
+
+    warmups.append(stat(warmup, "numCycles"))
+    assert stat(warmup, "valuePred.VPpredicted") == 0
+    with (path / "oracle_lvp_stride.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    base = [r for r in rows if r["pattern"] == "constant"]
+    assert len(base) == 1 and int(base[0]["trials"]) == 8
+    assert all(int(r["selected"]) == (r["pattern"] == "constant" or
+                                      int(r["window"]) == w) for r in rows)
+    predicted = sum(int(r["trials"]) for r in rows if int(r["selected"]))
+    assert predicted == stat(roi, "valuePred.VPpredicted") == stat(roi, "valuePred.VPcorrected")
+    assert stat(roi, "commit.squashDueToValuePrediction") == 0
+    pos, neg, broken, tight = sorted((r for r in rows if r["window"] == "8"),
+                                     key=lambda r: int(r["pc"], 0))
+    for r in (pos, neg):
+        assert int(r["trials"]) > 400
+        assert all(int(r[k]) == 0 for k in ("in_flight", "wrong", "broken"))
+    assert int(broken["wrong"]) == int(broken["broken"]) == 1
+    assert int(tight["one_step_wrong"]) == int(tight["in_flight"]) > 0
+    assert int(tight["wrong"]) == int(tight["broken"]) == 0
+assert warmups[0] == warmups[1]
+print("W512 plus stride passed with warmup, phase change and concurrent loads")
+PY
