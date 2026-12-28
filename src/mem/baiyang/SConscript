@@ -34,7 +34,23 @@ if sha != pin or stamp != [pin, version, 'shared-ram']:
 
 model_lib = model / 'VYuQuanDualChannel__ALL.a'
 mapping = yuquan / 'simulation/config/address_mapping_yuquan_dual_rank.ini'
-includes = [yuquan / 'simulation/include', model, verilator / 'include']
+# The upstream pin predates the drain query. Add a read-only accessor
+# to a build-local header; use it in every DFI translation unit.
+def add_drain_query(target, source, env):
+    header = Path(source[0].abspath).read_text()
+    marker = '    void end_core_cycle('
+    assert header.count(marker) == 1
+    accessor = '''    bool data_idle() const {
+        return pending_writes_.empty() && write_half_fifo_.empty() &&
+               pending_reads_.empty() && pending_read_returns_.empty() &&
+               !needs_write_data();
+    }
+'''
+    Path(target[0].abspath).write_text(header.replace(marker, accessor + marker))
+
+overlay = env.Command('upstream/dfi/dfi_handshake_fsm.h',
+    str(yuquan / 'simulation/include/dfi/dfi_handshake_fsm.h'), add_drain_query)
+includes = [Path(overlay[0].abspath).parent.parent, yuquan / 'simulation/include', model, verilator / 'include']
 sources = [yuquan / 'simulation/src/dfi' / (name + '.cpp') for name in
            ('address_mapping', 'ddr4_model', 'dfi_handshake_fsm', 'virtual_ram')]
 runtime = [verilator / 'include' / (name + '.cpp') for name in
@@ -54,10 +70,13 @@ def write_mapping_header(target, source, env):
 env.Command('mapping.hh', Value(str(mapping)), write_mapping_header)
 Source('baiyang.cc')
 flags = {'CPPPATH': [str(path) for path in includes],
+         'CCFLAGS': ['-include', overlay[0].abspath],
          'CPPDEFINES': [('VM_SC', 0), ('VM_TRACE', 0), ('VM_VPI', 0)]}
+env.Depends(File('yuquan.cc'), overlay)
 Source('yuquan.cc', append=flags)
 for path in sources + runtime:
     # Copy to the build tree so no object files are written next to upstream sources.
     target = env.Command(path.name, str(path), Copy('$TARGET', '$SOURCE'))[0]
+    env.Depends(target, overlay)
     Source(target, append=flags)
 DebugFlag('Baiyang')

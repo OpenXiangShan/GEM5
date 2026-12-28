@@ -19,7 +19,6 @@ struct Channel
 {
     dfi::dfi_handshake_fsm fsm;
 
-    explicit Channel(const char *mapping) : fsm(mapping) {}
     dfi::dfi_output_drive resp{};
 
     void
@@ -90,20 +89,21 @@ struct YuQuan::Model
     static void
     configureMapping(const char *mapping)
     {
-        // Keep conflicting overrides visible without mutating the host
-        // environment shared with other loaded simulators.
+        // Upstream DFI selects MAP3 through the same environment variable
+        // as the XiangShan DPI wrapper.
         fatal_if(std::getenv("MC_DFI_RAM_SIZE"),
                  "Baiyang uses the pinned 32 GiB MAP3 address space; "
                  "unset MC_DFI_RAM_SIZE");
         const char *existing = std::getenv("MC_ADDRESS_MAPPING");
         fatal_if(existing && std::string(existing) != mapping,
                  "Baiyang uses the pinned MAP3 file; unset MC_ADDRESS_MAPPING");
+        fatal_if(setenv("MC_ADDRESS_MAPPING", mapping, 0),
+                 "Unable to select Baiyang MAP3 address mapping");
     }
 
-    Model(uint64_t base, uint64_t size, const char *mapping,
+    Model(uint64_t base, uint64_t size,
           void *memory, Read read, Write write)
-        : rtl((context.threads(1), &context)),
-          dfi{Channel(mapping), Channel(mapping)}
+        : rtl((context.threads(1), &context))
     {
         for (unsigned c = 0; c < dfi.size(); ++c) {
             auto &channel = dfi[c];
@@ -217,7 +217,7 @@ YuQuan::YuQuan(uint64_t base, uint64_t size, const char *mapping,
                void *memory, Read read, Write write)
 {
     Model::configureMapping(mapping);
-    model = std::make_unique<Model>(base, size, mapping, memory, read, write);
+    model = std::make_unique<Model>(base, size, memory, read, write);
 }
 
 YuQuan::~YuQuan() = default;

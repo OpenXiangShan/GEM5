@@ -12,4 +12,5 @@ class Baiyang(AbstractMemory):
     port = ResponsePort("Memory request port")
     queue_size = Param.Unsigned(64, "Maximum pending Packets and responses")
     atomic_latency = Param.Latency("50ns", "Latency in gem5 atomic mode")
-    axi_outstanding = Param.Unsigned(16, "Maximum simultaneous AXI bursts")
+    # Match the XiangShan OpenLLC memory bridge (OpenNCB outstandingDepth).
+    axi_outstanding = Param.Unsigned(64, "Maximum simultaneous AXI bursts")

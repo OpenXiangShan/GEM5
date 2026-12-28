@@ -34,24 +34,13 @@ checkForVariable GEM5_PGO_CPT
 
 # This diagnostic branch runs every backend on a binary with MCSim linked.
 # Keep the standard CoreMark PGO training run and default memory selection.
-model="$gem5_home/ext/mcsim/MCSim"
-pin=b26b9bbb4e1b80e773432ac84d048ca955ec028f
-git -C "$gem5_home" submodule update --init -- ext/mcsim/MCSim
-check $?
-actual_pin=$(git -C "$model" rev-parse HEAD)
-check $?
-if [[ "$actual_pin" != "$pin" ]]; then
-    printf 'Expected MCSim %s, got %s\n' "$pin" "$actual_pin" >&2
-    exit 1
-fi
-printf 'MCSim commit: %s\n' "$actual_pin"
-make -C "$model" -j "$build_threads" CXX=clang++ verilator-lib
-check $?
-sha256sum "$model/build-verilator-lib/libmcsim.a"
+matched=/nfs/home/luchao/mcsim_gem5_project/results/yuquan-mcsim-controlled/yan-muzi-matched
+model="$matched/mcsim-2e6d30b-snapshot"
+printf 'RTL MCSim shared archive snapshot (checkout 2e6d30b)\n'
+printf '%s  %s\n' 08627239954f43e7a81d3f646996e562d0f361f186495dfa0c2e6f00a77a2c74 "$model/build-verilator-lib/libmcsim.a" | sha256sum -c
 check $?
 
-# This experiment uses the existing read-only Baiyang validation bundle.
-baiyang=/nfs/home/luchao/ddr_project/review/baiyang/final/bundle
+baiyang="$matched/bundle"
 export GIT_CONFIG_COUNT=1
 export GIT_CONFIG_KEY_0=safe.directory
 export GIT_CONFIG_VALUE_0="$baiyang/YuQuan"
