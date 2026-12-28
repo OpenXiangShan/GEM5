@@ -382,7 +382,6 @@ class Commit
 
     /** Commits as many instructions as possible. */
     void commitInsts();
-    void updateMstatusSd(ThreadID tid);
 
     /** Handle a deferred RAW MDP violation at the ROB head. */
     bool handleMdpViolation(const DynInstPtr &head_inst, ThreadID tid);

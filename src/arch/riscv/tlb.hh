@@ -77,6 +77,8 @@ class TLB : public BaseTLB
     bool isStage2;
     bool isTheSharedL2;
     bool enableL1DirectCompression;
+    unsigned gMidLookupCycles;
+    Tick nextMidGLookupTick = 0;
     size_t size;
     size_t sizeBack;
     size_t l2TlbL3Size;
@@ -274,11 +276,23 @@ class TLB : public BaseTLB
                           int choose, unsigned pte_index,
                           bool squashed_update, uint8_t translateMode);
 
+    enum class FenceKind : uint8_t
+    {
+        SfenceHS = 0,
+        SfenceVS = 1,
+        HfenceVVMA = 2,
+        HfenceGVMA = 3,
+    };
+
     void flushAll() override;
     void demapPage(Addr vaddr, uint64_t asn) override;
     void demapLocal(Addr vaddr, uint64_t asid);
     void flushLocal();
     void demapPageL2(Addr vaddr,uint64_t asn);
+    void demapFenceLocal(FenceKind kind, Addr addr, uint16_t id,
+                         uint16_t cur_vmid, bool all_addr, bool all_id);
+    void demapFenceL2(FenceKind kind, Addr addr, uint16_t id,
+                      uint16_t cur_vmid, bool all_addr, bool all_id);
 
     Fault checkPermissions(STATUS status, PrivilegeMode pmode, Addr vaddr, BaseMMU::Mode mode, PTE pte,
                            Addr gpaddr, bool G);
@@ -286,7 +300,10 @@ class TLB : public BaseTLB
                       BaseMMU::Mode mode, PTESv39 pte);
     std::pair<bool, Fault> checkGPermissions(STATUS status, Addr vaddr, Addr gpaddr, BaseMMU::Mode mode, PTE pte,
                                              bool h_inst);
+    static bool checkGTableReadPerm(STATUS status, const PTE &pte);
     static bool pteNeedsADUpdate(const PTE &pte, BaseMMU::Mode mode);
+    TlbEntry *lookupGStageL2(Addr gpa, uint16_t vmid, uint8_t hgatp_mode);
+    Tick reserveMidGLookupTick(Tick now, Tick period);
     Fault createPagefault(Addr vaddr, Addr gPaddr,BaseMMU::Mode mode,bool G);
 
     PrivilegeMode getMemPriv(ThreadContext *tc, BaseMMU::Mode mode);

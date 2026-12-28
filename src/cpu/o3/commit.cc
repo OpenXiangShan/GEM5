@@ -49,6 +49,7 @@
 
 #include "arch/riscv/faults.hh"
 #include "arch/riscv/insts/static_inst.hh"
+#include "arch/riscv/isa.hh"
 #include "arch/riscv/pcstate.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "base/compiler.hh"
@@ -211,6 +212,7 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
         htmStarts[tid] = 0;
         htmStops[tid] = 0;
         traceCommitIndex[tid] = 0;
+        committedPC[tid] = 0;
         committedTargetId[tid] = 1;
         committedLoopIter[tid] = 0;
         traceLastHeartbeatIndex[tid] = 0;
@@ -619,6 +621,7 @@ Commit::clearStates(ThreadID tid)
     curSquashCause[tid] = SquashCause::None;
     pc[tid].reset(cpu->tcBase(tid)->getIsaPtr()->newPCState());
     lastCommitedSeqNum[tid] = 0;
+    committedPC[tid] = 0;
     squashAfterInst[tid] = NULL;
     clearCommittedFetchBlock(tid);
     committedBranchHistory[tid].clear();
@@ -688,6 +691,7 @@ Commit::takeOverFrom()
         trapSquash[tid] = false;
         tcSquash[tid] = false;
         curSquashCause[tid] = SquashCause::None;
+        committedPC[tid] = 0;
         squashAfterInst[tid] = NULL;
         clearCommittedFetchBlock(tid);
         committedBranchHistory[tid].clear();
@@ -915,6 +919,11 @@ Commit::squashFromTrap(ThreadID tid)
 
     toIEW->commitInfo[tid].isTrapSquash = true;
     toIEW->commitInfo[tid].committedPC = committedPC[tid];
+    if (committedFetchBlockValid[tid] &&
+        committedFetchBlocks[tid].ftqId == committedTargetId[tid]) {
+        toIEW->commitInfo[tid].trapCommittedBranches =
+            committedFetchBlocks[tid].branches;
+    }
 
     DPRINTF(Commit, "Squashing from trap, restarting at PC %s\n", *pc[tid]);
 
@@ -1458,13 +1467,6 @@ Commit::recordCommittedInst(const DynInstPtr &inst)
 }
 
 void
-Commit::updateMstatusSd(ThreadID tid){
-    RiscvISA::STATUS mstatus = cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_STATUS, tid);
-    mstatus.sd = (mstatus.fs == 3) || (mstatus.vs == 3);
-    cpu->setMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_STATUS, (RegVal)mstatus, tid);
-}
-
-void
 Commit::updateCommittedBranchHistory(ThreadID tid, const DynInstPtr &inst)
 {
     if (!inst->isControl() ||
@@ -1772,52 +1774,16 @@ Commit::commitInsts()
                         }
                         dbbtb->notifyInstCommit(head_inst);
                     }
-                        if (traceMaybeExitOnLastTraceInst(head_inst)) {
-                            return;
-                        }
-
-                      // Vector loads write architectural vector registers.
-                      // Mark mstatus.VS dirty when the instruction commits.
-                      if (head_inst->isVector() && head_inst->isLoad()) {
-                          RiscvISA::STATUS status =
-                              cpu->readMiscRegNoEffect(
-                                  RiscvISA::MiscRegIndex::MISCREG_STATUS,
-                                  tid);
-                          status.sd = 1;
-                          status.vs = 3;
-                          cpu->setMiscRegNoEffect(
-                              RiscvISA::MiscRegIndex::MISCREG_STATUS,
-                              (RegVal)status, tid);
-                      }
-
-                    if (head_inst->isUpdateVsstatusSd()) {
-                        auto v = cpu->readMiscRegNoEffect(
-                            RiscvISA::MiscRegIndex::MISCREG_VIRMODE, tid);
-                        RiscvISA::HSTATUS hstatus =
-                            cpu->readMiscRegNoEffect(
-                                RiscvISA::MiscRegIndex::MISCREG_HSTATUS, tid);
-                        RiscvISA::VSSTATUS vsstatus =
-                            cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_VSSTATUS, tid);
-                        RiscvISA::VSSTATUS32 vsstatus32 =
-                            cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_VSSTATUS, tid);
-
-                        if (v) {
-                            if (hstatus.vsxl ==1) {
-                                vsstatus32.sd = (vsstatus32.fs == 3) || (vsstatus32.vs == 3);
-                                cpu->setMiscRegNoEffect(
-                                    RiscvISA::MiscRegIndex::MISCREG_VSSTATUS,
-                                    (RegVal)vsstatus32, tid);
-                            } else {
-                                vsstatus.sd = (vsstatus.fs == 3) || (vsstatus.vs == 3);
-                                cpu->setMiscRegNoEffect(
-                                    RiscvISA::MiscRegIndex::MISCREG_VSSTATUS,
-                                    (RegVal)vsstatus, tid);
-                            }
-                        }
-
+                    if (traceMaybeExitOnLastTraceInst(head_inst)) {
+                        return;
                     }
-                    if (head_inst->isUpdateMstatusSd()) {
-                        updateMstatusSd(tid);
+
+                    // Keep the vector load update before commit probes and
+                    // the instruction's deferred misc register writes.
+                    if (head_inst->isVector() && head_inst->isLoad()) {
+                        auto *isa = static_cast<RiscvISA::ISA *>(
+                            cpu->tcBase(tid)->getIsaPtr());
+                        isa->markStatusDirty(RiscvISA::DirtyState::VS);
                     }
 
                     ++num_committed;
@@ -1864,41 +1830,6 @@ Commit::commitInsts()
 
                     // Updates misc. registers.
                     head_inst->updateMiscRegs();
-                    if (head_inst->isFloating() && head_inst->isLoad()) {
-                        RiscvISA::STATUS status = cpu->readMiscRegNoEffect(
-                            RiscvISA::MiscRegIndex::MISCREG_STATUS, tid);
-                        status.sd = 1;
-                        status.fs = 3;
-                        cpu->setMiscRegNoEffect(
-                            RiscvISA::MiscRegIndex::MISCREG_STATUS,
-                            (RegVal)status, tid);
-                    }
-                    if (head_inst->isUpdateVsstatusSd()) {
-                        auto v = cpu->readMiscRegNoEffect(
-                            RiscvISA::MiscRegIndex::MISCREG_VIRMODE, tid);
-                        RiscvISA::HSTATUS hstatus =
-                            cpu->readMiscRegNoEffect(
-                                RiscvISA::MiscRegIndex::MISCREG_HSTATUS, tid);
-                        RiscvISA::VSSTATUS vsstatus =
-                            cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_VSSTATUS, tid);
-                        RiscvISA::VSSTATUS32 vsstatus32 =
-                            cpu->readMiscRegNoEffect(RiscvISA::MiscRegIndex::MISCREG_VSSTATUS, tid);
-
-                        if (v) {
-                            if (hstatus.vsxl ==1) {
-                                vsstatus32.sd = (vsstatus32.fs == 3) || (vsstatus.vs == 3);
-                                cpu->setMiscRegNoEffect(
-                                    RiscvISA::MiscRegIndex::MISCREG_VSSTATUS,
-                                    (RegVal)vsstatus32, tid);
-                            } else {
-                                vsstatus.sd = (vsstatus.fs == 3) || (vsstatus.vs == 3);
-                                cpu->setMiscRegNoEffect(
-                                    RiscvISA::MiscRegIndex::MISCREG_VSSTATUS,
-                                    (RegVal)vsstatus, tid);
-                            }
-                        }
-
-                    }
 
                     if (cpu->difftestEnabled()) {
                         diffInst(tid, head_inst);

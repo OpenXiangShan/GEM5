@@ -90,6 +90,15 @@ class MMU : public BaseMMU
         sharedL2->demapPageL2(vaddr, asid);
     }
 
+    void demapFence(TLB::FenceKind kind, Addr addr, uint16_t id,
+                    uint16_t cur_vmid, bool all_addr, bool all_id)
+    {
+        forEachL1([&](TLB &tlb) {
+            tlb.demapFenceLocal(kind, addr, id, cur_vmid, all_addr, all_id);
+        });
+        sharedL2->demapFenceL2(kind, addr, id, cur_vmid, all_addr, all_id);
+    }
+
     void flushAll() override
     {
         forEachL1([](TLB &tlb) { tlb.flushLocal(); });

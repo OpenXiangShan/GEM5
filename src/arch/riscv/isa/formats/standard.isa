@@ -534,6 +534,15 @@ def template CSRExecute {{
             visibleMask = SI_MASK & xc->readMiscReg(MISCREG_MIDELEG);
         }
 
+        // Direct vsstatus and guest sstatus accesses both use VSXLEN.
+        if (effectiveMiscReg == MISCREG_VSSTATUS) {
+            const HSTATUS hstatus = xc->readMiscReg(MISCREG_HSTATUS);
+            if (hstatus.vsxl == 1) {
+                // RV32 exposes SD at bit 31 and hides the saved upper bits.
+                visibleMask = (visibleMask & mask(32)) | (1ULL << 31);
+            }
+        }
+
         if (csr == CSR_FCSR) {
             olddata = xc->readMiscReg(MISCREG_FFLAGS) |
                       (xc->readMiscReg(MISCREG_FRM) << FRM_OFFSET);
@@ -617,6 +626,8 @@ def format ROp(code, *opt_flags) {{
 
 def format MopOp(code) {{
     iop = InstObjParams(name, Name, 'MopOp', code, ['IntAluOp'])
+    # MOP results are zero, so a writable destination can use move elimination.
+    iop.constructor += '\n\tflags[IsMov] = RD != 0;'
     header_output = BasicDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)

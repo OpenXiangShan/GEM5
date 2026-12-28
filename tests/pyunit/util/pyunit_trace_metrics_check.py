@@ -1382,6 +1382,7 @@ class TraceMetricsTest(ArchiveFixture):
         expected_paths = [
             "${{ steps.perf.outputs.archive }}/score.txt",
             "${{ steps.perf.outputs.archive }}/metrics_summary.json",
+            "${{ steps.perf.outputs.archive }}/checkpoint_metrics.json",
         ]
         if yaml is None:  # pragma: no cover
             self.assertIn("id: score", text)

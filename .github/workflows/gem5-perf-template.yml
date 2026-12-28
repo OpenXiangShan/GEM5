@@ -32,10 +32,10 @@ on:
         type: boolean
         default: false
         description: "Report host user-space instructions per simulated instruction across warmup and measurement."
-      pr_03c_summary:
+      export_perf_metrics:
         type: boolean
         default: false
-        description: "Save scores and weighted counters for SPEC06 0.3c PR comparisons on both PR and xs-dev runs."
+        description: "Export checkpoint metrics and available aggregate scores for PR comparisons."
       checkpoint_path:
         required: false
         type: string
@@ -179,13 +179,13 @@ jobs:
           BENCHMARK_TYPE: ${{ steps.perf.outputs.benchmark_type }}
           TRACE_FORMAT: ${{ steps.perf.outputs.trace_format }}
           SCORE_SCRIPT: ${{ steps.perf.outputs.score_script }}
-          PR_03C_SUMMARY: ${{ inputs.pr_03c_summary }}
+          EXPORT_PERF_METRICS: ${{ inputs.export_perf_metrics }}
           PARTIAL: ${{ steps.perf.outputs.partial }}
         run: |
           score="$ARCHIVE/score.txt"
-          # Both modes use metrics_summary.json, but with different schemas.
-          # Trace exports ROI metrics. PR_03C_SUMMARY exports SPEC06 0.3c scores and counters.
+          score_args=()
           if [[ -n "$TRACE_FORMAT" ]]; then
+            stats_path=stats.txt
             if ! python3 -m util.xs_scripts.ci.trace_report \
               "$BENCHMARK_TYPE" "$ARCHIVE" \
               --summary-json "$ARCHIVE/metrics_summary.json" > "$score"; then
@@ -201,6 +201,8 @@ jobs:
             fi
             python3 -m util.xs_scripts.ci.trace_metrics "${val_args[@]}"
           else
+            stats_path=m5out/stats.txt
+            score_args=(--score-script "example-scripts/$SCORE_SCRIPT")
             tmp=$(mktemp -d)
             trap 'rm -rf -- "$tmp"' EXIT
             rsync -a --exclude=/.git --exclude=/results /nfs/home/share/gem5_ci/gem5_data_proc/ "$tmp/scorer/"
@@ -213,18 +215,13 @@ jobs:
             export PYTHONPATH="$PWD:/nfs/home/yanyue/.local/lib/python3.12/site-packages:${PYTHONPATH:-}"
             {
               if [[ -n "$PARTIAL" ]]; then echo "$PARTIAL"; fi
-              if [[ "$PR_03C_SUMMARY" == true ]]; then
-                # Same SPEC06 scorer, with weighted output from the same pass.
-                ulimit -n 4096
-                mkdir -p results
-                python3 batch.py -s "$tmp/spec_all" -o results/points.csv
-                python3 simpoint_cpt/compute_weighted.py -r results/points.csv \
-                  -j "$ARCHIVE/cluster.json" --score results/score.csv -o results/weighted.csv
-                python3 "$GITHUB_WORKSPACE/.perf-workflow/util/xs_scripts/ci/pr_03spec_metrics.py" "$ARCHIVE"
-              else
-                bash -e "example-scripts/$SCORE_SCRIPT" "$tmp/spec_all" "$ARCHIVE/cluster.json"
-              fi
+              bash -e "example-scripts/$SCORE_SCRIPT" "$tmp/spec_all" "$ARCHIVE/cluster.json"
             } > "$score"
+          fi
+          if [[ "$EXPORT_PERF_METRICS" == true && -z "$PARTIAL" ]]; then
+            python3 "$GITHUB_WORKSPACE/.perf-workflow/util/xs_scripts/ci/perf_analysis.py" \
+              "$ARCHIVE" "$stats_path" "${score_args[@]}" \
+              || echo "::warning::Checkpoint metrics unavailable. Retaining score.txt."
           fi
           {
             echo "### ${PARTIAL:-Performance result}"
@@ -242,5 +239,6 @@ jobs:
           path: |
             ${{ steps.perf.outputs.archive }}/score.txt
             ${{ steps.perf.outputs.archive }}/metrics_summary.json
+            ${{ steps.perf.outputs.archive }}/checkpoint_metrics.json
           if-no-files-found: warn
           retention-days: 30

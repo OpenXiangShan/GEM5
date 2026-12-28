@@ -151,9 +151,12 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
         thread.s0History.resize(historyBits, 0);
         thread.s0PHistory.resize(historyBits, 0);
         thread.s0BwHistory.resize(historyBits, 0);
-        thread.s0LHistory.resize(mgsc->getNumEntriesFirstLocalHistories());
-        for (unsigned int i = 0; i < mgsc->getNumEntriesFirstLocalHistories(); ++i) {
-            thread.s0LHistory[i].resize(historyBits, 0);
+        // Leave the vector empty when no consumer needs speculative
+        // local history. Fetch targets then copy an empty vector too.
+        if (mgsc->isEnabled() && mgsc->needsLocalHistory()) {
+            thread.s0LHistory.resize(mgsc->getNumEntriesFirstLocalHistories());
+            for (auto &history : thread.s0LHistory)
+                history.resize(historyBits, 0);
         }
         thread.commitHistory.resize(historyBits, 0);
         thread.squashing = true;
@@ -387,7 +390,10 @@ DecoupledBPUWithBTB::requestNewPrediction(ThreadID tid)
 
     // Query each predictor component with current PC and history
     for (int i = 0; i < numComponents; i++) {
-        components[i]->putPCHistory(thread.s0PC, thread.s0History, predsOfEachStage);  //s0History not used
+        const auto &lookupHistory =
+            components[i] == abtb ? thread.s0PHistory : thread.s0History;
+        components[i]->putPCHistory(thread.s0PC, lookupHistory,
+                                    predsOfEachStage);
     }
 
     generateFinalPredAndCreateBubbles(tid);
@@ -654,7 +660,9 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
 
     // Every component records the meta the second block recovers from
     for (int i = 0; i < numComponents; ++i) {
-        components[i]->refreshPredictionMeta(thread.s0PC, thread.s0History,
+        const auto &lookupHistory =
+            components[i] == abtb ? thread.s0PHistory : thread.s0History;
+        components[i]->refreshPredictionMeta(thread.s0PC, lookupHistory,
                                              secondPred);
     }
 
@@ -695,13 +703,15 @@ DecoupledBPUWithBTB::makeBranchInfo(Addr control_pc, Addr target_pc,
  * caller has a static instruction; otherwise retain the FTQ prediction.
  */
 void
-DecoupledBPUWithBTB::handleSquash(ThreadID tid, unsigned target_id,
-                                 SquashType squash_type,
-                                 const PCStateBase &squash_pc,
-                                 Addr redirect_pc,
-                                 bool is_conditional,
-                                 bool actually_taken,
-                                 const BranchInfo *control_branch)
+DecoupledBPUWithBTB::handleSquash(
+    ThreadID tid, unsigned target_id,
+    SquashType squash_type,
+    const PCStateBase &squash_pc,
+    Addr redirect_pc,
+    bool is_conditional,
+    bool actually_taken,
+    const BranchInfo *control_branch,
+    const std::vector<BranchOutcome> *trap_committed_branches)
 {
     // Set squashing state
     threads[tid].squashing = true;
@@ -734,23 +744,62 @@ DecoupledBPUWithBTB::handleSquash(ThreadID tid, unsigned target_id,
     ftq.squashAfter(target_id, tid);
 
     const auto &recovery_target = ftq.get(target_id, tid);
-    const auto ghist_update = recovery_target.getGHistUpdateDuringSquash(
-        squash_pc.instAddr(), is_conditional, actually_taken);
-    const auto bwhist_update = recovery_target.getBwHistUpdateDuringSquash(
-        squash_pc.instAddr(), is_conditional, actually_taken, redirect_pc);
+    DirectionHistoryUpdate ghist_update;
+    DirectionHistoryUpdate bwhist_update;
     PathHistoryUpdate phist_update;
-    phist_update.taken =
-        actually_taken && recovery_branch.pc == squash_pc.instAddr();
-    if (phist_update.taken) {
-        phist_update.pc = squash_pc.instAddr();
-        phist_update.target = redirect_pc;
+    bool recovery_taken = actually_taken;
+    if (squash_type == SQUASH_TRAP) {
+        // Replay only branches that actually committed in target_id before
+        // the trap; never fold the trap handler redirect_pc into history.
+        // DirectionFoldedHist::update() caps shifts at 16, so blocks with >16
+        // committed RVC conditional branches clamp shamt to keep all folded
+        // and architectural histories synchronized.
+        constexpr int max_dir_shamt = 16;
+        recovery_branch = BranchInfo();
+        recovery_taken = false;
+        if (trap_committed_branches) {
+            for (const auto &outcome : *trap_committed_branches) {
+                assert(outcome.tid == tid && outcome.ftqId == target_id);
+                if (outcome.branch.isCond) {
+                    if (ghist_update.shamt < max_dir_shamt) {
+                        ghist_update.shamt++;
+                    }
+                    if (outcome.taken) {
+                        ghist_update.taken = true;
+                    }
+                }
+                if (outcome.taken) {
+                    phist_update.taken = true;
+                    phist_update.pc = outcome.branch.pc;
+                    phist_update.target = outcome.branch.target;
+                    recovery_branch = outcome.branch;
+                    recovery_taken = true;
+                    break;
+                }
+            }
+        }
+        bwhist_update = ghist_update;
+        if (bwhist_update.taken) {
+            bwhist_update.taken = recovery_branch.target < recovery_branch.pc;
+        }
+    } else {
+        ghist_update = recovery_target.getGHistUpdateDuringSquash(
+            squash_pc.instAddr(), is_conditional, actually_taken);
+        bwhist_update = recovery_target.getBwHistUpdateDuringSquash(
+            squash_pc.instAddr(), is_conditional, actually_taken, redirect_pc);
+        phist_update.taken =
+            actually_taken && recovery_branch.pc == squash_pc.instAddr();
+        if (phist_update.taken) {
+            phist_update.pc = squash_pc.instAddr();
+            phist_update.target = redirect_pc;
+        }
     }
     const HistoryRecoveryContext recovery_context(recovery_target);
 
     // Recover history using the extracted function
     recoverHistoryForSquash(
         recovery_context, target_id, ghist_update, bwhist_update,
-        phist_update, recovery_branch, actually_taken, squash_type);
+        phist_update, recovery_branch, recovery_taken, squash_type);
 
     // Clear predictions for next cycle
     clearPreds(tid);
@@ -845,17 +894,21 @@ DecoupledBPUWithBTB::nonControlSquash(unsigned target_id,
 }
 
 void
-DecoupledBPUWithBTB::trapSquash(unsigned target_id,
-                         Addr last_committed_pc, const PCStateBase &inst_pc,
-                         ThreadID tid, const unsigned &currentLoopIter)
+DecoupledBPUWithBTB::trapSquash(
+    unsigned target_id, Addr last_committed_pc, const PCStateBase &inst_pc,
+    ThreadID tid, const unsigned &currentLoopIter,
+    const std::vector<BranchOutcome> &committed_branches)
 {
     dbpBtbStats.trapSquash++;
     DPRINTF(DecoupleBP,
-            "Trap squash: target id: %d, inst_pc: %#lx\n",
-            target_id, inst_pc.instAddr());
+            "Trap squash: target id: %d, last_committed_pc: %#lx, "
+            "inst_pc: %#lx, committed_branches: %zu\n",
+            target_id, last_committed_pc, inst_pc.instAddr(),
+            committed_branches.size());
 
     // Call shared squash handling logic
-    handleSquash(tid, target_id, SQUASH_TRAP, inst_pc, inst_pc.instAddr());
+    handleSquash(tid, target_id, SQUASH_TRAP, inst_pc, inst_pc.instAddr(),
+                 false, false, nullptr, &committed_branches);
 }
 
 void
@@ -1389,7 +1442,7 @@ DecoupledBPUWithBTB::updateHistoryForPrediction(FetchTarget &entry,
                  phist_update.pc, phist_update.target);
 
     // Update local history
-    if (!alternateQuery) {
+    if (!alternateQuery && !s0LHistory.empty()) {
         const Addr localHistoryIndex =
             mgsc->getPcIndex(pred.bbStart,
                              log2(mgsc->getNumEntriesFirstLocalHistories()));
@@ -1471,7 +1524,7 @@ DecoupledBPUWithBTB::recoverHistoryForSquash(
         histShiftIn(bwhistUpdate.shamt, bwhistUpdate.taken, s0BwHistory);
 
     // Update local history with actual outcome
-    if (!alternateQuery) {
+    if (!alternateQuery && !s0LHistory.empty()) {
         const Addr localHistoryIndex =
             mgsc->getPcIndex(context.startPC,
                              log2(mgsc->getNumEntriesFirstLocalHistories()));
@@ -1483,7 +1536,9 @@ DecoupledBPUWithBTB::recoverHistoryForSquash(
     // Shadow work has no FTQ identity until promotion.
     if (!alternateQuery) {
         historyManagers[tid].squash(targetId, ghistUpdate, phistUpdate,
-            squashType == SQUASH_CTRL ? recoveryBranch : BranchInfo());
+            (squashType == SQUASH_CTRL ||
+             (squashType == SQUASH_TRAP && actuallyTaken))
+                ? recoveryBranch : BranchInfo());
     }
 
     // Perform history consistency checks when not a fast build variant

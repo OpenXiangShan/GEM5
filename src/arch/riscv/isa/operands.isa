@@ -63,6 +63,7 @@ def operands {{
     'Rd': IntReg('ud', 'RD', 'IsInteger', 1),
     'RdHi': IntReg('ud',
         '((RD == 0 || (RD & 1)) ? 0 : RD + 1)', 'IsInteger', 2),
+    'Rzero': IntReg('ud', '0', 'IsInteger', 2),
     'Rs1': IntReg('ud', 'RS1', 'IsInteger', 2),
     'Rs2': IntReg('ud', 'RS2', 'IsInteger', 3),
     'Rs2Hi': IntReg('ud',

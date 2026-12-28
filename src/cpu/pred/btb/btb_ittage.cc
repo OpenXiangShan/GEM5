@@ -503,16 +503,14 @@ Addr
 BTBITTAGE::getTageTag(Addr pc, int t, uint64_t foldedHist, uint64_t altFoldedHist,
                       ThreadID tid)
 {
-    // Create mask for tableTagBits[t]
-    uint64_t mask = ((1ULL << tableTagBits[t]) - 1);
+    // Match XiangShan KMHv3 RTL IttageTable: slice PC bits disjoint from the
+    // local index window so (index, tag) achieves full GF(2) rank.
+    const unsigned localIndexBits = partitionIndexBits(tableIndexBits[t]);
+    const uint64_t mask = (1ULL << tableTagBits[t]) - 1;
 
-    // Extract lower bits of PC
-    uint64_t pcBits = (pc >> floorLog2(blockSize));
+    const uint64_t pcBits = pc >> (instShiftAmt + localIndexBits);
+    const uint64_t altTagBits = altFoldedHist << 1;
 
-    // Prepare alt tag: shift left by 1 and mask
-    uint64_t altTagBits = (altFoldedHist << 1);
-
-    // XOR all components
     return taggedKey(pcBits ^ foldedHist ^ altTagBits, tid) & mask;
 }
 
@@ -527,11 +525,12 @@ BTBITTAGE::getTageTag(Addr pc, int t, ThreadID tid)
 Addr
 BTBITTAGE::getTageIndex(Addr pc, int t, uint64_t foldedHist, ThreadID tid)
 {
+    // Match XiangShan KMHv3 RTL IttageTable: drop only RVC alignment bits so
+    // the index covers PC[instShiftAmt + localIndexBits - 1 : instShiftAmt].
     const unsigned localIndexBits = partitionIndexBits(tableIndexBits[t]);
-    uint64_t mask = ((1ULL << localIndexBits) - 1);
+    const uint64_t mask = (1ULL << localIndexBits) - 1;
 
-    // Extract lower bits of PC and XOR with folded history
-    uint64_t pcBits = (pc >> floorLog2(blockSize));
+    const uint64_t pcBits = pc >> instShiftAmt;
     Addr localIndex = (pcBits ^ foldedHist) & mask;
     return partitionIndex(localIndex, tableSizes[t], tid);
 }
@@ -687,9 +686,8 @@ BTBITTAGE::checkFoldedHist(const boost::dynamic_bitset<> &hist, ThreadID tid,
         DPRINTF(ITTAGE, "history:\t%s\n", hist_str.c_str());
     }
     for (int t = 0; t < numPredictors; t++) {
-        for (int type = 0; type < 2; type++) {
+        for (int type = 0; type < 3; type++) {
             DPRINTF(ITTAGE, "t: %d, type: %d\n", t, type);
-            std::string buf2, buf3;
             auto &foldedHist = type == 0 ? state.indexFoldedHist[t]
                                          : type == 1 ? state.tagFoldedHist[t]
                                                      : state.altTagFoldedHist[t];

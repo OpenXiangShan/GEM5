@@ -63,14 +63,6 @@ decode QUADRANT {
                                 "FPU is off in virtual mode", machInst);
                     }
                 }
-                status.fs = 3;
-                //xc->setMiscReg(MISCREG_STATUS,status);
-                if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                    VSSTATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                    vsstatus.fs = 3;
-                    xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                }
-
                 Fp2_bits = Mem;
             }}, {{
                 EA = Rp1 + offset;
@@ -179,6 +171,10 @@ decode QUADRANT {
                 imm = CIMM5;
                 if (CIMM1 > 0)
                     imm |= ~((uint64_t)0x1F);
+                if (RC1 != 0 && imm == 0) {
+                    flags[IsMov] = true;
+                    flags[IsAddImm] = false;
+                }
             }}, {{
                 if ((RC1 == 0) != (imm == 0)) {
                     // HINT
@@ -200,12 +196,9 @@ decode QUADRANT {
                 imm = CIMM5;
                 if (CIMM1 > 0)
                     imm |= ~((uint64_t)0x1F);
+                flags[IsMov] = RC1 != 0 && imm == 0;
             }}, {{
-                if (RC1 == 0) {
-                    return std::make_shared<IllegalInstFault>(
-                            "source reg x0", machInst);
-                }
-                Rc1_sd = imm;
+                Rc1_sd = Rzero_sd + imm;
             }});
             0x3: decode RC1 {
                 0x2: c_addi16sp({{
@@ -373,13 +366,6 @@ decode QUADRANT {
                                 "FPU is off in virtual mode", machInst);
                     }
                 }
-                status.fs = 3;
-                xc->setMiscReg(MISCREG_STATUS,status);
-                if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                    VSSTATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                    vsstatus.fs = 3;
-                    xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                }
                 Fc1_bits = Mem;
             }}, {{
                 EA = sp + offset;
@@ -421,10 +407,6 @@ decode QUADRANT {
                     NPC = Rc1;
                 }}, IsIndirectControl, IsUncondControl);
                 default: CROp::c_mv({{
-                    if (RC1 == 0) {
-                        return std::make_shared<IllegalInstFault>(
-                                "source reg x0", machInst);
-                    }
                     Rc1 = Rc2;
                 }}, IsMov);
             }
@@ -547,13 +529,6 @@ decode QUADRANT {
                                     "FPU is off in virtual mode", machInst);
                         }
                     }
-                    status.fs = 3;
-                    xc->setMiscReg(MISCREG_STATUS,status);
-                    if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                        VSSTATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                        vsstatus.fs = 3;
-                        xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                    }
                     freg_t fd;
                     fd = freg(f32(Mem_uw));
                     Fd_bits = fd.v;
@@ -570,13 +545,6 @@ decode QUADRANT {
                             return std::make_shared<IllegalInstFault>(
                                     "FPU is off in virtual mode", machInst);
                         }
-                    }
-                    status.fs = 3;
-                   // xc->setMiscReg(MISCREG_STATUS,status);
-                    if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                        VSSTATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                        vsstatus.fs = 3;
-                        xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
                     }
                     freg_t fd;
                     fd = freg(f64(Mem));
@@ -698,7 +666,10 @@ decode QUADRANT {
                 0x0: decode IMM12 {
                     0x0: mv({{
                         Rd_sd = Rs1_sd;
-                    }}, int64_t, {{ imm = 0; }}, IsMov);
+                    }}, int64_t, {{
+                        imm = 0;
+                        flags[IsMov] = RD != 0;
+                    }});
                     default: addi({{
                         Rd_sd = Rs1_sd + imm;
                     }}, int64_t, {{ imm = sext<12>(IMM12); }}, IsAddImm);
@@ -1582,71 +1553,29 @@ decode QUADRANT {
                         auto sign = bits(unboxF32(Fs2_bits), 31);
                         Fd_bits = boxF32(insertBits(unboxF32(Fs1_bits), 31,
                                                     sign));
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
-                        }}, FloatMiscOp);
+                    }}, FloatMiscOp);
                     0x1: fsgnjn_s({{
                         auto sign = ~bits(unboxF32(Fs2_bits), 31);
                         Fd_bits = boxF32(insertBits(unboxF32(Fs1_bits), 31,
                                                     sign));
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
-                        }}, FloatMiscOp);
+                    }}, FloatMiscOp);
                     0x2: fsgnjx_s({{
                         auto sign = bits(
                             unboxF32(Fs1_bits) ^ unboxF32(Fs2_bits), 31);
                         Fd_bits = boxF32(insertBits(unboxF32(Fs1_bits), 31,
                                                     sign));
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
-                        }}, FloatMiscOp);
+                    }}, FloatMiscOp);
                 }
                 0x11: decode ROUND_MODE {
                     0x0: fsgnj_d({{
                         Fd_bits = insertBits(Fs2_bits, 62, 0, Fs1_bits);
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
                     }}, FloatMiscOp);
                     0x1: fsgnjn_d({{
                         Fd_bits = insertBits(~Fs2_bits, 62, 0, Fs1_bits);
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
                     }}, FloatMiscOp);
                     0x2: fsgnjx_d({{
                         Fd_bits = insertBits(
                                 Fs1_bits ^ Fs2_bits, 62, 0, Fs1_bits);
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
                     }}, FloatMiscOp);
                 }
                 0x12: decode ROUND_MODE {
@@ -1764,13 +1693,6 @@ decode QUADRANT {
                         freg_t fd;
                         fd = freg(f64_to_f32(f64(freg(Fs1_bits))));
                         Fd_bits = fd.v;
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
                     }}, FloatCvtOp);
                     0x2: fcvt_s_h({{
                         RM_REQUIRED;
@@ -1786,16 +1708,6 @@ decode QUADRANT {
                             softfloat_roundingMode,
                             false));
                         Fd_bits = fd.v;
-
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS, status);
-                        if (xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus =
-                                xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(
-                                MISCREG_VSSTATUS, vsstatus);
-                        }
                     }}, FloatCvtOp);
 
                     0x5: froundnx_s({{
@@ -1806,16 +1718,6 @@ decode QUADRANT {
                             softfloat_roundingMode,
                             true));
                         Fd_bits = fd.v;
-
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS, status);
-                        if (xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus =
-                                xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(
-                                MISCREG_VSSTATUS, vsstatus);
-                        }
                     }}, FloatCvtOp);
                 }
                 0x21: decode CONV_SGN {
@@ -1824,13 +1726,6 @@ decode QUADRANT {
                         freg_t fd;
                         fd = freg(f32_to_f64(f32(freg(Fs1_bits))));
                         Fd_bits = fd.v;
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
                     }}, FloatCvtOp);
                     0x2: fcvt_d_h({{
                         RM_REQUIRED;
@@ -1846,16 +1741,6 @@ decode QUADRANT {
                             softfloat_roundingMode,
                             false));
                         Fd_bits = fd.v;
-
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS, status);
-                        if (xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus =
-                                xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(
-                                MISCREG_VSSTATUS, vsstatus);
-                        }
                     }}, FloatCvtOp);
 
                     0x5: froundnx_d({{
@@ -1866,16 +1751,6 @@ decode QUADRANT {
                             softfloat_roundingMode,
                             true));
                         Fd_bits = fd.v;
-
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS, status);
-                        if (xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus =
-                                xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(
-                                MISCREG_VSSTATUS, vsstatus);
-                        }
                     }}, FloatCvtOp);
                 }
                 0x22: decode CONV_SGN {
@@ -1932,6 +1807,14 @@ decode QUADRANT {
                     0x2: feq_s({{
                         Rd = f32_eq(f32(freg(Fs1_bits)), f32(freg(Fs2_bits)));
                     }}, FloatCmpOp);
+                    0x4: fleq_s({{
+                        Rd = f32_le_quiet(f32(freg(Fs1_bits)),
+                                          f32(freg(Fs2_bits)));
+                    }}, FloatCmpOp);
+                    0x5: fltq_s({{
+                        Rd = f32_lt_quiet(f32(freg(Fs1_bits)),
+                                          f32(freg(Fs2_bits)));
+                    }}, FloatCmpOp);
                 }
                 0x51: decode ROUND_MODE {
                     0x0: fle_d({{
@@ -1942,6 +1825,14 @@ decode QUADRANT {
                     }}, FloatCmpOp);
                     0x2: feq_d({{
                         Rd = f64_eq(f64(freg(Fs1_bits)), f64(freg(Fs2_bits)));
+                    }}, FloatCmpOp);
+                    0x4: fleq_d({{
+                        Rd = f64_le_quiet(f64(freg(Fs1_bits)),
+                                          f64(freg(Fs2_bits)));
+                    }}, FloatCmpOp);
+                    0x5: fltq_d({{
+                        Rd = f64_lt_quiet(f64(freg(Fs1_bits)),
+                                          f64(freg(Fs2_bits)));
                     }}, FloatCmpOp);
                 }
                 0x52: decode ROUND_MODE {
@@ -2021,98 +1912,42 @@ decode QUADRANT {
                         freg_t fd;
                         fd = freg(i32_to_f32((int32_t)Rs1_sw));
                         Fd_bits = fd.v;
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
-                        }}, Int2FpOp);
+                    }}, Int2FpOp);
                     0x1: fcvt_s_wu({{
                         RM_REQUIRED;
                         freg_t fd;
                         fd = freg(ui32_to_f32((uint32_t)Rs1_uw));
                         Fd_bits = fd.v;
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
-                        }}, Int2FpOp);
+                    }}, Int2FpOp);
                     0x2: fcvt_s_l({{
                         RM_REQUIRED;
                         freg_t fd;
                         fd = freg(i64_to_f32(Rs1_ud));
                         Fd_bits = fd.v;
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
-                        }}, Int2FpOp);
+                    }}, Int2FpOp);
                     0x3: fcvt_s_lu({{
                         RM_REQUIRED;
                         freg_t fd;
                         fd = freg(ui64_to_f32(Rs1));
                         Fd_bits = fd.v;
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
-                        }}, Int2FpOp);
+                    }}, Int2FpOp);
                 }
                 0x69: decode CONV_SGN {
                     0x0: fcvt_d_w({{
                         RM_REQUIRED;
                         Fd = (double)Rs1_sw;
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
                     }}, Int2FpOp);
                     0x1: fcvt_d_wu({{
                         RM_REQUIRED;
                         Fd = (double)Rs1_uw;
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
                     }}, Int2FpOp);
                     0x2: fcvt_d_l({{
                         RM_REQUIRED;
                         Fd = (double)Rs1_sd;
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
                     }}, Int2FpOp);
                     0x3: fcvt_d_lu({{
                         RM_REQUIRED;
                         Fd = (double)Rs1;
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS,status);
-                        if(xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(MISCREG_VSSTATUS,vsstatus);
-                        }
                     }}, Int2FpOp);
                 }
                 0x6a: decode CONV_SGN {
@@ -2176,17 +2011,6 @@ decode QUADRANT {
                         freg_t fd;
                         fd = freg(f32(Rs1_uw));
                         Fd_bits = fd.v;
-
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS, status);
-
-                        if (xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus =
-                                xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(
-                                MISCREG_VSSTATUS, vsstatus);
-                        }
                     }}, FloatMvOp);
 
                     0x1: fli_s({{
@@ -2228,17 +2052,6 @@ decode QUADRANT {
                         freg_t fd;
                         fd = freg(f32(fliSTable[RS1]));
                         Fd_bits = fd.v;
-
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS, status);
-
-                        if (xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus =
-                                xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(
-                                MISCREG_VSSTATUS, vsstatus);
-                        }
                     }}, FloatMvOp);
                 }
                 0x79: decode RS2 {
@@ -2246,15 +2059,6 @@ decode QUADRANT {
                         freg_t fd;
                         fd = freg(f64(Rs1));
                         Fd_bits = fd.v;
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS, status);
-                        if (xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus =
-                                xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(
-                                MISCREG_VSSTATUS, vsstatus);
-                        }
                     }}, FloatMvOp);
 
                     0x1: fli_d({{
@@ -2294,16 +2098,6 @@ decode QUADRANT {
                         };
 
                         Fd_bits = fliDTable[RS1];
-
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS, status);
-                        if (xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus =
-                                xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(
-                                MISCREG_VSSTATUS, vsstatus);
-                        }
                     }}, FloatMvOp);
                 }
                 0x7a: decode RS2 {
@@ -2311,17 +2105,6 @@ decode QUADRANT {
                         freg_t fd;
                         fd = freg(f16(Rs1_uh));
                         Fd_bits = fd.v;
-
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS, status);
-
-                        if (xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus =
-                                xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(
-                                MISCREG_VSSTATUS, vsstatus);
-                        }
                     }}, FloatMvOp);
 
                     0x1: fli_h({{
@@ -2363,17 +2146,6 @@ decode QUADRANT {
                         freg_t fd;
                         fd = freg(f16(fliHTable[RS1]));
                         Fd_bits = fd.v;
-
-                        status.fs = 3;
-                        xc->setMiscReg(MISCREG_STATUS, status);
-
-                        if (xc->readMiscReg(MISCREG_VIRMODE) == 1) {
-                            STATUS vsstatus =
-                                xc->readMiscReg(MISCREG_VSSTATUS);
-                            vsstatus.fs = 3;
-                            xc->setMiscReg(
-                                MISCREG_VSSTATUS, vsstatus);
-                        }
                     }}, FloatMvOp);
                 }
             }
@@ -2445,12 +2217,12 @@ decode QUADRANT {
                     0x40, 0x42, 0x44, 0x46,
                     0x60, 0x62, 0x64, 0x66: decode RS2 {
                         0x1c, 0x1d, 0x1e, 0x1f: mop_r({{
-                            Rd = 0;
+                            Rd = Rzero;
                         }});
                     }
                     0x41, 0x43, 0x45, 0x47,
                     0x61, 0x63, 0x65, 0x67: mop_rr({{
-                        Rd = 0;
+                        Rd = Rzero;
                     }});
                 }
                 default: decode HFUNCT2 {
@@ -2596,7 +2368,16 @@ decode QUADRANT {
                                         "sfence in user mode or TVM enabled",
                                         machInst);
                         }
-                        xc->tcBase()->getMMUPtr()->demapPage(Rs1, Rs2);
+                        const bool all_va = (RS1 == 0);
+                        const bool all_asid = (RS2 == 0);
+                        const uint16_t cur_vmid =
+                            HGATP(xc->readMiscReg(MISCREG_HGATP)).vmid;
+                        const auto kind = v ? RiscvISA::TLB::FenceKind::SfenceVS
+                                            : RiscvISA::TLB::FenceKind::SfenceHS;
+                        static_cast<RiscvISA::MMU *>(
+                            xc->tcBase()->getMMUPtr())->demapFence(
+                                kind, Rs1, static_cast<uint16_t>(Rs2 & 0xFFFF),
+                                cur_vmid, all_va, all_asid);
                     }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                         IsReadBarrier, IsWriteBarrier, No_OpClass);
                     0xb: sinval_vma({{
@@ -2616,7 +2397,16 @@ decode QUADRANT {
                                 "sinval_vma in user mode or TVM enabled",
                                 machInst);
                         }
-                        xc->tcBase()->getMMUPtr()->demapPage(Rs1, Rs2);
+                        const bool all_va = (RS1 == 0);
+                        const bool all_asid = (RS2 == 0);
+                        const uint16_t cur_vmid =
+                            HGATP(xc->readMiscReg(MISCREG_HGATP)).vmid;
+                        const auto kind = v ? RiscvISA::TLB::FenceKind::SfenceVS
+                                            : RiscvISA::TLB::FenceKind::SfenceHS;
+                        static_cast<RiscvISA::MMU *>(
+                            xc->tcBase()->getMMUPtr())->demapFence(
+                                kind, Rs1, static_cast<uint16_t>(Rs2 & 0xFFFF),
+                                cur_vmid, all_va, all_asid);
                     }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                         IsReadBarrier, IsWriteBarrier, No_OpClass);
                     0xc: decode RS2 {
@@ -2660,9 +2450,15 @@ decode QUADRANT {
                                 return std::make_shared<IllegalInstFault>(
                                     "hfence_vvma requires M or HS", machInst);
                             }
-                            // Conservative implementation: ignore GVA, ASID, and current VMID.
-                            // RTL：ignore GVA in L1 TLB，but don't ignore ASID, and current VMID
-                            xc->tcBase()->getMMUPtr()->demapPage(Rs1, Rs2);
+                            const bool all_va = (RS1 == 0);
+                            const bool all_asid = (RS2 == 0);
+                            const uint16_t cur_vmid =
+                                HGATP(xc->readMiscReg(MISCREG_HGATP)).vmid;
+                            static_cast<RiscvISA::MMU *>(
+                                xc->tcBase()->getMMUPtr())->demapFence(
+                                    RiscvISA::TLB::FenceKind::HfenceVVMA, Rs1,
+                                    static_cast<uint16_t>(Rs2 & 0xFFFF),
+                                    cur_vmid, all_va, all_asid);
                         }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                             IsReadBarrier, IsWriteBarrier, No_OpClass);
                     }
@@ -2682,7 +2478,15 @@ decode QUADRANT {
                                     "hinval_vvma requires M or HS", machInst);
                             }
                             // Strong HINVAL: perform the corresponding complete HFENCE.
-                            xc->tcBase()->getMMUPtr()->demapPage(Rs1, Rs2);
+                            const bool all_va = (RS1 == 0);
+                            const bool all_asid = (RS2 == 0);
+                            const uint16_t cur_vmid =
+                                HGATP(xc->readMiscReg(MISCREG_HGATP)).vmid;
+                            static_cast<RiscvISA::MMU *>(
+                                xc->tcBase()->getMMUPtr())->demapFence(
+                                    RiscvISA::TLB::FenceKind::HfenceVVMA, Rs1,
+                                    static_cast<uint16_t>(Rs2 & 0xFFFF),
+                                    cur_vmid, all_va, all_asid);
                         }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                             IsReadBarrier, IsWriteBarrier, No_OpClass);
                     }
@@ -2728,7 +2532,14 @@ decode QUADRANT {
                             if(v) {
                                 return std::make_shared<HVFault>(machInst);
                             }
-                            xc->tcBase()->getMMUPtr()->demapPage( Rs1 << 2, Rs2 & VMID_MASK);
+                            const bool all_gpa = (RS1 == 0);
+                            const bool all_vmid = (RS2 == 0);
+                            static_cast<RiscvISA::MMU *>(
+                                xc->tcBase()->getMMUPtr())->demapFence(
+                                    RiscvISA::TLB::FenceKind::HfenceGVMA,
+                                    Rs1 << 2,
+                                    static_cast<uint16_t>(Rs2 & VMID_MASK),
+                                    0, all_gpa, all_vmid);
                         }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                             IsReadBarrier, IsWriteBarrier, No_OpClass);
                     }
@@ -2750,7 +2561,14 @@ decode QUADRANT {
                                     "hinval_gvma requires M or HS with TVM clear", machInst);
                             }
                             // Strong HINVAL: perform the corresponding complete HFENCE.
-                            xc->tcBase()->getMMUPtr()->demapPage( Rs1 << 2, Rs2 & VMID_MASK);
+                            const bool all_gpa = (RS1 == 0);
+                            const bool all_vmid = (RS2 == 0);
+                            static_cast<RiscvISA::MMU *>(
+                                xc->tcBase()->getMMUPtr())->demapFence(
+                                    RiscvISA::TLB::FenceKind::HfenceGVMA,
+                                    Rs1 << 2,
+                                    static_cast<uint16_t>(Rs2 & VMID_MASK),
+                                    0, all_gpa, all_vmid);
                         }}, IsNonSpeculative, IsSerializeBefore, IsSerializeAfter,
                             IsReadBarrier, IsWriteBarrier, No_OpClass);
                     }
@@ -2768,7 +2586,7 @@ decode QUADRANT {
                         Rd = data;
                         data = Rs1;
                         write = RS1 != 0;
-                    }}, IsUpdateVsstatusSd,IsUpdateMstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                    }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     default: MatrixCSRDispatch::csrrw({{
                         Rd = data;
                         data = Rs1;
@@ -2785,7 +2603,7 @@ decode QUADRANT {
                         Rd = data;
                         data |= Rs1;
                         write = RS1 != 0;
-                    }}, IsUpdateVsstatusSd,IsUpdateMstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                    }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     default: MatrixCSRDispatch::csrrs({{
                         Rd = data;
                         data |= Rs1;
@@ -2802,7 +2620,7 @@ decode QUADRANT {
                         Rd = data;
                         data &= ~Rs1;
                         write = RS1 != 0;
-                    }}, IsUpdateVsstatusSd,IsUpdateMstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                    }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     default: MatrixCSRDispatch::csrrc({{
                         Rd = data;
                         data &= ~Rs1;
@@ -2819,7 +2637,7 @@ decode QUADRANT {
                         Rd = data;
                         data = uimm;
                         write = uimm != 0;
-                    }}, IsUpdateVsstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                    }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     default: MatrixCSRDispatch::csrrwi({{
                         Rd = data;
                         data = uimm;
@@ -2836,7 +2654,7 @@ decode QUADRANT {
                         Rd = data;
                         data |= uimm;
                         write = uimm != 0;
-                    }}, IsUpdateVsstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                    }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     default: MatrixCSRDispatch::csrrsi({{
                         Rd = data;
                         data |= uimm;
@@ -2853,7 +2671,7 @@ decode QUADRANT {
                         Rd = data;
                         data &= ~uimm;
                         write = uimm != 0;
-                    }}, IsUpdateVsstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                    }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     default: MatrixCSRDispatch::csrrci({{
                         Rd = data;
                         data &= ~uimm;

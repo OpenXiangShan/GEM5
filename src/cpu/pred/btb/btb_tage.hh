@@ -202,7 +202,8 @@ class BTBTAGE : public TimedBaseBTBPredictor
 
     // check folded hists after speculative update and recover
     virtual void checkFoldedHist(const bitset &history, const char *when);
-    void checkFoldedHist(const bitset &history, ThreadID tid, const char *when);
+    virtual void checkFoldedHist(const bitset &history, ThreadID tid,
+                                 const char *when);
 
 #ifndef UNIT_TEST
   protected:
@@ -461,7 +462,7 @@ public:
 
     // Recover folded history after misprediction
     void recoverFoldedHist(const bitset& history);
-    bool usesPathHistory() const { return usePathHistory; }
+    virtual bool usesPathHistory() const { return usePathHistory; }
 
 public:
 
