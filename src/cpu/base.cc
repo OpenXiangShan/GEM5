@@ -218,9 +218,8 @@ BaseCPU::BaseCPU(const Params &p, bool is_checker)
     fatal_if(p.difftest_backend != "legacy" && p.difftest_backend != "rtl",
              "Unknown DiffTest backend %s", p.difftest_backend);
     if (enableDifftest && p.difftest_backend == "rtl") {
-        fatal_if(numThreads != 1 || system->multiContextDifftest() ||
-                 p.enable_riscv_h || p.enable_riscv_vector,
-                 "RTL DiffTest requires one thread, RV64GC and no H/V extensions");
+        fatal_if(numThreads != 1 || system->multiContextDifftest(),
+                 "RTL DiffTest requires one hardware thread");
         fatal_if(p.difftest_rtl_so.empty() || p.difftest_ref_so.empty(),
                  "RTL DiffTest requires checker and reference library paths");
         rtlDifftest = std::make_unique<RtlDifftest>(p.difftest_rtl_so);

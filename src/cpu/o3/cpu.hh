@@ -850,14 +850,13 @@ class CPU : public BaseCPU
     // Legacy DiffTest register snapshot.
     void readGem5Regs(ThreadID tid) override;
 
-    // RTL DiffTest hooks for commit and fetch.
+    // RTL DiffTest hooks for commit, Sbuffer writes and traps.
     void rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst);
     void rtlDifftestSbuffer(Addr address, const uint8_t *data,
                             const std::vector<bool> &enabled);
     // Only interrupts omit inst. Fetch faults supply a placeholder DynInst.
     void rtlDifftestTrap(ThreadID tid, Addr pc, uint64_t cause,
                          const DynInstPtr &inst = nullptr);
-    uint64_t rtlCheckedCommits() const;
 
   private:
     void initRtlDifftest();
@@ -869,6 +868,8 @@ class CPU : public BaseCPU
         bool sc = false;
         bool scSuccess = false;
         bool mmio = false;
+        uint32_t vecWrites = 0;
+        std::vector<rtl_difftest_vec_store> vecStores;
     } pendingRtlDifftest;
 
     /** Value predictor */

@@ -56,17 +56,6 @@ RtlDifftest::initialize(const std::string &reference, uint64_t base,
                       const rtl_difftest_state &state, bool embedded_restorer)
 {
     fatal_if(checker, "RTL DiffTest initialized twice");
-    if (embedded_restorer) {
-        void *ref = dlopen(reference.c_str(), RTLD_NOW | RTLD_LOCAL);
-        fatal_if(!ref, "Cannot open RTL DiffTest reference %s: %s",
-                 reference, dlerror());
-        const auto marker = static_cast<const uint32_t *>(
-            dlsym(ref, "RTL_DIFFTEST_REF_GCB_CAPABLE"));
-        const bool gcb_capable = marker && *marker == 1;
-        dlclose(ref);
-        fatal_if(!gcb_capable, "GCB restore requires a paired RTL DiffTest "
-                 "reference with Sv48 and Smstateen: %s", reference);
-    }
     rtl_difftest_config config{};
     config.abi_version = RTL_DIFFTEST_ABI_VERSION;
     config.struct_size = sizeof(config);

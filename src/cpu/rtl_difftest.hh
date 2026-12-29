@@ -22,7 +22,6 @@ class RtlDifftest
     void step(rtl_difftest_event event, const rtl_difftest_state &state);
     void sbuffer(uint64_t address, const uint8_t *data, uint64_t mask);
     void finish();
-    uint64_t checkedCommits() const { return commits; }
 
   private:
     void check(int status, const char *operation);

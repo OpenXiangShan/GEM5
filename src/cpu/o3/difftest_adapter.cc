@@ -6,6 +6,7 @@
 #include "arch/riscv/insts/static_inst.hh"
 #include "arch/riscv/interrupts.hh"
 #include "arch/riscv/regs/misc.hh"
+#include "arch/riscv/regs/vector.hh"
 #include "base/logging.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
@@ -38,10 +39,6 @@ ordinaryStore(const DynInst &inst)
     return inst.isStore() && !inst.isStoreConditional() && !inst.isAtomic();
 }
 
-// Validate the current scalar profile and flag reads of external counters.
-uint32_t scalarEncoding(const DynInst &inst, uint32_t &flags,
-                        uint64_t checked_commits);
-
 } // anonymous namespace
 
 void
@@ -53,7 +50,7 @@ CPU::initRtlDifftest()
              !sys.gcpt_restorer_file.empty() || sys.enable_h_gcpt ||
              sys.enable_mem_dedup || cpu.enable_mem_dedup ||
              cpu.switched_out,
-             "RTL DiffTest requires raw or embedded scalar GCB full-system "
+             "RTL DiffTest requires raw or embedded GCB full-system "
              "O3 boot");
 
     const auto &stores = system->getPhysMem().getBackingStore();
@@ -74,7 +71,7 @@ CPU::initRtlDifftest()
     rtlDifftest->initialize(cpu.difftest_ref_so, ram->range.start(),
                            ram->range.size(), ram->pmem, state,
                            !sys.map_to_raw_cpt);
-    inform("GEM5 RTL DiffTest: single-core scalar instruction and "
+    inform("GEM5 RTL DiffTest: single-core RV64GCVH instruction and "
            "event state comparison\n");
 }
 
@@ -92,35 +89,29 @@ CPU::rtlDifftestSbuffer(Addr address, const uint8_t *data,
     rtlDifftest->sbuffer(address, data, mask);
 }
 
-uint64_t
-CPU::rtlCheckedCommits() const
-{
-    return rtlDifftest->checkedCommits();
-}
-
 rtl_difftest_state
 CPU::observeRtlDifftestState(ThreadID tid, Addr next_pc)
 {
     using namespace RiscvISA;
     rtl_difftest_state state{};
-    // Read committed mappings directly: the normal execution accessors count
-    // register-file accesses and must not be used for passive observation.
+    // getArchReg applies immediate elimination without charging RF accesses.
+    static_assert(VLENB == sizeof(state.vr[0]));
+    static_assert(NumVecStandardRegs == 32);
     for (unsigned i = 0; i < 32; ++i) {
-        state.gpr[i] = regFile.getReg(commitRenameMap[tid].lookup(
-            RegId(IntRegClass, i)).PhyReg());
-        state.fpr[i] = regFile.getReg(commitRenameMap[tid].lookup(
-            RegId(FloatRegClass, i)).PhyReg());
+        getArchReg(RegId(VecRegClass, i), state.vr[i], tid);
+        state.gpr[i] = getArchReg(RegId(IntRegClass, i), tid);
+        state.fpr[i] = getArchReg(RegId(FloatRegClass, i), tid);
     }
     auto read = [this, tid](int index) {
         return readMiscRegNoEffect(index, tid);
     };
-    fatal_if(read(MISCREG_VIRMODE),
-             "RTL DiffTest does not support virtualized execution");
+    // Read the physical S and VS banks separately, including while V=1.
     state.csr.privilege_mode = read(MISCREG_PRV);
     state.csr.mstatus = read(MISCREG_STATUS);
     state.csr.sstatus = state.csr.mstatus & NEMU_SSTATUS_RMASK;
-    state.csr.mepc = read(MISCREG_MEPC);
-    state.csr.sepc = read(MISCREG_SEPC);
+    const RegVal epcMask = (read(MISCREG_ISA) & ISA_EXT_C_MASK) ? ~1ULL : ~3ULL;
+    state.csr.mepc = read(MISCREG_MEPC) & epcMask;
+    state.csr.sepc = read(MISCREG_SEPC) & epcMask;
     state.csr.mtval = read(MISCREG_MTVAL);
     state.csr.stval = read(MISCREG_STVAL);
     state.csr.mtvec = read(MISCREG_MTVEC);
@@ -138,6 +129,31 @@ CPU::observeRtlDifftestState(ThreadID tid, Addr next_pc)
     state.csr.mideleg = read(MISCREG_MIDELEG);
     state.csr.medeleg = read(MISCREG_MEDELEG);
     state.pc = next_pc;
+    auto &h = state.hcsr;
+    h.virt_mode = read(MISCREG_VIRMODE);
+    h.mtval2 = read(MISCREG_MTVAL2);
+    h.mtinst = read(MISCREG_MTINST);
+    h.hstatus = read(MISCREG_HSTATUS);
+    h.hideleg = read(MISCREG_HIDELEG) & NEMU_HIDELEG_MASK & state.csr.mideleg;
+    h.hedeleg = read(MISCREG_HEDELEG);
+    h.hcounteren = read(MISCREG_HCOUNTEREN);
+    h.htval = read(MISCREG_HTVAL);
+    h.htinst = read(MISCREG_HTINST);
+    h.hgatp = read(MISCREG_HGATP);
+    h.vsstatus = read(MISCREG_VSSTATUS) & NEMU_SSTATUS_RMASK;
+    h.vstvec = read(MISCREG_VSTVEC);
+    h.vsepc = read(MISCREG_VSEPC);
+    h.vscause = read(MISCREG_VSCAUSE);
+    h.vstval = read(MISCREG_VSTVAL);
+    h.vsatp = read(MISCREG_VSATP);
+    h.vsscratch = read(MISCREG_VSSCRATCH);
+    state.vstart = read(MISCREG_VSTART);
+    state.vxsat = read(MISCREG_VXSAT);
+    state.vxrm = read(MISCREG_VXRM);
+    state.vcsr = (state.vxrm << 1) | state.vxsat;
+    state.vl = read(MISCREG_VL);
+    state.vtype = read(MISCREG_VTYPE);
+    state.vlenb = VLENB;
     state.fcsr = ((read(MISCREG_FRM) & 7) << 5) |
                  (read(MISCREG_FFLAGS) & 31);
     return state;
@@ -148,13 +164,26 @@ DynInst::captureRtlStore()
 {
     // STA and STD have both finished. Keep only the actual SQ bytes and
     // translations. A later squash discards this snapshot with the DynInst.
+    rtlStore.reset();
     const auto &entry = *sqIt;
     const auto *request = entry.request();
     if (!ordinaryStore(*this) || faulted() || isSquashed() || !request ||
-        !entry.size() || entry.size() > sizeof(uint64_t))
+        !entry.size())
         return;
 
+    // Scalar probes cover one 8-byte word. RVV probes cover a 16-byte
+    // beat, which the native StoreRecorder splits into element commits.
+    const unsigned beat = isVector() ? RiscvISA::VLENB : sizeof(uint64_t);
     RtlStoreWords words{};
+    if (entry.size() == 64 && entry.isAllZeros() && request->_reqs.size() == 1 &&
+        (request->_reqs.front()->getFlags() & Request::CACHE_BLOCK_ZERO)) {
+        words[0].addr = request->_reqs.front()->getPaddr();
+        words[0].mask = 0xff;
+        rtlStore = std::make_unique<RtlStoreWords>(words);
+        return;
+    }
+    if (entry.size() > beat)
+        return;
     size_t count = 0;
     for (const auto &part : request->_reqs) {
         // Virtual offsets select SQ bytes even across disjoint physical pages.
@@ -166,16 +195,29 @@ DynInst::captureRtlStore()
             if (!enabled[i])
                 continue;
             const Addr addr = part->getPaddr() + i;
-            const Addr base = addr & ~Addr{7};
+            const Addr base = addr & ~Addr(beat - 1);
             if (!count || words[count - 1].addr != base) {
-                words[count++].addr = base;
+                if (count == words.size())
+                    return;
+                auto &word = words[count++];
+                word.addr = base;
+                if (isVector()) {
+                    const auto bits = architecturalInst(*this).machInst;
+                    // Indexed memory encodes the index width. Its data
+                    // width is SEW. Other RVV stores encode data EEW.
+                    const unsigned logBytes = bits.mop & 1 ?
+                        bits.vtype8.vsew : (bits.width & 3);
+                    word.eew = 1u << logBytes;
+                    word.offset = request->_addr & (beat - 1);
+                }
             }
             auto &word = words[count - 1];
-            const unsigned lane = addr & 7;
+            const unsigned lane = addr & (beat - 1);
             const uint8_t byte =
                 entry.isAllZeros() ? 0 : entry.data()[offset + i];
             word.mask |= 1u << lane;
-            word.data |= uint64_t{byte} << (8 * lane);
+            auto &data = lane < 8 ? word.data : word.high_data;
+            data |= uint64_t{byte} << (8 * (lane % 8));
         }
     }
     if (count)
@@ -195,7 +237,13 @@ CPU::rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst)
         pendingRtlDifftest.sc = true;
         pendingRtlDifftest.scSuccess = inst->lockedWriteSuccess();
     }
-    if (inst->isMemRef() && !system->isMemAddr(inst->physEffAddr)) {
+    // A zero-length or fully masked vector micro-op has no translation.
+    const bool access = inst->isMemRef() && (!inst->isVector() ||
+        (inst->effSize && inst->readMemAccPredicate()));
+    if (access && !system->isMemAddr(inst->physEffAddr)) {
+        fatal_if(inst->isVector(),
+                 "RTL DiffTest cannot skip vector MMIO at PC %#lx",
+                 inst->getPC());
         // One device access cannot represent two separate MMIO reads.
         fatal_if(fusion && first->isMemRef(),
                  "RTL DiffTest unsupported fused MMIO loads at PC %#lx",
@@ -206,6 +254,25 @@ CPU::rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst)
                  "RTL DiffTest unsupported non-integer/unknown device access "
                  "at PC %#lx address %#lx", last->getPC(), inst->physEffAddr);
         pendingRtlDifftest.mmio = true;
+    }
+
+    // A group may write v0 and other vector registers. Its last micro-op
+    // can be a VL update (fault-only-first) with no vector destination.
+    if (inst->isVector()) {
+        for (int i = 0; i < inst->numDestRegs(); ++i) {
+            const auto &dest = inst->destRegIdx(i);
+            if (dest.isVecReg() && dest.index() < RiscvISA::NumVecStandardRegs)
+                pendingRtlDifftest.vecWrites |= uint32_t{1} << dest.index();
+        }
+        if (access && ordinaryStore(*inst)) {
+            fatal_if(!inst->rtlStore,
+                     "RTL DiffTest missing vector SQ store at PC %#lx",
+                     inst->getPC());
+            for (const auto &word : *inst->rtlStore) {
+                if (word.mask)
+                    pendingRtlDifftest.vecStores.push_back(word);
+            }
+        }
     }
 
     // A macro instruction can contain release/acquire fences around an AMO.
@@ -219,21 +286,28 @@ CPU::rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst)
     event.kind = RTL_DIFFTEST_COMMIT;
     event.cycle = curCycle();
     event.pc = first->getPC();
-    event.instruction =
-        scalarEncoding(*first, event.flags, rtlCheckedCommits());
+    event.instruction = architecturalInst(*first).machInst.instBits;
     if (fusion) {
         event.n_fused = 1;
-        event.fused_instruction =
-            scalarEncoding(*last, event.flags, rtlCheckedCommits());
+        event.fused_instruction = architecturalInst(*last).machInst.instBits;
     }
+    if (rtl_difftest_counter_read(event.instruction))
+        event.flags |= RTL_DIFFTEST_SKIP_COUNTER;
     if (pendingRtlDifftest.mmio)
         event.flags |= RTL_DIFFTEST_SKIP_MMIO;
-    else if (ordinaryStore(*inst)) {
+    else if (ordinaryStore(*inst) && !inst->isVector()) {
         fatal_if(!inst->rtlStore,
                  "RTL DiffTest missing SQ store at PC %#lx address %#lx",
                  inst->getPC(), inst->physEffAddr);
-        std::copy(inst->rtlStore->begin(), inst->rtlStore->end(), event.stores);
+        for (size_t i = 0; i < inst->rtlStore->size(); ++i) {
+            const auto &word = (*inst->rtlStore)[i];
+            event.stores[i] = {word.addr, word.data, uint8_t(word.mask), 0};
+        }
+        event.stores[0].w_line = inst->effSize == 64;
     }
+    event.vec_writes = pendingRtlDifftest.vecWrites;
+    event.vec_store_count = pendingRtlDifftest.vecStores.size();
+    event.vec_stores = pendingRtlDifftest.vecStores.data();
     if (pendingRtlDifftest.sc) {
         event.flags |= RTL_DIFFTEST_SC_VALID;
         if (pendingRtlDifftest.scSuccess)
@@ -276,214 +350,15 @@ CPU::rtlDifftestTrap(ThreadID tid, Addr pc, uint64_t cause,
     event.cause = inst ? cause : cause & ~(1ULL << 63);
     // Fetch faults carry a generic NopStaticInst without a RISC-V encoding.
     if (inst && !inst->notAnInst())
-        event.instruction = uint32_t(architecturalInst(*inst).machInst);
+        event.instruction = architecturalInst(*inst).machInst.instBits;
 
+    // A fault may follow successfully retired vector store micro-ops.
+    event.vec_store_count = pendingRtlDifftest.vecStores.size();
+    event.vec_stores = pendingRtlDifftest.vecStores.data();
     rtlDifftest->step(event,
         observeRtlDifftestState(tid, pcState(tid).instAddr()));
     pendingRtlDifftest = {};
 }
 
-namespace
-{
-
-uint32_t
-scalarEncoding(const DynInst &inst, uint32_t &flags, uint64_t checked_commits)
-{
-    const auto &architectural = architecturalInst(inst);
-    const auto pc = inst.pcState().instAddr();
-    fatal_if(architectural.isVector() || architectural.isHInst() ||
-             architectural.isFusion(),
-             "RTL DiffTest unsupported vector/H/nested fusion at %#lx", pc);
-    const auto instruction = uint32_t(architectural.machInst);
-    const auto opcode = instruction & 0x7f;
-    if ((instruction & 3) != 3) {
-        const auto quadrant = instruction & 3;
-        const auto function = (instruction >> 13) & 7;
-        // Zcb byte/halfword memory operations and the CA arithmetic group.
-        // Other slots in the same groups remain reserved.
-        const auto memoryOp = (instruction >> 10) & 7;
-        const bool reservedMemory = quadrant == 0 && function == 4 &&
-            (memoryOp > 3 || (memoryOp == 3 && (instruction & 0x40)));
-        const bool reservedUnary = (instruction & 0xfc63) == 0x9c61 &&
-                                   ((instruction >> 2) & 7) > 5;
-        fatal_if(reservedMemory || reservedUnary,
-                 "RTL DiffTest unsupported compressed extension "
-                 "instruction %#x at PC %#lx", instruction & 0xffff, pc);
-    }
-    if ((instruction & 3) == 3) {
-        bool supported = false;
-        switch (opcode) {
-          case 0x17: case 0x37: case 0x6f:
-            supported = true;
-            break;
-          case 0x03:
-            supported = ((instruction >> 12) & 7) <= 6;
-            break;
-          case 0x0f:
-            supported = ((instruction >> 12) & 7) <= 1;
-            break;
-          case 0x23:
-            supported = ((instruction >> 12) & 7) <= 3;
-            break;
-          case 0x2f: {
-            const auto width = (instruction >> 12) & 7;
-            const auto function = instruction >> 27;
-            supported = (width == 2 || width == 3) &&
-                (function <= 4 || function == 8 || function == 12 ||
-                 function == 16 || function == 20 || function == 24 ||
-                 function == 28) &&
-                (function != 2 || ((instruction >> 20) & 31) == 0);
-            if (function == 5) {
-                // AMOCAS.Q compares and writes pairs of integer registers.
-                // RV64 requires both pair indices to be even, including x0.
-                const bool evenPairs = !(instruction & ((1u << 7) | (1u << 20)));
-                supported = width == 2 || width == 3 || (width == 4 && evenPairs);
-            }
-            break;
-          }
-          case 0x63: {
-            const auto function = (instruction >> 12) & 7;
-            supported = function <= 1 || function >= 4;
-            break;
-          }
-          case 0x67:
-            supported = ((instruction >> 12) & 7) == 0;
-            break;
-          case 0x07: case 0x27:
-            supported = ((instruction >> 12) & 7) == 2 ||
-                        ((instruction >> 12) & 7) == 3;
-            break;
-          case 0x13: case 0x1b: {
-            const auto function = (instruction >> 12) & 7;
-            const auto upper = instruction >> (opcode == 0x13 ? 26 : 25);
-            const auto immediate = instruction >> 20;
-            if (opcode == 0x13) {
-                supported = (function != 1 && function != 5) || upper == 0 ||
-                    (function == 5 && upper == 16);
-                // Zbb: count bits, sign extend, byte operations, rotate.
-                supported |= function == 1 &&
-                    (immediate == 0x600 || immediate == 0x601 ||
-                     immediate == 0x602 || immediate == 0x604 ||
-                     immediate == 0x605);
-                supported |= function == 5 &&
-                    (upper == 0x18 || immediate == 0x287 || immediate == 0x6b8);
-                // Zbs: immediate bit set, clear, invert and extract.
-                supported |= function == 1 &&
-                    (upper == 0x0a || upper == 0x12 || upper == 0x1a);
-                supported |= function == 5 && upper == 0x12;
-            } else {
-                supported = function == 0 ||
-                    ((function == 1 || function == 5) && upper == 0) ||
-                    (function == 5 && upper == 0x20);
-                // Zba slli.uw and Zbb word count/rotate instructions.
-                supported |= function == 1 && (instruction >> 26) == 2;
-                supported |= function == 1 && immediate >= 0x600 &&
-                             immediate <= 0x602;
-                supported |= function == 5 && upper == 0x30;
-            }
-            break;
-          }
-          case 0x33: case 0x3b: {
-            const auto upper = instruction >> 25;
-            const auto function = (instruction >> 12) & 7;
-            if (opcode == 0x33) {
-                supported = upper == 0 || upper == 1 ||
-                    (upper == 0x20 && (function == 0 || function >= 4)) ||
-                    (upper == 0x05 && function >= 4) ||
-                    (upper == 0x07 && (function == 5 || function == 7));
-            } else {
-                supported = (upper == 0 &&
-                             (function == 0 || function == 1 || function == 5)) ||
-                    (upper == 1 && (function == 0 || function >= 4)) ||
-                    (upper == 0x20 && (function == 0 || function == 5)) ||
-                    (upper == 4 && (function == 0 ||
-                        (function == 4 && ((instruction >> 20) & 31) == 0)));
-            }
-            // Zba scaled-add, and Zbb rotate (including word variants).
-            supported |= upper == 0x10 &&
-                         (function == 2 || function == 4 || function == 6);
-            supported |= upper == 0x30 && (function == 1 || function == 5);
-            supported |= opcode == 0x33 &&
-                ((function == 1 && (upper == 0x14 || upper == 0x24 ||
-                                    upper == 0x34)) ||
-                 (function == 5 && upper == 0x24));
-            break;
-          }
-          case 0x43: case 0x47: case 0x4b: case 0x4f:
-            supported = ((instruction >> 25) & 3) <= 1;
-            break;
-          case 0x53: {
-            const auto function = instruction >> 25;
-            const auto mode = (instruction >> 12) & 7;
-            const auto source2 = (instruction >> 20) & 31;
-            const bool rounding = mode <= 4 || mode == 7;
-            switch (function) {
-              case 0x00: case 0x01: case 0x04: case 0x05:
-              case 0x08: case 0x09: case 0x0c: case 0x0d:
-                supported = rounding;
-                break;
-              case 0x10: case 0x11:
-                supported = mode <= 2;
-                break;
-              case 0x14: case 0x15:
-                supported = mode <= 1;
-                break;
-              case 0x20: case 0x21:
-                // FCVT.S.D / FCVT.D.S and Zfa FROUND.S / FROUND.D.
-                supported = rounding &&
-                    (source2 == (function == 0x20 ? 1 : 0) || source2 == 4);
-                break;
-              case 0x2c: case 0x2d:
-                supported = rounding && source2 == 0;
-                break;
-              case 0x50: case 0x51:
-                supported = mode <= 2;
-                break;
-              case 0x60: case 0x61: case 0x68: case 0x69:
-                supported = rounding && source2 <= 3;
-                break;
-              case 0x70: case 0x71:
-                supported = source2 == 0 && mode <= 1;
-                break;
-              case 0x78: case 0x79:
-                // FMV.W.X / FMV.D.X and Zfa FLI.S / FLI.D.
-                supported = source2 <= 1 && mode == 0;
-                break;
-            }
-            break;
-          }
-          case 0x73: {
-            const auto csr = instruction >> 20;
-            const auto funct3 = (instruction >> 12) & 7;
-            supported = funct3 ? !((csr >= 0x200 && csr < 0x300) ||
-                                      (csr >= 0x600 && csr < 0x700) ||
-                                      (csr >= 0xe00 && csr < 0xf00) ||
-                                      (csr >= 0x008 && csr <= 0x00f) ||
-                                      (csr >= 0xc20 && csr <= 0xc22)) :
-                (instruction == 0x00000073 || instruction == 0x00100073 ||
-                 instruction == 0x10200073 || instruction == 0x30200073 ||
-                 instruction == 0x10500073 ||
-                 (instruction & 0xfe007fff) == 0x12000073);
-            if (funct3 && ((csr >= 0xc00 && csr <= 0xc1f) ||
-                          csr == 0xb00 || csr == 0xb02 ||
-                          (csr >= 0xb03 && csr <= 0xb1f))) {
-                const auto source = (instruction >> 15) & 31;
-                fatal_if((funct3 != 2 && funct3 != 3 &&
-                          funct3 != 6 && funct3 != 7) || source != 0,
-                         "RTL DiffTest does not synchronize counter writes");
-                flags |= RTL_DIFFTEST_SKIP_COUNTER;
-            }
-            break;
-          }
-        }
-        fatal_if(!supported,
-                 "RTL DiffTest unsupported instruction %#x at PC %#lx "
-                 "checked_commits=%lu", instruction, pc,
-                 checked_commits);
-    }
-    return instruction;
-}
-
-} // anonymous namespace
 } // namespace o3
 } // namespace gem5

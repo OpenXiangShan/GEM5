@@ -556,7 +556,7 @@ class DynInst : public ExecContext, public RefCounted
     std::unique_ptr<ScalarLoadSnapshot> loadSnapshot;
 
     // Hybrid ROB can release the SQ entry before architectural retirement.
-    using RtlStoreWords = std::array<rtl_difftest_store, 2>;
+    using RtlStoreWords = std::array<rtl_difftest_vec_store, 2>;
     std::unique_ptr<RtlStoreWords> rtlStore;
     void captureRtlStore();
 
