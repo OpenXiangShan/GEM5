@@ -41,6 +41,7 @@
 
 #include <array>
 #include <deque>
+#include <functional>
 #include <vector>
 
 #include "arch/generic/mmu.hh"
@@ -485,12 +486,14 @@ namespace RiscvISA
                             const RequestPtr &req, BaseMMU::Mode mode, bool front = false);
         bool hasPendingPtwMiss() const
         {
-            return ptwMissQueueLookupPending || !ptwMissQueue.empty() ||
-                   !ptwMissQueueWaiters.empty();
+            return ptwMissQueueLookupPending || retryingPtwMissQueue ||
+                   !ptwMissQueue.empty() || !ptwMissQueueWaiters.empty();
         }
         bool hasPendingDemandPtwMiss() const;
         bool shouldQueueBeforeStart(bool is_prefetch) const;
         void notifyTlbRefillHint(const TLB &source, const TlbEntry &entry, uint8_t translateMode);
+        bool isRetryingPtwMissQueue() const { return retryingPtwMissQueue; }
+        void schedulePtwMissQueueLookup(Tick ready, std::function<void()> lookup);
         void retryPtwMissQueue();
         //bool pre_ptw;
 

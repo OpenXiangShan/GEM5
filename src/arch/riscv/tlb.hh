@@ -307,7 +307,7 @@ class TLB : public BaseTLB
     static bool checkGTableReadPerm(STATUS status, const PTE &pte);
     static bool pteNeedsADUpdate(const PTE &pte, BaseMMU::Mode mode);
     TlbEntry *lookupGStageL2(Addr gpa, uint16_t vmid, uint8_t hgatp_mode);
-    Tick reserveMidGLookupTick(Tick now, Tick period);
+    Tick reserveGStageLookupTick(Tick now, Tick period);
     Fault createPagefault(Addr vaddr, Addr gPaddr,BaseMMU::Mode mode,bool G);
 
     PrivilegeMode getMemPriv(ThreadContext *tc, BaseMMU::Mode mode);
@@ -499,12 +499,18 @@ class TLB : public BaseTLB
     Fault doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
                       BaseMMU::Translation *translation, BaseMMU::Mode mode,
                       bool &delayed, bool from_miss_queue,
-                      bool resume_l2_lookup);
+                      bool resume_l2_lookup,
+                      const std::optional<TlbEntry> *vs_result = nullptr);
     std::pair<int, Fault> checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
                                       BaseMMU::Mode mode);
-    std::pair<bool, Fault> prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc,
-                                             BaseMMU::Translation *translation,
-                                             BaseMMU::Mode mode);
+    std::pair<bool, Fault> prepareTwoStageL2(
+        const RequestPtr &req, ThreadContext *tc,
+        BaseMMU::Translation *translation, BaseMMU::Mode mode,
+        bool from_miss_queue, const std::optional<TlbEntry> *vs_result);
+    void scheduleMissQueueGStageLookup(
+        const RequestPtr &req, ThreadContext *tc,
+        BaseMMU::Translation *translation, BaseMMU::Mode mode,
+        const TlbEntry *vs_entry);
     Fault doTranslate(const RequestPtr &req, ThreadContext *tc,
                       BaseMMU::Translation *translation, BaseMMU::Mode mode,
                       bool &delayed, bool from_miss_queue,

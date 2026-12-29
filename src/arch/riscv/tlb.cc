@@ -2283,7 +2283,7 @@ TLB::lookupGStageL2(Addr gpa, uint16_t vmid, uint8_t hgatp_mode)
 }
 
 Tick
-TLB::reserveMidGLookupTick(Tick now, Tick period)
+TLB::reserveGStageLookupTick(Tick now, Tick period)
 {
     if (gMidLookupCycles == 0)
         return now;
@@ -2350,9 +2350,52 @@ TLB::checkHL1Tlb(const RequestPtr &req, ThreadContext *tc,
     return std::make_pair(h_l1AllstageHit, NoFault);
 }
 
+void
+TLB::scheduleMissQueueGStageLookup(const RequestPtr &req, ThreadContext *tc,
+                                  BaseMMU::Translation *translation,
+                                  BaseMMU::Mode mode, const TlbEntry *vs_entry)
+{
+    const auto context = captureTranslationContext(tc, req, mode);
+    // Keep the VS result across the G lookup, including a VS cache miss.
+    const auto vs_result = vs_entry ?
+        std::optional<TlbEntry>(*vs_entry) : std::nullopt;
+    auto complete = [this, req, tc, translation, mode, context, vs_result] {
+        if (translation->squashed()) {
+            translation->finish(NoFault, req, tc, mode);
+            return;
+        }
+        if (!translationContextValid(context, tc, req, mode)) {
+            retryTimingPtwMiss(tc, translation, req, mode, false);
+            return;
+        }
+
+        bool delayed = false;
+        const Fault fault = doTwoStageTranslate(
+            req, tc, translation, mode, delayed, true, true, &vs_result);
+        if (!delayed || fault != NoFault)
+            translation->finish(fault, req, tc, mode);
+    };
+
+    auto issue = [this, req, complete = std::move(complete)]() mutable {
+        const Tick ready = sharedL2()->reserveGStageLookupTick(
+            curTick(), walker->clockPeriod());
+        DPRINTF(TLB, "MissQueue G-stage lookup for vaddr %#lx gpa %#lx "
+                "ready %llu\n", req->getVaddr(), req->getgPaddr(), ready);
+        if (ready == curTick())
+            complete();
+        else
+            walker->schedulePtwMissQueueLookup(ready, std::move(complete));
+    };
+    // The PTW registers the VS result before issuing its G lookup.
+    walker->schedulePtwMissQueueLookup(
+        curTick() + walker->clockPeriod(), std::move(issue));
+}
+
 std::pair<bool, Fault>
-TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Translation *translation,
-                 BaseMMU::Mode mode)
+TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc,
+                      BaseMMU::Translation *translation, BaseMMU::Mode mode,
+                      bool from_miss_queue,
+                      const std::optional<TlbEntry> *vs_result)
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
@@ -2373,9 +2416,17 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
     }
     assert(l2tlb != nullptr);
 
-    TlbEntry *e_vs = (vsatp.mode == 0) ?
-        nullptr :
-        lookupSingleStageL2(l2tlb, vaddr, vsatp.asid, mode, vsstage, vsatp.mode);
+    const TlbEntry *e_vs = nullptr;
+    if (vs_result) {
+        if (vs_result->has_value())
+            e_vs = &vs_result->value();
+    } else if (vsatp.mode != AddrXlateMode::BARE) {
+        e_vs = lookupSingleStageL2(l2tlb, vaddr, vsatp.asid, mode, vsstage,
+                                   vsatp.mode);
+    }
+
+    const bool time_g_lookup = translation && from_miss_queue && !vs_result &&
+        hgatp.mode != AddrXlateMode::BARE && walker->isRetryingPtwMissQueue();
     if (!e_vs) {
         if (vsatp.mode == AddrXlateMode::BARE) {
             // G-only mode starts from HGATP root.
@@ -2395,6 +2446,10 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
         if ((root_pte_gpa & ~H_VADDR_MASK(hgatp.mode)) != 0) {
             return std::make_pair(false,
                                   createPagefault(vaddr, root_pte_gpa, mode, true));
+        }
+        if (time_g_lookup) {
+            scheduleMissQueueGStageLookup(req, tc, translation, mode, e_vs);
+            return std::make_pair(true, NoFault);
         }
         TlbEntry *e_g = lookupSingleStageL2(l2tlb, root_pte_gpa, hgatp.vmid,
                                             BaseMMU::Read, gstage, hgatp.mode);
@@ -2442,6 +2497,10 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
                                   createPagefault(vaddr, gpa, mode, true));
         }
 
+        if (time_g_lookup) {
+            scheduleMissQueueGStageLookup(req, tc, translation, mode, e_vs);
+            return std::make_pair(true, NoFault);
+        }
         TlbEntry *e_g = lookupSingleStageL2(l2tlb, gpa, hgatp.vmid, mode, gstage,
                                           hgatp.mode);
         if (!e_g) {
@@ -2484,8 +2543,11 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
         TlbEntry final_entry =
             buildAllStageEntry(vaddr, gpa, hpa, vs_leaf, g_leaf, vsatp.asid,
                                hgatp.vmid);
-        walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, hpa, final_entry,
-                                   allstage, captureTranslationContext(tc, req, mode), l2RefillCycles);
+        // A cached G leaf returns through a PTW register on replay.
+        const unsigned refill_cycles = l2RefillCycles + (vs_result != nullptr);
+        walker->doL2TLBHitSchedule(
+            *this, req, tc, translation, mode, hpa, final_entry, allstage,
+            captureTranslationContext(tc, req, mode), refill_cycles);
         return std::make_pair(true, NoFault);
     }
 
@@ -2500,6 +2562,10 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
                               createPagefault(vaddr, pte_gpa, mode, true));
     }
 
+    if (time_g_lookup) {
+        scheduleMissQueueGStageLookup(req, tc, translation, mode, e_vs);
+        return std::make_pair(true, NoFault);
+    }
     TlbEntry *e_g = lookupSingleStageL2(l2tlb, pte_gpa, hgatp.vmid, mode, gstage,
                                       hgatp.mode);
     if (!e_g) {
@@ -2537,7 +2603,8 @@ TLB::prepareTwoStageL2(const RequestPtr &req, ThreadContext *tc, BaseMMU::Transl
 Fault
 TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
                  BaseMMU::Translation *translation, BaseMMU::Mode mode,
-                 bool &delayed, bool from_miss_queue, bool resume_l2_lookup)
+                 bool &delayed, bool from_miss_queue, bool resume_l2_lookup,
+                 const std::optional<TlbEntry> *vs_result)
 {
     SATP vsatp = tc->readMiscReg(MISCREG_VSATP);
     HGATP hgatp = tc->readMiscReg(MISCREG_HGATP);
@@ -2583,7 +2650,8 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
         }
 
         std::pair<bool, Fault> l2_result =
-            prepareTwoStageL2(req, tc, translation, mode);
+            prepareTwoStageL2(req, tc, translation, mode, from_miss_queue,
+                              vs_result);
         if (l2_result.second != NoFault) {
             return l2_result.second;
         }

@@ -402,6 +402,29 @@ Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *tra
 }
 
 void
+Walker::schedulePtwMissQueueLookup(Tick ready, std::function<void()> lookup)
+{
+    assert(ptwMissQueueReplay && !ptwMissQueueLookupPending);
+    ptwMissQueueLookupPending = true;
+    auto recheck = [this, lookup = std::move(lookup)] {
+        // The running callback owns the slot and may schedule another lookup.
+        retryingPtwMissQueue = true;
+        ptwMissQueueLookupPending = false;
+        ptwMissQueueHeadRequeued = false;
+        lookup();
+        retryingPtwMissQueue = false;
+        if (ptwMissQueueLookupPending)
+            return;
+        ptwMissQueueReplay.reset();
+        if (!ptwMissQueueHeadRequeued)
+            retryPtwMissQueue();
+    };
+    schedule(new EventFunctionWrapper(std::move(recheck),
+                                       name() + ".missQueueLookup", true),
+             ready);
+}
+
+void
 Walker::retryPtwMissQueue()
 {
     if (!enablePtwLevelLimit || retryingPtwMissQueue ||
@@ -426,29 +449,26 @@ Walker::retryPtwMissQueue()
         DPRINTF(PageTableWalker,
                 "Dequeue PTW miss vaddr %#lx queue size %u\n",
                 entry.req->getVaddr(), ptwMissQueue.size());
+        auto lookup = [entry] {
+            if (entry.translation->squashed()) {
+                entry.translation->finish(NoFault, entry.req, entry.tc,
+                                          entry.mode);
+                return;
+            }
+            entry.source->retryTimingPtwMiss(entry.tc, entry.translation,
+                                              entry.req, entry.mode);
+        };
         const auto lookup_cycles = entry.source->getL2LookupCycles();
         if (lookup_cycles != 0) {
-            // The dequeued request owns the recheck until the lookup is ready.
-            ptwMissQueueLookupPending = true;
-            auto recheck = [this, entry] {
-                ptwMissQueueHeadRequeued = false;
-                retryingPtwMissQueue = true;
-                entry.source->retryTimingPtwMiss(entry.tc, entry.translation,
-                                                  entry.req, entry.mode);
-                retryingPtwMissQueue = false;
-                ptwMissQueueLookupPending = false;
-                ptwMissQueueReplay.reset();
-                if (!ptwMissQueueHeadRequeued)
-                    retryPtwMissQueue();
-            };
-            schedule(new EventFunctionWrapper(recheck, name() + ".missQueueLookup",
-                                               true),
-                     curTick() + cyclesToTicks(Cycles(lookup_cycles)));
+            schedulePtwMissQueueLookup(
+                curTick() + cyclesToTicks(Cycles(lookup_cycles)),
+                std::move(lookup));
             break;
         }
 
-        entry.source->retryTimingPtwMiss(entry.tc, entry.translation,
-                                         entry.req, entry.mode);
+        lookup();
+        if (ptwMissQueueLookupPending)
+            break;
         ptwMissQueueReplay.reset();
         if (ptwMissQueueHeadRequeued)
             break;
@@ -2354,7 +2374,7 @@ Walker::WalkerState::queueMidGLookup()
     delete read;
     read = nullptr;
     midGStagePending = true;
-    const Tick ready = l2->reserveMidGLookupTick(curTick(), walker->clockPeriod());
+    const Tick ready = l2->reserveGStageLookupTick(curTick(), walker->clockPeriod());
     walker->schedule(new EventFunctionWrapper([this] {
         Walker *owner = walker;
         owner->finishWalkerState(this, nullptr);
