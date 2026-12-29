@@ -153,6 +153,30 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
 }
 
 void
+XSCompositePrefetcher::notifyDemandAccess(Addr addr, bool secure, bool miss)
+{
+    Queued::notifyDemandAccess(addr, secure, miss);
+    if (enableXsstream)
+        Xsstream->onDemand();
+}
+
+void
+XSCompositePrefetcher::notifyPrefetchUseful(PrefetchSourceType source)
+{
+    Queued::notifyPrefetchUseful(source);
+    if (enableXsstream && source == PrefetchSourceType::SStream)
+        Xsstream->onUseful();
+}
+
+void
+XSCompositePrefetcher::prefetchUnused(PrefetchSourceType source)
+{
+    Queued::prefetchUnused(source);
+    if (enableXsstream && source == PrefetchSourceType::SStream)
+        Xsstream->onUnused();
+}
+
+void
 XSCompositePrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, bool late,
                                  PrefetchSourceType pf_source, bool miss_repeat)
 {
@@ -184,7 +208,14 @@ XSCompositePrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<Ad
     if (pfi.isCacheMiss() || pfi.isPfFirstHit()) {
         assert(!(enableActivepage && enableXsstream));
         if (enableXsstream) {
-            Xsstream->calculatePrefetch(pfi, addresses, streamlatenum);
+            // Buffered misses retain the MSHR source in PrefetchInfo.
+            // Queue matches arrive through pf_source. Count either once.
+            if (pfi.isCacheMiss() &&
+                (pfi.getXsMetadata().prefetchSource == PrefetchSourceType::SStream ||
+                 (late && pf_source == PrefetchSourceType::SStream))) {
+                Xsstream->onLate();
+            }
+            Xsstream->calculatePrefetch(pfi, addresses);
             stats.streamTrainCount++;
         }
         act_match_entry = actLookup(pfi, is_active_page, enter_new_region, is_first_shot);

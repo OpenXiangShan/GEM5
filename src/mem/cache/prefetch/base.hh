@@ -1020,8 +1020,6 @@ class Base : public ClockedObject
     /** Total prefetches that has been useful */
     uint64_t usefulPrefetches;
 
-    uint64_t streamlatenum;
-
     /**
      * A forwarder owns the cache-side issue boundary for this prefetcher.
      * This is set by PrefetcherForwarder::setRealPrefetcher(), rather than
@@ -1232,7 +1230,6 @@ class Base : public ClockedObject
         prefetchStats.pfHitInWB_srcs[pf_type]++;
         prefetchStats.late_srcs[pf_type]++;
     }
-    void streamPflate() { streamlatenum++; }
 
     /**
      * Register probe points for this object.

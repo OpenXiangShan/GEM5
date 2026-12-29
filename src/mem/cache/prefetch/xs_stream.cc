@@ -42,8 +42,8 @@ namespace prefetch
 XsStreamPrefetcher::XsStreamPrefetcher(const XsStreamPrefetcherParams &p)
     : Queued(p),
       regionSize(p.region_size),
-      depth(p.xs_stream_depth),
-      badPreNum(0),
+      initialDepth(p.xs_stream_depth),
+      depth(initialDepth),
       enableAutoDepth(p.enable_auto_depth),
       enableL3StreamPre(p.enable_l3_stream_pre),
       allowCrossRegion(p.allow_cross_region),
@@ -51,8 +51,7 @@ XsStreamPrefetcher::XsStreamPrefetcher(const XsStreamPrefetcherParams &p)
       l2Depth(p.xs_stream_l2_depth),
       l3Depth(p.xs_stream_l3_depth),
       stream_array(p.xs_stream_entries, p.xs_stream_entries, p.xs_stream_indexing_policy,
-                   p.xs_stream_replacement_policy, STREAMEntry()),
-      streamBlkFilter(pfFilterSize)
+                   p.xs_stream_replacement_policy, STREAMEntry())
 {
 }
 
@@ -64,13 +63,39 @@ XsStreamPrefetcher::isActiveNeighbor(const STREAMEntry *entry) const
 }
 
 void
-XsStreamPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, int late_num)
+XsStreamPrefetcher::updateDepth()
 {
-    Addr pc = pfi.getPC();
-    Addr vaddr = pfi.getAddr();
-    Addr block_addr = blockAddress(vaddr);
-    ContextID context_id = pfi.hasContextId() ?
-        pfi.contextId() : InvalidContextID;
+    // A late prefetch predicted the right block but needed more lead.
+    const unsigned matched = useful + lateMatches;
+    const unsigned total = matched + unused;
+    const bool shorten = depth == initialDepth && depth > 1 &&
+        total >= DEPTH_MIN_SAMPLES &&
+        100 * matched < DEPTH_LOW_MATCH_PCT * total;
+    const bool restore = depth != initialDepth &&
+        matched >= DEPTH_MIN_SAMPLES &&
+        100 * matched >= DEPTH_HIGH_MATCH_PCT * total &&
+        100 * lateMatches >= DEPTH_LATE_PCT * matched;
+
+    // Require consecutive windows and let old requests drain after
+    // a switch. Only one direction is possible at each depth.
+    if (cooldown) {
+        --cooldown;
+    } else if (!shorten && !restore) {
+        votes = 0;
+    } else if (++votes == DEPTH_CONFIRM_WINDOWS) {
+        depth = shorten ? initialDepth / 2 : initialDepth;
+        DPRINTF(XsStreamPrefetcher, "L1 depth changed to %d\n", depth);
+        votes = 0;
+        cooldown = DEPTH_COOLDOWN_WINDOWS;
+    }
+    demands = useful = unused = lateMatches = 0;
+}
+
+void
+XsStreamPrefetcher::calculatePrefetch(const PrefetchInfo &pfi,
+                                      std::vector<AddrPriority> &addresses)
+{
+    Addr block_addr = blockAddress(pfi.getAddr());
     PrefetchSourceType stream_type = PrefetchSourceType::SStream;
     bool in_active_page = false;
     bool decr = false;
@@ -78,34 +103,16 @@ XsStreamPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrP
         stream_type = PrefetchSourceType::StoreStream;
         DPRINTF(XsStreamPrefetcher, "prefetch trigger come from store unit\n");
     }
-    if (pfi.isCacheMiss() &&
-        streamBlkFilter.contains(contextKey(block_addr, context_id))) {
-        badPreNum++;
-    }
     STREAMEntry *entry = streamLookup(pfi, in_active_page, decr);
-    if ((issuedPrefetches >= VALIDITYCHECKINTERVAL) && (enableAutoDepth)) {
-        if ((double)late_num / issuedPrefetches >= LATECOVERAGE) {
-            if (depth != DEPTHRIGHT)
-                depth = depth << DEPTHSTEP;
-        }
-        if (badPreNum > LATEMISSTHRESHOLD) {
-            badPreNum = 0;
-            if (depth != DEPTHLEFT) {
-                depth = depth >> DEPTHSTEP;
-            }
-        }
-        issuedPrefetches = 0;
-    }
-
     if (in_active_page) {
         Addr pf_stream_l1 = decr ? block_addr - depth * blkSize : block_addr + depth * blkSize;
         sendPFWithFilter(pfi, pf_stream_l1, addresses, 1, stream_type, L1BLKDEGREE, 1, entry);
-        const auto l2_depth = l2Depth ? l2Depth : (depth << l2Ratio);
+        const auto l2_depth = l2Depth ? l2Depth : (initialDepth << l2Ratio);
         Addr pf_stream_l2 = decr ? block_addr - l2_depth * blkSize :
                                    block_addr + l2_depth * blkSize;
         sendPFWithFilter(pfi, pf_stream_l2, addresses, 1, stream_type, L2BLKDEGREE, 2, entry);
         if (enableL3StreamPre) {
-            const Addr l3_distance = (l3Depth ? l3Depth : (depth << l3Ratio)) * Addr(blkSize);
+            const Addr l3_distance = (l3Depth ? l3Depth : (initialDepth << l3Ratio)) * Addr(blkSize);
             Addr pf_stream_l3 = decr ? block_addr - l3_distance : block_addr + l3_distance;
             sendPFWithFilter(pfi, pf_stream_l3, addresses, 1, stream_type, L3BLKDEGREE, 3, entry);
         }
@@ -216,7 +223,6 @@ XsStreamPrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::ve
             DPRINTF(XsStreamPrefetcher, "Send pf: %lx\n", pf_addr);
             filter->insert(filter_key, 0);
             addresses.push_back(AddrPriority(pf_addr, prio, src));
-            streamBlkFilter.insert(filter_key, 0);
             if (ahead_level > 1) {
                 assert(ahead_level == 2 || ahead_level == 3);
                 addresses.back().pfahead_host = ahead_level;
