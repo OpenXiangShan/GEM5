@@ -84,6 +84,8 @@ Walker::WalkerStats::WalkerStats(statistics::Group *parent)
     : statistics::Group(parent),
       ADD_STAT(ptwMemCount, statistics::units::Count::get(),
                "Number of PTW memory requests sent"),
+      ADD_STAT(ptwMemCompletedCount, statistics::units::Count::get(),
+               "Number of PTW memory reads completed"),
       ADD_STAT(ptwMemCycle, statistics::units::Cycle::get(),
                "Cycles with at least one PTW memory request in flight"),
       ADD_STAT(ptwMemLatencyCycles, statistics::units::Cycle::get(),
@@ -93,7 +95,7 @@ Walker::WalkerStats::WalkerStats(statistics::Group *parent)
                    statistics::units::Cycle,
                    statistics::units::Count>::get(),
                "Average PTW memory request round-trip latency",
-               ptwMemLatencyCycles / ptwMemCount),
+               ptwMemLatencyCycles / ptwMemCompletedCount),
       ADD_STAT(ptwMemLatency,
                "Distribution of PTW memory request round-trip latency"),
       ADD_STAT(walkLatency, "Distribution of page-table walk latency"),
@@ -689,6 +691,7 @@ Walker::recvTimingResp(PacketPtr pkt)
         assert(outstandingPtwMemReqs > 0);
         outstandingPtwMemReqs--;
         const auto latency = ticksToCycles(curTick() - senderState->sendTick);
+        stats.ptwMemCompletedCount++;
         stats.ptwMemLatencyCycles += latency;
         stats.ptwMemLatency.sample(latency);
     }

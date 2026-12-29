@@ -344,6 +344,7 @@ namespace RiscvISA
             WalkerStats(statistics::Group *parent);
 
             statistics::Scalar ptwMemCount;
+            statistics::Scalar ptwMemCompletedCount;
             statistics::Scalar ptwMemCycle;
             statistics::Scalar ptwMemLatencyCycles;
             statistics::Formula ptwAvgMemLatency;
