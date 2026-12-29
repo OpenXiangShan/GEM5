@@ -2030,17 +2030,38 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
             return std::make_pair(true, fault);
         }
     } else {
-        if (translation != nullptr && !from_miss_queue && !is_prefetch &&
-            walker->hasPendingPtwMiss()) {
-            walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
-            delayed = true;
-            return std::make_pair(true, fault);
+        if (translation != nullptr) {
+            auto [coalesced, coal_fault] = walker->tryCoalesceIfActive(
+                *this, tc, translation, req, mode, true, e_l2tlb->asid,
+                false, false);
+            if (coalesced) {
+                delayed = true;
+                return std::make_pair(true, coal_fault);
+            }
+        }
+        if (translation != nullptr && !from_miss_queue &&
+            walker->shouldQueueBeforeStart(is_prefetch)) {
+            if (walker->enqueuePtwMiss(*this, tc, translation, req, mode,
+                                       false)) {
+                delayed = true;
+                return std::make_pair(true, fault);
+            }
+            assert(is_prefetch);
+            delayed = false;
+            return std::make_pair(
+                true, std::make_shared<GenericPageTableFault>(vaddr));
         }
         if (translation != nullptr &&
-            !walker->canStartPtwLevel(level, false, false, is_prefetch)) {
-            walker->enqueuePtwMiss(*this, tc, translation, req, mode, from_miss_queue);
-            delayed = true;
-            return std::make_pair(true, fault);
+            !walker->canStartPtwLevel(level, false, false)) {
+            if (walker->enqueuePtwMiss(*this, tc, translation, req, mode,
+                                       from_miss_queue)) {
+                delayed = true;
+                return std::make_pair(true, fault);
+            }
+            assert(is_prefetch);
+            delayed = false;
+            return std::make_pair(
+                true, std::make_shared<GenericPageTableFault>(vaddr));
         }
         fault = walker->start(*this, e_l2tlb->pte.ppn, tc, translation, req, mode,
                               false, false, level, true, e_l2tlb->asid);
@@ -2534,21 +2555,40 @@ TLB::doTwoStageTranslate(const RequestPtr &req, ThreadContext *tc,
                 return createPagefault(vaddr, gpaddr_check, mode, true);
             }
         }
-        if (translation != nullptr && !from_miss_queue && !is_prefetch &&
-            walker->hasPendingPtwMiss()) {
-            walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
-            delayed = true;
-            return fault;
+        if (translation != nullptr) {
+            auto [coalesced, coal_fault] = walker->tryCoalesceIfActive(
+                *this, tc, translation, req, mode, false, 0, false, false);
+            if (coalesced) {
+                delayed = true;
+                return coal_fault;
+            }
         }
-        int walk_level = req->get_h_gstage() ?
+        if (translation != nullptr && !from_miss_queue &&
+            walker->shouldQueueBeforeStart(is_prefetch)) {
+            if (walker->enqueuePtwMiss(*this, tc, translation, req, mode,
+                                       false)) {
+                delayed = true;
+                return fault;
+            }
+            assert(is_prefetch);
+            delayed = false;
+            return std::make_shared<GenericPageTableFault>(vaddr);
+        }
+        const bool starts_in_gstage =
+            req->get_h_gstage() || req->get_vsatp_0_mode();
+        int walk_level = starts_in_gstage ?
             req->get_two_stage_level() : req->get_level();
         if (translation != nullptr &&
             !walker->canStartPtwLevel(walk_level, false, false,
-                                      is_prefetch)) {
-            walker->enqueuePtwMiss(*this, tc, translation, req, mode,
-                                   from_miss_queue);
-            delayed = true;
-            return fault;
+                                      starts_in_gstage)) {
+            if (walker->enqueuePtwMiss(*this, tc, translation, req, mode,
+                                       from_miss_queue)) {
+                delayed = true;
+                return fault;
+            }
+            assert(is_prefetch);
+            delayed = false;
+            return std::make_shared<GenericPageTableFault>(vaddr);
         }
         DPRINTFR(TLB, "doTwoStageTranslate: walker start\n");
         fault = walker->start(*this, 0, tc, translation, req, mode, false, false, 0, false, 0);
@@ -2792,18 +2832,35 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
             if (traceFlag)
                 DPRINTF(TLBtrace, "tlb miss vaddr %#x pc %#x\n", vaddr_trace, req->getPC());
             int walk_level = satp.mode == AddrXlateMode::SV48 ? 3 : 2;
-            if (translation != nullptr && !from_miss_queue && !is_prefetch &&
-                walker->hasPendingPtwMiss()) {
-                walker->enqueuePtwMiss(*this, tc, translation, req, mode, false);
-                delayed = true;
-                return fault;
+            if (translation != nullptr) {
+                auto [coalesced, coal_fault] = walker->tryCoalesceIfActive(
+                    *this, tc, translation, req, mode, false, 0, false, false);
+                if (coalesced) {
+                    delayed = true;
+                    return coal_fault;
+                }
+            }
+            if (translation != nullptr && !from_miss_queue &&
+                walker->shouldQueueBeforeStart(is_prefetch)) {
+                if (walker->enqueuePtwMiss(*this, tc, translation, req, mode,
+                                           false)) {
+                    delayed = true;
+                    return fault;
+                }
+                assert(is_prefetch);
+                delayed = false;
+                return std::make_shared<GenericPageTableFault>(vaddr);
             }
             if (translation != nullptr &&
-                !walker->canStartPtwLevel(walk_level, false, false,
-                                          is_prefetch)) {
-                walker->enqueuePtwMiss(*this, tc, translation, req, mode, from_miss_queue);
-                delayed = true;
-                return fault;
+                !walker->canStartPtwLevel(walk_level, false, false)) {
+                if (walker->enqueuePtwMiss(*this, tc, translation, req, mode,
+                                           from_miss_queue)) {
+                    delayed = true;
+                    return fault;
+                }
+                assert(is_prefetch);
+                delayed = false;
+                return std::make_shared<GenericPageTableFault>(vaddr);
             }
             fault = walker->start(*this, 0, tc, translation, req, mode, false, false, walk_level, false, 0);
             DPRINTF(TLB, "finish start\n");
