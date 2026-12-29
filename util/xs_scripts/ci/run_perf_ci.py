@@ -86,6 +86,7 @@ def run(args):
             config,
             slots * len(nodes),
             fallback_to_local=args.local_jobs,
+            expand_single_host=True,
             cancelled=event.is_set,
             log=log,
         )
