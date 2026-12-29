@@ -195,6 +195,57 @@ Baiyang::writeRam(void *owner, uint64_t off, const uint32_t *data,
 }
 
 bool
+Baiyang::reclaimWriteback(const Packet &read)
+{
+    if (!read.isRead() || !read.needsResponse() ||
+        read.getSize() != YuQuan::LineBytes || (read.getAddr() & LineMask) ||
+        read.req->isStrictlyOrdered() || read.req->isUncacheable() ||
+        read.req->isInstFetch() || read.isLLSC() || read.cmd == MemCmd::SwapReq ||
+        !read.getAddrRange().isSubset(getAddrRange()))
+        return false;
+
+    // OpenNCB makes each completed transaction eligible to free its entry.
+    // Reuse a GEM5 entry at admission once its write has reached backing RAM.
+    // B alone does not establish that, so keep the existing burst check.
+    for (auto it = pending.begin(); it != pending.end(); ++it) {
+        const auto &req = *it;
+        const auto &pkt = *req.pkt;
+        if (pkt.cmd != MemCmd::WritebackDirty || pkt.needsResponse() ||
+            pkt.req->isStrictlyOrdered() || pkt.isMaskedWrite() ||
+            pkt.getSize() != YuQuan::LineBytes || (pkt.getAddr() & LineMask) ||
+            !req.done() || req.available > curTick() ||
+            pkt.getAddr() == read.getAddr())
+            continue;
+
+        const Addr line = pkt.getAddr();
+        const bool blocked = std::any_of(pending.begin(), pending.end(),
+            [&](const Pending &other) {
+                if (&other == &req)
+                    return false;
+                const auto &peer = *other.pkt;
+                if (peer.req->isStrictlyOrdered() ||
+                    peer.cmd == MemCmd::MemFenceReq ||
+                    peer.cmd == MemCmd::MemSyncReq)
+                    return true;
+                const Addr first = peer.getAddr() & ~LineMask;
+                return first < other.end && first < req.end && line < other.end;
+            });
+        if (blocked)
+            continue;
+
+        const bool prefetch = read.cmd.isPrefetch() || read.req->isPrefetch() ||
+                              read.req->isPrefetchEx();
+        DPRINTF(Baiyang, "%s reclaimed committed writeback %#x (read %#x)\n",
+                prefetch ? "Prefetch" : "Read", line, read.getAddr());
+        const auto finished = req;
+        pending.erase(it);
+        complete(finished);
+        return true;
+    }
+    return false;
+}
+
+bool
 Baiyang::recvTimingReq(PacketPtr pkt)
 {
     if (pkt->cacheResponding()) {
@@ -203,7 +254,8 @@ Baiyang::recvTimingReq(PacketPtr pkt)
     }
     if (retryReq)
         return false;
-    if (pending.size() + port.queue.size() >= queueSize) {
+    if (pending.size() + port.queue.size() >= queueSize &&
+        !reclaimWriteback(*pkt)) {
         retryReq = true;
         return false;
     }

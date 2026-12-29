@@ -127,6 +127,7 @@ class Baiyang : public AbstractMemory
     void step();
     void startClock();
     void complete(const Pending &req);
+    bool reclaimWriteback(const Packet &read);
     void issue();
     void receive(unsigned id, const YuQuan::ReadBeat *read);
     void retireBurst(Burst &burst);
