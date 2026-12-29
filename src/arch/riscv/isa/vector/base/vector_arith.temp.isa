@@ -1959,6 +1959,9 @@ Fault
         return NoFault;
     }
 
+    // A scalar instruction with a static rounding mode can run between
+    // reduction micro-ops. Restore FRM before each chunk of additions.
+    VRM_REQUIRED;
 
     const uint32_t micro_vlmax =
         VLEN / sew * (vflmul > 0 ? 1 : vflmul);
@@ -2020,6 +2023,8 @@ Fault
     if (machInst.vill) {
         return std::make_shared<IllegalInstFault>("VILL is set", machInst);
     }
+
+    VRM_REQUIRED;
 
     %(op_decl)s;
     %(op_rd)s;
