@@ -44,7 +44,7 @@ GEM5 正式同步并检查 `fcsr = (frm << 5) | fflags`。NEMU REF 不再兼容
 ```bash
 python3 util/nemu_ref/build.py \
   --source /path/to/NEMU \
-  --output /tmp/nemu-release/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc \
+  --output /tmp/nemu-release/bec5a55198fb-gem5-r5-20261214 \
   --jobs 8
 ```
 
@@ -81,6 +81,26 @@ python3 util/nemu_ref/resolve.py normal-dedup --root /tmp/nemu-release
 本地普通单核运行可将 `GCBV_REF_SO` 设置为 `resolve.py normal` 的输出。
 旧的 shell 环境变量不会被自动覆盖；指向旧 ABI 的变量须显式更新。
 
+## 可选的单核 RTL 变体
+
+显式选择 `--variant rtl` 才会构建嵌入式检查器所需的 REF。默认构建和发布的四个变体保持不变。以下命令使用独立的本地目录。
+
+```bash
+python3 util/nemu_ref/build.py --source /path/to/NEMU --variant rtl \
+  --output /tmp/local-ref/bec5a55198fb-gem5-r5-20261214 --jobs 4
+python3 util/nemu_ref/resolve.py rtl --root /tmp/local-ref
+```
+
+`rtl` 依次继承 `common.config`、`scalar.config` 和 `normal.config`，最后应用
+`rtl.config`。相对 r5 的 `normal`，实际 Kconfig 仅关闭
+`DIFFTEST_REF_FOR_GEM5` 和 `VECTOR_AC_SOFT`，打开 `REF_STATUS`。
+前者选择 RTL 的 SC 失败标志语义。两者的寄存器区均为 1376 字节，不能据此互换。
+
+仅在 `rtl` 的导出副本中保留原适配器的两项处理。公共 MMU 的标量对齐检查排除向量访问，
+使本分叉的标量访存仍会陷入，而向量可拆分。若后续 DUT 支持标量非对齐，须重新评估此条件。
+`rtl_profile.c` 提供配套标记和 `difftest_close`，在卸载时释放私有映射。
+manifest 记录该文件与处理后 MMU 源文件的 SHA。原 NEMU checkout 保持不变。
+
 ## memdedup 的边界
 
 单核使用 `normal-dedup` 时必须加 `--enable-mem-dedup`；使用 `normal`
@@ -108,5 +128,4 @@ Quick Check 的历史 base 分支若尚未支持 FCSR，仍使用它原有的 RE
 这是历史 GEM5 配套测试，不是当前版本继续维护旧 NEMU 分支。
 当前 base 合入本次支持后会自动使用 base 自己的 lock。
 
-NEMU 上游配置 PR 可基于这些配置和回归结果单独整理；这里不携带 NEMU 源码补丁，
-也不把配置发布与 GEM5 的 FCSR/内存接口修改混成不可追溯的裸 `.so` 替换。
+默认四个变体仅使用配置片段。NEMU 上游配置 PR 可基于这些配置和回归结果单独整理。

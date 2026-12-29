@@ -9,6 +9,11 @@ from pathlib import Path
 import shutil
 import subprocess
 
+if __package__:
+    from .variants import fragments
+else:
+    from variants import fragments
+
 
 HERE = Path(__file__).resolve().parent
 SO_NAME = "riscv64-nemu-interpreter-so"
@@ -42,23 +47,30 @@ def build(source, output, lock, variant, jobs):
     for path, commit in lock["dependencies"].items():
         export_tree(source / path, commit, work / path)
 
-    fragments = [HERE / "common.config"]
-    if variant in ("normal", "normal-dedup"):
-        fragments.append(HERE / "scalar.config")
-    fragments.append(HERE / f"{variant}.config")
+    inputs = fragments(variant)
+    if variant == "rtl":
+        # Vector helpers perform their own alignment check, then call the
+        # shared scalar MMU. Retain the existing split for the pre-unaligned DUT.
+        mmu = work / "src/isa/riscv64/system/mmu.c"
+        code = mmu.read_text()
+        check = "if (ISDEF(CONFIG_AC_SOFT)) {"
+        if code.count(check) != 1:
+            raise RuntimeError("Unexpected NEMU scalar alignment check")
+        mmu.write_text(code.replace(check, "if (!cpu.isVldst && ISDEF(CONFIG_AC_SOFT)) {"))
+        shutil.copy2(HERE / "rtl_profile.c", work / "src/isa/riscv64/difftest")
     config = work / "configs" / "gem5-ci_defconfig"
     base = work / "configs" / lock["base_defconfig"]
     # NEMU's own Kconfig parser resolves the appended overrides.
     config.write_text(base.read_text() + "\n" + "\n".join(
-        fragment.read_text() for fragment in fragments
+        fragment.read_text() for fragment in inputs
     ))
-    env = dict(os.environ, NEMU_HOME=str(work), __NOT_DEFINED="1")
+    env = dict(os.environ, NEMU_HOME=str(work), CCACHE_DIR=str(target / "ccache"))
     with (target / "build.log").open("w") as log:
-        subprocess.run(["make", "gem5-ci_defconfig"], cwd=work, env=env,
+        subprocess.run(["make", "git_commit=", "gem5-ci_defconfig"], cwd=work, env=env,
                        stdout=log, stderr=subprocess.STDOUT, check=True)
 
     actual = set((work / ".config").read_text().splitlines())
-    for fragment in fragments:
+    for fragment in inputs:
         for line in fragment.read_text().splitlines():
             if line.startswith("CONFIG_") and line not in actual:
                 raise RuntimeError(f"Kconfig did not retain {line}")
@@ -69,7 +81,7 @@ def build(source, output, lock, variant, jobs):
                     raise RuntimeError(f"Kconfig did not retain {line}")
 
     with (target / "build.log").open("a") as log:
-        subprocess.run(["make", f"-j{jobs}"], cwd=work, env=env,
+        subprocess.run(["make", "git_commit=", f"-j{jobs}"], cwd=work, env=env,
                        stdout=log, stderr=subprocess.STDOUT, check=True)
 
     so = target / SO_NAME
@@ -95,11 +107,14 @@ def build(source, output, lock, variant, jobs):
         "sha256": sha256(so),
         "config_sha256": sha256(target / f"{SO_NAME}.config"),
         "lock_sha256": sha256(HERE / "lock.json"),
-        "fragment_sha256": {p.name: sha256(p) for p in fragments},
+        "fragment_sha256": {p.name: sha256(p) for p in inputs},
         "compiler": subprocess.check_output(
             ["gcc", "--version"], text=True,
         ).splitlines()[0],
     }
+    if variant == "rtl":
+        metadata["profile_sha256"] = sha256(HERE / "rtl_profile.c")
+        metadata["mmu_sha256"] = sha256(mmu)
     (target / "manifest.json").write_text(
         json.dumps(metadata, indent=2) + "\n"
     )
@@ -118,7 +133,7 @@ def main():
     args = parser.parse_args()
     lock = json.loads((HERE / "lock.json").read_text())
     variants = args.variant or lock["variants"]
-    if args.jobs < 1 or not set(variants) <= set(lock["variants"]):
+    if args.jobs < 1 or not set(variants) <= set(lock["variants"] + ["rtl"]):
         parser.error("Invalid jobs or variant")
     for variant in variants:
         build(args.source.resolve(), args.output.resolve(), lock,

@@ -53,6 +53,7 @@ llvm-pgo/
 *.profdata
 *.profraw
 *nemu*
+!/util/nemu_ref/
 ready-to-run/
 *.out
 .cursorrules
