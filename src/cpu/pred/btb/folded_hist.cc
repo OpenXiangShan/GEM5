@@ -1,6 +1,9 @@
 #include "cpu/pred/btb/folded_hist.hh"
 // #include "debug/MGSC.hh"
 
+#include <boost/container/small_vector.hpp>
+
+#include "base/bitfield.hh"
 #include "base/logging.hh"
 
 namespace gem5
@@ -15,29 +18,34 @@ namespace btb_pred
 uint64_t
 FoldedHistBase::fold(const boost::dynamic_bitset<> &ghr) const
 {
-    // Create ideal folded history from GHR
+    assert(histLen <= ghr.size());
+    assert(foldedLen > 0 && foldedLen < 64);
+    using Bits = boost::dynamic_bitset<>;
+    // Keep the default 970-bit history on the stack. Longer histories
+    // still use the same portable block export.
+    boost::container::small_vector<Bits::block_type, 16> blocks(
+        ghr.num_blocks(), boost::container::default_init);
+    boost::to_block_range(ghr, blocks.begin());
+
     uint64_t folded = 0;
+    const uint64_t foldedMask = mask(foldedLen);
+    for (size_t pos = 0; pos < histLen; pos += Bits::bits_per_block) {
+        constexpr size_t blockBits = Bits::bits_per_block;
+        const size_t width = std::min(blockBits, histLen - pos);
+        uint64_t word = blocks[pos / Bits::bits_per_block] & mask(width);
+        // Combine adjacent lanes in pairs, then groups of four, etc.
+        for (size_t shift = foldedLen; shift < width; shift *= 2)
+            word ^= word >> shift;
+        word &= foldedMask;
 
-    // Create mask for foldedLen bits
-    const uint64_t foldedMask = ((1ULL << foldedLen) - 1);
-
-    // Process in chunks of foldedLen bits
-    for (size_t startBit = 0; startBit < histLen; startBit += foldedLen) {
-        uint64_t chunk = 0;
-        size_t chunkSize = std::min(foldedLen, histLen - startBit);
-
-        // Extract chunk from bitset
-        for (size_t i = 0; i < chunkSize; i++) {
-            chunk |= (ghr[startBit + i] << i);
+        // A block boundary need not coincide with a folded lane.
+        if (pos != 0) {
+            const auto offset = pos % foldedLen;
+            word = (word << offset) | (word >> (foldedLen - offset));
         }
-
-        // XOR this chunk into the ideal folded history
-        folded ^= chunk;
+        folded ^= word;
     }
-
-    folded &= foldedMask;
-
-    return folded;
+    return folded & foldedMask;
 }
 
 /**

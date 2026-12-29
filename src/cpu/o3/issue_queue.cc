@@ -739,6 +739,8 @@ IssueQue::enqueueVectorMemDelay(const DynInstPtr& inst, bool replay)
         return;
     }
 
+    // This is the only entry point into the vector delay pipeline.
+    vectorWorkPending = true;
     if (vectorSplitKind(inst) == VectorSplitKind::Load) {
         vectorLoadReadyQ.push(inst);
         vectorLoadReadyQReplay.push(replay);
@@ -885,16 +887,12 @@ IssueQue::releaseVectorSplitUnits(VectorSplitKind kind)
 void
 IssueQue::processVectorReadyQ()
 {
-    // Fast path for issue queues with no vector-split work in flight, which is
-    // all of them on scalar-only workloads. With the per-kind ready queues, the
-    // delayed-ready queue and every per-unit split queue empty, each step below
-    // is a no-op and scheduleVectorReadyQEvent() resolves to MaxTick and
-    // schedules nothing. Returning early is therefore bit-identical, including
-    // host-side event scheduling, while dropping the per-cycle vector
-    // bookkeeping every issue queue would otherwise run.
+    // Canceled instructions can still occupy a split queue after their
+    // sequence numbers have been removed. Check the queues themselves.
     if (vectorLoadReadyQ.empty() && vectorStoreReadyQ.empty() &&
         vectorDelayedReadyQ.empty() &&
         nextVectorSplitReleaseTick() == MaxTick) {
+        vectorWorkPending = false;
         return;
     }
 
@@ -1243,6 +1241,9 @@ IssueQue::selectInst()
     selectQ.clear();
     for (int pi = 0; pi < outports; pi++) {
         auto readyQ = readyQs[pi];
+        if (readyQ->empty())
+            continue;
+
         for (auto it = readyQ->begin(); it != readyQ->end(); ++it) {
             DPRINTF(Schedule, "readyQ for port %d has [sn:%llu] %s [tid:%u]\n", pi, (*it)->seqNum,
                     (*it)->genDisassembly(), (*it)->threadNumber);
@@ -1387,6 +1388,7 @@ IssueQue::scheduleInst()
             iqstats->portissued[pi]++;
             inst->setScheduled();
             toIssue->push(inst);
+            issueTicksRemaining = scheduleToExecDelay + 1;
             inst->issueportid = pi;
 
             if (!opPipelined[inst->opClass()]) {
@@ -1414,9 +1416,17 @@ IssueQue::tick()
     instNumInsert = 0;
     enqueuedThisCycle.clear();
 
-    scheduleInst();
-    processVectorReadyQ();
-    inflightIssues.advance();
+    if (!selectQ.empty())
+        scheduleInst();
+    if (vectorWorkPending)
+        processVectorReadyQ();
+    // An insertion keeps the ring moving until its last slot has
+    // been recycled, including squashed and canceled instructions.
+    // Once every slot is empty, rotation cannot change a wire read.
+    if (issueTicksRemaining) {
+        inflightIssues.advance();
+        --issueTicksRemaining;
+    }
 
     for (auto& t : portBusy) {
         t = t >> 1;
@@ -2139,8 +2149,12 @@ Scheduler::issueAndSelect()
     }
     std::fill(wrRfPortOccupancy.begin(), wrRfPortOccupancy.end(), std::make_tuple(nullptr, 0, 0));
 
-    for (auto iq : issueQues)
-        iq->issueToFu();
+    for (auto iq : issueQues) {
+        // Check both sources at the point of issue. A replay can be
+        // ready even when the normal issue pipeline is empty.
+        if (!iq->replayQ.empty() || iq->toFu->size)
+            iq->issueToFu();
+    }
     if (instsToFu.size() < intel_fewops) {
         stats.exec_stall_cycle++;
     }
