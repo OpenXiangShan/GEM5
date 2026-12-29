@@ -101,7 +101,7 @@ class AluLoadFusionInst : public FusionInst
     AluLoadFusionInst(const char *name, OpClass op, const o3::DynInstPtr& first, const o3::DynInstPtr& second)
         : FusionInst(name, op, first, second)
     {
-        panic_if(first->destRegIdx(0) != second->srcRegIdx(0),
+        panic_if(first->destRegIdx(0) != second->srcRegIdx(1),
                  "AluLoadFusionInst: first's dst must be the same as second's src");
         panic_if(second->destRegIdx(0) != second->srcRegIdx(0),
                  "AluLoadFusionInst: second's dst must be the same as its src");
@@ -182,11 +182,8 @@ class SeqLoadFusionInst : public FusionInst
         assert(memsize == size0 + size1);
         memAccessFlags = dynamic_cast<MemInst*>(first->staticInst.get())->getMemAccessFlags();
 
-        // Like scalar loads, count x0 as an integer destination even though
-        // its RegId has InvalidRegClass.
-        setDestRegIdx(_numDestRegs++, first->destRegIdx(0));
-        setDestRegIdx(_numDestRegs++, second->destRegIdx(0));
-        _numTypedDestRegs[IntRegClass] += 2;
+        setDestRegIdx(_numDestRegs++, first->destRegIdx(0)); _numTypedDestRegs[first->destRegIdx(0).classValue()]++;
+        setDestRegIdx(_numDestRegs++, second->destRegIdx(0)); _numTypedDestRegs[second->destRegIdx(0).classValue()]++;
         setSrcRegIdx(_numSrcRegs++, first->srcRegIdx(0));
 
         flags = first->staticInst->getFlags() | second->staticInst->getFlags();
@@ -294,9 +291,7 @@ const std::unordered_map<std::type_index, std::type_index> deCompressMap = {
 #define AluLdCreator(n, s, ...) [](const std::vector<o3::DynInstPtr>& vec) { return aluLoadFuseInsts<s>(n, std::move(vec), [](const std::vector<o3::DynInstPtr>& vec) { return __VA_ARGS__ ;}); }
 #define SeqLdCreator(n, s, ...) [](const std::vector<o3::DynInstPtr>& vec) { return seqLoadFuseInsts<s>(n, std::move(vec), [](const std::vector<o3::DynInstPtr>& vec) { return __VA_ARGS__ ;}); }
 
-// Writes to x0 cannot forward a value to a dependent instruction.
-#define FirstDest0EqualSecond(a, b) \
-    (!a->destRegIdx(0).isZeroReg() && a->destRegIdx(0) == b->destRegIdx(0))
+#define FirstDest0EqualSecond(a, b) (a->destRegIdx(0) == b->destRegIdx(0))
 #define Dest0EqualSrc0(x) (x->destRegIdx(0) == x->srcRegIdx(0))
 #define Dest0EqualSrc0or1(x) ((x->destRegIdx(0) == x->srcRegIdx(0)) || (x->destRegIdx(0) == x->srcRegIdx(1)))
 #define ImmIs(a, i) (a->staticInst->getImm() == (i))

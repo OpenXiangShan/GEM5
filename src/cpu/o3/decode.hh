@@ -315,7 +315,6 @@ class Decode
     std::list<ThreadID> *activeThreads;
 
     bool enableLoadFusion;
-    bool enableInstructionFusion;
 
     struct DecodeStats : public statistics::Group
     {

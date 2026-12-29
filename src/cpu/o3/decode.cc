@@ -85,7 +85,6 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
       aggregateDecodeWidth(decodeWidth * numPreDispatchThreads),
       numThreads(params.numThreads),
       enableLoadFusion(params.enable_loadFusion),
-      enableInstructionFusion(params.enable_instruction_fusion),
       stats(_cpu, params, aggregateDecodeWidth)
 {
     panic_if(numPreDispatchThreads == 0 ||
@@ -1484,8 +1483,7 @@ StaticInstPtr
 Decode::prepareFusion(const DynInstPtr &first_inst,
                       const DynInstPtr &second_inst)
 {
-    if (!enableInstructionFusion || first_inst->faulted() ||
-        second_inst->faulted()) {
+    if (first_inst->faulted() || second_inst->faulted()) {
         return nullptr;
     }
     if (!enableLoadFusion && (first_inst->isLoad() || second_inst->isLoad())) {
