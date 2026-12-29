@@ -391,13 +391,46 @@ Baiyang::step()
     if (!ready && rtl->ready())
         DPRINTF(Baiyang, "YuQuan initialization complete\n");
 
-    // Retire in Packet order, even when AXI read and write responses
-    // complete in a different order. A Packet spanning lines is accessed once.
+    bool retired = false;
     while (rtl->ready() && !pending.empty() && pending.front().done() &&
            pending.front().available <= curTick()) {
         const auto req = pending.front();
         pending.pop_front();
         complete(req);
+        retired = true;
+    }
+
+    // As in OpenNCB, a read can return once its own AXI transaction is
+    // complete. Keep the order of overlapping Packets and leave a read
+    // invalidated by a functional write on the normal completion path.
+    if (retired || (resp.read && resp.read->last)) {
+        for (auto it = pending.begin(); it != pending.end();) {
+            const auto &req = *it;
+            if (!req.pkt->isRead() || !req.pkt->getSize() ||
+                req.pkt->req->isStrictlyOrdered() || req.refreshRead ||
+                !req.done() || req.available > curTick()) {
+                ++it;
+                continue;
+            }
+            const Addr first = req.pkt->getAddr() & ~LineMask;
+            const bool ordered = std::any_of(pending.begin(), it,
+                [&](const Pending &older) {
+                    if (older.pkt->req->isStrictlyOrdered() ||
+                        older.pkt->cmd == MemCmd::MemFenceReq ||
+                        older.pkt->cmd == MemCmd::MemSyncReq)
+                        return true;
+                    const Addr olderFirst = older.pkt->getAddr() & ~LineMask;
+                    return olderFirst < older.end && first < older.end &&
+                           olderFirst < req.end;
+                });
+            if (ordered) {
+                ++it;
+                continue;
+            }
+            const auto completed = req;
+            it = pending.erase(it);
+            complete(completed);
+        }
     }
     stallCycles = ((!rtl->ready() || inFlight) && !progress) ?
         stallCycles + 1 : 0;
