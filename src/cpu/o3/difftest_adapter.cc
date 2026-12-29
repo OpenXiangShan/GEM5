@@ -290,9 +290,10 @@ CPU::rtlDifftestCommit(ThreadID tid, const DynInstPtr &inst)
     if (fusion) {
         event.n_fused = 1;
         event.fused_instruction = architecturalInst(*last).machInst.instBits;
-    }
-    if (rtl_difftest_counter_read(event.instruction))
+    } else if (rtl_difftest_counter_skippable(event.instruction)) {
+        // Faulting CSR accesses use rtlDifftestTrap, never a commit skip.
         event.flags |= RTL_DIFFTEST_SKIP_COUNTER;
+    }
     if (pendingRtlDifftest.mmio)
         event.flags |= RTL_DIFFTEST_SKIP_MMIO;
     else if (ordinaryStore(*inst) && !inst->isVector()) {
