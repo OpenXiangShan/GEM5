@@ -215,7 +215,6 @@ BaseCPU::BaseCPU(const Params &p, bool is_checker)
               "of threads (%i).\n", params().isa.size(), numThreads);
     }
 
-    diffAllStates.resize(numThreads);
     fatal_if(p.difftest_backend != "legacy" && p.difftest_backend != "rtl",
              "Unknown DiffTest backend %s", p.difftest_backend);
     if (enableDifftest && p.difftest_backend == "rtl") {
@@ -226,9 +225,9 @@ BaseCPU::BaseCPU(const Params &p, bool is_checker)
                  "RTL DiffTest requires checker and reference library paths");
         rtlDifftest = std::make_unique<RtlDifftest>(p.difftest_rtl_so);
         registerExitCallback([this]() { rtlDifftest->finish(); });
-    }
-    if (enableDifftest && !rtlDifftestEnabled()) {
+    } else if (enableDifftest) {
         assert(params().difftest_ref_so.length() > 2);
+        diffAllStates.resize(numThreads);
         for (ThreadID tid = 0; tid < numThreads; ++tid) {
             diffAllStates[tid] = std::make_shared<DiffAllStates>();
             auto diff_state = diffAllStates[tid];
@@ -265,8 +264,8 @@ BaseCPU::BaseCPU(const Params &p, bool is_checker)
             diff_state->diff.will_handle_intr = false;
         }
     } else {
-        if (!enableDifftest)
-            warn("Difftest is disabled\n");
+        warn("Difftest is disabled\n");
+        diffAllStates.resize(numThreads);
         for (ThreadID tid = 0; tid < numThreads; ++tid) {
             diffAllStates[tid] = std::make_shared<DiffAllStates>();
             diffAllStates[tid]->hasCommit = true;
@@ -445,7 +444,8 @@ BaseCPU::startup()
         goldenMemPtr = nullptr;
         _goldenMemManager = nullptr;
     }
-    diffInfo.scalarResults.resize(MaxDestRegisters);
+    if (!rtlDifftestEnabled())
+        diffInfo.scalarResults.resize(MaxDestRegisters);
 
 }
 
@@ -2239,8 +2239,6 @@ BaseCPU::clearGuideExecInfo()
 void
 BaseCPU::enableDiffPrint()
 {
-    if (rtlDifftestEnabled())
-        return;
     for (auto &diffAllStates : this->diffAllStates) {
         diffAllStates->diff.dynamic_config.debug_difftest = true;
         diffAllStates->proxy->update_config(&diffAllStates->diff.dynamic_config);
