@@ -504,7 +504,7 @@ def _finish_xiangshan_system(args, test_sys, TestCPUClass, ruby):
             cpu.mmu.stb = NULL
             cpu.mmu.ptb = NULL
         if args.smt:
-            cpu.numThreads = 2
+            cpu.numThreads = getattr(args, 'mc_harts', 2)
         cpu.enableSpMT = args.enable_spmt
         if args.enable_spmt:
             assert args.smt, "--enable-spmt requires --smt to be enabled"
@@ -929,7 +929,8 @@ def build_xiangshan_system(args):
 
     TestCPUClass = get_xiangshan_cpu_class(args)
     ruby = bool(hasattr(args, 'ruby') and args.ruby)
-    num_threads = np * (2 if getattr(args, 'smt', False) else 1)
+    smt_threads = getattr(args, 'mc_harts', 2)
+    num_threads = np * (smt_threads if getattr(args, 'smt', False) else 1)
 
     test_sys = makeBareMetalXiangshanSystem(
         'timing', SysConfig(mem=args.mem_size), None, np=np, ruby=ruby,
@@ -982,12 +983,18 @@ def configure_kmhv3_rob(cpu, args):
                          else args.rob_total_entry)
 
 
-def xiangshan_system_init(*, smt=False):
+def xiangshan_system_init(*, smt=False, mc_gcpt=False):
     _warn_if_deprecated_xiangshan_entrypoint()
     # Add args
     parser = argparse.ArgumentParser()
     Options.addCommonOptions(parser, configure_xiangshan=True)
     parser.set_defaults(smt=smt)
+    if mc_gcpt:
+        parser.add_argument("--mc-harts", type=int, choices=(2, 4), default=2)
+        parser.add_argument("--mc-warmup-cycles", type=int,
+                            help="Shared cycles including GCPT restore before reset")
+        parser.add_argument("--mc-roi-cycles", type=int,
+                            help="Shared cycles after reset (overrides -I)")
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
     parser.add_argument(
