@@ -70,7 +70,8 @@ namespace gem5
 {
 
 Cache::Cache(const CacheParams &p)
-    : BaseCache(p, p.system->cacheLineSize())
+    : BaseCache(p, p.system->cacheLineSize()),
+      forwardCachedWritebackClean(p.forward_cached_writeback_clean)
 {
     assert(p.tags);
     assert(p.replacement_policy);
@@ -203,45 +204,35 @@ Cache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
     return BaseCache::access(pkt, blk, lat, writebacks);
 }
 
+bool
+Cache::prepareWriteback(PacketPtr pkt, bool is_timing)
+{
+    if (!isCachedAbove(pkt, is_timing))
+        return true;
+
+    // An upper holder still needs snoops via this port. Data-less
+    // notifications can stop here, but a victim cache may need the data.
+    if (pkt->cmd == MemCmd::CleanEvict ||
+        (pkt->cmd == MemCmd::WritebackClean && !forwardCachedWritebackClean))
+        return false;
+
+    assert(pkt->isWriteback() || pkt->cmd == MemCmd::WriteClean);
+    // Timing snoops use a temporary packet. Atomic snoops set this in place.
+    pkt->setBlockCached();
+    return true;
+}
+
 void
 Cache::doWritebacks(PacketList& writebacks, Tick forward_time)
 {
     while (!writebacks.empty()) {
         PacketPtr wbPkt = writebacks.front();
-        // We use forwardLatency here because we are copying writebacks to
-        // write buffer.
-
-        // Call isCachedAbove for Writebacks, CleanEvicts and
-        // WriteCleans to discover if the block is cached above.
-        if (isCachedAbove(wbPkt)) {
-            if (wbPkt->cmd == MemCmd::CleanEvict) {
-                // Delete CleanEvict because cached copies exist above. The
-                // packet destructor will delete the request object because
-                // this is a non-snoop request packet which does not require a
-                // response.
-                delete wbPkt;
-            } else if (wbPkt->cmd == MemCmd::WritebackClean) {
-                // clean writeback, do not send since the block is
-                // still cached above
-                assert(writebackClean);
-                delete wbPkt;
-            } else {
-                assert(wbPkt->cmd == MemCmd::WritebackDirty ||
-                       wbPkt->cmd == MemCmd::WriteClean);
-                // Set BLOCK_CACHED flag in Writeback and send below, so that
-                // the Writeback does not reset the bit corresponding to this
-                // address in the snoop filter below.
-                wbPkt->setBlockCached();
-                allocateWriteBuffer(wbPkt, forward_time);
-            }
-        } else {
-            // If the block is not cached above, send packet below. Both
-            // CleanEvict and Writeback with BLOCK_CACHED flag cleared will
-            // reset the bit corresponding to this address in the snoop filter
-            // below.
-            allocateWriteBuffer(wbPkt, forward_time);
-        }
         writebacks.pop_front();
+        if (prepareWriteback(wbPkt, true)) {
+            allocateWriteBuffer(wbPkt, forward_time);
+        } else {
+            delete wbPkt;
+        }
     }
 }
 
@@ -250,35 +241,12 @@ Cache::doWritebacksAtomic(PacketList& writebacks)
 {
     while (!writebacks.empty()) {
         PacketPtr wbPkt = writebacks.front();
-        // Call isCachedAbove for both Writebacks and CleanEvicts. If
-        // isCachedAbove returns true we set BLOCK_CACHED flag in Writebacks
-        // and discard CleanEvicts.
-        if (isCachedAbove(wbPkt, false)) {
-            if (wbPkt->cmd == MemCmd::WritebackDirty ||
-                wbPkt->cmd == MemCmd::WriteClean) {
-                // Set BLOCK_CACHED flag in Writeback and send below,
-                // so that the Writeback does not reset the bit
-                // corresponding to this address in the snoop filter
-                // below. We can discard CleanEvicts because cached
-                // copies exist above. Atomic mode isCachedAbove
-                // modifies packet to set BLOCK_CACHED flag
-                memSidePort.sendAtomic(wbPkt);
-            }
-        } else {
-            // If the block is not cached above, send packet below. Both
-            // CleanEvict and Writeback with BLOCK_CACHED flag cleared will
-            // reset the bit corresponding to this address in the snoop filter
-            // below.
-            memSidePort.sendAtomic(wbPkt);
-        }
         writebacks.pop_front();
-        // In case of CleanEvicts, the packet destructor will delete the
-        // request object because this is a non-snoop request packet which
-        // does not require a response.
+        if (prepareWriteback(wbPkt, false))
+            memSidePort.sendAtomic(wbPkt);
         delete wbPkt;
     }
 }
-
 
 void
 Cache::recvTimingSnoopResp(PacketPtr pkt)

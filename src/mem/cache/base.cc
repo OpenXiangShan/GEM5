@@ -2288,41 +2288,39 @@ BaseCache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
     }
 
     if (pkt->isEviction()) {
-        // We check for presence of block in above caches before issuing
-        // Writeback or CleanEvict to write buffer. Therefore the only
-        // possible cases can be of a CleanEvict packet coming from above
-        // encountering a Writeback generated in this cache peer cache and
-        // waiting in the write buffer. Cases of upper level peer caches
-        // generating CleanEvict and Writeback or simply CleanEvict and
-        // CleanEvict almost simultaneously will be caught by snoops sent out
-        // by crossbar.
         WriteQueueEntry *wb_entry = writeBuffer.findMatch(pkt->getAddr(),
                                                           pkt->isSecure());
         if (wb_entry) {
             assert(wb_entry->getNumTargets() == 1);
             PacketPtr wbPkt = wb_entry->getTarget()->pkt;
-            assert(wbPkt->isWriteback());
+            assert(wbPkt->isEviction() || wbPkt->cmd == MemCmd::WriteClean);
 
-            if (pkt->isCleanEviction()) {
-                // The CleanEvict and WritebackClean snoops into other
-                // peer caches of the same level while traversing the
-                // crossbar. If a copy of the block is found, the
-                // packet is deleted in the crossbar. Hence, none of
-                // the other upper level caches connected to this
-                // cache have the block, so we can clear the
-                // BLOCK_CACHED flag in the Writeback if set and
-                // discard the CleanEvict by returning true.
-                wbPkt->clearBlockCached();
-
-                // A clean evict does not need to access the data array
+            // A clean eviction normally updates only holder information.
+            // A queued CleanEvict has no data, so a WritebackClean must
+            // replace it and continue to the normal writeback path.
+            if (pkt->isCleanEviction() &&
+                !(wbPkt->cmd == MemCmd::CleanEvict && pkt->isWriteback())) {
+                // A forwarded WritebackClean can still have upper holders.
+                // Clearing the bit unconditionally would hide them.
+                if (pkt->isBlockCached()) {
+                    wbPkt->setBlockCached();
+                } else {
+                    wbPkt->clearBlockCached();
+                }
                 lat = calculateTagOnlyLatency(pkt->headerDelay, tag_latency);
-
                 return true;
-            } else {
+            }
+
+            // A payload supersedes a queued notification. Dirty data
+            // also supersedes an older writeback, but a maintenance write
+            // must retain its packet ID for the matching request.
+            assert(pkt->isWriteback());
+            if (wbPkt->cmd == MemCmd::WriteClean) {
                 assert(pkt->cmd == MemCmd::WritebackDirty);
-                // Dirty writeback from above trumps our clean
-                // writeback... discard here
-                // Note: markInService will remove entry from writeback buffer.
+                wbPkt->setDataFromBlock(pkt->getConstPtr<uint8_t>(), blkSize);
+                wbPkt->payloadDelay = std::max(wbPkt->payloadDelay,
+                                               pkt->payloadDelay);
+            } else {
                 markInService(wb_entry);
                 delete wbPkt;
             }
@@ -2354,6 +2352,14 @@ BaseCache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
             // and we just had to wait for the time to find a match in the
             // MSHR. As of now assume a mshr queue search takes as long as
             // a tag lookup for simplicity.
+            return true;
+        }
+
+        // An owner can write back before a sharer evicts its clean copy.
+        // The resident dirty line already owns the data. Consume the
+        // redundant writeback without changing its bytes or permissions.
+        if (pkt->cmd == MemCmd::WritebackClean && blk &&
+            blk->isSet(CacheBlk::DirtyBit)) {
             return true;
         }
 

@@ -75,6 +75,11 @@ class Cache : public BaseCache
      */
     std::unordered_set<RequestPtr> outstandingSnoop;
 
+    const bool forwardCachedWritebackClean;
+
+    /** Probe upper holders and decide whether to send this eviction. */
+    bool prepareWriteback(PacketPtr pkt, bool is_timing);
+
   protected:
     /**
      * Turn line-sized writes into WriteInvalidate transactions.
@@ -149,8 +154,7 @@ class Cache : public BaseCache
                                bool is_whole_line_write) const override;
 
     /**
-     * Send up a snoop request and find cached copies. If cached copies are
-     * found, set the BLOCK_CACHED flag in pkt.
+     * Check for cached copies above. Only atomic snoops modify pkt.
      */
     bool isCachedAbove(PacketPtr pkt, bool is_timing = true);
 
