@@ -60,60 +60,37 @@ def VMemBase(name, Name, ea_code, memacc_code, mem_flags, inst_flags,
     if not is_macroop:
         return (header_output, decoder_output, decode_block, exec_output)
 
-    vfof_set_code = ''
-    vfof_zero_idx_check_code = ''
+    vfof_fault_code = ''
     vfof_get_code = ''
     vfof_adjust_mem_size_code = ''
     if vfof:
-        vfof_set_code = '''
-        uint32_t elem_size = (eew / 8);
+        vfof_fault_code = '''
+        const uint32_t elem_size = eew / 8;
+        uint32_t completed_elems = mem_size / elem_size;
         if (fault != NoFault) {
-            auto addr_fault = dynamic_cast<AddressFault*>(fault.get());
-            assert(addr_fault != nullptr);
-            if (addr_fault) {
-                auto fault_addr = addr_fault->trap_value();
-                assert(fault_addr >= EA);
-                // This value is consumed by VleffEnd as the number of
-                // successful elements in this micro-op, so it must be local
-                // to this micro-op's effective address.
-                *fault_elem_idx = (fault_addr - EA) / elem_size;
-            }
-        } else {
-            *fault_elem_idx = mem_size / elem_size;
-        }
-        '''
-        vfof_zero_idx_check_code = '''
-        // Only a fault on architectural element zero traps.
-        // A later fault terminates fault-only-first normally.
-        if (fault != NoFault) {
-            if ((vmi.rs + *fault_elem_idx) == 0)
+            auto *addr_fault = dynamic_cast<AddressFault *>(fault.get());
+            if (!addr_fault)
                 return fault;
 
-            // Suppress the architectural exception.  The successful prefix
-            // will be completed and VleffEnd will shorten VL.
+            // Only a fault on architectural element zero traps.
+            assert(addr_fault->trap_value() >= EA);
+            completed_elems = std::min<Addr>(
+                completed_elems, (addr_fault->trap_value() - EA) / elem_size);
+            if (vmi.rs == 0 && completed_elems == 0)
+                return fault;
             fault = NoFault;
         }
         '''
         vfof_get_code = '''
-        Vfof_ud[0] = *fault_elem_idx;
+        Vfof_ud[0] = completed_elems;
         '''
         vfof_adjust_mem_size_code = '''
-        if (pkt) {
-            // fault_elem_idx was calculated during initiateAcc relative
-            // to this micro-op's EA. It is the successful prefix length.
-            mem_size = std::min<uint32_t>(
-                mem_size,
-                static_cast<uint32_t>(*fault_elem_idx * eewb));
-            *fault_elem_idx = mem_size / eewb;
-        } else if (!vm_zero) {
-            // A later micro-op whose first local element faults contributes
-            // zero elements to the fault-only-first result.
-            mem_size = 0;
-            *fault_elem_idx = 0;
-        }
-        // If vm_zero is true, no memory access was needed because every
-        // element in this micro-op was masked off. Preserve fault_elem_idx
-        // from initiateAcc: those architectural elements did not fault.
+        // A replay can reuse a translation after initiateAcc suppressed
+        // its fault. The response still carries the valid prefix length.
+        // Masked-off elements count towards VL without accessing memory.
+        if (!vm_zero)
+            mem_size = pkt ? std::min(mem_size, pkt->getSize()) : 0;
+        const uint32_t completed_elems = mem_size / eewb;
         '''
 
     vecWhole = base_type == 'VlWhole' or base_type == 'VsWhole'
@@ -266,8 +243,7 @@ def VMemBase(name, Name, ea_code, memacc_code, mem_flags, inst_flags,
             'memacc_code'   : memacc_code,
             'postacc_code'  : postacc_code,
 
-            'vfof_set_code' : vfof_set_code,
-            'vfof_zero_idx_check_code' : vfof_zero_idx_check_code,
+            'vfof_fault_code' : vfof_fault_code,
             'vfof_get_code' : vfof_get_code,
             'vfof_adjust_mem_size_code' : vfof_adjust_mem_size_code,
             'calc_memsize_code' : calc_memsize_code,
