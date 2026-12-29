@@ -67,6 +67,18 @@ TEST(TraceMetaGuard, EmptyInflightWithActiveWrongPathUsesWrongPath)
     EXPECT_EQ(gem5::o3::TraceMetaGuard::computeMetaKeepMin(MAX_SEQ, 800, 5000), 800u);
 }
 
+TEST(TraceMetaGuard, PendingLoadReplayKeepsCommittedPredecessor)
+{
+    // Weekly #133, int_8_trace. While the order violation redirect is
+    // in flight, wrong-path fetch has advanced both live anchors beyond
+    // the guard. Fetch still needs the predecessor and the replayed load.
+    using namespace gem5::o3::TraceMetaGuard;
+    constexpr uint64_t committed = 5107112;
+    const auto anchor = computeMetaKeepMin(5111755, 5111789, committed);
+    EXPECT_EQ(anchor, committed);
+    EXPECT_LE(computeSafeThreshold(anchor), committed);
+}
+
 TEST(TraceMetaGuard, GuardSubtractionNeverUnderflows)
 {
     // Anchor inside the guard window keeps everything (threshold 0); the
