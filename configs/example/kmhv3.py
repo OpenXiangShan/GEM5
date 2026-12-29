@@ -133,6 +133,9 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         cpu.numRABEntries = 352
         cpu.robWalkPolicy = args.rob_walk_policy
 
+        threshold = getattr(args, "lvp_context_threshold", 0)
+        if threshold and (not args.enable_value_prediction or not 1 <= threshold <= 512):
+            m5.util.fatal("Context requires --enable-value-prediction and threshold 1..512")
         classes = getattr(args, "oracle_lvp_classes", None)
         if classes is not None and (not getattr(args, "oracle_lvp", False)
                                     or not classes.strip()):
@@ -175,7 +178,7 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             )
         elif args.enable_value_prediction:
             cpu.valuePred = CompositeValuePredictor(
-                predictors=[IdealConstantLVP()],
+                predictors=[IdealConstantLVP(contextThreshold=threshold)],
                 arb=CVPConfidenceArb(counterBits=6),
             )
 

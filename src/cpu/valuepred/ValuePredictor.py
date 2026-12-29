@@ -155,6 +155,7 @@ class IdealConstantLVP(ValuePredictor):
 
     satCounterBits = Param.Unsigned(9, "bits of saturating counter, initial value is 0")
     resetConfidence = Param.Bool(True, "reset confidence to 0 when mispredict")
+    contextThreshold = Param.Unsigned(0, "Matching context observations before use (0 disables)")
 
 class EgDiff(ValuePredictor):
     """Configure load-value differences, confidence, and prediction delays."""

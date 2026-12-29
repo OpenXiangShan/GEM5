@@ -990,6 +990,8 @@ def xiangshan_system_init(*, smt=False):
     parser.set_defaults(smt=smt)
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
+    parser.add_argument("--lvp-context-threshold", type=int, default=0,
+                        help="Enable finite change-only context after N matches (1..512) with Constant LVP")
     vp_group = parser.add_mutually_exclusive_group()
     vp_group.add_argument(
         "--oracle-lvp-sample",

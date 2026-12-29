@@ -27,6 +27,7 @@ Source('ideal_constant_lvp.cc')
 Source('egdiff.cc')
 
 DebugFlag('VPCOMMON')
+DebugFlag('ContextLVP')
 DebugFlag('EStride')
 DebugFlag('MemoryRenaming')
 DebugFlag('EgDiff')

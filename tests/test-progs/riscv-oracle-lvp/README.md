@@ -124,3 +124,15 @@ In `oracle_lvp_successor.csv`, base counts constant Oracle issues (hits
 include any Oracle corrections). For same/change, trials count available
 candidates before filtering, hits count exact matches, and issued counts
 accepted predictions. Sum issued across all rows to check VPpredicted.
+
+### Finite change-only context
+
+Use `--enable-value-prediction --lvp-context-threshold=32` in kmhv3.
+Zero (default) disables the extension. Values 1..512 count consecutive
+identical outcomes in a direct-mapped transition entry. Constant has priority.
+A 128-entry PC history and a 1024-entry table keyed by a hash of PC and
+two committed values predict at Rename. A 16-bit tag admits aliasing.
+Commit trains the saved Rename key on a Constant abstention, even when
+the context prediction was withheld. No NEMU data gates predictions.
+Table conflicts and normal VP redirects are modeled, extra lookup latency
+and port contention are not. ContextLVP debug output lists committed values.

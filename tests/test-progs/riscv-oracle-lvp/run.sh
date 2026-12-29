@@ -391,3 +391,29 @@ for mode in ("perfect_context", "context_change", "perfect_stride"):
     assert int(stats["system.cpu.commit.squashDueToValuePrediction"]) == 0
 print("Perfect confidence passed for stride, context and context changes")
 PY
+
+# A one-off change at the end of a recurring sequence must cause a redirect.
+for threshold in 0 32 512; do
+    dir="$out/finite-$threshold"
+    "$gem5" --outdir="$dir" configs/example/kmhv3.py \
+        --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+        --difftest-ref-so="$ref" --enable-value-prediction \
+        --lvp-context-threshold="$threshold" --warmup-insts-no-switch=512 \
+        --raw-cpt --generic-rv-cpt="$out/context.bin" --maxinsts=50000 \
+        > "$dir.log" 2>&1 || { tail -40 "$dir.log"; exit 1; }
+    grep -q 'because m5_exit instruction encountered' "$dir.log"
+    python3 - "$dir/stats.txt" "$threshold" <<'PY'
+from pathlib import Path
+import sys
+
+roi = Path(sys.argv[1]).read_text().split("Begin Simulation Statistics")[-1]
+s = {p[0]: p[1] for line in roi.splitlines() if len(p := line.split()) >= 2}
+n, h = (int(s["system.cpu.valuePred.predictors." + k])
+        for k in ("contextIssued", "contextCorrect"))
+flush = int(s["system.cpu.commit.squashDueToValuePrediction"])
+if sys.argv[2] == "32":
+    assert n > 200 and n - h == flush == 1
+else:
+    assert n == h == flush == 0
+PY
+done

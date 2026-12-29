@@ -33,6 +33,31 @@ class IdealConstantLVP : public VPUnit
 
     std::vector<std::unordered_map<Addr, ICEntry>> idealConstTables;
 
+    struct History
+    {
+        Addr pc = 0;
+        RegVal prev = 0, last = 0;
+        unsigned count = 0;
+    };
+    struct Transition
+    {
+        uint16_t tag = 0;
+        unsigned count = 0;
+        RegVal value = 0;
+    };
+    struct ContextRecord : VPPredictionRecord
+    {
+        unsigned index = 0;
+        uint16_t tag = 0;
+    };
+    static constexpr unsigned Histories = 128, Transitions = 1024;
+    const unsigned threshold;
+    std::vector<History> histories;
+    std::vector<Transition> transitions;
+    statistics::Scalar contextIssued, contextCorrect;
+    History &history(Addr pc, ThreadID tid);
+    Transition &transition(unsigned index, ThreadID tid);
+
     const unsigned satCounterBits;
     const bool resetConfidence;
 
