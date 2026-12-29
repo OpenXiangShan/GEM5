@@ -63,6 +63,40 @@ XsStreamPrefetcher::isActiveNeighbor(const STREAMEntry *entry) const
            (!strictActive || entry->cnt > ACTIVETHRESHOLD);
 }
 
+// With ActivePage handling distant regions, fill at most one local L1 gap.
+void
+XsStreamPrefetcher::calculatePagePrefetch(
+    const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses,
+    bool fillLocalGaps)
+{
+    bool active = false;
+    bool decr = false;
+    auto *entry = streamLookup(pfi, active, decr);
+    if (!fillLocalGaps || !active || !entry->sawMiss)
+        return;
+
+    const Addr block = blockAddress(pfi.getAddr());
+    const int pos = tagOffset(block);
+    const int step = decr ? -1 : 1;
+    const int previous = pos - step;
+    const int target = pos + step * PAGE_LOOKAHEAD;
+    if (previous < 0 || previous >= REGIONTAGNUM ||
+        target < 0 || target >= REGIONTAGNUM)
+        return;
+
+    // Require a neighboring access in the stream direction, and skip
+    // blocks already touched in this region.
+    if (!(entry->bitVec & (Addr(1) << previous)) ||
+        (entry->bitVec & (Addr(1) << target)))
+        return;
+
+    const Addr distance = PAGE_LOOKAHEAD * blkSize;
+    const Addr addr = decr ? block - distance : block + distance;
+    const auto source = pfi.isStore() ? PrefetchSourceType::StoreStream :
+                                       PrefetchSourceType::SStream;
+    sendPFWithFilter(pfi, addr, addresses, 1, source, 1, 1, entry);
+}
+
 void
 XsStreamPrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, int late_num)
 {
@@ -135,6 +169,7 @@ XsStreamPrefetcher::streamLookup(const PrefetchInfo &pfi, bool &in_active_page, 
 
     if (entry) {
         stream_array.accessEntry(entry);
+        entry->sawMiss |= pfi.isCacheMiss();
         uint64_t region_bit_accessed = 1UL << vaddr_offset;
         if (entry_plus)
             entry->decrMode = true;
@@ -158,6 +193,7 @@ XsStreamPrefetcher::streamLookup(const PrefetchInfo &pfi, bool &in_active_page, 
     entry->decrMode = decr;
     entry->bitVec = 1UL << vaddr_offset;
     entry->cnt = 1;
+    entry->sawMiss = pfi.isCacheMiss();
     entry->active = in_active_page;
     entry->contextId = context_id;
     stream_array.insertEntry(stream_key, secure, entry);

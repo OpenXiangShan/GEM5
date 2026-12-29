@@ -153,6 +153,22 @@ XSCompositePrefetcher::XSCompositePrefetcher(const XSCompositePrefetcherParams &
 }
 
 void
+XSCompositePrefetcher::notifyPrefetchUseful(PrefetchSourceType source)
+{
+    Queued::notifyPrefetchUseful(source);
+    if (enableActivepage && enableXsstream && source == PrefetchSourceType::SStream)
+        ++streamUseful;
+}
+
+void
+XSCompositePrefetcher::prefetchUnused(PrefetchSourceType source)
+{
+    Queued::prefetchUnused(source);
+    if (enableActivepage && enableXsstream && source == PrefetchSourceType::SStream)
+        ++streamUnused;
+}
+
+void
 XSCompositePrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, bool late,
                                  PrefetchSourceType pf_source, bool miss_repeat)
 {
@@ -182,9 +198,21 @@ XSCompositePrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<Ad
     bool decr = false;
     bool is_first_64 = false;
     if (pfi.isCacheMiss() || pfi.isPfFirstHit()) {
-        assert(!(enableActivepage && enableXsstream));
         if (enableXsstream) {
-            Xsstream->calculatePrefetch(pfi, addresses, streamlatenum);
+            if (enableActivepage) {
+                // Both paths share SStream feedback. A quiet window
+                // reopens whole-region prefetching after throttling.
+                if (++streamAccesses == STREAM_WINDOW) {
+                    fillLocalGaps = streamUseful + streamUnused >= STREAM_MIN_SAMPLES;
+                    limitActivePage = streamUnused >= STREAM_MIN_SAMPLES &&
+                        STREAM_UNUSED_WEIGHT * streamUnused > streamUseful;
+                    streamAccesses = streamUseful = streamUnused = 0;
+                }
+                Xsstream->calculatePagePrefetch(
+                    pfi, addresses, fillLocalGaps);
+            } else {
+                Xsstream->calculatePrefetch(pfi, addresses, streamlatenum);
+            }
             stats.streamTrainCount++;
         }
         act_match_entry = actLookup(pfi, is_active_page, enter_new_region, is_first_shot);
@@ -197,7 +225,7 @@ XSCompositePrefetcher::calculatePrefetch(const PrefetchInfo &pfi, std::vector<Ad
             decr = act_match_entry->inBackwardMode;
             DPRINTF(XSCompositePrefetcher, "ACT hit or match: pc:%x addr: %x offset: %d active: %d decr: %d\n", pc,
                     vaddr, region_offset, is_active_page, decr);
-            if (is_active_page && enableActivepage) {
+            if (is_active_page && enableActivepage && !limitActivePage) {
                 origin_depth = act_match_entry->depth;
                 int depth = 16;
                 // active page

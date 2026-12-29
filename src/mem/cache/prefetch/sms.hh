@@ -190,6 +190,9 @@ class XSCompositePrefetcher : public Queued
 
   public:
     XSCompositePrefetcher(const XSCompositePrefetcherParams &p);
+    using Queued::prefetchUnused;
+    void notifyPrefetchUseful(PrefetchSourceType source) override;
+    void prefetchUnused(PrefetchSourceType source) override;
 
     // dummy implementation, calc(3 args) will not call it
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses) override
@@ -254,6 +257,15 @@ class XSCompositePrefetcher : public Queued
     XsStreamPrefetcher *Xsstream;
     LLDPrefetcher *lldp;
 
+
+    static constexpr unsigned STREAM_WINDOW = 4096;
+    static constexpr unsigned STREAM_MIN_SAMPLES = 512;
+    static constexpr unsigned STREAM_UNUSED_WEIGHT = 2;
+    unsigned streamAccesses = 0;
+    unsigned streamUseful = 0;
+    unsigned streamUnused = 0;
+    bool limitActivePage = false;
+    bool fillLocalGaps = false;
 
     const bool enableActivepage;
     const bool enablePht;

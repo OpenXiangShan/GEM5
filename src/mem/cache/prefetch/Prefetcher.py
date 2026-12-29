@@ -1413,7 +1413,10 @@ class XSCompositePrefetcher(QueuedPrefetcher):
     neighbor_pht_update = Param.Bool(True, "Enable use nearby act entry to update pht")
 
     enable_activepage = Param.Bool(False,"Enable activepage stream prefetcher")
-    enable_xsstream = Param.Bool(False,"Enable xs_stream component")
+    enable_xsstream = Param.Bool(
+        False, "Enable XSStream. With ActivePage, fill local L1 gaps and "
+        "throttle whole-region prefetches using shared stream feedback."
+    )
     enable_sstride = Param.Bool(False,"Enable sms stride component")
     sstride_require_first_issue_tlb_hit = Param.Bool(
         False, "Require a first-issue scalar load TLB hit for SStride training; "

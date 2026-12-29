@@ -37,6 +37,7 @@ class XsStreamPrefetcher : public Queued
     const int DEPTHRIGHT = 1 << 9;
     const int DEPTHLEFT = 1;
     const int DEPTHSTEP = 1;
+    static constexpr int PAGE_LOOKAHEAD = 4;
     const int L1BLKDEGREE = 2;
     const int L2BLKDEGREE = 4;
     const int L3BLKDEGREE = 8;
@@ -78,6 +79,7 @@ class XsStreamPrefetcher : public Queued
         Addr tag;
         Addr bitVec;
         bool active;
+        bool sawMiss = false;
         int cnt;
         bool decrMode;
         ContextID contextId;
@@ -97,6 +99,9 @@ class XsStreamPrefetcher : public Queued
     const unsigned pfFilterSize{256};
     boost::compute::detail::lru_cache<Addr, Addr> streamBlkFilter;
     XsStreamPrefetcher(const XsStreamPrefetcherParams &p);
+    void calculatePagePrefetch(const PrefetchInfo &pfi,
+                               std::vector<AddrPriority> &addresses,
+                               bool fillLocalGaps);
     using Queued::calculatePrefetch;
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses) override
     {
