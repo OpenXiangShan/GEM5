@@ -100,15 +100,10 @@ LSQ::LSQRequest::completeDisabledMemAccess()
     DPRINTFS(MinorMem, (&port), "Complete disabled mem access for inst:%s\n",
              *inst);
 
-    SimpleThread &thread = *port.cpu.threads[inst->id.threadId];
-    std::unique_ptr<PCStateBase> old_pc(thread.pcState().clone());
-
-    ExecContext context(port.cpu, thread, port.execute, inst);
-
-    context.setMemAccPredicate(false);
-    inst->staticInst->completeAcc(nullptr, &context, inst->traceData);
-
-    thread.pcState(*old_pc);
+    // No fragment can be issued. Let Execute::handleMemResponse call
+    // completeAcc(nullptr) once, when the instruction reaches commit.
+    inst->setMemAccPredicate(false);
+    setState(Complete);
 }
 
 void
@@ -278,18 +273,15 @@ LSQ::SingleDataRequest::finish(const Fault &fault_, const RequestPtr &request_,
              " request: %s delayed:%d %s\n", *inst, isTranslationDelayed,
              fault_ != NoFault ? fault_->name() : "");
 
+    setState(Translated);
     if (fault_ != NoFault) {
         inst->translationFault = fault_;
         if (isTranslationDelayed) {
             tryToSuppressFault();
-            if (inst->translationFault == NoFault) {
+            if (inst->translationFault == NoFault)
                 completeDisabledMemAccess();
-                setState(Complete);
-            }
         }
-        setState(Translated);
     } else {
-        setState(Translated);
         makePacket();
     }
     port.tryToSendToTransfers(this);
@@ -367,7 +359,6 @@ LSQ::SplitDataRequest::finish(const Fault &fault_, const RequestPtr &request_,
         if (expected_fragment_index == 0) {
             if (isTranslationDelayed && inst->translationFault == NoFault) {
                 completeDisabledMemAccess();
-                setState(Complete);
             } else {
                 setState(Translated);
             }
@@ -375,6 +366,11 @@ LSQ::SplitDataRequest::finish(const Fault &fault_, const RequestPtr &request_,
             setState(Translated);
             numTranslatedFragments--;
             makeFragmentPackets();
+            if (isLoad) {
+                // The faulting fragment starts just past the valid prefix.
+                // Keep the original request size for address tracking.
+                packet->setSize(request_->getVaddr() - request->getVaddr());
+            }
         } else {
             setState(Translated);
         }
@@ -650,15 +646,16 @@ LSQ::SplitDataRequest::retireResponse(PacketPtr response)
                 /* For a split transfer, a Packet must be constructed
                  *  to contain all returning data.  This is that packet's
                  *  data */
-                data = new uint8_t[request->getSize()];
+                data = new uint8_t[packet->getSize()];
             }
 
             /* Populate the portion of the overall response data represented
              *  by the response fragment */
-            std::memcpy(
-                data + (response->req->getVaddr() - request->getVaddr()),
-                response->getConstPtr<uint8_t>(),
-                response->req->getSize());
+            const Addr offset =
+                response->req->getVaddr() - request->getVaddr();
+            assert(offset + response->req->getSize() <= packet->getSize());
+            std::memcpy(data + offset, response->getConstPtr<uint8_t>(),
+                        response->req->getSize());
         }
     }
 
@@ -685,12 +682,12 @@ LSQ::SplitDataRequest::retireResponse(PacketPtr response)
         /* A request can become complete by several paths, this is a sanity
          *  check to make sure the packet's data is created */
         if (!data) {
-            data = new uint8_t[request->getSize()];
+            data = new uint8_t[packet->getSize()];
         }
 
         if (isLoad) {
             DPRINTFS(MinorMem, (&port), "Copying read data\n");
-            std::memcpy(packet->getPtr<uint8_t>(), data, request->getSize());
+            std::memcpy(packet->getPtr<uint8_t>(), data, packet->getSize());
         }
         packet->makeResponse();
     }
@@ -818,7 +815,7 @@ LSQ::StoreBuffer::forwardStoreData(LSQRequestPtr load,
     Addr store_addr = store->request->getPaddr();
     Addr addr_offset = load_addr - store_addr;
 
-    unsigned int load_size = load->request->getSize();
+    unsigned int load_size = load->packet->getSize();
 
     DPRINTF(MinorMem, "Forwarding %d bytes for addr: 0x%x from store buffer"
         " slot: %d addr: 0x%x addressOffset: 0x%x\n",
