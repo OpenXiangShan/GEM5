@@ -656,6 +656,16 @@ class Commit
         statistics::Vector pagefaulttimes;
         /** Total number of ops (including micro ops) committed. */
         statistics::Vector opsCommitted;
+        /** Successfully retired DynInsts with NonSpeculative set. */
+        statistics::Vector nonSpecOpsCommitted;
+        /** Successfully retired DynInsts with static or dynamic Before set. */
+        statistics::Vector serializeBeforeOpsCommitted;
+        /** Successfully retired DynInsts with static or dynamic After set. */
+        statistics::Vector serializeAfterOpsCommitted;
+        /** Union of Before/After, counting each retired DynInst only once. */
+        statistics::Vector serializingOpsCommitted;
+        /** Intersection of NonSpeculative and the Before/After union. */
+        statistics::Vector nonSpecSerializingOpsCommitted;
         /** Stat for the total number of committed memory references. */
         statistics::Vector memRefs;
         /** Stat for the total number of committed loads. */

@@ -282,6 +282,20 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
                "Number of pagefaulttimes"),
       ADD_STAT(opsCommitted, statistics::units::Count::get(),
                "Number of ops (including micro ops) committed"),
+      ADD_STAT(nonSpecOpsCommitted, statistics::units::Count::get(),
+               "Successfully retired ops with NonSpeculative set"),
+      ADD_STAT(serializeBeforeOpsCommitted, statistics::units::Count::get(),
+               "Successfully retired ops with static or dynamic "
+               "SerializeBefore set"),
+      ADD_STAT(serializeAfterOpsCommitted, statistics::units::Count::get(),
+               "Successfully retired ops with static or dynamic "
+               "SerializeAfter set"),
+      ADD_STAT(serializingOpsCommitted, statistics::units::Count::get(),
+               "Successfully retired ops with SerializeBefore or "
+               "SerializeAfter set (union, counted once per op)"),
+      ADD_STAT(nonSpecSerializingOpsCommitted, statistics::units::Count::get(),
+               "Successfully retired ops with NonSpeculative and "
+               "(SerializeBefore or SerializeAfter) set"),
       ADD_STAT(memRefs, statistics::units::Count::get(),
                "Number of memory references committed"),
       ADD_STAT(loads, statistics::units::Count::get(), "Number of loads committed"),
@@ -399,6 +413,26 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
         .flags(total);
 
     opsCommitted
+        .init(cpu->numThreads)
+        .flags(total);
+
+    nonSpecOpsCommitted
+        .init(cpu->numThreads)
+        .flags(total);
+
+    serializeBeforeOpsCommitted
+        .init(cpu->numThreads)
+        .flags(total);
+
+    serializeAfterOpsCommitted
+        .init(cpu->numThreads)
+        .flags(total);
+
+    serializingOpsCommitted
+        .init(cpu->numThreads)
+        .flags(total);
+
+    nonSpecSerializingOpsCommitted
         .init(cpu->numThreads)
         .flags(total);
 
@@ -1729,6 +1763,32 @@ Commit::commitInsts()
                     logical_trace_record_retired);
 
                 if (commit_success) {
+                    // Count only successfully retired DynInsts here, not in
+                    // updateComInstStats(), which also serves trace-injected
+                    // faults that logically retire a record without success.
+                    // Micro-ops count separately; a fused DynInst counts once.
+                    // These are attribute counts, not authorization events or
+                    // stalls. DynInst predicates include the dynamic Before
+                    // flag inherited from SerializeAfter/store-conditional;
+                    // SC itself is not implicitly counted as SerializeAfter.
+                    const bool non_spec = head_inst->isNonSpeculative();
+                    const bool serialize_before =
+                        head_inst->isSerializeBefore();
+                    const bool serialize_after =
+                        head_inst->isSerializeAfter();
+                    const bool serializing =
+                        serialize_before || serialize_after;
+                    if (non_spec)
+                        stats.nonSpecOpsCommitted[tid]++;
+                    if (serialize_before)
+                        stats.serializeBeforeOpsCommitted[tid]++;
+                    if (serialize_after)
+                        stats.serializeAfterOpsCommitted[tid]++;
+                    if (serializing)
+                        stats.serializingOpsCommitted[tid]++;
+                    if (non_spec && serializing)
+                        stats.nonSpecSerializingOpsCommitted[tid]++;
+
                     if (finishes_entry) {
                         ++completed_entries;
                         stats.hybridCommittedEntries++;
