@@ -1285,29 +1285,37 @@ def xiangshan_system_init(*, smt=False):
               "RAT-checkpoint recovery-cost model.",
     )
 
+    if smt:
+        parser.add_argument(
+            "--smt-backend-policy",
+            choices=("baseline", "zen"),
+            default="zen",
+            help="SMT ideal backend preset (default: zen). Use baseline for "
+                 "the original sharing policies. Ignored for SpMT.",
+        )
     parser.add_argument(
         "--smt-iq-policy",
-        type=str,
-        default="Dynamic",
-        help="SMT IQ partitioning policy (Dynamic/Watermark)",
+        choices=("Dynamic", "Watermark"),
+        default=None if smt else "Dynamic",
+        help="Override the IQ policy (zen: Watermark, baseline: Dynamic)",
     )
     parser.add_argument(
         "--smt-iq-watermark-int",
         type=int,
-        default=0,
-        help="SMT IQ watermark for intIQ (entries reserved per thread)",
+        default=None if smt else 0,
+        help="Entries reserved per thread in each integer IQ",
     )
     parser.add_argument(
         "--smt-iq-watermark-mem",
         type=int,
         default=0,
-        help="SMT IQ watermark for memIQ (entries reserved per thread)",
+        help="Entries reserved per thread in each memory IQ",
     )
     parser.add_argument(
         "--smt-iq-watermark-fp",
         type=int,
-        default=0,
-        help="SMT IQ watermark for fpIQ/vecIQ (entries reserved per thread)",
+        default=None if smt else 0,
+        help="Override the reserve for both FP and vector IQs",
     )
 
     # Add the ruby specific and protocol specific args

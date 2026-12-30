@@ -11,13 +11,52 @@ from common.xiangshan import build_xiangshan_system, xiangshan_system_init
 from idealkmhv3 import setKmhV3IdealParams
 
 
+def setSharedBackendParams(args, cpu):
+    # Zen 4/5 sharing classes follow jensen-yan/uArchTest SMT/docs/matrix.md.
+    # The limits are experimental choices for XS-GEM5 capacities.
+    zen = args.smt_backend_policy == 'zen'
+    cpu.smtLSQMode = 'Shared'
+    cpu.smtRARQPolicy = 'Dynamic'
+    cpu.smtRAWQPolicy = 'Dynamic'
+    if zen:
+        cpu.smtROBPolicy = 'Partitioned'
+        # Shared LSQ supports separate absolute caps while both threads run.
+        cpu.smtLSQPolicy = 'Threshold'
+        cpu.smtLQThreshold = int(cpu.LQEntries) * 3 // 4
+        cpu.smtSQThreshold = int(cpu.SQEntries) // 2
+        cpu.smtPregPolicy = 'Threshold'
+        cpu.smtPregThresholdPercent = 75
+        if not args.ruby:
+            cpu.dcache.smt_demand_mshr_limit = 12
+    else:
+        cpu.smtROBPolicy = 'DynamicBorrowing'
+        cpu.smtLSQPolicy = 'DynamicBorrowing'
+
+    policy = args.smt_iq_policy or ('Watermark' if zen else 'Dynamic')
+    cpu.smtIQPolicy = policy
+    for iq in cpu.scheduler.IQs:
+        if iq.name.startswith('int'):
+            watermark = args.smt_iq_watermark_int
+        elif iq.name.startswith(('fp', 'vec')):
+            watermark = args.smt_iq_watermark_fp
+        else:
+            watermark = args.smt_iq_watermark_mem
+        # An explicit zero disables the reserve. Only an explicit FP
+        # override also applies to vector queues.
+        if watermark is None:
+            reserve = (zen and policy == 'Watermark' and
+                       iq.name.startswith(('int', 'fp')))
+            watermark = 4 if reserve else 0
+        iq.smtIQWatermark = watermark
+
+
 def setSharedLSQParams(args, system):
     setKmhV3IdealParams(args, system)
 
     for cpu in system.cpu:
         # Reuse the ideal KMHV3 LSQ-related sizes, but interpret them as a
-        # shared SMT-wide pool. For example, LQEntries=128 means both threads
-        # compete for a total of 128 load entries instead of 128 each. The
+        # shared SMT-wide pool. For example, LQEntries=120 means both threads
+        # compete for a total of 120 load entries instead of 120 each. The
         # same shared-mode accounting applies to SQ/RARQ/RAWQ. Likewise,
         # branchPred.ftq_size is interpreted as a shared SMT-wide FTQ pool.
         # Keep FTQ partitioned by default so one thread cannot monopolize the
@@ -29,22 +68,10 @@ def setSharedLSQParams(args, system):
             cpu.smtLSQMode = 'Independent'
             cpu.smtLSQPolicy = 'Partitioned'
             cpu.SbufferEvictThreshold = 3
-        else:
-            cpu.smtROBPolicy = 'DynamicBorrowing'
-            cpu.smtIQPolicy = args.smt_iq_policy
-            cpu.smtLSQMode = 'Shared'
-            cpu.smtLSQPolicy = 'DynamicBorrowing'  # for LQ and SQ only
-            cpu.smtRARQPolicy = 'Dynamic'  # RARQ uses pure Dynamic policy
-            cpu.smtRAWQPolicy = 'Dynamic'  # RAWQ uses pure Dynamic policy
-        for iq in cpu.scheduler.IQs:
-            if args.enable_spmt:
+            for iq in cpu.scheduler.IQs:
                 iq.smtIQWatermark = 0
-            elif iq.name.startswith("int"):
-                iq.smtIQWatermark = args.smt_iq_watermark_int
-            elif iq.name.startswith("fp") or iq.name.startswith("vec"):
-                iq.smtIQWatermark = args.smt_iq_watermark_fp
-            else:
-                iq.smtIQWatermark = args.smt_iq_watermark_mem
+        else:
+            setSharedBackendParams(args, cpu)
         cpu.branchPred.smtFTQMode = 'Shared'
         cpu.branchPred.smtFTQPolicy = 'Partitioned'
 

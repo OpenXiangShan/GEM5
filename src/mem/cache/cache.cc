@@ -352,7 +352,8 @@ Cache::handleTimingReqMiss(PacketPtr pkt, CacheBlk *blk, Tick forward_time,
         // should have flushed and have no valid block
         assert(!blk || !blk->isValid());
 
-        if (!pkt->isWrite() && !canAllocateL1IMSHR(pkt)) {
+        if (!pkt->isWrite() &&
+            (!canAllocateL1IMSHR(pkt) || demandMshrQuotaFull(pkt))) {
             deferMshrAllocation(pkt);
             return;
         }

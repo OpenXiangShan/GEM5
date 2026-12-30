@@ -703,9 +703,9 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     /** Notify sibling harts when a successful L1 write changes their data. */
     void notifyLocalWrite(PacketPtr pkt);
-    void holdDcacheMainPipeMSHRCredit();
-    void scheduleDcacheMainPipeMSHRCreditRelease(Tick tick);
-    void releaseDcacheMainPipeMSHRCredit();
+    bool demandMshrQuotaFull(PacketPtr pkt);
+    void scheduleDcacheMainPipeMSHRCreditRelease(Tick tick, ContextID context);
+    void releaseDcacheMainPipeMSHRCredit(ContextID context);
 
     /**
      * Handles a response (cache line fill/write ack) from the bus.
@@ -1392,6 +1392,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
          * one-miss-per-cycle limit.
          */
         statistics::Scalar MSHRArbFails;
+        statistics::Scalar demandMshrQuotaBlocks;
 
         statistics::Scalar DcacheRefillTimes;
         statistics::Scalar DcacheRefillNotifyFromPacketLSQ;

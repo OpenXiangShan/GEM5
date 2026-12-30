@@ -106,6 +106,100 @@ TEST_F(MSHRL1IPartitionTest, PrefetchAllocationThenDemandMergeKeepsOwner)
     EXPECT_FALSE(mshr.hasDeferredTargets());
 }
 
+class MSHRDemandQuotaTest : public testing::Test
+{
+  protected:
+    static constexpr Addr Line = 0x1000;
+
+    GTestTickHandler tick;
+    MSHRQueue queue{"l1d", 2, 0, 0, "test", 1};
+    RequestPtr first = std::make_shared<Request>(Line, 64, 0, 0);
+    RequestPtr second = std::make_shared<Request>(Line, 64, 0, 0);
+    Packet read{first, MemCmd::ReadReq};
+    Packet peer{second, MemCmd::ReadReq};
+
+    void
+    SetUp() override
+    {
+        first->setContext(2);
+        second->setContext(3);
+    }
+
+    void
+    retire(MSHR *entry)
+    {
+        while (entry->hasTargets()) {
+            entry->popTarget();
+        }
+        queue.deallocate(entry);
+    }
+};
+
+TEST_F(MSHRDemandQuotaTest, MergedTargetsKeepOriginalCreditUntilRefill)
+{
+    auto *entry = queue.allocate(Line, 64, &read, 0, 0, true);
+    EXPECT_TRUE(queue.demandQuotaFull(&read));
+    entry->allocateTarget(&peer, 1, 1, true);
+    EXPECT_FALSE(queue.demandQuotaFull(&peer));
+
+    // The original request may have completed before the last target.
+    entry->popTarget();
+    const auto owner = queue.takeDemandCredit(entry);
+    EXPECT_EQ(owner, 2);
+    retire(entry);
+    EXPECT_TRUE(queue.demandQuotaFull(&read));
+
+    auto *reused = queue.allocate(Line, 64, &peer, 2, 2, true);
+    EXPECT_EQ(reused, entry);
+    queue.releaseDemandCredit(owner);
+    EXPECT_FALSE(queue.demandQuotaFull(&read));
+    EXPECT_TRUE(queue.demandQuotaFull(&peer));
+    retire(reused);
+    EXPECT_FALSE(queue.demandQuotaFull(&peer));
+}
+
+TEST_F(MSHRDemandQuotaTest, DemandMergingIntoPrefetchIsFree)
+{
+    first->setXsMetadata(Request::XsMetadata(PF_NONE));
+    Packet pf(first, MemCmd::HardPFReq);
+    auto *entry = queue.allocate(Line, 64, &pf, 0, 0, true);
+    entry->allocateTarget(&peer, 1, 1, true);
+    EXPECT_FALSE(queue.demandQuotaFull(&read));
+    EXPECT_FALSE(queue.demandQuotaFull(&peer));
+    const auto owner = queue.takeDemandCredit(entry);
+    EXPECT_EQ(owner, InvalidContextID);
+    retire(entry);
+    queue.releaseDemandCredit(owner);
+}
+
+TEST_F(MSHRDemandQuotaTest, AtomicDemandUsesSameLimit)
+{
+    Packet lr(first, MemCmd::LoadLockedReq);
+    Packet sc(first, MemCmd::StoreCondReq);
+    Packet amo(first, MemCmd::SwapReq);
+    Packet pf(first, MemCmd::HardPFReq);
+    Packet no_context(std::make_shared<Request>(Line, 64, 0, 0),
+                      MemCmd::ReadReq);
+    auto *entry = queue.allocate(Line, 64, &lr, 0, 0, true);
+    EXPECT_TRUE(queue.demandQuotaFull(&read));
+    EXPECT_TRUE(queue.demandQuotaFull(&sc));
+    EXPECT_TRUE(queue.demandQuotaFull(&amo));
+    EXPECT_FALSE(queue.demandQuotaFull(&pf));
+    EXPECT_FALSE(queue.demandQuotaFull(&no_context));
+    retire(entry);
+    EXPECT_FALSE(queue.demandQuotaFull(&lr));
+}
+
+TEST_F(MSHRDemandQuotaTest, DisabledByDefault)
+{
+    MSHRQueue unlimited("l1d", 2, 0, 0, "test");
+    auto *entry = unlimited.allocate(Line, 64, &read, 0, 0, true);
+    EXPECT_FALSE(unlimited.demandQuotaFull(&read));
+    EXPECT_EQ(unlimited.takeDemandCredit(entry), InvalidContextID);
+    entry->popTarget();
+    unlimited.deallocate(entry);
+}
+
 TEST(MSHRQueueDemandPriorityTest, BoundedDemandBypassPreventsPrefetchStarvation)
 {
     GTestTickHandler tick;

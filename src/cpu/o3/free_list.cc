@@ -59,9 +59,9 @@ UnifiedFreeList::UnifiedFreeList(const std::string &_my_name,
              "enableSpMT requires exactly two hardware threads, got %u",
              numThreads);
 
-    panic_if(pregPolicy == SMTQueuePolicy::Threshold,
-             "smtPregPolicy=Threshold is not implemented for the Preg free "
-             "list; use Partitioned or DynamicBorrowing instead.");
+    fatal_if(pregPolicy == SMTQueuePolicy::Threshold && numThreads > 1 &&
+             params.smtPregThresholdPercent * numThreads < 100,
+             "SMT Preg threshold must allow at least a fair share per thread");
 
     // Have the register file initialize the free list since it knows
     // about its internal organization
@@ -82,6 +82,11 @@ UnifiedFreeList::UnifiedFreeList(const std::string &_my_name,
             maxEntries[tid][i] = (pregPolicy == SMTQueuePolicy::Partitioned)
                 ? numPhysRegs[i] / numThreads
                 : numPhysRegs[i];
+            if (pregPolicy == SMTQueuePolicy::Threshold && numThreads > 1 &&
+                (i == IntRegClass || i == FloatRegClass)) {
+                maxEntries[tid][i] =
+                    numPhysRegs[i] * params.smtPregThresholdPercent / 100;
+            }
         }
     }
     for (ThreadID tid = numThreads; tid < MaxThreads; tid++) {
@@ -155,6 +160,7 @@ UnifiedFreeList::canAllocate(RegClassType type, ThreadID tid, unsigned n) const
     switch (pregPolicy) {
       case SMTQueuePolicy::DynamicBorrowing:
         return threadUsed[tid][type] + n <= borrowingLimit(type, tid);
+      case SMTQueuePolicy::Threshold:
       case SMTQueuePolicy::Partitioned:
         return threadUsed[tid][type] + n <= maxEntries[tid][type];
       default:
