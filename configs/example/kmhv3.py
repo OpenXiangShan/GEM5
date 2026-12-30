@@ -134,6 +134,14 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         cpu.robWalkPolicy = args.rob_walk_policy
 
         threshold = getattr(args, "lvp_context_threshold", 0)
+        period = getattr(args, "lvp_period_threshold", 0)
+        entries = getattr(args, "lvp_period_entries", 64)
+        max_lag = getattr(args, "lvp_period_max", 32)
+        if period and (not args.enable_value_prediction or threshold or
+                       not 1 <= period <= 65535 or not 2 <= max_lag <= 128 or
+                       not 1 <= entries <= 65536):
+            m5.util.fatal("Periodic requires Constant alone, threshold 1..65535, "
+                          "maximum lag 2..128 and entries 1..65536")
         if threshold and (not args.enable_value_prediction or not 1 <= threshold <= 512):
             m5.util.fatal("Context requires --enable-value-prediction and threshold 1..512")
         classes = getattr(args, "oracle_lvp_classes", None)
@@ -182,7 +190,10 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             )
         elif args.enable_value_prediction:
             cpu.valuePred = CompositeValuePredictor(
-                predictors=[IdealConstantLVP(contextThreshold=threshold)],
+                predictors=[IdealConstantLVP(
+                    contextThreshold=threshold, periodThreshold=period,
+                    periodEntries=entries, periodMax=max_lag,
+                )],
                 arb=CVPConfidenceArb(counterBits=6),
             )
 

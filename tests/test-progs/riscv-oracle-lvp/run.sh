@@ -457,3 +457,30 @@ for mode in ("period_pattern", "period_perfect", "period_change"):
     assert int(stats["system.cpu.commit.squashDueToValuePrediction"]) == 0
 print("Shared period passed with phase alignment and pattern break")
 PY
+
+# Verify phase advancement across overlapping loads and real misprediction recovery.
+for threshold in 32 512; do
+    dir="$out/period-$threshold"
+    "$gem5" --outdir="$dir" configs/example/kmhv3.py \
+        --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+        --difftest-ref-so="$ref" --enable-value-prediction \
+        --lvp-period-threshold="$threshold" --warmup-insts-no-switch=512 \
+        --raw-cpt --generic-rv-cpt="$out/context.bin" --maxinsts=50000 \
+        > "$dir.log" 2>&1 || { tail -40 "$dir.log"; exit 1; }
+    grep -q 'because m5_exit instruction encountered' "$dir.log"
+    python3 - "$dir/stats.txt" "$threshold" <<'PY'
+from pathlib import Path
+import sys
+
+roi = Path(sys.argv[1]).read_text().split("Begin Simulation Statistics")[-1]
+s = {p[0]: p[1] for line in roi.splitlines() if len(p := line.split()) >= 2}
+n, h = (int(s["system.cpu.valuePred.predictors." + k])
+        for k in ("periodIssued", "periodCorrect"))
+flush = int(s["system.cpu.commit.squashDueToValuePrediction"])
+if sys.argv[2] == "32":
+    assert n > 1700 and n - h == flush == 1
+else:
+    assert n == h == flush == 0
+PY
+done
+echo "Finite period prediction and recovery passed"

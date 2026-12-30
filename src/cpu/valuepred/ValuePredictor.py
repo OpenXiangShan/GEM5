@@ -155,6 +155,9 @@ class IdealConstantLVP(ValuePredictor):
 
     satCounterBits = Param.Unsigned(9, "bits of saturating counter, initial value is 0")
     resetConfidence = Param.Bool(True, "reset confidence to 0 when mispredict")
+    periodThreshold = Param.Unsigned(0, "Shared period match threshold (0 disables)")
+    periodEntries = Param.Unsigned(64, "Direct-mapped period entries per thread")
+    periodMax = Param.Unsigned(32, "Largest tracked period")
     contextThreshold = Param.Unsigned(0, "Matching context observations before use (0 disables)")
 
 class EgDiff(ValuePredictor):

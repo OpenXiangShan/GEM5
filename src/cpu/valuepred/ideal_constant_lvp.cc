@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 
+#include "base/logging.hh"
 #include "base/trace.hh"
 #include "debug/ContextLVP.hh"
 
@@ -24,9 +25,71 @@ IdealConstantLVP::IdealConstantLVP(const Params &params)
                     "Applied context predictions at commit"),
       contextCorrect(this, "contextCorrect", statistics::units::Count::get(),
                      "Correct applied context predictions at commit"),
+      matches(params.periodThreshold), slots(params.periodEntries),
+      maxLag(params.periodMax),
+      periodIssued(this, "periodIssued", statistics::units::Count::get(),
+                   "Applied period predictions at commit"),
+      periodCorrect(this, "periodCorrect", statistics::units::Count::get(),
+                    "Correct period predictions at commit"),
       satCounterBits(params.satCounterBits),
       resetConfidence(params.resetConfidence)
 {
+    if (matches) {
+        fatal_if(threshold || maxLag < 2 || maxLag > 128 || !slots ||
+                 slots > 65536 || matches > 65535, "Invalid period parameters");
+        pending.resize(numThreads);
+        periods.resize(numThreads * slots);
+        for (auto &e : periods) {
+            e.values.resize(maxLag);
+            e.streak.resize(maxLag + 1);
+        }
+    }
+}
+
+IdealConstantLVP::PeriodEntry &
+IdealConstantLVP::periodEntry(Addr pc, ThreadID tid)
+{
+    return periods[tid * slots + (((pc >> 1) ^ (pc >> 9)) % slots)];
+}
+
+void
+IdealConstantLVP::Pending::remove(Addr pc)
+{
+    auto it = counts.find(pc);
+    fatal_if(it == counts.end(), "Untracked periodic load at %#lx", pc);
+    if (--it->second == 0)
+        counts.erase(it);
+}
+
+void
+IdealConstantLVP::trainPeriod(const VPUpdateInfo &info)
+{
+    auto &q = pending[info.tid];
+    fatal_if(q.loads.empty() || q.loads.front().first != info.seqNo ||
+             q.loads.front().second != info.pc,
+             "Periodic load retirement mismatch at %#lx sn=%llu", info.pc, info.seqNo);
+    q.remove(info.pc);
+    q.loads.pop_front();
+
+    auto &e = periodEntry(info.pc, info.tid);
+    if (e.pc != info.pc) {
+        e.pc = info.pc;
+        e.filled = e.next = 0;
+        std::fill(e.streak.begin(), e.streak.end(), 0);
+    }
+    e.best = 0;
+    for (unsigned n = 2; n <= e.filled; ++n) {
+        auto &run = e.streak[n];
+        if (e.values[(e.next + maxLag - n) % maxLag] != info.actualValue)
+            run = 0;
+        else if (run < std::max(matches, n))
+            ++run;
+        if (!e.best && run >= matches && run >= n)
+            e.best = n;
+    }
+    e.values[e.next] = info.actualValue;
+    e.next = (e.next + 1) % maxLag;
+    e.filled = std::min(maxLag, e.filled + 1);
 }
 
 IdealConstantLVP::History &
@@ -60,6 +123,19 @@ IdealConstantLVP::predict(const VPPredictRequest &request)
 {
     VPPredictionCandidate candidate;
     candidate.result = doPredict(request.pc, request.tid);
+    if (matches) {
+        // Track every supported instance, including misses and Constant hits.
+        // Keep this independent of table replacement and committed history.
+        auto &q = pending[request.tid];
+        const unsigned ahead = q.counts[request.pc]++;
+        q.loads.emplace_back(request.seqNo, request.pc);
+        const auto &e = periodEntry(request.pc, request.tid);
+        if (!candidate.result.speculative && e.pc == request.pc && e.best) {
+            const unsigned offset = e.best - ahead % e.best;
+            candidate.result = {true, e.values[(e.next + maxLag - offset) % maxLag]};
+            candidate.record = std::make_unique<PeriodRecord>();
+        }
+    }
     if (threshold && !candidate.result.speculative) {
         const auto &h = history(request.pc, request.tid);
         if (h.count == 2 && h.pc == request.pc) {
@@ -81,7 +157,8 @@ IdealConstantLVP::predict(const VPPredictRequest &request)
             candidate.record = std::move(r);
         }
     } else if (candidate.result.speculative) {
-        candidate.record = std::make_unique<VPPredictionRecord>();
+        if (!candidate.record)
+            candidate.record = std::make_unique<VPPredictionRecord>();
         candidate.record->offeredPrediction = true;
         candidate.record->predictedValue = candidate.result.value;
     }
@@ -121,6 +198,14 @@ void
 IdealConstantLVP::update(const VPUpdateInfo &updateInfo,
         const VPPredictionRecord *record, const VPFeedback &feedback)
 {
+    if (matches) {
+        if (feedback.applied && dynamic_cast<const PeriodRecord *>(record)) {
+            ++periodIssued;
+            if (feedback.wouldHaveBeenCorrect)
+                ++periodCorrect;
+        }
+        trainPeriod(updateInfo);
+    }
     if (threshold) {
         auto &h = history(updateInfo.pc, updateInfo.tid);
         const RegVal v = updateInfo.actualValue;
@@ -154,9 +239,13 @@ IdealConstantLVP::specUpdate(const VPSpecUpdateInfo &specUpdateInfo)
 void
 IdealConstantLVP::squash(ThreadID tid, const uint64_t seq_no)
 {
-    (void)tid;
-    (void)seq_no;
-    // Do nothing
+    if (!matches)
+        return;
+    auto &q = pending[tid];
+    while (!q.loads.empty() && q.loads.back().first > seq_no) {
+        q.remove(q.loads.back().second);
+        q.loads.pop_back();
+    }
 }
 
 } // namespace valuepred

@@ -155,3 +155,17 @@ The W512 constant Oracle takes priority and alone predicts during warmup.
 Use oracle_lvp_successor.csv to distinguish base from same and change.
 For pattern, issued can exceed hits when NEMU corrects a broken period.
 The model has no table aliasing, port limits or additional lookup delay.
+
+### Finite shared period predictor
+
+In kmhv3 add `--enable-value-prediction --lvp-period-threshold=512`.
+The default threshold zero leaves Constant unchanged. Configure
+`--lvp-period-max=32 --lvp-period-entries=64` for a direct-mapped table
+per thread. This extension and finite Context are mutually exclusive.
+Every supported load trains at Commit, including Constant hits. The shortest
+lag with max(threshold, lag) consecutive matches wins. Counters saturate and
+reset on mismatches. Fetch uses the committed ring and the number of older
+same-PC instances. Redirects undo younger entries. Constant takes priority.
+There is no reference-value filtering. The model assumes exact in-flight
+tracking and no extra read latency or port conflicts. Use periodIssued
+and periodCorrect for the applied extension alone.

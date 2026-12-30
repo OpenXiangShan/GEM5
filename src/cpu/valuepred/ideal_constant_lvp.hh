@@ -1,6 +1,7 @@
 #ifndef __IDEAL_CONSTANT_LVP_HH__
 #define __IDEAL_CONSTANT_LVP_HH__
 
+#include <deque>
 #include <unordered_map>
 #include <vector>
 
@@ -57,6 +58,27 @@ class IdealConstantLVP : public VPUnit
     statistics::Scalar contextIssued, contextCorrect;
     History &history(Addr pc, ThreadID tid);
     Transition &transition(unsigned index, ThreadID tid);
+
+    struct PeriodRecord : VPPredictionRecord {};
+    struct PeriodEntry
+    {
+        Addr pc = 0;
+        unsigned next = 0, filled = 0, best = 0;
+        std::vector<RegVal> values;
+        std::vector<uint16_t> streak;
+    };
+    struct Pending
+    {
+        std::deque<std::pair<uint64_t, Addr>> loads;
+        std::unordered_map<Addr, unsigned> counts;
+        void remove(Addr pc);
+    };
+    const unsigned matches, slots, maxLag;
+    std::vector<PeriodEntry> periods;
+    std::vector<Pending> pending;
+    statistics::Scalar periodIssued, periodCorrect;
+    PeriodEntry &periodEntry(Addr pc, ThreadID tid);
+    void trainPeriod(const VPUpdateInfo &info);
 
     const unsigned satCounterBits;
     const bool resetConfidence;
