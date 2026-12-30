@@ -311,6 +311,8 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
         bool isBlocked() const { return blocked; }
 
+        const BaseCache &getCache() const { return cache; }
+
       protected:
 
         CacheResponsePort(const std::string &_name, BaseCache& _cache,
@@ -1728,6 +1730,11 @@ public:
     /** Paired Data SRAM read constraint; no tag-port or replacement update. */
     bool icacheDataConflict(const std::array<std::vector<icache_banks::ReadRange>, 2> &ranges) const;
     bool supportsICacheBanks() const { return cacheLevel == 1 && isReadOnly && blkSize == 64; }
+    static const BaseCache *fromCpuSidePort(const Port &port)
+    {
+        auto *resp = dynamic_cast<const CacheResponsePort *>(&port);
+        return resp ? &resp->getCache() : nullptr;
+    }
 
     void incHitUnderBlockServed() { stats.hitUnderBlockServed++; }
 

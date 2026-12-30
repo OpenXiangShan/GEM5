@@ -62,6 +62,7 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/mlp_predictor.hh"
 #include "cpu/o3/smt_sched.hh"
+#include "cpu/o3/two_fetch.hh"
 #include "cpu/pc_event.hh"
 #include "cpu/pred/bpred_unit.hh"
 #include "cpu/pred/btb/decoupled_bpred.hh"
@@ -412,18 +413,16 @@ class Fetch
      * Looks up the branch predictor, gets a prediction, and updates the PC.
      * @param inst The dynamic instruction object.
      * @param next_pc The PC state to update with the prediction.
-     * @param allow_two_fetch Whether this buffer may cross an FTQ boundary.
-     * @param continued_to_next_target Whether the current buffer was retained
-     *        for the next FTQ target.
-     * @param prediction receives the prediction and false-BTB-hit result.
+     * @param continued_to_next_target Whether fetch advanced directly to the
+     *        already-fetched second two-fetch slot.
+     * @param false_hit receives whether a false BTB hit occurred.
      * @return true if a branch was predicted taken.
      */
     bool lookupAndUpdateNextPC(const DynInstPtr &inst, PCStateBase &next_pc,
-                               bool allow_two_fetch,
                                bool &continued_to_next_target,
                                bool &false_hit);
 
-    /** Start all requests for the current FTQ block. */
+    /** Start all requests for the current FTQ block (or two-fetch pair). */
     bool sendNextCacheRequest(ThreadID tid, const PCStateBase &pc_state);
 
     Addr pendingTraceInstructionPc[MaxThreads]{};
@@ -434,13 +433,19 @@ class Fetch
                            bool delayed = false);
     void handleSuccessfulTranslation(
         ThreadID tid, DemandFetchRequest::Line &line);
+    void issueTranslatedLines(ThreadID tid);
+    void resolveTwoFetchCandidate(ThreadID tid);
+    void degradeTwoFetchCandidate(ThreadID tid, TwoFetchFailReason reason);
+    bool hasIcacheDataConflict(ThreadID tid);
+    void dropSecondFetchSlot(ThreadID tid);
     void updateCacheRequest(ThreadID tid);
     void clearCacheRequest(ThreadID tid);
     void discardRetryPackets(ThreadID tid);
     void deliverFetchFault(ThreadID tid, const Fault &fault);
     StallReason ensureInstructionBytes(ThreadID tid, Addr pc, unsigned size,
                                        unsigned instruction_size);
-    void addCacheRequest(ThreadID tid, Addr addr, unsigned size, Addr pc);
+    void addCacheRequest(ThreadID tid, Addr addr, unsigned size, Addr pc,
+                         uint8_t slot = 0);
     bool saveFetchHalfword(ThreadID tid, Addr pc, const uint8_t *bytes);
 
     /** Check if an interrupt is pending and that we need to handle
@@ -622,14 +627,12 @@ class Fetch
      * @param tid The thread ID of the instruction.
      * @param pc The current program counter state (will be updated).
      * @param curMacroop The current macro-op being processed (if any).
-     * @param allow_two_fetch Whether this buffer may cross an FTQ boundary.
-     * @param continued_to_next_target Whether the current buffer was retained
-     *        for the next FTQ target.
+     * @param continued_to_next_target Whether fetch advanced directly to the
+     *        already-fetched second two-fetch slot.
      * @return true if a branch was predicted.
      */
     bool processSingleInstruction(ThreadID tid, PCStateBase &pc,
                                   StaticInstPtr &curMacroop,
-                                  bool allow_two_fetch,
                                   bool &continued_to_next_target);
 
     /**
@@ -732,10 +735,10 @@ class Fetch
     /** The width of fetch in instructions. */
     unsigned fetchWidth;
 
-    /** Enable consuming two consecutive FTQ targets from one fetch buffer. */
+    /** Enable RTL-aligned two-fetch for two consecutive same-page FTQ targets. */
     const bool enableTwoFetch;
 
-    /** Maximum byte window covered by limited two-fetch. */
+    /** Maximum combined instruction bytes covered by two-fetch. */
     const unsigned twoFetchMaxBytes;
 
     /** The width of decode in instructions. */
@@ -754,29 +757,50 @@ class Fetch
     /** Capacity of the fetch buffer, including room for a split instruction. */
     unsigned fetchBufferSize;
 
+    struct FetchSlot
+    {
+        std::unique_ptr<uint8_t[]> data;
+        Addr startPC = 0;
+        unsigned validBytes = 0;
+        bool valid = false;
+
+        void reset()
+        {
+            startPC = 0;
+            validBytes = 0;
+            valid = false;
+        }
+    };
+
     struct FetchBuffer
     {
         std::unique_ptr<PCStateBase> fetchpc;
         DemandFetchRequest cacheReq;
-        std::unique_ptr<uint8_t[]> data;
-        Addr startPC = 0;
-        unsigned validBytes = 0;
+        std::array<FetchSlot, 2> slots;
+        uint8_t activeSlot = 0;
+        bool twoFetchCandidate = false;
+        bool hasSecondSlot = false;
+        branch_prediction::btb_pred::FetchTargetId secondFtqId = 0;
         unsigned refillInstructionSize = 0;
         uint8_t splitWaitKind = 0;
         Tick splitWaitStart = 0;
+        bool inBundleStitch = false;
 
-        /** The request group is ready to be consumed, possibly with a fault. */
-        bool valid = false;
-        bool usedForTwoFetch = false;
+        FetchSlot &active() { return slots[activeSlot]; }
+        const FetchSlot &active() const { return slots[activeSlot]; }
+        bool hasValidSlot() const { return active().valid; }
 
         void reset()
         {
-            valid = false;
-            validBytes = 0;
+            slots[0].reset();
+            slots[1].reset();
+            activeSlot = 0;
+            twoFetchCandidate = false;
+            hasSecondSlot = false;
+            secondFtqId = 0;
             refillInstructionSize = 0;
-            startPC = 0;
-            usedForTwoFetch = false;
             splitWaitKind = 0;
+            inBundleStitch = false;
         }
     };
 
@@ -997,10 +1021,12 @@ class Fetch
         statistics::Scalar fetchTargetThreadNotReady;
         /** Prepared FTQ heads whose cache request could not be started. */
         statistics::Scalar fetchTargetRequestBlocked;
-        /** Predicted-taken FTQ boundaries considered for limited two-fetch. */
+        /** Demand fetches evaluated for RTL-aligned two-fetch. */
         statistics::Scalar twoFetchAttempts;
-        /** FTQ boundaries crossed using the current fetch buffer. */
+        /** Demand fetches issued as paired two-fetch bundles. */
         statistics::Scalar twoFetchSuccesses;
+        /** Reasons two-fetch degraded to single-fetch. */
+        statistics::Vector twoFetchFailReason;
 
         // Trace metadata accounting (trace mode)
         /** Number of stored trace metadata records (seqNum -> traceInst). */

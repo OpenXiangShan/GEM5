@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <iterator>
+#include <optional>
 #include <vector>
 
 #include "arch/riscv/page_size.hh"
@@ -96,6 +98,7 @@ enum CacheRequestStatus
 {
     CacheIdle,
     TlbWait,
+    TlbComplete,
     CacheWaitRetry,
     CacheWaitResponse,
     AccessComplete,
@@ -108,6 +111,7 @@ struct DemandFetchRequest
     struct Line
     {
         RequestPtr req;
+        uint8_t slot = 0;
         CacheRequestStatus status = TlbWait;
         Fault fault = NoFault;
         uint16_t teaPsv = 0;
@@ -122,9 +126,9 @@ struct DemandFetchRequest
     std::vector<Line> lines;
     unsigned totalSize = 0;
 
-    void add(const RequestPtr &req)
+    void add(const RequestPtr &req, uint8_t slot = 0)
     {
-        lines.push_back({req});
+        lines.push_back({req, slot});
         totalSize += req->getSize();
     }
 
@@ -143,19 +147,53 @@ struct DemandFetchRequest
         return nullptr;
     }
 
+    bool hasPendingTranslation() const
+    {
+        return std::any_of(lines.begin(), lines.end(),
+            [](const Line &line) { return line.status == TlbWait; });
+    }
+
+    bool hasSlot(uint8_t slot) const
+    {
+        return std::any_of(lines.begin(), lines.end(),
+            [slot](const Line &line) { return line.slot == slot; });
+    }
+
+    void discardSlot(uint8_t slot)
+    {
+        lines.erase(std::remove_if(lines.begin(), lines.end(),
+            [this, slot](const Line &line) {
+                if (line.slot != slot)
+                    return false;
+                totalSize -= line.req->getSize();
+                return true;
+            }), lines.end());
+    }
+
+    std::optional<uint8_t> firstFailedSlot() const
+    {
+        for (const auto &line : lines) {
+            if (line.status == AccessFailed)
+                return line.slot;
+        }
+        return std::nullopt;
+    }
+
     CacheRequestStatus getOverallStatus() const
     {
         for (const auto &line : lines) {
             if (line.status != AccessComplete)
-                return line.status;
+                return line.status == TlbComplete ? TlbWait : line.status;
         }
         return lines.empty() ? CacheIdle : AccessComplete;
     }
 
-    unsigned completedBytes() const
+    unsigned completedBytes(uint8_t slot = 0) const
     {
         unsigned bytes = 0;
         for (const auto &line : lines) {
+            if (line.slot != slot)
+                continue;
             if (line.status != AccessComplete)
                 break;
             bytes += line.req->getSize();
@@ -173,10 +211,12 @@ struct DemandFetchRequest
         lines.erase(std::next(failed), lines.end());
     }
 
-    uint16_t takeTeaEvents(Addr pc, unsigned size)
+    uint16_t takeTeaEvents(Addr pc, unsigned size, uint8_t slot = 0)
     {
         uint16_t events = 0;
         for (auto &line : lines) {
+            if (line.slot != slot)
+                continue;
             const Addr start = line.req->getVaddr();
             if (pc < start + line.req->getSize() && start < pc + size) {
                 events |= line.teaPsv;

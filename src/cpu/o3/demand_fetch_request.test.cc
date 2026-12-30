@@ -28,6 +28,17 @@ makeRequest(Addr addr, unsigned size)
     return req;
 }
 
+RequestPtr
+makeVirtRequest(Addr vaddr, unsigned size)
+{
+    static thread_local Tick tick = 0;
+    auto *previous = Gem5Internal::_curTickPtr;
+    Gem5Internal::_curTickPtr = &tick;
+    auto req = std::make_shared<Request>(vaddr, size, 0, 0, vaddr, 0);
+    Gem5Internal::_curTickPtr = previous;
+    return req;
+}
+
 TEST(DemandFetch, TakenRangeSkipsUnusedSecondLine)
 {
     FetchBlockPrediction block{0, 0x30, 0x60, true, 0x3e, 0x90, 2};
@@ -198,6 +209,52 @@ TEST(DemandFetch, MetadataLargerThanFetchBufferRequestsOnlyCapacity)
     EXPECT_EQ(traceMetadataFetchBytes(0x103, 7, capacity), 4u);
     EXPECT_EQ(traceMetadataFetchBytes(0xffd, 7, capacity), 3u);
     EXPECT_EQ(traceMetadataFetchBytes(0x103, 1, capacity), 1u);
+}
+
+TEST(DemandFetch, DualSlotTrackingDegradationAndTeaIsolation)
+{
+    DemandFetchRequest group;
+    auto s0_l0 = makeVirtRequest(0x1000, 16);
+    auto s1_l0 = makeVirtRequest(0x1000, 16);
+    auto s1_l1 = makeVirtRequest(0x1040, 8);
+    group.add(s0_l0, 0);
+    group.add(s1_l0, 1);
+    group.add(s1_l1, 1);
+    EXPECT_EQ(group.totalSize, 40u);
+    EXPECT_TRUE(group.hasPendingTranslation());
+    EXPECT_TRUE(group.hasSlot(0));
+    EXPECT_TRUE(group.hasSlot(1));
+
+    // TlbComplete while another line still waits reports TlbWait.
+    group.find(s0_l0)->status = TlbComplete;
+    EXPECT_EQ(group.getOverallStatus(), TlbWait);
+    EXPECT_TRUE(group.hasPendingTranslation());
+
+    // Discarding slot 1 cleanly leaves only slot 0.
+    group.discardSlot(1);
+    EXPECT_EQ(group.totalSize, 16u);
+    EXPECT_FALSE(group.hasSlot(1));
+    EXPECT_FALSE(group.hasPendingTranslation());
+
+    // Re-add slot 1 and verify independent per-slot completion & TEA isolation.
+    group.add(s1_l0, 1);
+    group.find(s0_l0)->status = AccessComplete;
+    group.find(s0_l0)->teaPsv = 0x1;
+    group.find(s1_l0)->status = AccessComplete;
+    group.find(s1_l0)->teaPsv = 0x2;
+    EXPECT_EQ(group.getOverallStatus(), AccessComplete);
+    EXPECT_EQ(group.completedBytes(0), 16u);
+    EXPECT_EQ(group.completedBytes(1), 16u);
+    EXPECT_EQ(group.takeTeaEvents(0x1000, 4, 0), 0x1u);
+    EXPECT_EQ(group.takeTeaEvents(0x1000, 4, 1), 0x2u);
+
+    // Failure in slot 1 keeps slot 0 completed bytes intact.
+    group.find(s1_l0)->status = AccessFailed;
+    EXPECT_EQ(group.getOverallStatus(), AccessFailed);
+    EXPECT_EQ(group.firstFailedSlot(), std::optional<uint8_t>(1));
+    group.discardAfterFault();
+    EXPECT_EQ(group.completedBytes(0), 16u);
+    EXPECT_EQ(group.completedBytes(1), 0u);
 }
 
 } // anonymous namespace
