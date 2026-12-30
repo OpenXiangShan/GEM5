@@ -35,6 +35,10 @@ _start:
     la t2, leaf
     sd t1, 0(t2)
     sd t1, 8(t2)
+    # Leave page 2 unmapped. Pages 3 and 4 test a cached permission fault.
+    sd t1, 24(t2)
+    ori t1, t1, 0x10            # PTE.U
+    sd t1, 32(t2)
     srli t0, t0, 12
     li t1, 8 << 60
     or t0, t0, t1
@@ -77,6 +81,44 @@ loop:
     vle16ff.v v8, (a0)
     csrr t0, vl
     li t1, 56
+    bne t0, t1, fail
+
+    # Allow S-mode to read the user page and seed the second micro-op's
+    # count with four elements. The first eight are on the supervisor page.
+    li s2, 0x40004000
+    addi a0, s2, -16
+    li s1, 1 << 18             # sstatus.SUM
+    csrs sstatus, s1
+    vsetivli zero, 12, e16, m2, tu, mu
+    vle16ff.v v8, (a0)
+    csrr t0, vl
+    li t1, 12
+    bne t0, t1, fail
+
+    # Keep the translation cached but revoke access. The second micro-op
+    # must now contribute zero rather than reusing its previous count.
+    csrc sstatus, s1
+    vsetvli t2, zero, e16, m2, tu, mu
+    vle16ff.v v8, (a0)
+    csrr t0, vl
+    li t1, 8
+    bne t0, t1, fail
+
+    # Seed all eight counts, then leave only six readable elements.
+    # A later micro-op starts 52 bytes into the user page and straddles
+    # a cache line, so even its first fragment faults on the TLB hit.
+    csrs sstatus, s1
+    addi a0, s2, -124
+    vsetvli t2, zero, e16, m8, tu, mu
+    vle16ff.v v8, (a0)
+    csrr t0, vl
+    bne t0, t2, fail
+    csrc sstatus, s1
+    addi a0, s2, -12
+    vsetvli t2, zero, e16, m8, tu, mu
+    vle16ff.v v8, (a0)
+    csrr t0, vl
+    li t1, 6
     bne t0, t1, fail
 
     # A masked-off load skips memory but preserves the active length.

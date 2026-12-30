@@ -200,7 +200,8 @@ class LSQ : public Named
         void tryToSuppressFault();
 
         void disableMemAccess();
-        void completeDisabledMemAccess();
+        /** Handle a translation fault with no valid data to issue. */
+        void finishFirstFragmentFault();
 
       public:
         LSQRequest(LSQ &port_, MinorDynInstPtr inst_, bool isLoad_,

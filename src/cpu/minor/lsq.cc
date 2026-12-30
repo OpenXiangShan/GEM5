@@ -95,14 +95,28 @@ LSQ::LSQRequest::tryToSuppressFault()
 }
 
 void
-LSQ::LSQRequest::completeDisabledMemAccess()
+LSQ::LSQRequest::finishFirstFragmentFault()
 {
-    DPRINTFS(MinorMem, (&port), "Complete disabled mem access for inst:%s\n",
-             *inst);
+    assert(inst->translationFault != NoFault);
+    setState(Translated);
+    if (isTranslationDelayed) {
+        tryToSuppressFault();
+        if (inst->translationFault != NoFault)
+            return;
+        inst->setMemAccPredicate(false);
+    } else if (inst->staticInst->opClass() ==
+                   VectorUnitStrideFaultOnlyFirstLoadOp &&
+               !inst->staticInst->isFirstMicroop()) {
+        // initiateAcc is still on the stack and will decide whether to
+        // suppress the fault. Its ExecContext saves the thread predicate
+        // back to the instruction on return.
+        disableMemAccess();
+    } else {
+        return;
+    }
 
-    // No fragment can be issued. Let Execute::handleMemResponse call
-    // completeAcc(nullptr) once, when the instruction reaches commit.
-    inst->setMemAccPredicate(false);
+    // Keep a queued request from issuing a null packet. At commit, a
+    // suppressed fault needs completeAcc(nullptr) to write a zero count.
     setState(Complete);
 }
 
@@ -273,15 +287,11 @@ LSQ::SingleDataRequest::finish(const Fault &fault_, const RequestPtr &request_,
              " request: %s delayed:%d %s\n", *inst, isTranslationDelayed,
              fault_ != NoFault ? fault_->name() : "");
 
-    setState(Translated);
     if (fault_ != NoFault) {
         inst->translationFault = fault_;
-        if (isTranslationDelayed) {
-            tryToSuppressFault();
-            if (inst->translationFault == NoFault)
-                completeDisabledMemAccess();
-        }
+        finishFirstFragmentFault();
     } else {
+        setState(Translated);
         makePacket();
     }
     port.tryToSendToTransfers(this);
@@ -354,25 +364,20 @@ LSQ::SplitDataRequest::finish(const Fault &fault_, const RequestPtr &request_,
             " %d of request: %s\n",
             expected_fragment_index, *inst);
 
-        if (expected_fragment_index > 0 || isTranslationDelayed)
-            tryToSuppressFault();
         if (expected_fragment_index == 0) {
-            if (isTranslationDelayed && inst->translationFault == NoFault) {
-                completeDisabledMemAccess();
-            } else {
-                setState(Translated);
-            }
-        } else if (inst->translationFault == NoFault) {
-            setState(Translated);
-            numTranslatedFragments--;
-            makeFragmentPackets();
-            if (isLoad) {
-                // The faulting fragment starts just past the valid prefix.
-                // Keep the original request size for address tracking.
-                packet->setSize(request_->getVaddr() - request->getVaddr());
-            }
+            finishFirstFragmentFault();
         } else {
+            tryToSuppressFault();
             setState(Translated);
+            if (inst->translationFault == NoFault) {
+                numTranslatedFragments--;
+                makeFragmentPackets();
+                if (isLoad) {
+                    // The faulting fragment starts just past the valid prefix.
+                    // Keep the original request size for address tracking.
+                    packet->setSize(request_->getVaddr() - request->getVaddr());
+                }
+            }
         }
         port.tryToSendToTransfers(this);
     } else if (numTranslatedFragments == numFragments) {
