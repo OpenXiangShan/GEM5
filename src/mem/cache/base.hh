@@ -431,6 +431,11 @@ class BaseCache : public ClockedObject, public CacheAccessor
     /** Prefetcher */
     prefetch::Base *prefetcher;
 
+    // Optional timing pipeline for locally generated prefetches. Classic
+    // retains ownership of MSHRs, snoops and data installation.
+    friend class OpenLLC;
+    class OpenLLC *openLLC = nullptr;
+
     /** To probe when a cache hit occurs */
     ProbePointArg<PacketPtr> *ppHit;
 
@@ -1710,7 +1715,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     }
     void onMSHRCapacityReleased(bool was_full);
     // Takes ownership of pkt. hit reports a local cache hit.
-    MSHR *handlePrefetch(PacketPtr pkt, bool &hit);
+    MSHR *handlePrefetch(PacketPtr pkt, bool &hit, Tick ready = 0);
 
 public:
     /**

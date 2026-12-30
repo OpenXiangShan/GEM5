@@ -123,7 +123,8 @@ class TreePLRU : public Base
     /**
      * Holds the latest temporary tree instance created by instantiateEntry().
      */
-    PLRUTree* treeInstance;
+    std::shared_ptr<PLRUTree> treeInstance;
+    const bool firstInvalid;
 
   protected:
     /**
@@ -138,6 +139,7 @@ class TreePLRU : public Base
          * nodes that are not leaves.
          */
         const uint64_t index;
+        bool valid = false;
 
         /**
          * Shared tree pointer. A tree is shared between numLeaves nodes, so

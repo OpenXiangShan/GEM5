@@ -63,6 +63,7 @@ CoherentXBar::CoherentXBar(const CoherentXBarParams &p)
       maxOutstandingSnoopCheck(p.max_outstanding_snoops),
       maxRoutingTableSizeCheck(p.max_routing_table_size),
       pointOfCoherency(p.point_of_coherency),
+      separateWritebackData(p.separate_writeback_data),
       pointOfUnification(p.point_of_unification),
       hintWakeUpAheadCycles(p.hint_wakeup_ahead_cycles),
 
@@ -221,7 +222,11 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     calcPacketTiming(pkt, xbar_delay);
 
     // determine how long to be crossbar layer is busy
-    Tick packetFinishTime = clockEdge(headerLatency) + pkt->payloadDelay;
+    // Only the request header consumes TXREQ. Keep the original payload
+    // delay on the packet for the downstream cache and retry path.
+    const bool split = separateWritebackData && pkt->isWriteback();
+    Tick packetFinishTime = clockEdge(headerLatency) +
+        (split ? 0 : pkt->payloadDelay);
 
     // is this the destination point for this packet? (e.g. true if
     // this xbar is the PoC for a cache maintenance operation to the

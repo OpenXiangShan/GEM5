@@ -1,0 +1,5 @@
+Import('*')
+
+SimObject('OpenLLC.py', sim_objects=['OpenLLC'])
+Source('openllc.cc')
+DebugFlag('OpenLLC')

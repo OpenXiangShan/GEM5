@@ -118,6 +118,9 @@ class CoherentXBar(BaseXBar):
     cxx_header = "mem/coherent_xbar.hh"
     cxx_class = 'gem5::CoherentXBar'
 
+    separate_writeback_data = Param.Bool(
+        False, "Downstream models writeback data separately from request headers")
+
     # The coherent crossbar additionally has snoop responses that are
     # forwarded after a specific latency.
     snoop_response_latency = Param.Cycles("Snoop response latency")

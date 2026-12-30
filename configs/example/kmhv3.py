@@ -242,16 +242,22 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
 
     # l3 cache
     if args.l3cache:
-        system.l3.mshrs = 64
         system.l3.do_fast_writeline = True
         system.l3.prefetch_can_offload = False
-        system.l3.num_slices = 4
+        if not args.openllc:
+            system.l3.mshrs = 64
+            system.l3.num_slices = 4
 
 
 def main(set_params=setKmhV3Params):
     FutureClass = None
 
     args = xiangshan_system_init()
+
+    # Other presets also call main() and retain their own L3 defaults.
+    if args.openllc is None:
+        args.openllc = (set_params is setKmhV3Params and args.num_cpus == 1
+                        and not args.no_l3cache and not args.ruby)
 
     assert not args.external_memory_system
 
