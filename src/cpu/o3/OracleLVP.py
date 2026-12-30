@@ -1,4 +1,4 @@
-from m5.params import Param, VectorParam
+from m5.params import NULL, Param, VectorParam
 from m5.objects.ValuePredictor import ValuePredictor
 
 
@@ -9,6 +9,7 @@ class OracleLVP(ValuePredictor):
     cxx_class = "gem5::o3::OracleLVP"
     cxx_header = "cpu/o3/oracle_lvp.hh"
     abstract = False
+    periodSource = Param.IdealConstantLVP(NULL, "Filter only finite periodic candidates")
     sample = Param.Bool(False, "Measure load patterns without a shadow REF")
     windowSize = Param.Unsigned(128, "Committed values per sampled PC")
     classes = Param.String("", "Enabled patterns, empty for full Oracle")

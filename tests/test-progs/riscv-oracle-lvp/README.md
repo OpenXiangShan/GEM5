@@ -169,3 +169,10 @@ same-PC instances. Redirects undo younger entries. Constant takes priority.
 There is no reference-value filtering. The model assumes exact in-flight
 tracking and no extra read latency or port conflicts. Use periodIssued
 and periodCorrect for the applied extension alone.
+
+Add `--lvp-period-perfect` to a finite Periodic run with single-hart
+DiffTest to measure perfect confidence. Fetch generates the usual candidates.
+At Rename the shadow REF accepts only matching periodic candidates, leaving
+Constant predictions and normal O3 recovery intact. Read the periodic counters
+under `system.cpu.valuePred.periodSource`. Shadow serialization and wrong-path
+abstention can also change timing, so the score delta includes those effects.

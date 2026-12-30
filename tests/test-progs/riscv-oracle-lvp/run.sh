@@ -459,26 +459,35 @@ print("Shared period passed with phase alignment and pattern break")
 PY
 
 # Verify phase advancement across overlapping loads and real misprediction recovery.
-for threshold in 32 512; do
-    dir="$out/period-$threshold"
+for mode in 32 512 filtered; do
+    dir="$out/period-$mode"
+    threshold=$mode
+    extra=()
+    if [[ $mode == filtered ]]; then
+        threshold=32
+        extra=(--lvp-period-perfect)
+    fi
     "$gem5" --outdir="$dir" configs/example/kmhv3.py \
         --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
         --difftest-ref-so="$ref" --enable-value-prediction \
-        --lvp-period-threshold="$threshold" --warmup-insts-no-switch=512 \
+        --lvp-period-threshold="$threshold" "${extra[@]}" --warmup-insts-no-switch=512 \
         --raw-cpt --generic-rv-cpt="$out/context.bin" --maxinsts=50000 \
         > "$dir.log" 2>&1 || { tail -40 "$dir.log"; exit 1; }
     grep -q 'because m5_exit instruction encountered' "$dir.log"
-    python3 - "$dir/stats.txt" "$threshold" <<'PY'
+    python3 - "$dir/stats.txt" "$mode" <<'PY'
 from pathlib import Path
 import sys
 
 roi = Path(sys.argv[1]).read_text().split("Begin Simulation Statistics")[-1]
 s = {p[0]: p[1] for line in roi.splitlines() if len(p := line.split()) >= 2}
-n, h = (int(s["system.cpu.valuePred.predictors." + k])
+child = "periodSource" if sys.argv[2] == "filtered" else "predictors"
+n, h = (int(s[f"system.cpu.valuePred.{child}." + k])
         for k in ("periodIssued", "periodCorrect"))
 flush = int(s["system.cpu.commit.squashDueToValuePrediction"])
 if sys.argv[2] == "32":
     assert n > 1700 and n - h == flush == 1
+elif sys.argv[2] == "filtered":
+    assert n == h > 1700 and flush == 0
 else:
     assert n == h == flush == 0
 PY

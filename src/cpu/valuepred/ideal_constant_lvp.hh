@@ -88,6 +88,10 @@ class IdealConstantLVP : public VPUnit
 
   public:
     IdealConstantLVP(const Params &params);
+    static bool isPeriod(const VPPredictionRecord *record)
+    {
+        return dynamic_cast<const PeriodRecord *>(record) != nullptr;
+    }
 
     std::string name() const override { return "IdealConstantLVP"; }
 

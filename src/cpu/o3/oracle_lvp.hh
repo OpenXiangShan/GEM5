@@ -10,6 +10,8 @@
 #include "cpu/valuepred/valuepred_unit.hh"
 #include "params/OracleLVP.hh"
 
+namespace gem5::valuepred { class IdealConstantLVP; }
+
 namespace gem5::o3
 {
 
@@ -32,12 +34,11 @@ class OracleLVP final : public valuepred::VPUnit
     void checkCoverage(const DynInstPtr &inst);
     bool waitingForCommit() const { return serializing != 0; }
 
-    // Only Rename consumes the oracle. Fetch and Commit redirects can
-    // precede or follow Rename's own squash notification by several cycles.
+    // Fetch snapshots finite candidates. Only Rename advances the shadow.
     valuepred::VPPredictionCandidate
-    predict(const valuepred::VPPredictRequest &) override { return {}; }
+    predict(const valuepred::VPPredictRequest &) override;
     void specUpdate(const valuepred::VPSpecUpdateInfo &) override {}
-    void squash(ThreadID, uint64_t) override {}
+    void squash(ThreadID, uint64_t) override;
     void commitInstruction(const valuepred::VPCommitInfo &) override;
     void update(const valuepred::VPUpdateInfo &,
                 const valuepred::VPPredictionRecord *,
@@ -46,10 +47,13 @@ class OracleLVP final : public valuepred::VPUnit
                         valuepred::VPPredictionRecord *) override;
     ValuePredType getValuePredictorType() override
     {
-        return ValuePredType::OracleLVP;
+        // Filtered candidates still require ordinary O3 verification and
+        // recovery, including unfiltered Constant mispredictions.
+        return source ? ValuePredType::IdealConstantLVP : ValuePredType::OracleLVP;
     }
 
   private:
+    valuepred::IdealConstantLVP *const source;
     const bool sampleOnly;
     const bool lastValueOnly;
     std::unordered_map<Addr, RegVal> lastCommitted;

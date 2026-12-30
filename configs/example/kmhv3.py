@@ -165,7 +165,14 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             m5.util.fatal("Period Oracle needs positive matches and maximum lag 2..128")
         if periodic or stride or classes in ("perfect_stride", "perfect_context", "context_change"):
             deferred = bool(args.warmup_insts_no_switch and args.warmup_insts_no_switch > 0)
-        if getattr(args, "oracle_lvp_sample", False):
+        if getattr(args, "lvp_period_perfect", False):
+            if (not period or args.num_cpus != 1 or args.smt or args.enable_spmt or
+                    args.enable_h_gcpt or not args.enable_difftest or args.oracle_lvp or
+                    args.oracle_lvp_sample):
+                m5.util.fatal("Periodic filtering requires real Periodic and single-hart DiffTest")
+            cpu.valuePred = OracleLVP(periodSource=IdealConstantLVP(
+                periodThreshold=period, periodEntries=entries, periodMax=max_lag))
+        elif getattr(args, "oracle_lvp_sample", False):
             if (args.num_cpus != 1 or args.smt or args.enable_spmt or
                     args.enable_h_gcpt or args.oracle_lvp_window_size < 4):
                 m5.util.fatal("LVP sampling requires one normal hart and window >= 4")

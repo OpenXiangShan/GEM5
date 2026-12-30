@@ -14,6 +14,7 @@
 #include "cpu/o3/load_pattern_sampler.hh"
 #include "cpu/o3/stride_window_sampler.hh"
 #include "cpu/o3/successor_sampler.hh"
+#include "cpu/valuepred/ideal_constant_lvp.hh"
 #include "sim/system.hh"
 
 namespace gem5::o3
@@ -81,9 +82,12 @@ class OracleNemu final : public NemuProxy
 };
 
 OracleLVP::OracleLVP(const Params &p)
-    : VPUnit(p), sampleOnly(p.sample), lastValueOnly(p.classes == "last_value"),
+    : VPUnit(p), source(p.periodSource), sampleOnly(p.sample),
+      lastValueOnly(p.classes == "last_value"),
       oracleStats(this)
 {
+    fatal_if(source && (sampleOnly || !p.classes.empty()),
+             "Periodic filtering cannot be mixed with Oracle classes or sampling");
     fatal_if(sampleOnly && !p.classes.empty(), "Sampling cannot issue Oracle values");
     if (p.classes == "perfect_stride" || p.classes == "perfect_context" ||
         p.classes == "context_change" || p.classes == "period_pattern" ||
@@ -112,6 +116,27 @@ OracleLVP::OracleLVP(const Params &p)
 }
 
 OracleLVP::~OracleLVP() = default;
+
+valuepred::VPPredictionCandidate
+OracleLVP::predict(const valuepred::VPPredictRequest &request)
+{
+    if (!source)
+        return {};
+    auto candidate = source->predict(request);
+    if (source->isPeriod(candidate.record.get())) {
+        // Default to abstaining on wrong paths, MMIO and excluded loads.
+        candidate.result.speculative = false;
+        candidate.record->offeredPrediction = false;
+    }
+    return candidate;
+}
+
+void
+OracleLVP::squash(ThreadID tid, uint64_t seq)
+{
+    if (source)
+        source->squash(tid, seq);
+}
 
 void
 OracleLVP::preDumpStats()
@@ -267,6 +292,15 @@ OracleLVP::step(const DynInstPtr &inst, InstSeqNum seq)
     entry.seq = seq;
     if (entry.predicted) {
         fatal_if(!isScalarLoad(inst), "OracleLVP replay changed at PC %#lx", pc);
+        if (source) {
+            auto *record = inst->vpRecord.get();
+            if (source->isPeriod(record) && record->predictedValue == entry.value) {
+                inst->vpResult.speculative = true;
+                record->offeredPrediction = true;
+                ++oracleStats.issued;
+            }
+            return;
+        }
         // Perfect confidence only: reject cold or incorrect last-value
         // candidates. Check again on replay against current committed state.
         if (lastValueOnly) {
@@ -355,7 +389,7 @@ void
 OracleLVP::valueAvailable(const valuepred::VPValueAvailableInfo &info,
                           valuepred::VPPredictionRecord *base)
 {
-    if (!base->offeredPrediction)
+    if (source || !base->offeredPrediction)
         return;
     auto &record = static_cast<OracleRecord &>(*base);
     record.verified = info.actualValue == record.predictedValue;
@@ -398,6 +432,13 @@ OracleLVP::update(const valuepred::VPUpdateInfo &info,
                   const valuepred::VPPredictionRecord *record,
                   const valuepred::VPFeedback &feedback)
 {
+    if (source) {
+        fatal_if(source->isPeriod(record) && feedback.applied &&
+                 (info.isMisprediction || info.actualValue != feedback.predictedValue),
+                 "Filtered period mismatch at PC %#lx", info.pc);
+        source->update(info, record, feedback);
+        return;
+    }
     fatal_if(feedback.offeredPrediction != feedback.applied,
              "OracleLVP lost a prediction at PC %#lx sn=%llu",
              info.pc, info.seqNo);
