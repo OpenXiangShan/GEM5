@@ -198,6 +198,7 @@ class CustomBenchmarkTest(unittest.TestCase):
                 score_script="gem5-score-ci-17.sh",
                 trace_format="",
                 benchmark_type=self.resolve().benchmark_type,
+                score_ready="true",
                 partial="",
             ),
         )
@@ -314,7 +315,7 @@ class RunnerTest(unittest.TestCase):
                 launch.assert_not_called()
                 self.assertEqual(result.status, stopped)
 
-    def test_archive_timeout_withholds_strict_score_and_preserves_exit(self):
+    def test_archive_timeout_reports_missing_stats(self):
         cfg = RunnerConfig(launch_interval=0)
         jobs = [self.job("visible", "pass"), self.job("missing", "pass")]
         results = run_jobs(jobs, cfg, 1)
@@ -327,7 +328,6 @@ class RunnerTest(unittest.TestCase):
             rc = verify_results(self.root, results, "", True, timeout=0)
         self.assertEqual((self.root / "passed.lst").read_text(), "visible\n")
         self.assertEqual(rc, 1)
-        self.assertFalse((self.root / "score.txt").exists())
         self.assertIn("Scorable 1/2", (self.root / "summary").read_text())
         self.assertIn(
             "missing: exit=0 on local, archive stats missing",
@@ -365,7 +365,7 @@ class RunnerTest(unittest.TestCase):
         )
         self.assertIn("Overall IPC (equal trace weights): 2.000000", output)
 
-    def test_non_strict_spec_labels_partial_score(self):
+    def test_partial_spec_score_preserves_strict_exit_status(self):
         results = [
             Result(self.job(n, "pass"), status, rc, "local", 0, 1)
             for n, status, rc in [
@@ -375,30 +375,41 @@ class RunnerTest(unittest.TestCase):
         ]
         directory = self.root / "ok/m5out"
         directory.mkdir(parents=True)
-        (directory / "stats.txt").write_text(
-            "---------- End Simulation Statistics ----------\n"
-        )
+        footer = "---------- End Simulation Statistics ----------\n"
+        (directory / "stats.txt").write_text(footer)
+        (directory.parent / "stats.txt").write_text(footer)
         outputs = self.root / "outputs"
         with patch.dict(
             os.environ,
             GITHUB_OUTPUT=str(outputs),
             GITHUB_STEP_SUMMARY=str(self.root / "summary"),
         ):
-            self.assertEqual(verify_results(self.root, results, "", False), 0)
-            self.assertIn(
-                "partial=Partial score. Scorable 1/2", outputs.read_text()
-            )
-            self.assertEqual((self.root / "passed.lst").read_text(), "ok\n")
+            for strict, expected_exit in [(True, 1), (False, 0)]:
+                with self.subTest(strict=strict):
+                    outputs.write_text("")
+                    rc = verify_results(self.root, results, "", strict)
+                    self.assertEqual(rc, expected_exit)
+                    self.assertEqual(
+                        outputs.read_text(),
+                        "score_ready=true\n"
+                        "partial=Partial score. Scorable 1/2 selected workloads.\n",
+                    )
+                    self.assertEqual(
+                        (self.root / "passed.lst").read_text(), "ok\n"
+                    )
             self.assertIn("exit=23", (self.root / "summary").read_text())
+
+            outputs.write_text("")
             self.assertEqual(
-                verify_results(
-                    self.root, results, "tracertl", False, timeout=0
-                ),
-                1,
+                verify_results(self.root, results, "tracertl", False), 1
             )
+            self.assertEqual(outputs.read_text(), "score_ready=false\npartial=\n")
+
+            outputs.write_text("")
             self.assertEqual(
                 verify_results(self.root, results[1:], "", False), 1
             )
+            self.assertEqual(outputs.read_text(), "score_ready=false\npartial=\n")
 
     def test_busy_host_is_probed_again(self):
         config = RunnerConfig(

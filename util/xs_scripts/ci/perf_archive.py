@@ -139,10 +139,13 @@ def verify_results(directory, results, trace_format, strict, timeout=60):
     (directory / "passed.lst").write_text(
         "".join(name + "\n" for name in sorted(passed))
     )
-    scorable = bool(passed) and (not issues or not (strict or trace_format))
-    partial = f"Partial score. {coverage}" if scorable and issues else ""
-    append(os.getenv("GITHUB_OUTPUT"), f"partial={partial}")
-    return 0 if scorable else 1
+    score_ready = bool(passed) and (not trace_format or not issues)
+    partial = f"Partial score. {coverage}" if score_ready and issues else ""
+    append(
+        os.getenv("GITHUB_OUTPUT"),
+        f"score_ready={str(score_ready).lower()}\npartial={partial}",
+    )
+    return 0 if score_ready and (not strict or not issues) else 1
 
 
 def prune(parent, *, baselines=False):
