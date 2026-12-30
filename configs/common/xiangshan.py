@@ -991,6 +991,12 @@ def xiangshan_system_init(*, smt=False):
     parser = argparse.ArgumentParser()
     Options.addCommonOptions(parser, configure_xiangshan=True)
     parser.set_defaults(smt=smt)
+    if smt:
+        parser.add_argument(
+            "--smt-backend-policy", choices=("baseline", "zen"), default="zen",
+            help="SMT ideal backend sharing preset. Use baseline for the "
+                 "original --smt-iq-* knobs. Ignored for SpMT.",
+        )
     Options.addXiangshanFSOptions(parser)
     Options.addXiangshanTraceOptions(parser)
     parser.add_argument(

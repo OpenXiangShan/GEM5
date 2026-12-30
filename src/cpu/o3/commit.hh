@@ -711,6 +711,7 @@ class Commit
         statistics::Formula totalSquash;
 
         statistics::Vector ROBFull;
+        statistics::Vector ROBQuotaFull;
         statistics::Distribution smtRestEntryWhileROBFull;
         statistics::Distribution commitCacheAccessDepthDist;
         statistics::Vector ROBBorrowingStateChange;

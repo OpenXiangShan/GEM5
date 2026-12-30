@@ -243,7 +243,7 @@ class Rename
     using RegDemand = std::array<unsigned, RMiscRegClass + 1>;
     RegDemand regDemand(ThreadID tid, unsigned slots) const;
     bool canRename(ThreadID tid, const RegDemand &demand) const;
-    void recordRegFull(ThreadID tid, const RegDemand &demand);
+    void recordRegFull(ThreadID tid, const RegDemand &demand, bool reg_stall);
 
     /** Whether any non-squashed, buffered instruction for this thread still
      *  needs a new physical register this cycle. Used to decide whether the
@@ -516,8 +516,10 @@ class Rename
          *  registers to use to rename. */
         statistics::Vector fullRegistersEvents;
         /** Stat for per-thread Preg exhaustion: thread hits its quota limit
-         *  (Partitioned/DynamicBorrowing) while global free list still has regs. */
+         *  while the global free list still has regs. */
         statistics::Vector perThreadPregFullEvents;
+        statistics::Vector pregFullByClass;
+        statistics::Vector pregQuotaFullByClass;
         /** Stat for total number of renamed destination registers. */
         statistics::Scalar renamedOperands;
         /** Stat for total number of source register rename lookups. */

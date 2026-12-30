@@ -1656,6 +1656,8 @@ class LSQ
         /** Per-thread full signals based on whether an enqueue bundle fits. */
         statistics::Vector lqFullCycles;
         statistics::Vector sqFullCycles;
+        statistics::Vector lqQuotaFullCycles;
+        statistics::Vector sqQuotaFullCycles;
         statistics::Vector lsqFullCycles;
         statistics::Vector sbufferFullCycles;
         statistics::Vector sbufferEvictDuetoFlush;

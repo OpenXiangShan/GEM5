@@ -235,6 +235,15 @@ class MSHRQueue : public Queue<MSHR>
         return canPrefetchWithExtraAllocated(0);
     }
 
+    unsigned
+    demandOccupancy(ContextID context) const
+    {
+        unsigned owned = 0;
+        for (const auto *entry : allocatedList)
+            owned += entry->getAllocationContext() == context;
+        return owned;
+    }
+
     MSHRPartitionOccupancy partitionOccupancy() const
     {
         MSHRPartitionOccupancy occupancy;

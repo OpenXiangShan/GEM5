@@ -333,7 +333,11 @@ IssueQue::IssueQueStats::IssueQueStats(statistics::Group* parent, IssueQue* que,
       ADD_STAT(portissued, statistics::units::Count::get(), "count each port issues"),
       ADD_STAT(portBusy, statistics::units::Count::get(), "count each port busy cycles"),
       ADD_STAT(avgInsts, statistics::units::Count::get(), "average insts"),
-      ADD_STAT(instsNum, statistics::units::Count::get(), "insts per thread")
+      ADD_STAT(instsNum, statistics::units::Count::get(), "insts per thread"),
+      ADD_STAT(dispatchBlocks, statistics::units::Count::get(),
+               "Dispatch attempts blocked at this selected IQ"),
+      ADD_STAT(watermarkBlocks, statistics::units::Count::get(),
+               "Selected IQ blocked solely by its SMT watermark")
 {
     insertDist.init(que->inports + 1).flags(statistics::nozero);
     issueDist.init(que->outports + 1).flags(statistics::nozero);
@@ -1434,7 +1438,7 @@ IssueQue::tick()
 }
 
 bool
-IssueQue::ready(ThreadID tid)
+IssueQue::ready(ThreadID tid, bool count_dispatch)
 {
     bool bwFull = instNumInsert >= inports;
     bool globalFull = (instNum >= iqsize) || (replayQ.size() > replayQsize);
@@ -1445,6 +1449,8 @@ IssueQue::ready(ThreadID tid)
         DPRINTF(Schedule, "has full!\n");
     }
     if (bwFull || globalFull) {
+        if (count_dispatch)
+            ++iqstats->dispatchBlocks;
         return false;
     }
 
@@ -1459,7 +1465,13 @@ IssueQue::ready(ThreadID tid)
         }
         const uint64_t size = static_cast<uint64_t>(iqsize);
         const uint64_t limit = reserved < size ? size - reserved : 0;
-        return threadEntries[tid] < limit;
+        if (threadEntries[tid] >= limit) {
+            if (count_dispatch) {
+                ++iqstats->dispatchBlocks;
+                ++iqstats->watermarkBlocks;
+            }
+            return false;
+        }
     }
     return true;
 }
@@ -2203,31 +2215,14 @@ Scheduler::lookahead(std::deque<DynInstPtr>& insts)
 }
 
 bool
-Scheduler::ready(const DynInstPtr& inst, int disp_seq)
+Scheduler::ready(const DynInstPtr& inst, int disp_seq, bool count_dispatch)
 {
-    ThreadID tid = inst->threadNumber;
+    const ThreadID tid = inst->threadNumber;
     if (inst->staticInst->isSplitStoreAddr() &&
-        !ready(StoreDataOp, tid, disp_seq)) {
+        !ready(StoreDataOp, tid, disp_seq, count_dispatch)) {
         return false;
     }
-
-    auto& iqs = dispTable[inst->threadNumber][inst->opClass()];
-    assert(!iqs.empty());
-
-    if (old_disp) [[unlikely]] {
-        for (auto iq : iqs) {
-            if (iq->ready(tid)) {
-                return true;
-            }
-        }
-    } else {
-        if (iqs[dispSeqVec.at(disp_seq)]->ready(tid)) {
-            return true;
-        }
-    }
-
-    DPRINTF(Schedule, "IQ not ready, opclass: %s\n", enums::OpClassStrings[inst->opClass()]);
-    return false;
+    return ready(inst->opClass(), tid, disp_seq, count_dispatch);
 }
 
 std::pair<int, uint8_t>
@@ -2257,7 +2252,7 @@ Scheduler::dispatchBlock(const DynInstPtr& inst, int disp_seq)
 }
 
 bool
-Scheduler::ready(OpClass op, ThreadID tid, int disp_seq)
+Scheduler::ready(OpClass op, ThreadID tid, int disp_seq, bool count_dispatch)
 {
     auto& iqs = dispTable[tid][op];
     assert(!iqs.empty());
@@ -2269,7 +2264,7 @@ Scheduler::ready(OpClass op, ThreadID tid, int disp_seq)
             }
         }
     } else {
-        if (iqs[dispSeqVec.at(disp_seq)]->ready(tid)) {
+        if (iqs[dispSeqVec.at(disp_seq)]->ready(tid, count_dispatch)) {
             return true;
         }
     }

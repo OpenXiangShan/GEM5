@@ -348,6 +348,8 @@ MSHR::allocate(Addr blk_addr, unsigned blk_size, PacketPtr target,
     allocationOwner = is_inst_prefetch ? AllocationOwner::InstPrefetch :
                                          AllocationOwner::Demand;
 
+    allocationContext = demandContext(target);
+
     targets.init(blkAddr, blkSize);
     deferredTargets.init(blkAddr, blkSize);
 
@@ -402,6 +404,7 @@ MSHR::deallocate()
     assert(deferredTargets.isReset());
     inService = false;
     allocationOwner = AllocationOwner::Unallocated;
+    allocationContext = InvalidContextID;
 }
 
 bool

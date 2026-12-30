@@ -160,6 +160,10 @@ Rename::RenameStats::RenameStats(CPU *cpu, Rename *rename)
                "Number of times there has been no free registers"),
       ADD_STAT(perThreadPregFullEvents, statistics::units::Count::get(),
                "Number of times a thread hit per-thread Preg quota while global free list has regs"),
+      ADD_STAT(pregFullByClass, statistics::units::Count::get(),
+               "Rename groups blocked by each register class"),
+      ADD_STAT(pregQuotaFullByClass, statistics::units::Count::get(),
+               "Rename groups blocked by quota with global registers free"),
       ADD_STAT(renamedOperands, statistics::units::Count::get(),
                "Number of destination operands rename has renamed"),
       ADD_STAT(lookups, statistics::units::Count::get(),
@@ -241,6 +245,13 @@ Rename::RenameStats::RenameStats(CPU *cpu, Rename *rename)
     renamedInsts.init(cpu->numThreads).flags(statistics::total);
     fullRegistersEvents.init(cpu->numThreads).flags(statistics::total);
     perThreadPregFullEvents.init(cpu->numThreads).flags(statistics::total);
+    pregFullByClass.init(RMiscRegClass + 1);
+    pregQuotaFullByClass.init(RMiscRegClass + 1);
+    for (int i = 0; i <= RMiscRegClass; ++i) {
+        const auto name = RegId(static_cast<RegClassType>(i), 0).className();
+        pregFullByClass.subname(i, name);
+        pregQuotaFullByClass.subname(i, name);
+    }
     pregDonorCycles.init(cpu->numThreads).flags(statistics::total);
     pregBackendDonorCycles.init(cpu->numThreads).flags(statistics::total);
 
@@ -495,10 +506,11 @@ Rename::tick()
             block_reason = stallSig->renameBlockReason[i];
         } else if (!can_rename) {
             block_reason = checkRenameStallFromIEW(i);
-            if (block_reason == StallReason::NoStall) {
+            // Count the failed allocation even when the stall breakdown
+            // attributes the wait to a delayed ROB or LSQ head.
+            recordRegFull(i, demand[i], block_reason == StallReason::NoStall);
+            if (block_reason == StallReason::NoStall)
                 block_reason = StallReason::RegFull;
-                recordRegFull(i, demand[i]);
-            }
         } else if (rab_full) {
             block_reason = StallReason::RABFull;
         }
@@ -594,7 +606,7 @@ Rename::tick()
         // The first thread may consume shared physical registers, so recheck
         // the next thread against the updated free-list state.
         if (tid != primary_tid && !canRename(tid, demand[tid])) {
-            recordRegFull(tid, demand[tid]);
+            recordRegFull(tid, demand[tid], true);
             stats.smtStallEvents[RegFull].sample(tid);
             stallSig->blockDecode[tid] = true;
             stallSig->decodeBlockReason[tid] = StallReason::RegFull;
@@ -778,21 +790,29 @@ Rename::canRename(ThreadID tid, const RegDemand &demand) const
 }
 
 void
-Rename::recordRegFull(ThreadID tid, const RegDemand &demand)
+Rename::recordRegFull(ThreadID tid, const RegDemand &demand, bool reg_stall)
 {
+    bool quota_full = false;
+    for (unsigned rc = 0; rc < demand.size(); ++rc) {
+        const auto type = static_cast<RegClassType>(rc);
+        if (!demand[rc] || demand[rc] <= freeList->numAllocatable(type, tid))
+            continue;
+        ++stats.pregFullByClass[rc];
+        if (freeList->isPerThreadExhausted(type, tid, demand[rc])) {
+            ++stats.pregQuotaFullByClass[rc];
+            quota_full = true;
+        }
+    }
+    // Preserve the existing mutually exclusive stall attribution.
+    if (!reg_stall)
+        return;
     ++stats.fullRegistersEvents[tid];
     if (!regFullThisCycle) {
         ++stats.stallEvents[RegFull];
         regFullThisCycle = true;
     }
-    for (unsigned rc = 0; rc < demand.size(); ++rc) {
-        const auto type = static_cast<RegClassType>(rc);
-        if (demand[rc] &&
-            freeList->isPerThreadExhausted(type, tid, demand[rc])) {
-            ++stats.perThreadPregFullEvents[tid];
-            break;
-        }
-    }
+    if (quota_full)
+        ++stats.perThreadPregFullEvents[tid];
 }
 
 void

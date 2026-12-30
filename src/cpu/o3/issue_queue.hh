@@ -258,6 +258,8 @@ class IssueQue : public SimObject
         statistics::Vector portBusy;
         statistics::Average avgInsts;
         statistics::Vector instsNum;
+        statistics::Scalar dispatchBlocks;
+        statistics::Scalar watermarkBlocks;
     }* iqstats = nullptr;
 
     void replay(const DynInstPtr& inst);
@@ -307,7 +309,7 @@ class IssueQue : public SimObject
     bool hasInstsCounter() const { return instsCounter != nullptr; }
 
     void tick();
-    bool ready(ThreadID tid);
+    bool ready(ThreadID tid, bool count_dispatch = false);
     int emptyEntries() const { return iqsize - instNum; }
     void insert(const DynInstPtr& inst);
     void insertNonSpec(const DynInstPtr& inst);
@@ -565,7 +567,8 @@ class Scheduler : public SimObject
 
     // should call at issue first/last cycle,
     void specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_queue);
-    bool ready(OpClass op, ThreadID tid, int disp_seq);
+    bool ready(OpClass op, ThreadID tid, int disp_seq,
+               bool count_dispatch = false);
 
   public:
     PendingWakeEventsType specWakeEvents;
@@ -590,7 +593,7 @@ class Scheduler : public SimObject
     void tick();
     void issueAndSelect();
     void lookahead(std::deque<DynInstPtr>& insts);
-    bool ready(const DynInstPtr& inst, int disp_seq);
+    bool ready(const DynInstPtr& inst, int disp_seq, bool count_dispatch = false);
     std::pair<int, uint8_t> dispatchBlock(const DynInstPtr& inst, int disp_seq);
     DynInstPtr getInstByDstReg(RegIndex flatIdx, ThreadID tid,
                                InstSeqNum consumerSeqNum);

@@ -1898,7 +1898,7 @@ IEW::dispatchInstFromRename(ThreadID tid, unsigned max_insts,
             break;
         }
 
-        if (!scheduler->ready(inst, disp_seq)) {
+        if (!scheduler->ready(inst, disp_seq, true)) {
             if (auto *dip = cpu->getDip()) {
                 const auto [iq, flags] = scheduler->dispatchBlock(inst, disp_seq);
                 dip->block(inst, Dip::ISB, iq, flags);
@@ -2238,7 +2238,7 @@ IEW::dispatchInstFromDispQue()
             }
 
             // Check for ready conditions.(ready: !full && !bwFull )
-            if (!scheduler->ready(inst, disp_seq)) {
+            if (!scheduler->ready(inst, disp_seq, true)) {
                 DPRINTF(IEW, "[tid:%i] Dispatch: IQ is full or bwFull.\n", tid);
 
                 iewStats.stallEvents[IQFull]++;

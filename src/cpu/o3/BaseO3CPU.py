@@ -437,6 +437,9 @@ class BaseO3CPU(BaseCPU):
     enableSpMT = Param.Bool(False,
         "Enable strict two-thread SpMT physical-register, bank, and "
         "register-cache partitioning")
+    smtPregThresholdPercent = Param.Percent(
+        75, "Per-thread share of integer and FP physical registers under "
+            "Threshold, including architectural mappings")
     smtPregFixedBase = Param.Unsigned(0,
         "Fixed per-thread base quota for DynamicBorrowing (0 = numPhysRegs/activeThreads)")
     smtPregDonorReservePercent = Param.Unsigned(

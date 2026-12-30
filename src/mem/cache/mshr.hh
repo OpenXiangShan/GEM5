@@ -103,6 +103,9 @@ class MSHR : public QueueEntry, public Printable
     /** Request class that originally allocated this MSHR. */
     AllocationOwner allocationOwner;
 
+    /** Original demand context, unchanged by merging and deferred targets. */
+    ContextID allocationContext = InvalidContextID;
+
     /**
      * Here we use one flag to track both if:
      *
@@ -417,6 +420,18 @@ class MSHR : public QueueEntry, public Printable
     bool hasDeferredTargets() const {
         return !deferredTargets.empty();
     }
+
+    /** Include CPU atomics, which MemCmd::isDemand() omits. */
+    static ContextID
+    demandContext(const Packet *pkt)
+    {
+        const bool demand = pkt->isDemand() || pkt->isLLSC() ||
+                            pkt->cmd == MemCmd::SwapReq;
+        return demand && pkt->req->hasContextId() ?
+            pkt->req->contextId() : InvalidContextID;
+    }
+
+    ContextID getAllocationContext() const { return allocationContext; }
 
     AllocationOwner getAllocationOwner() const {
         return allocationOwner;

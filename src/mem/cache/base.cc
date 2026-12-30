@@ -193,12 +193,16 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
       cacheLevel(p.cache_level),
       demandFetchMSHRs(p.demand_fetch_mshrs),
       instPrefetchMSHRs(p.inst_prefetch_mshrs),
+      smtDemandMshrLimit(p.smt_demand_mshr_limit),
       forceHit(p.force_hit),
       simulateDcacheRefill(p.simulate_dcache_refill),
       doFastWriteline(p.do_fast_writeline),
       Prefetch_CanOffload(p.prefetch_can_offload)
 {
     hitUnderBlock = p.hit_under_block;
+    fatal_if(smtDemandMshrLimit && (cacheLevel != 1 || isReadOnly ||
+                                   smtDemandMshrLimit > p.mshrs),
+             "SMT demand MSHR limit requires an L1D and cannot exceed mshrs");
     fatal_if(icacheDataBankBytes && (!supportsICacheBanks() || !isPowerOf2(icacheDataBankBytes) ||
                                      icacheDataBankBytes > blkSize || assoc > 64),
              "ICache banks require a read-only 64B L1, <=64 ways and power-of-two width");
@@ -655,7 +659,8 @@ BaseCache::handleTimingReqMiss(PacketPtr pkt, MSHR *mshr, CacheBlk *blk,
         // no MSHR
         const bool to_write_buffer =
             pkt->isEviction() || pkt->cmd == MemCmd::WriteClean;
-        if (!to_write_buffer && !canAllocateL1IMSHR(pkt)) {
+        if (!to_write_buffer &&
+            (!canAllocateL1IMSHR(pkt) || demandMshrQuotaFull(pkt))) {
             deferMshrAllocation(pkt);
             return;
         }
@@ -1115,24 +1120,50 @@ BaseCache::handlePrefetch(PacketPtr pkt, bool &hit, Tick ready)
                               main_pipe ? clockEdge() : curTick(), main_pipe);
 }
 
-void
-BaseCache::holdDcacheMainPipeMSHRCredit()
+bool
+BaseCache::demandMshrQuotaFull(PacketPtr pkt)
 {
+    // Only new demand allocations consume quota. Hits and merges have
+    // already been handled, and prefetches use only the global capacity.
+    if (!smtDemandMshrLimit)
+        return false;
+    const auto context = MSHR::demandContext(pkt);
+    if (context == InvalidContextID)
+        return false;
+
+    const auto used = mshrQueue.demandOccupancy(context) +
+                      heldDemandContexts.count(context);
+    if (used < smtDemandMshrLimit)
+        return false;
+    ++stats.demandMshrQuotaBlocks;
+    return true;
+}
+
+void
+BaseCache::holdDcacheMainPipeMSHRCredit(ContextID context)
+{
+    if (smtDemandMshrLimit && context != InvalidContextID)
+        heldDemandContexts.insert(context);
     ++dcacheMainPipeHeldMSHRCredits;
 }
 
 void
-BaseCache::scheduleDcacheMainPipeMSHRCreditRelease(Tick tick)
+BaseCache::scheduleDcacheMainPipeMSHRCreditRelease(Tick tick, ContextID context)
 {
     Event *event = new EventFunctionWrapper(
-        [this] { releaseDcacheMainPipeMSHRCredit(); },
+        [this, context] { releaseDcacheMainPipeMSHRCredit(context); },
         name() + ".dcache_mainpipe_mshr_credit_release", true);
     schedule(event, std::max(tick, curTick()));
 }
 
 void
-BaseCache::releaseDcacheMainPipeMSHRCredit()
+BaseCache::releaseDcacheMainPipeMSHRCredit(ContextID context)
 {
+    if (smtDemandMshrLimit && context != InvalidContextID) {
+        const auto it = heldDemandContexts.find(context);
+        assert(it != heldDemandContexts.end());
+        heldDemandContexts.erase(it);
+    }
     const bool was_full = dcacheMainPipeEffectiveMSHRFull();
     assert(dcacheMainPipeHeldMSHRCredits > 0);
     --dcacheMainPipeHeldMSHRCredits;
@@ -1361,11 +1392,12 @@ BaseCache::recvTimingResp(PacketPtr pkt)
 
         dcache_refill_notified = true;
         if (hold_mshr_credit) {
-            holdDcacheMainPipeMSHRCredit();
+            const auto context = mshr->getAllocationContext();
+            holdDcacheMainPipeMSHRCredit(context);
             dcache_refill_lsq->notifyDcacheRefill(
                 dcache_refill_addr, dcache_refill_need_data_read,
-                [this](Tick tick) {
-                    scheduleDcacheMainPipeMSHRCreditRelease(tick);
+                [this, context](Tick tick) {
+                    scheduleDcacheMainPipeMSHRCreditRelease(tick, context);
                 });
         } else {
             dcache_refill_lsq->notifyDcacheRefill(
@@ -3524,6 +3556,8 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "L1 reads refused by the tag budget"),
     ADD_STAT(MSHRArbFails,statistics::units::Count::get(),
              "number of MSHR arbitration fails (one miss per cycle)"),
+    ADD_STAT(demandMshrQuotaBlocks, statistics::units::Count::get(),
+             "New L1D demand misses retried due to per-context MSHR limit"),
     ADD_STAT(DcacheRefillTimes, statistics::units::Count::get(),
              "number of Dcache refill events"),
     ADD_STAT(DcacheRefillNotifyFromPacketLSQ, statistics::units::Count::get(),

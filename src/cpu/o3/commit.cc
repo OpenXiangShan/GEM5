@@ -351,6 +351,8 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
                "Total number of squash"),
       ADD_STAT(ROBFull, statistics::units::Count::get(),
                "Total number of ROBFull"),
+      ADD_STAT(ROBQuotaFull, statistics::units::Count::get(),
+               "ROB allocations blocked by thread quota with shared space available"),
       ADD_STAT(smtRestEntryWhileROBFull, statistics::units::Count::get(),
                "Distribution of total rest entries while ROBFull in SMT mode"),
       ADD_STAT(commitCacheAccessDepthDist, statistics::units::Count::get(),
@@ -487,6 +489,8 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
     ROBFull
         .init(cpu->numThreads)
         .flags(statistics::total);
+
+    ROBQuotaFull.init(cpu->numThreads).flags(statistics::total);
 
     smtRestEntryWhileROBFull
         .init(0, 160, 5)
@@ -2574,6 +2578,15 @@ Commit::moveInstsToBuffer()
     // check threads stall & status
     SmtActiveThreadArbiter active_arbiter;
     std::vector<ThreadID> active_tids;
+    auto recordRobBlock = [this](ThreadID tid, unsigned demand) {
+        ++stats.ROBFull[tid];
+        unsigned free = rob->getTotalEntries();
+        for (ThreadID t = 0; t < numThreads; ++t)
+            free -= rob->getThreadEntries(t);
+        if (numThreads > 1 && demand <= free && !rob->canAllocate(tid, demand))
+            ++stats.ROBQuotaFull[tid];
+        return free;
+    };
     auto freezeActiveThread = [this](ThreadID tid) {
         stallSig->blockIEW[tid] = true;
         stallSig->iewBlockReason[tid] = StallReason::OtherFragStall;
@@ -2608,12 +2621,8 @@ Commit::moveInstsToBuffer()
                 }
             }
             block_reason = robInfoFromIEW->iewInfo[i].robHeadStallReason;
-            stats.ROBFull[i]++;
-            unsigned restEntry = rob->getTotalEntries();
-            for (int j = 0; j < numThreads; j++) {
-                restEntry -= rob->getThreadEntries(j);
-            }
-            stats.smtRestEntryWhileROBFull.sample(restEntry);
+            const unsigned rest = recordRobBlock(i, allocation);
+            stats.smtRestEntryWhileROBFull.sample(rest);
             if (block_reason == StallReason::NoStall) {
                 block_reason = StallReason::ROBFull;
             }
@@ -2664,7 +2673,7 @@ Commit::moveInstsToBuffer()
         if (!rob->canAllocate(tid, required_groups)) {
             stallSig->blockIEW[tid] = true;
             stallSig->iewBlockReason[tid] = StallReason::ROBFull;
-            stats.ROBFull[tid]++;
+            recordRobBlock(tid, required_groups);
             continue;
         }
 

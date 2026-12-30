@@ -393,6 +393,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     /** MSHR slots held by fake DCache MainPipe refill timing. */
     int dcacheMainPipeHeldMSHRCredits = 0;
+    std::unordered_multiset<ContextID> heldDemandContexts;
 
     /** Write/writeback buffer */
     WriteQueue writeBuffer;
@@ -703,9 +704,10 @@ class BaseCache : public ClockedObject, public CacheAccessor
 
     /** Notify sibling harts when a successful L1 write changes their data. */
     void notifyLocalWrite(PacketPtr pkt);
-    void holdDcacheMainPipeMSHRCredit();
-    void scheduleDcacheMainPipeMSHRCreditRelease(Tick tick);
-    void releaseDcacheMainPipeMSHRCredit();
+    bool demandMshrQuotaFull(PacketPtr pkt);
+    void holdDcacheMainPipeMSHRCredit(ContextID context);
+    void scheduleDcacheMainPipeMSHRCreditRelease(Tick tick, ContextID context);
+    void releaseDcacheMainPipeMSHRCredit(ContextID context);
 
     /**
      * Handles a response (cache line fill/write ack) from the bus.
@@ -1392,6 +1394,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
          * one-miss-per-cycle limit.
          */
         statistics::Scalar MSHRArbFails;
+        statistics::Scalar demandMshrQuotaBlocks;
 
         statistics::Scalar DcacheRefillTimes;
         statistics::Scalar DcacheRefillNotifyFromPacketLSQ;
@@ -1457,6 +1460,10 @@ class BaseCache : public ClockedObject, public CacheAccessor
         MSHR *mshr = mshrQueue.allocate(pkt->getBlockAddr(blkSize), blkSize,
                                         pkt, time, order++,
                                         allocOnFill(pkt->cmd));
+        const auto context = mshr->getAllocationContext();
+        assert(!smtDemandMshrLimit || context == InvalidContextID ||
+               mshrQueue.demandOccupancy(context) +
+                   heldDemandContexts.count(context) <= smtDemandMshrLimit);
 
         if (!hasPartitionedL1IMSHRs() && dcacheMainPipeEffectiveMSHRFull()) {
             setBlocked((BlockedCause)MSHRQueue_MSHRs);
@@ -1696,6 +1703,7 @@ class BaseCache : public ClockedObject, public CacheAccessor
     const unsigned cacheLevel{0};
     const unsigned demandFetchMSHRs{0};
     const unsigned instPrefetchMSHRs{0};
+    const unsigned smtDemandMshrLimit;
 
     //const unsigned maxCacheLevel;
 

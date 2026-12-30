@@ -91,6 +91,9 @@ class BaseCache(ClockedObject):
         "Number of misses to handle before calling exit")
 
     mshrs = Param.Unsigned("Number of MSHRs (max outstanding requests)")
+    smt_demand_mshr_limit = Param.Unsigned(0,
+        "Classic L1D demand MSHRs per context, including refill credits "
+        "(0 disables the limit)")
     demand_mshr_reserve = Param.Unsigned(1, "MSHRs reserved for demand access")
     demand_fetch_mshrs = Param.Unsigned(0,
         "Max L1I MSHRs owned by demand fetches (0 disables partitioning)")
