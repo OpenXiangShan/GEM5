@@ -200,5 +200,32 @@ TEST(DemandFetch, MetadataLargerThanFetchBufferRequestsOnlyCapacity)
     EXPECT_EQ(traceMetadataFetchBytes(0x103, 1, capacity), 1u);
 }
 
+TEST(DemandFetch, ElapsedCacheMissAndPendingStatus)
+{
+    DemandFetchRequest group;
+    auto first = makeRequest(0x30, 16);
+    auto second = makeRequest(0x40, 32);
+    group.add(first);
+    group.add(second);
+
+    auto *line0 = group.find(first);
+    auto *line1 = group.find(second);
+    line0->status = CacheWaitResponse;
+    line0->sentTick = 1000;
+    line1->status = CacheWaitRetry;
+
+    EXPECT_TRUE(group.hasPendingStatus(CacheWaitResponse));
+    EXPECT_TRUE(group.hasPendingStatus(CacheWaitRetry));
+    EXPECT_FALSE(group.hasPendingStatus(TlbWait));
+    EXPECT_FALSE(group.hasElapsedCacheMiss(1000));
+    EXPECT_TRUE(group.hasElapsedCacheMiss(2000));
+
+    line0->fail(NoFault);
+    line1->status = CacheWaitResponse;
+    line1->sentTick = 1000;
+    EXPECT_FALSE(group.hasPendingStatus(CacheWaitResponse));
+    EXPECT_FALSE(group.hasElapsedCacheMiss(2000));
+}
+
 } // anonymous namespace
 } // namespace gem5::o3

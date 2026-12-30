@@ -445,7 +445,7 @@ class Fetch
 
     /** Check if an interrupt is pending and that we need to handle
      */
-    bool checkInterrupt(ThreadID tid) { return interruptPending[tid]; }
+    bool checkInterrupt(ThreadID tid) const { return interruptPending[tid]; }
 
     /** Squashes a specific thread and resets the PC. */
     void doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqNum seqNum,
@@ -1042,6 +1042,15 @@ public:
     bool deferVsetvlDecode[MaxThreads];
     /** Number of instructions in the first post-squash fetch batch. */
     unsigned postSquashFetchBatchSize[MaxThreads];
+
+    unsigned preservedPreRedirectInsts[MaxThreads]{};
+    bool awaitingPostRedirectFetch[MaxThreads]{};
+    bool awaitingPostOverrideFetch[MaxThreads]{};
+    Tick tracePenaltyStallTick[MaxThreads]{};
+
+    void resetTopDownState(ThreadID tid);
+    bool waitingOnFtq(ThreadID tid) const;
+    StallReason classifyEmptyFetchStall(ThreadID tid) const;
 
     /** Value predictor */
     valuepred::VPUnit *valuePred;

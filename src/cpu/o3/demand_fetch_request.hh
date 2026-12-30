@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "arch/riscv/page_size.hh"
+#include "base/types.hh"
 #include "mem/request.hh"
 #include "sim/faults.hh"
 
@@ -111,11 +112,13 @@ struct DemandFetchRequest
         CacheRequestStatus status = TlbWait;
         Fault fault = NoFault;
         uint16_t teaPsv = 0;
+        Tick sentTick = MaxTick;
 
         void fail(const Fault &failure)
         {
             fault = failure;
             status = AccessFailed;
+            sentTick = MaxTick;
         }
     };
 
@@ -150,6 +153,28 @@ struct DemandFetchRequest
                 return line.status;
         }
         return lines.empty() ? CacheIdle : AccessComplete;
+    }
+
+    bool hasPendingStatus(CacheRequestStatus target,
+                          bool require_elapsed = false,
+                          Tick now = MaxTick) const
+    {
+        for (const auto &line : lines) {
+            if (line.status == AccessFailed)
+                return false;
+            if (line.status == target &&
+                (!require_elapsed || line.sentTick < now))
+                return true;
+        }
+        return false;
+    }
+
+    // KMHv3 models a 1-cycle parallel L1I hit that returns before the next
+    // Fetch::tick(), so a request sent on curTick() (sentTick == now) is
+    // still in flight on a hit path rather than an elapsed cache miss stall.
+    bool hasElapsedCacheMiss(Tick now) const
+    {
+        return hasPendingStatus(CacheWaitResponse, true, now);
     }
 
     unsigned completedBytes() const

@@ -340,7 +340,8 @@ class IEW
     void setDispatchAgeCtr(const DynInstPtr& inst, int dispatch_pos);
 
     unsigned dispatchInstFromRename(ThreadID tid, unsigned max_insts,
-                                    unsigned dispatch_offset);
+                                    unsigned dispatch_offset,
+                                    StallReason &local_stall);
 
     /** dispatchQueue is the buffer between rename and iq
      *  first, dispatch the inst from DispatchQueue to IQ
@@ -348,7 +349,8 @@ class IEW
      */
     void dispatchInstFromDispQue();
     unsigned classifyInstToDispQue(ThreadID tid, unsigned max_insts,
-                                   unsigned dispatch_offset);
+                                   unsigned dispatch_offset,
+                                   StallReason &local_stall);
 
     /** Executes instructions. In the case of memory operations, it informs the
      * LSQ to execute the instructions. Also handles any redirects that occur
@@ -719,8 +721,6 @@ class IEW
     StallReason blockReason{NoStall};
 
     ROB* rob;
-
-    void setAllStalls(StallReason dispatchStall);
 
     StallReason checkLoadStoreInst(DynInstPtr inst);
 

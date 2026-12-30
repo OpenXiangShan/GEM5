@@ -112,6 +112,11 @@ enum StallReason {
     RegFull,  // B
     OtherStall,  // B
     RABFull,  // B
+    OverrideBubble,  // F
+    FtqFullStall,  // F
+    FtqUpdateBubble,  // F
+    ICacheStructuralConflict,  // F
+    FusionBubble,  // F
     NumStallReasons
 };
 
@@ -151,6 +156,43 @@ squashCauseToStallReason(SquashCause cause)
       default:
         return StallReason::CommitSquash;
     }
+}
+
+inline void
+fillActiveStageLanes(std::vector<StallReason> &dst, unsigned lane_base,
+                     unsigned width, unsigned emitted,
+                     StallReason local_stall,
+                     const std::vector<StallReason> &upstream,
+                     StallReason fallback)
+{
+    for (unsigned i = 0; i < width; ++i)
+        dst[lane_base + i] = (i < emitted) ? StallReason::NoStall :
+            (local_stall != StallReason::NoStall) ? local_stall :
+            (i < upstream.size() && upstream[i] != StallReason::NoStall) ?
+                upstream[i] : fallback;
+}
+
+inline void
+propagateEmptyStageLanes(std::vector<StallReason> &dst, unsigned width,
+                         const std::vector<StallReason> &upstream,
+                         StallReason fallback)
+{
+    dst.resize(width, fallback);
+    fillActiveStageLanes(dst, 0, width, 0, StallReason::NoStall, upstream,
+                         fallback);
+}
+
+inline StallReason
+selectInactiveStageReason(bool squashing, SquashCause squash_cause,
+                          bool blocked_buffered, StallReason block_reason,
+                          StallReason blocked_fallback)
+{
+    if (squashing)
+        return squashCauseToStallReason(squash_cause);
+    if (blocked_buffered)
+        return block_reason != StallReason::NoStall ?
+            block_reason : blocked_fallback;
+    return StallReason::NoStall;
 }
 
 /** Struct that defines the information passed from fetch to decode. */
