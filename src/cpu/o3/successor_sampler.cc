@@ -11,11 +11,17 @@ namespace gem5::o3
 {
 
 SuccessorSampler::SuccessorSampler(const std::string &mode, unsigned size,
-                                   Counter warmup)
-    : stride(mode == "perfect_stride"), changesOnly(mode == "context_change"),
+                                   Counter warmup, unsigned matches)
+    : stride(mode == "perfect_stride"),
+      changesOnly(mode == "context_change" || mode == "period_change"),
+      periodic(mode == "period_pattern" || mode == "period_perfect" ||
+               mode == "period_change"),
+      pattern(mode == "period_pattern"), minMatches(matches),
       window(stride ? 2 : size), warmupUntil(warmup)
 {
-    fatal_if(!stride && size < 3, "Context requires at least three values");
+    fatal_if(periodic && (size < 2 || size > 128 || !matches),
+             "Invalid period size or threshold");
+    fatal_if(!periodic && !stride && size < 3, "Context requires at least three values");
 }
 
 std::unique_ptr<LoadSampler::Record>
@@ -39,17 +45,24 @@ SuccessorSampler::bind(Addr pc, Record *record, RegVal actual)
         s.issue = true;
         return;
     }
-    if (warmupUntil || s.commits < window)
+    if (warmupUntil || !s.commits || (!periodic && s.commits < window))
         return;
 
     const auto &e = entries.at(pc);
     const auto &h = e.history;
-    RegVal a = h[window - 2], b = h.back();
-    if (stride) {
+    RegVal b = h.back();
+    if (periodic) {
+        if (!e.period)
+            return;
+        // Distance includes this load. Read the last complete cycle.
+        b = h[h.size() - e.period + (s.distance - 1) % e.period];
+    } else if (stride) {
+        const RegVal a = h[window - 2];
         if (a == b)
             return;
         b += (b - a) * s.distance;
     } else {
+        RegVal a = h[window - 2];
         // Roll forward without using the values of outstanding loads.
         for (unsigned i = 0; i < s.distance; ++i) {
             auto it = e.successors.find({a, b});
@@ -62,7 +75,7 @@ SuccessorSampler::bind(Addr pc, Record *record, RegVal actual)
     s.valid = true;
     s.candidate = b;
     s.changed = b != h.back();
-    s.issue = b == actual && (!changesOnly || s.changed);
+    s.issue = pattern || (b == actual && (!changesOnly || s.changed));
 }
 
 void
@@ -93,14 +106,28 @@ SuccessorSampler::commit(Addr pc, RegVal value, const Record *record)
         ++c.trials;
         c.hits += s.candidate == value;
         c.issued += s.issue;
-        fatal_if(s.issue != (s.candidate == value && (!changesOnly || s.changed)),
+        fatal_if(s.issue != (pattern || (s.candidate == value &&
+                                      (!changesOnly || s.changed))),
                  "Oracle candidate mismatch at %#lx", pc);
     }
 
     auto &h = e.history;
     e.run = !h.empty() && h.back() == value ? std::min(512u, e.run + 1) : 1;
+    if (periodic) {
+        if (e.streak.empty())
+            e.streak.resize(window + 1);
+        e.period = 0;
+        // Compare before insertion. All phases share one streak per lag.
+        // Ascending scan keeps the shortest lag on a tie.
+        for (unsigned n = 2; n <= h.size(); ++n) {
+            auto &run = e.streak[n];
+            run = h[h.size() - n] == value ? run + 1 : 0;
+            if (run >= n && run >= minMatches && run > e.streak[e.period])
+                e.period = n;
+        }
+    }
     if (h.size() == window) {
-        if (!stride) {
+        if (!stride && !periodic) {
             auto it = e.successors.find({h[0], h[1]});
             if (it->second.first == e.commits - window + 3)
                 e.successors.erase(it);
@@ -108,7 +135,7 @@ SuccessorSampler::commit(Addr pc, RegVal value, const Record *record)
         h.pop_front();
     }
     ++e.commits;
-    if (!stride && h.size() >= 2)
+    if (!stride && !periodic && h.size() >= 2)
         e.successors[{h[h.size() - 2], h.back()}] = {e.commits, value};
     h.push_back(value);
 }

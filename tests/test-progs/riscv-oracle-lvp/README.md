@@ -136,3 +136,22 @@ Commit trains the saved Rename key on a Constant abstention, even when
 the context prediction was withheld. No NEMU data gates predictions.
 Table conflicts and normal VP redirects are modeled, extra lookup latency
 and port contention are not. ContextLVP debug output lists committed values.
+
+### Shared period Oracle (A)
+
+In kmhv3 use `--oracle-lvp --oracle-lvp-classes=period_perfect`
+with `--oracle-lvp-window-size=128 --oracle-lvp-period-matches=32`.
+The window is a maximum lag, not a minimum history length. Each PC learns
+one streak per lag 2..N on committed values. A mismatch resets that lag.
+Require at least max(lag, matches) consecutive comparisons, prefer the
+longest streak, then the shortest period. Rename indexes the last complete
+cycle with the count of older bound loads of the same PC modulo the period.
+The W512 constant Oracle takes priority and alone predicts during warmup.
+
+* period_pattern supplies the true value for every eligible period.
+* period_perfect only issues exact period candidates.
+* period_change also rejects candidates equal to the last committed value.
+
+Use oracle_lvp_successor.csv to distinguish base from same and change.
+For pattern, issued can exceed hits when NEMU corrects a broken period.
+The model has no table aliasing, port limits or additional lookup delay.

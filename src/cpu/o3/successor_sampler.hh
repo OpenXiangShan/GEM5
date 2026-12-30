@@ -3,6 +3,7 @@
 
 #include <deque>
 #include <map>
+#include <vector>
 
 #include "cpu/o3/load_pattern_sampler.hh"
 
@@ -13,7 +14,8 @@ namespace gem5::o3
 class SuccessorSampler final : public LoadSampler
 {
   public:
-    SuccessorSampler(const std::string &mode, unsigned size, Counter warmup);
+    SuccessorSampler(const std::string &mode, unsigned size, Counter warmup,
+                     unsigned matches);
     std::unique_ptr<Record> snapshot(Addr pc) const override;
     void bind(Addr pc, Record *record, RegVal actual);
     void release(Addr pc);
@@ -50,12 +52,17 @@ class SuccessorSampler final : public LoadSampler
         std::map<Key, std::pair<uint64_t, RegVal>> successors;
         uint64_t commits = 0;
         unsigned run = 0;
+        std::vector<uint64_t> streak;
+        unsigned period = 0;
         uint64_t base = 0;
         Counts same, changed;
     };
 
     const bool stride;
     const bool changesOnly;
+    const bool periodic;
+    const bool pattern;
+    const unsigned minMatches;
     const unsigned window;
     Counter warmupUntil;
     std::unordered_map<Addr, Entry> entries;

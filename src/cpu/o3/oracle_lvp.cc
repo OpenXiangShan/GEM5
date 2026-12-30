@@ -86,11 +86,12 @@ OracleLVP::OracleLVP(const Params &p)
 {
     fatal_if(sampleOnly && !p.classes.empty(), "Sampling cannot issue Oracle values");
     if (p.classes == "perfect_stride" || p.classes == "perfect_context" ||
-        p.classes == "context_change") {
+        p.classes == "context_change" || p.classes == "period_pattern" ||
+        p.classes == "period_perfect" || p.classes == "period_change") {
         fatal_if(!p.windowPCs.empty() || !p.pcWindows.empty(),
                  "Successor prediction does not use PC maps");
         auto model = std::make_unique<SuccessorSampler>(
-            p.classes, p.windowSize, p.pcWindowWarmup);
+            p.classes, p.windowSize, p.pcWindowWarmup, p.periodMatches);
         successor = model.get();
         sampler = std::move(model);
     } else if (p.classes == "constant_stride") {

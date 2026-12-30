@@ -417,3 +417,43 @@ else:
     assert n == h == flush == 0
 PY
 done
+
+# Period 3, a broken final element, repeated values, and overlapping loads.
+for mode in period_pattern period_perfect period_change; do
+    dir="$out/$mode"
+    "$gem5" --outdir="$dir" configs/example/kmhv3.py \
+        --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
+        --difftest-ref-so="$ref" --oracle-lvp --oracle-lvp-classes="$mode" \
+        --oracle-lvp-window-size=128 --oracle-lvp-period-matches=32 \
+        --warmup-insts-no-switch=0 --raw-cpt --generic-rv-cpt="$out/context.bin" \
+        --maxinsts=50000 > "$dir.log" 2>&1 || { tail -40 "$dir.log"; exit 1; }
+    grep -q 'because m5_exit instruction encountered' "$dir.log"
+done
+python3 - "$out" <<'PY'
+import csv
+from pathlib import Path
+import sys
+
+for mode in ("period_pattern", "period_perfect", "period_change"):
+    path = Path(sys.argv[1]) / mode
+    with (path / "oracle_lvp_successor.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert sum(int(r["issued"]) for r in rows if r["kind"] == "base") == 8
+    changes = sorted((r for r in rows if r["kind"] == "change"),
+                     key=lambda r: int(r["pc"], 0))
+    stable, broken, tight = changes
+    assert int(stable["trials"]) == int(stable["hits"]) == 520 - 3 - 32
+    assert int(broken["trials"]) == int(broken["hits"]) + 1 == 485
+    assert int(tight["trials"]) == int(tight["hits"]) > 400
+    for r in rows:
+        expected = r["trials"] if mode == "period_pattern" else r["hits"]
+        if mode == "period_change" and r["kind"] == "same":
+            expected = "0"
+        assert r["issued"] == expected
+    roi = (path / "stats.txt").read_text().split("Begin Simulation Statistics")[-1]
+    stats = {p[0]: p[1] for line in roi.splitlines() if len(p := line.split()) >= 2}
+    for key in ("VPpredicted", "VPcorrected"):
+        assert sum(int(r["issued"]) for r in rows) == int(stats["system.cpu.valuePred." + key])
+    assert int(stats["system.cpu.commit.squashDueToValuePrediction"]) == 0
+print("Shared period passed with phase alignment and pattern break")
+PY

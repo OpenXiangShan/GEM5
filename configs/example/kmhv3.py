@@ -151,7 +151,11 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         if deferred and (stride or not pc_windows or not args.warmup_insts_no_switch
                          or args.warmup_insts_no_switch < 0):
             m5.util.fatal("Deferred PC windows need a PC map and positive warmup length")
-        if stride or classes in ("perfect_stride", "perfect_context", "context_change"):
+        periodic = classes in ("period_pattern", "period_perfect", "period_change")
+        matches = getattr(args, "oracle_lvp_period_matches", 32)
+        if periodic and (matches < 1 or not 2 <= args.oracle_lvp_window_size <= 128):
+            m5.util.fatal("Period Oracle needs positive matches and maximum lag 2..128")
+        if periodic or stride or classes in ("perfect_stride", "perfect_context", "context_change"):
             deferred = bool(args.warmup_insts_no_switch and args.warmup_insts_no_switch > 0)
         if getattr(args, "oracle_lvp_sample", False):
             if (args.num_cpus != 1 or args.smt or args.enable_spmt or
@@ -171,7 +175,7 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
                     pc_windows, args.generic_rv_cpt, per_slice=stride
                 )
             cpu.valuePred = OracleLVP(
-                classes=classes or "", windowSize=args.oracle_lvp_window_size,
+                classes=classes or "", periodMatches=matches, windowSize=args.oracle_lvp_window_size,
                 windowPCs=pcs, pcWindows=windows,
                 pcWindowWarmup=args.warmup_insts_no_switch if deferred else 0,
                 patternThreshold=args.oracle_lvp_threshold,

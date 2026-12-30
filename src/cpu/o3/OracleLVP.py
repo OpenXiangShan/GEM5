@@ -16,3 +16,4 @@ class OracleLVP(ValuePredictor):
     windowPCs = VectorParam.Addr([], "PCs with a fixed constant-window override")
     pcWindows = VectorParam.Unsigned([], "Strict constant windows for windowPCs")
     pcWindowWarmup = Param.Counter(0, "Keep W512 through the warmup stats reset")
+    periodMatches = Param.Unsigned(32, "Minimum consecutive matches for a shared period")

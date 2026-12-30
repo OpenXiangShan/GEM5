@@ -1002,7 +1002,11 @@ def xiangshan_system_init(*, smt=False):
                         type=float, default=0.95,
                         help="Minimum window score for pattern membership (0, 1]")
     parser.add_argument("--oracle-lvp-classes", default=None,
-                        help="Comma-separated Oracle patterns, last_value, selective_constant, constant_stride, perfect_stride, perfect_context, or context_change")
+                        help="Comma-separated Oracle patterns, last_value, selective_constant, constant_stride, perfect_stride, perfect_context, "
+                             "context_change, period_pattern, period_perfect, or period_change")
+    parser.add_argument("--oracle-lvp-period-matches", type=int, default=32,
+                        help="Minimum consecutive equal lag comparisons for period_* modes. "
+                             "Set maximum lag (2..128) with --oracle-lvp-window-size")
     parser.add_argument(
         "--oracle-lvp-pc-windows", metavar="PATH",
         help="JSON PC-to-window map or directory of maps. selective_constant "
