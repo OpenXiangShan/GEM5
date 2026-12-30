@@ -386,8 +386,8 @@ def config_xiangshan_inputs(args: argparse.Namespace, sys):
     args.difftest_ref_so = ref_so
 
     if args.gcpt_restorer is None:
-        if args.raw_cpt:
-            # If using raw binary, no restorer is needed.
+        if args.raw_cpt or args.enable_h_gcpt:
+            # H checkpoints keep their embedded code unless explicitly overridden.
             gcpt_restorer = None
         elif args.num_cpus > 1 or args.smt:
             if "GCB_MULTI_CORE_RESTORER" in os.environ:

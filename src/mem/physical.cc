@@ -729,8 +729,10 @@ hasGCptSizeHeader(uint32_t entry_inst)
 std::vector<uint8_t>
 PhysicalMemory::loadGCptRestorer(unsigned store_id)
 {
-    if (enableHGcpt)
+    if (enableHGcpt && (gCptRestorerPath.empty() || gCptRestorerPath == "None")) {
+        inform("Using embedded H checkpoint restorer");
         return {};
+    }
     if (restoreFromXiangshanCpt && !gCptRestorerPath.empty()) {
         if (gCptRestorerPath == "None") {
             warn("gcpt restore is None\n");
@@ -757,8 +759,11 @@ PhysicalMemory::loadGCptRestorer(unsigned store_id)
         if (hasGCptSizeHeader(letoh(header[0]))) {
             // Only the prefix specified in the GCPT header may replace guest RAM.
             restorer_size = letoh(header[1]);
+            // The legacy 0x700 cap predates Alpha's size header.
+            const unsigned limit = gcptRestorerSizeLimit == 0x700 ?
+                0x1000 : gcptRestorerSizeLimit;
             if (restorer_size < 8 || restorer_size > file_len ||
-                restorer_size > gcptRestorerSizeLimit) {
+                restorer_size > limit) {
                 fatal("Invalid GCPT restore size %u in '%s'", restorer_size,
                       gCptRestorerPath);
             }
