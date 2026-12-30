@@ -26,7 +26,7 @@ IdealConstantLVP::IdealConstantLVP(const Params &params)
       contextCorrect(this, "contextCorrect", statistics::units::Count::get(),
                      "Correct applied context predictions at commit"),
       matches(params.periodThreshold), slots(params.periodEntries),
-      maxLag(params.periodMax),
+      maxLag(params.periodMax), penalty(params.periodPenalty),
       periodIssued(this, "periodIssued", statistics::units::Count::get(),
                    "Applied period predictions at commit"),
       periodCorrect(this, "periodCorrect", statistics::units::Count::get(),
@@ -34,6 +34,9 @@ IdealConstantLVP::IdealConstantLVP(const Params &params)
       satCounterBits(params.satCounterBits),
       resetConfidence(params.resetConfidence)
 {
+    fatal_if(penalty && (!matches || penalty > 32767), "Invalid period penalty");
+    if (penalty)
+        credits.resize(numThreads * CreditSlots);
     if (matches) {
         fatal_if(threshold || maxLag < 2 || maxLag > 128 || !slots ||
                  slots > 65536 || matches > 65535, "Invalid period parameters");
@@ -44,6 +47,12 @@ IdealConstantLVP::IdealConstantLVP(const Params &params)
             e.streak.resize(maxLag + 1);
         }
     }
+}
+
+IdealConstantLVP::Credit &
+IdealConstantLVP::credit(Addr pc, ThreadID tid)
+{
+    return credits[tid * CreditSlots + (((pc >> 1) ^ (pc >> 13)) % CreditSlots)];
 }
 
 IdealConstantLVP::PeriodEntry &
@@ -132,8 +141,16 @@ IdealConstantLVP::predict(const VPPredictRequest &request)
         const auto &e = periodEntry(request.pc, request.tid);
         if (!candidate.result.speculative && e.pc == request.pc && e.best) {
             const unsigned offset = e.best - ahead % e.best;
-            candidate.result = {true, e.values[(e.next + maxLag - offset) % maxLag]};
+            const RegVal value = e.values[(e.next + maxLag - offset) % maxLag];
             candidate.record = std::make_unique<PeriodRecord>();
+            // Keep the Fetch candidate for training even when we abstain.
+            candidate.record->predictedValue = value;
+            if (penalty) {
+                const auto &c = credit(request.pc, request.tid);
+                if (c.tag != creditTag(request.pc) || c.score < penalty)
+                    return candidate;
+            }
+            candidate.result = {true, value};
         }
     }
     if (threshold && !candidate.result.speculative) {
@@ -199,7 +216,17 @@ IdealConstantLVP::update(const VPUpdateInfo &updateInfo,
         const VPPredictionRecord *record, const VPFeedback &feedback)
 {
     if (matches) {
-        if (feedback.applied && dynamic_cast<const PeriodRecord *>(record)) {
+        if (penalty && isPeriod(record)) {
+            auto &c = credit(updateInfo.pc, updateInfo.tid);
+            const auto tag = creditTag(updateInfo.pc);
+            if (c.tag != tag)
+                c = {tag, 0};
+            if (record->predictedValue == updateInfo.actualValue)
+                c.score = std::min(2 * penalty - 1, c.score + 1);
+            else
+                c.score -= std::min(penalty, c.score);
+        }
+        if (feedback.applied && isPeriod(record)) {
             ++periodIssued;
             if (feedback.wouldHaveBeenCorrect)
                 ++periodCorrect;

@@ -459,13 +459,16 @@ print("Shared period passed with phase alignment and pattern break")
 PY
 
 # Verify phase advancement across overlapping loads and real misprediction recovery.
-for mode in 32 512 filtered; do
+for mode in 32 512 filtered credit; do
     dir="$out/period-$mode"
     threshold=$mode
     extra=()
     if [[ $mode == filtered ]]; then
         threshold=32
         extra=(--lvp-period-perfect)
+    elif [[ $mode == credit ]]; then
+        threshold=32
+        extra=(--lvp-period-penalty=128)
     fi
     "$gem5" --outdir="$dir" configs/example/kmhv3.py \
         --mem-type=SimpleMemory --enable-difftest --enable-mem-dedup \
@@ -488,6 +491,8 @@ if sys.argv[2] == "32":
     assert n > 1700 and n - h == flush == 1
 elif sys.argv[2] == "filtered":
     assert n == h > 1700 and flush == 0
+elif sys.argv[2] == "credit":
+    assert 1200 < n < 1400 and n - h == flush == 1
 else:
     assert n == h == flush == 0
 PY

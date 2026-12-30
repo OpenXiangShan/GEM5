@@ -137,6 +137,10 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
         period = getattr(args, "lvp_period_threshold", 0)
         entries = getattr(args, "lvp_period_entries", 64)
         max_lag = getattr(args, "lvp_period_max", 32)
+        penalty = getattr(args, "lvp_period_penalty", 0)
+        if penalty and (not period or not 1 <= penalty <= 32767 or
+                        args.lvp_period_perfect or args.oracle_lvp or args.oracle_lvp_sample):
+            m5.util.fatal("Period penalty requires real Periodic and cost 1..32767")
         if period and (not args.enable_value_prediction or threshold or
                        not 1 <= period <= 65535 or not 2 <= max_lag <= 128 or
                        not 1 <= entries <= 65536):
@@ -199,6 +203,7 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             cpu.valuePred = CompositeValuePredictor(
                 predictors=[IdealConstantLVP(
                     contextThreshold=threshold, periodThreshold=period,
+                    periodPenalty=penalty,
                     periodEntries=entries, periodMax=max_lag,
                 )],
                 arb=CVPConfidenceArb(counterBits=6),

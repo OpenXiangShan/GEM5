@@ -176,3 +176,9 @@ At Rename the shadow REF accepts only matching periodic candidates, leaving
 Constant predictions and normal O3 recovery intact. Read the periodic counters
 under `system.cpu.valuePred.periodSource`. Shadow serialization and wrong-path
 abstention can also change timing, so the score delta includes those effects.
+
+Use `--lvp-period-penalty=P` with real Periodic to enable 256 tagged PC
+credit entries per thread. At Commit, each correct periodic candidate earns
+one credit, each wrong one loses P, with saturation in [0, 2P-1]. Fetch
+requires at least P credits. Suppressed candidates train too. Zero disables
+the gate. Credit storage and lookup are modeled without extra timing.

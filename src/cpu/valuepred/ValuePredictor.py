@@ -157,6 +157,7 @@ class IdealConstantLVP(ValuePredictor):
     resetConfidence = Param.Bool(True, "reset confidence to 0 when mispredict")
     periodThreshold = Param.Unsigned(0, "Shared period match threshold (0 disables)")
     periodEntries = Param.Unsigned(64, "Direct-mapped period entries per thread")
+    periodPenalty = Param.Unsigned(0, "Commit credits lost per wrong candidate (0 disables)")
     periodMax = Param.Unsigned(32, "Largest tracked period")
     contextThreshold = Param.Unsigned(0, "Matching context observations before use (0 disables)")
 

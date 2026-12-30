@@ -73,7 +73,16 @@ class IdealConstantLVP : public VPUnit
         std::unordered_map<Addr, unsigned> counts;
         void remove(Addr pc);
     };
-    const unsigned matches, slots, maxLag;
+    struct Credit
+    {
+        uint16_t tag = 0;
+        unsigned score = 0;
+    };
+    static constexpr unsigned CreditSlots = 256;
+    const unsigned matches, slots, maxLag, penalty;
+    std::vector<Credit> credits;
+    Credit &credit(Addr pc, ThreadID tid);
+    static uint16_t creditTag(Addr pc) { return (pc >> 9) ^ (pc >> 25); }
     std::vector<PeriodEntry> periods;
     std::vector<Pending> pending;
     statistics::Scalar periodIssued, periodCorrect;

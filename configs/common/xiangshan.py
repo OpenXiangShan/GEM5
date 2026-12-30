@@ -994,6 +994,8 @@ def xiangshan_system_init(*, smt=False):
                         help="Enable shared periods after N consecutive matches (0 disables)")
     parser.add_argument("--lvp-period-perfect", action="store_true",
                         help="Use a shadow REF to reject wrong periodic candidates")
+    parser.add_argument("--lvp-period-penalty", type=int, default=0,
+                        help="Enable PC credit gating with this miss cost (0 disables)")
     parser.add_argument("--lvp-period-entries", type=int, default=64)
     parser.add_argument("--lvp-period-max", type=int, default=32)
     parser.add_argument("--lvp-context-threshold", type=int, default=0,
