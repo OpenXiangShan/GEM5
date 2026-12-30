@@ -382,7 +382,6 @@ class Packet : public Printable
         // Record whether the fake-mainpipe StoreBuffer access hit in L1D.
         DCACHE_MAINPIPE_SBUFFER_HIT = 0x00200000,
 
-
         FIRST_ISSUE_SCALAR_LOAD = 0x01000000,
 
         // L1-local write notification, delivered only to the owning CPU.
@@ -391,7 +390,14 @@ class Packet : public Printable
 
         // CleanEvict retiring a coherence holder after dropping a stale
         // prefetch fill that was never installed into the cache.
-        PREFETCH_DISCARD_EVICT = 0x02000000
+        PREFETCH_DISCARD_EVICT = 0x02000000,
+
+        L2_VICTIM_SNOOP        = 0x20000000,
+        L2_VICTIM_SNOOP_RETRY  = 0x04000000,
+
+        // Permission request issued for a whole-line write.
+        WRITE_LINE_ACQUIRE    = 0x08000000,
+        FROM_STRICT_L1D       = 0x10000000
     };
 
     Flags flags;
@@ -763,6 +769,19 @@ class Packet : public Printable
     void setExpressSnoop()      { flags.set(EXPRESS_SNOOP); }
     bool isExpressSnoop() const { return flags.isSet(EXPRESS_SNOOP); }
 
+    void setVictimSnoop() { flags.set(L2_VICTIM_SNOOP); }
+    bool isVictimSnoop() const { return flags.isSet(L2_VICTIM_SNOOP); }
+    void setVictimSnoopRetry() { flags.set(L2_VICTIM_SNOOP_RETRY); }
+    bool needsVictimSnoopRetry() const
+    {
+        return flags.isSet(L2_VICTIM_SNOOP_RETRY);
+    }
+
+    void setWriteLineAcquire() { flags.set(WRITE_LINE_ACQUIRE); }
+    bool isWriteLineAcquire() const { return flags.isSet(WRITE_LINE_ACQUIRE); }
+    void setFromStrictL1D() { flags.set(FROM_STRICT_L1D); }
+    bool isFromStrictL1D() const { return flags.isSet(FROM_STRICT_L1D); }
+
     /**
      * On responding to a snoop request (which only happens for
      * Modified or Owned lines), make sure that we can transform an
@@ -1091,7 +1110,7 @@ class Packet : public Printable
         if (!clear_flags)
             flags.set(pkt->flags & COPY_FLAGS);
 
-        flags.set(pkt->flags & (VALID_ADDR|VALID_SIZE));
+        flags.set(pkt->flags & (VALID_ADDR | VALID_SIZE | WRITE_LINE_ACQUIRE));
 
         if (pkt->isHtmTransactional())
             setHtmTransactional(pkt->getHtmTransactionUid());

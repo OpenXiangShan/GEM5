@@ -20,6 +20,9 @@ class CacheWrapper : public ClockedObject
       public:
         CPUSidePort(const std::string& name, CacheWrapper *owner);
       protected:
+        bool tryTiming(PacketPtr pkt) override {
+          return owner->cpuSidePortTryTiming(pkt);
+        }
         bool recvTimingReq(PacketPtr pkt) override {
           return owner->cpuSidePortRecvTimingReq(pkt);
         }
@@ -139,6 +142,7 @@ class CacheWrapper : public ClockedObject
     InnerMemSidePort inner_mem_port;
 
     // CPU side port methods
+    virtual bool cpuSidePortTryTiming(PacketPtr pkt);
     virtual bool cpuSidePortRecvTimingReq(PacketPtr pkt);
     virtual bool cpuSidePortRecvTimingSnoopResp(PacketPtr pkt);
     virtual void cpuSidePortRecvFunctional(PacketPtr pkt);

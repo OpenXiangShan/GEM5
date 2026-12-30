@@ -50,6 +50,7 @@
 #include <cassert>
 #include <iosfwd>
 #include <list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -83,6 +84,12 @@ class MSHR : public QueueEntry, public Printable
     friend class MSHRQueue;
 
   public:
+    std::unique_ptr<Packet> refillBuffer;
+    // Accept the companion WriteClean even when L2 is blocked so the
+    // clean request and the upstream write queue can both make progress.
+    std::unique_ptr<Packet> writeCleanBuffer;
+    bool victimPending = false;
+
     enum class AllocationOwner
     {
         Unallocated,
@@ -362,6 +369,13 @@ class MSHR : public QueueEntry, public Printable
         return pkt->isClean();
     }
 
+    bool matchesWriteClean(const Packet *pkt) const
+    {
+        return pkt->cmd == MemCmd::WriteClean && hasTargets() &&
+            isCleaning() && targets.front().pkt->id == pkt->id &&
+            pkt->matchAddr(blkAddr, isSecure);
+    }
+
     bool isPendingModified() const {
         assert(inService); return pendingModified;
     }
@@ -479,6 +493,8 @@ class MSHR : public QueueEntry, public Printable
      */
     Iterator allocIter;
 
+    bool serviceFirstTargetOnly(PacketPtr pkt) const;
+
     /** List of all requests that match the address */
     TargetList targets;
 
@@ -495,6 +511,9 @@ class MSHR : public QueueEntry, public Printable
     bool isWholeLineWrite() const {
         return targets.isWholeLineWrite();
     }
+
+    /** The outgoing request must invalidate an old VIPT alias. */
+    bool aliasMiss = false;
 
     /**
      * Allocate a miss to this MSHR.
@@ -523,7 +542,10 @@ class MSHR : public QueueEntry, public Printable
      */
     void allocateTarget(PacketPtr target, Tick when, Counter order,
                         bool alloc_on_fill);
-    bool handleSnoop(PacketPtr target, Counter order);
+    bool handleSnoop(PacketPtr target, Counter order,
+                     bool buffered_downstream = false);
+    static void replaceUpgrade(PacketPtr pkt, const Named *owner);
+    bool hasStrictL1DTarget() const;
 
     /** A simple constructor. */
     MSHR(const std::string &name);

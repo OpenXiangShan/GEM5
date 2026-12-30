@@ -45,12 +45,18 @@
 
 #include "mem/coherent_xbar.hh"
 
+#include <algorithm>
+
 #include "base/compiler.hh"
 #include "base/logging.hh"
 #include "base/trace.hh"
+#include "cpu/base.hh"
+#include "cpu/thread_context.hh"
 #include "debug/AddrRanges.hh"
 #include "debug/CoherentXBar.hh"
+#include "mem/cache/cache.hh"
 #include "mem/layer_bandwidth_config.hh"
+#include "mem/mem_checker_monitor.hh"
 #include "mem/request.hh"
 #include "sim/system.hh"
 
@@ -59,6 +65,7 @@ namespace gem5
 
 CoherentXBar::CoherentXBar(const CoherentXBarParams &p)
     : BaseXBar(p), system(p.system), snoopFilter(p.snoop_filter),
+      victimSnoopDcache(p.victim_snoop_dcache),
       snoopResponseLatency(p.snoop_response_latency),
       maxOutstandingSnoopCheck(p.max_outstanding_snoops),
       maxRoutingTableSizeCheck(p.max_routing_table_size),
@@ -177,15 +184,50 @@ CoherentXBar::init()
         snoopFilter->setCPUSidePorts(cpuSidePorts);
 }
 
+void
+CoherentXBar::startup()
+{
+    BaseXBar::startup();
+    if (!victimSnoopDcache) {
+        return;
+    }
+
+    auto &cpu_port = MemCheckerMonitor::getUnmonitoredResponsePort(
+        victimSnoopDcache->getPort("cpu_side"));
+    const bool cpu_data_port = std::any_of(system->threads.begin(),
+        system->threads.end(), [&cpu_port](ThreadContext *thread) {
+            return thread && thread->getCpuPtr()->getDataPort().isConnected() &&
+                &thread->getCpuPtr()->getDataPort().getPeer() == &cpu_port;
+        });
+    fatal_if(!snoopFilter || !victimSnoopDcache->supportsVictimSnoops() ||
+             !cpu_data_port, "%s: victim snoops require a snoop filter and "
+             "a Cache on a CPU data port", name());
+
+    auto &mem_port = victimSnoopDcache->getPort("mem_side");
+    auto port = std::find_if(snoopPorts.begin(), snoopPorts.end(),
+        [&mem_port](ResponsePort *candidate) {
+            return &candidate->getPeer() == &mem_port;
+        });
+    fatal_if(port == snoopPorts.end(), "%s: %s is not wired to this crossbar",
+             name(), victimSnoopDcache->name());
+    victimSnoopPort = *port;
+    victimSnoopDcache->strictL1D = true;
+}
+
 bool
-CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
+CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id,
+                           Cache *victim_clean_receiver)
 {
     // determine the source port based on the id
     ResponsePort *src_port = cpuSidePorts[cpu_side_port_id];
+    if (src_port == victimSnoopPort) {
+        pkt->setFromStrictL1D();
+    }
 
     // remember if the packet is an express snoop
     bool is_express_snoop = pkt->isExpressSnoop();
     bool cache_responding = pkt->cacheResponding();
+    const bool use_req_layer = !is_express_snoop && !victim_clean_receiver;
     // for normal requests, going downstream, the express snoop flag
     // and the cache responding flag should always be the same
     assert(is_express_snoop == cache_responding);
@@ -195,7 +237,7 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
 
     // test if the crossbar should be considered occupied for the current
     // port, and exclude express snoops from the check
-    if (!is_express_snoop &&
+    if (use_req_layer &&
         !reqLayers[mem_side_port_id]->tryTiming(src_port)) {
         DPRINTF(CoherentXBar, "%s: src %s packet %s BUSY\n", __func__,
                 src_port->name(), pkt->print());
@@ -242,6 +284,7 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
                 DPRINTF(CoherentXBar, "%s: src %s packet %s RETRY (snoop)\n", __func__,
                         src_port->name(), pkt->print());
 
+                pkt->headerDelay = old_header_delay;
                 // update the layer state and schedule an idle event
                 reqLayers[mem_side_port_id]->failedTiming(src_port,
                                                         clockEdge(Cycles(1)));
@@ -325,7 +368,11 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
             // since it is a normal request, attempt to send the packet
             DPRINTF(CoherentXBar, "%s: Forwarding %s to port %s\n", __func__,
                     pkt->print(), memSidePorts[mem_side_port_id]->name());
-            success = memSidePorts[mem_side_port_id]->sendTimingReq(pkt);
+            if (victim_clean_receiver) {
+                victim_clean_receiver->recvVictimWriteClean(pkt);
+            } else {
+                success = memSidePorts[mem_side_port_id]->sendTimingReq(pkt);
+            }
         } else {
             // no need to forward, turn this packet around and respond
             // directly
@@ -345,7 +392,7 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     // check if we were successful in sending the packet onwards
     if (!success)  {
         // express snoops should never be forced to retry
-        assert(!is_express_snoop);
+        assert(use_req_layer);
 
         // restore the header delay
         pkt->headerDelay = old_header_delay;
@@ -358,7 +405,7 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
                                                 clockEdge(Cycles(1)));
     } else {
         // express snoops currently bypass the crossbar state entirely
-        if (!is_express_snoop) {
+        if (use_req_layer) {
             // if this particular request will generate a snoop
             // response
             if (expect_snoop_resp) {
@@ -574,16 +621,76 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
 
     // update stats here as we know the forwarding will succeed
     unsigned int pkt_size = pkt->hasData() ? pkt->getSize() : 0;
-    transDist[pkt->cmdToIndex()]++;
-    snoops++;
-    snoopTraffic += pkt_size;
+    if (!pkt->isVictimSnoop()) {
+        transDist[pkt->cmdToIndex()]++;
+        snoops++;
+        snoopTraffic += pkt_size;
+    }
 
-    // we should only see express snoops from caches
-    assert(pkt->isExpressSnoop());
+    const bool nested = !pkt->isExpressSnoop();
+    const auto incoming_header = pkt->headerDelay;
+    const auto sibling_delay = pkt->snoopDelay;
+    if (nested) {
+        pkt->snoopDelay = 0;
+    }
 
     // set the packet header and payload delay, for now use forward latency
     // @todo Assess the choice of latency further
     calcPacketTiming(pkt, forwardLatency * clockPeriod());
+
+    if (pkt->isVictimSnoop()) {
+        assert(!nested);
+        panic_if(!victimSnoopPort, "%s: no L2 victim snoop port", name());
+        auto &port = *victimSnoopPort;
+        auto *state = pkt->findNextSenderState<Cache::VictimSnoopState>();
+        assert(state);
+        if (state->cleanReceiver) {
+            if (auto *write_clean =
+                    victimSnoopDcache->takeVictimWriteClean(pkt)) {
+                [[maybe_unused]] bool accepted = recvTimingReq(
+                    write_clean, port.getId(), state->cleanReceiver);
+                assert(accepted);
+                pkt->setVictimSnoopRetry();
+                return;
+            }
+        }
+        auto [send_snoop, latency] = snoopFilter->lookupVictimSnoop(pkt, port);
+        pkt->headerDelay += latency * clockPeriod();
+        if (!send_snoop) {
+            return;
+        }
+
+        // SourceB holds a task until the shared L1D accepts channel B.
+        // A filter miss consumes neither a queue slot nor a bandwidth slot.
+        if (!state->queued) {
+            state->waitForIssue = true;
+            return;
+        }
+        const auto request_cmd = pkt->cmdToIndex();
+        port.sendTimingSnoopReq(pkt);
+        if (state->waitForIssue || pkt->needsVictimSnoopRetry()) {
+            return;
+        }
+        assert(pkt->isResponse());
+        // Count only accepted snoops, excluding filter checks and retries.
+        transDist[request_cmd]++;
+        ++snoops;
+        snoopFanout.sample(1);
+        snoopFilter->finishVictimSnoop(pkt, port);
+        // The L1D returns the coherence result in place. Charge both
+        // directions before the L2 can release the victim.
+        pkt->headerDelay += pkt->snoopDelay;
+        pkt->snoopDelay = 0;
+        calcPacketTiming(pkt, snoopResponseLatency * clockPeriod());
+        victimSnoopDcache->ackDepartures.insert(
+            curTick() + pkt->headerDelay + pkt->payloadDelay);
+        ++snoops;
+        transDist[pkt->cmdToIndex()]++;
+        if (pkt->hasData()) {
+            snoopTraffic += pkt->getSize();
+        }
+        return;
+    }
 
     // remember if a cache has already committed to responding so we
     // can see if it changes during the snooping
@@ -608,9 +715,15 @@ CoherentXBar::recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id)
         forwardTiming(pkt, InvalidPortID);
     }
 
-    // add the snoop delay to our header delay, and then reset it
-    pkt->headerDelay += pkt->snoopDelay;
-    pkt->snoopDelay = 0;
+    if (nested) {
+        const auto branch_delay = pkt->headerDelay - incoming_header +
+                                  pkt->snoopDelay;
+        pkt->snoopDelay = std::max(sibling_delay, branch_delay);
+        pkt->headerDelay = incoming_header;
+    } else {
+        pkt->headerDelay += pkt->snoopDelay;
+        pkt->snoopDelay = 0;
+    }
 
     // if we can expect a response, remember how to route it
     if (!cache_responding && pkt->cacheResponding()) {

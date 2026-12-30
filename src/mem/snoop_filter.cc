@@ -79,6 +79,24 @@ SnoopFilter::lookupSnoop(Packet *cpkt)
     return lookupSnoop(largeState, cpkt);
 }
 
+std::pair<bool, Cycles>
+SnoopFilter::lookupVictimSnoop(const Packet *pkt, const ResponsePort &port) const
+{
+    if (smallPorts) {
+        return lookupVictimSnoop(smallState, pkt, port);
+    }
+    return lookupVictimSnoop(largeState, pkt, port);
+}
+
+void
+SnoopFilter::finishVictimSnoop(const Packet *pkt, const ResponsePort &port)
+{
+    if (smallPorts) {
+        return finishVictimSnoop(smallState, pkt, port);
+    }
+    return finishVictimSnoop(largeState, pkt, port);
+}
+
 void
 SnoopFilter::updateSnoopResponse(const Packet *cpkt, const ResponsePort &rsp_port, const ResponsePort &req_port)
 {
@@ -320,6 +338,44 @@ SnoopFilter::lookupSnoop(SnoopState<Bits> &state, Packet *cpkt)
     }
 
     return snoopSelected(maskToPortList(interested), lookupLatency);
+}
+
+template<size_t Bits>
+std::pair<bool, Cycles>
+SnoopFilter::lookupVictimSnoop(const SnoopState<Bits> &state,
+                               const Packet *pkt,
+                               const ResponsePort &port) const
+{
+    const Addr addr = pkt->getBlockAddr(linesize) |
+        (pkt->isSecure() ? LineSecure : 0);
+    auto it = state.cachedLocations.find(addr);
+    const auto mask = portToMask<Bits>(port);
+    // A request in flight can still install the line in this port, so
+    // it is a transient conflict: report it so the replacement is
+    // deferred until the request completes (or the buffered request
+    // refills the line).
+    return {it != state.cachedLocations.end() &&
+        ((it->second.holder | it->second.requested) & mask).any(),
+        lookupLatency};
+}
+
+template<size_t Bits>
+void
+SnoopFilter::finishVictimSnoop(SnoopState<Bits> &state,
+                               const Packet *pkt,
+                               const ResponsePort &port)
+{
+    const Addr addr = pkt->getBlockAddr(linesize) |
+        (pkt->isSecure() ? LineSecure : 0);
+    auto it = state.cachedLocations.find(addr);
+    assert(it != state.cachedLocations.end());
+    const auto mask = portToMask<Bits>(port);
+    // A snoop selected by an in-flight request is acknowledged without
+    // the port holding the line yet. Keep the requested bit for the
+    // response that will install it, and only drop the holder bit.
+    assert(((it->second.holder | it->second.requested) & mask).any());
+    it->second.holder &= ~mask;
+    eraseIfNullEntry(state, it);
 }
 
 template<size_t Bits>

@@ -86,12 +86,14 @@ class CacheBlk : public TaggedEntry
         ReadableBit =       0x04,
         /** dirty (modified) */
         DirtyBit =          0x08,
+        /** An inclusive tag whose data is owned exclusively by L1D. */
+        DataAbsentBit =     0x10,
 
         /**
          * Helper enum value that includes all other bits. Whenever a new
          * bits is added, this should be updated.
          */
-        AllBits  =          0x0E,
+        AllBits  =          0x1E,
     };
 
     /**

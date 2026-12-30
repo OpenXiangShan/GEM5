@@ -213,21 +213,21 @@ MSHR::TargetList::add(PacketPtr pkt, Tick readyTime,
 }
 
 
-static void
-replaceUpgrade(PacketPtr pkt)
+void
+MSHR::replaceUpgrade(PacketPtr pkt, const Named *owner)
 {
     // remember if the current packet has data allocated
     bool has_data = pkt->hasData() || pkt->hasRespData();
 
     if (pkt->cmd == MemCmd::UpgradeReq) {
         pkt->cmd = MemCmd::ReadExReq;
-        DPRINTF(MSHR, "Replacing UpgradeReq with ReadExReq\n");
+        DPRINTFS(MSHR, owner, "Replacing UpgradeReq with ReadExReq\n");
     } else if (pkt->cmd == MemCmd::SCUpgradeReq) {
         pkt->cmd = MemCmd::SCUpgradeFailReq;
-        DPRINTF(MSHR, "Replacing SCUpgradeReq with SCUpgradeFailReq\n");
+        DPRINTFS(MSHR, owner, "Replacing SCUpgradeReq with SCUpgradeFailReq\n");
     } else if (pkt->cmd == MemCmd::StoreCondReq) {
         pkt->cmd = MemCmd::StoreCondFailReq;
-        DPRINTF(MSHR, "Replacing StoreCondReq with StoreCondFailReq\n");
+        DPRINTFS(MSHR, owner, "Replacing StoreCondReq with StoreCondFailReq\n");
     }
 
     if (!has_data) {
@@ -252,7 +252,7 @@ MSHR::TargetList::replaceUpgrades()
         return;
 
     for (auto& t : *this) {
-        replaceUpgrade(t.pkt);
+        MSHR::replaceUpgrade(t.pkt, this);
     }
 
     hasUpgrade = false;
@@ -339,6 +339,7 @@ MSHR::allocate(Addr blk_addr, unsigned blk_size, PacketPtr target,
     assert(target);
     isForward = false;
     wasWholeLineWrite = false;
+    aliasMiss = false;
     sbufferStoreOrigin = target->isDcacheMainPipeSbufferReq();
     _isUncacheable = target->req->isUncacheable();
     inService = false;
@@ -397,6 +398,7 @@ MSHR::markInService(bool pending_modified_resp)
 void
 MSHR::deallocate()
 {
+    assert(!refillBuffer && !writeCleanBuffer);
     assert(targets.empty());
     targets.resetFlags();
     assert(deferredTargets.isReset());
@@ -458,7 +460,7 @@ MSHR::allocateTarget(PacketPtr pkt, Tick whenReady, Counter _order,
            (!isPendingModified() || hasPostDowngrade() || isForward))))) {
         // need to put on deferred list
         if (inService && hasPostInvalidate())
-            replaceUpgrade(pkt);
+            replaceUpgrade(pkt, this);
         deferredTargets.add(pkt, whenReady, _order, Target::FromCPU, true,
                             alloc_on_fill);
     } else {
@@ -474,7 +476,17 @@ MSHR::allocateTarget(PacketPtr pkt, Tick whenReady, Counter _order,
 }
 
 bool
-MSHR::handleSnoop(PacketPtr pkt, Counter _order)
+MSHR::hasStrictL1DTarget() const
+{
+    const auto from_l1d = [](const Target &target) {
+        return target.pkt->isFromStrictL1D();
+    };
+    return std::any_of(targets.begin(), targets.end(), from_l1d) ||
+        std::any_of(deferredTargets.begin(), deferredTargets.end(), from_l1d);
+}
+
+bool
+MSHR::handleSnoop(PacketPtr pkt, Counter _order, bool buffered_downstream)
 {
     DPRINTF(MSHR, "%s for %s\n", __func__, pkt->print());
 
@@ -486,7 +498,8 @@ MSHR::handleSnoop(PacketPtr pkt, Counter _order)
              "%s got snoop %s where needsWritable, "
              "does not match isInvalidate", name(), pkt->print());
 
-    if (!inService || (pkt->isExpressSnoop() && downstreamPending)) {
+    if (!inService || buffered_downstream ||
+        (pkt->isExpressSnoop() && downstreamPending)) {
         // Request has not been issued yet, or it's been issued
         // locally but is buffered unissued at some downstream cache
         // which is forwarding us this snoop.  Either way, the packet
@@ -696,6 +709,14 @@ MSHR::deferLoadsBehindSbufferStores()
     deferredTargets.populateFlags();
 }
 
+bool
+MSHR::serviceFirstTargetOnly(PacketPtr pkt) const
+{
+    return pkt->cmd == MemCmd::ReadRespWithInvalidate ||
+        (isForward && pkt->cmd == MemCmd::InvalidateResp &&
+         !targets.empty() && targets.front().pkt->isWriteLineAcquire());
+}
+
 MSHR::TargetList
 MSHR::extractServiceableTargets(PacketPtr pkt)
 {
@@ -707,12 +728,9 @@ MSHR::extractServiceableTargets(PacketPtr pkt)
         return ready_targets;
     }
 
-    // If the downstream MSHR got an invalidation request then we only
-    // service the first of the FromCPU targets and any other
-    // non-FromCPU target. This way the remaining FromCPU targets
-    // issue a new request and get a fresh copy of the block and we
-    // avoid memory consistency violations.
-    if (pkt->cmd == MemCmd::ReadRespWithInvalidate) {
+    // Reissue later CPU targets if this response invalidates the line or
+    // forwards a permission grant without any data for merged reads.
+    if (serviceFirstTargetOnly(pkt)) {
         auto it = targets.begin();
         bool serviced_cpu = false;
         while (it != targets.end()) {
@@ -763,12 +781,9 @@ MSHR::copyServiceableTargets(PacketPtr pkt)
 {
     TargetList ready_targets;
     ready_targets.init(blkAddr, blkSize);
-    // If the downstream MSHR got an invalidation request then we only
-    // service the first of the FromCPU targets and any other
-    // non-FromCPU target. This way the remaining FromCPU targets
-    // issue a new request and get a fresh copy of the block and we
-    // avoid memory consistency violations.
-    if (pkt->cmd == MemCmd::ReadRespWithInvalidate) {
+    // Reissue later CPU targets if this response invalidates the line or
+    // forwards a permission grant without any data for merged reads.
+    if (serviceFirstTargetOnly(pkt)) {
         auto it = targets.begin();
         assert((it->source == Target::FromCPU) ||
                (it->source == Target::FromPrefetcher));
@@ -932,7 +947,9 @@ MSHR::trySatisfyFunctional(PacketPtr pkt)
         pkt->trySatisfyFunctional(this, blkAddr, isSecure, blkSize, nullptr);
         return false;
     } else {
-        return (targets.trySatisfyFunctional(pkt) ||
+        return ((writeCleanBuffer &&
+                 pkt->trySatisfyFunctional(writeCleanBuffer.get())) ||
+                targets.trySatisfyFunctional(pkt) ||
                 deferredTargets.trySatisfyFunctional(pkt));
     }
 }
