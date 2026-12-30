@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 
 #include "base/output.hh"
@@ -402,6 +403,7 @@ DecoupledBPUWithBTB::DBPBTBStats::DBPBTBStats(
              "committed S1 mispredictions bucketed by S1 source and override reason"),
     ADD_STAT(s3PredWrongMbtb, statistics::units::Count::get(), "S3pred wrong blame mbtb "),
     ADD_STAT(s3PredWrongTage, statistics::units::Count::get(), "S3pred wrong blame tage "),
+    ADD_STAT(s3PredWrongSc, statistics::units::Count::get(), "S3pred wrong blame sc "),
     ADD_STAT(s3PredWrongIttage, statistics::units::Count::get(), "S3pred wrong blame ittage "),
     ADD_STAT(s3PredWrongRas, statistics::units::Count::get(), "S3pred wrong blame ras ")
 
@@ -610,6 +612,69 @@ DecoupledBPUWithBTB::updateStatistics(
 
 }
 
+DecoupledBPUWithBTB::BpuBlameSource
+DecoupledBPUWithBTB::classifyS3WrongSource(
+    const FetchTarget &entry, const BranchInfo &actualBranch,
+    bool actuallyTaken) const
+{
+    using Blame = BpuBlameSource;
+    const auto &pcs = entry.predictedBranchPCs;
+    if (std::find(pcs.begin(), pcs.end(), actualBranch.pc) == pcs.end())
+        return Blame::BTB;
+
+    const auto cond_blame = [&]() {
+        const int mgsc_idx = mgsc->getComponentIdx();
+        if (mgsc->isEnabled() && mgsc_idx >= 0 &&
+            static_cast<size_t>(mgsc_idx) < entry.predMetas.size() &&
+            mgsc->metaUsedSc(entry.predMetas[mgsc_idx], actualBranch.pc)) {
+            return Blame::SC;
+        }
+        return tage->isEnabled() ? Blame::TAGE : Blame::BTB;
+    };
+
+    const int s3 = entry.s3Source;
+    const auto s3_is = [s3](TimedBaseBTBPredictor *comp) {
+        return comp->isEnabled() && s3 == comp->getComponentIdx();
+    };
+    const bool s3_is_mgsc = s3_is(mgsc);
+    const bool s3_is_tage = s3_is(tage);
+    const bool s3_is_ras = s3_is(ras);
+    const bool s3_is_ittage = s3_is(ittage);
+    const bool s3_is_mbtb = s3_is(mbtb);
+    const bool dir_source = s3_is_mgsc || s3_is_tage;
+    const bool known_s3 =
+        dir_source || s3_is_ras || s3_is_ittage || s3_is_mbtb;
+
+    if (!known_s3)
+        return actualBranch.isCond ? cond_blame() : Blame::BTB;
+    if (actualBranch.isCond && actualBranch.pc < entry.predBranchInfo.pc &&
+        (entry.predTaken || dir_source)) {
+        return cond_blame();
+    }
+
+    const bool same_branch =
+        entry.predTaken && entry.predBranchInfo.pc == actualBranch.pc;
+    if (dir_source) {
+        const auto s3_dir = s3_is_mgsc ? Blame::SC : Blame::TAGE;
+        if (actualBranch.isCond) {
+            return (!same_branch || actuallyTaken != entry.predTaken) ?
+                s3_dir : Blame::BTB;
+        }
+        return (entry.predTaken &&
+                actualBranch.pc > entry.predBranchInfo.pc) ?
+            s3_dir : Blame::BTB;
+    }
+    if (!same_branch)
+        return Blame::BTB;
+    if (s3_is_ras && actualBranch.isReturn)
+        return Blame::RAS;
+    if ((s3_is_ittage || s3_is_mbtb) &&
+        actualBranch.isIndirect && !actualBranch.isReturn) {
+        return ittage->isEnabled() ? Blame::ITTAGE : Blame::BTB;
+    }
+    return Blame::BTB;
+}
+
 void
 DecoupledBPUWithBTB::commitPredWrongSource(
     const FetchTarget &entry, const BranchInfo &actualBranch,
@@ -618,18 +683,11 @@ DecoupledBPUWithBTB::commitPredWrongSource(
     int ubtbid = ubtb->getComponentIdx();
     int abtbid = abtb->getComponentIdx();
     int pairtageid = pairtage->getComponentIdx();
-    int mbtbid = mbtb->getComponentIdx();
-    int tageid = tage->getComponentIdx();
-    int ittageid = ittage->getComponentIdx();
-    int rasComponentIdx = ras->getComponentIdx();
 
     int s1PredSource = entry.s1Source;
-    int s3PredSource = entry.s3Source;
-
-    bool onlyDirectionWrong = actuallyTaken != entry.predTaken;
     int s1SourceBucket = 0;
 
-    assert(s1PredSource < mbtbid);
+    assert(!mbtb->isEnabled() || s1PredSource < mbtb->getComponentIdx());
     if (s1PredSource == ubtbid) {
         dbpBtbStats.s1PredWrongUbtb++;
         s1SourceBucket = 1;
@@ -646,46 +704,22 @@ DecoupledBPUWithBTB::commitPredWrongSource(
     dbpBtbStats.s1PredWrongBySourceAndReason
         [s1SourceBucket][overrideReasonBucket(entry.overrideReason)]++;
 
-    if (s3PredSource == rasComponentIdx) {
-        if (actualBranch.isCond) {
-            dbpBtbStats.s3PredWrongTage++;
-        } else if (actualBranch.isReturn) {
-            dbpBtbStats.s3PredWrongRas++;
-        } else {
-            dbpBtbStats.s3PredWrongMbtb++;
-        }
-    } else if (s3PredSource == ittageid) {
-        if (actualBranch.isIndirect) {
-            dbpBtbStats.s3PredWrongIttage++;
-        } else if (actualBranch.isCond) {
-            dbpBtbStats.s3PredWrongTage++;
-        } else {
-            dbpBtbStats.s3PredWrongMbtb++;
-        }
-    } else if (s3PredSource == tageid) {
-        if (actualBranch.isCond) {
-            if (onlyDirectionWrong) {
-                dbpBtbStats.s3PredWrongTage++;
-            } else {
-                dbpBtbStats.s3PredWrongMbtb++;
-            }
-        } else {
-            dbpBtbStats.s3PredWrongMbtb++;
-        }
-    }else if (s3PredSource == mbtbid) {
-        if (actualBranch.isCond) {
-            if (onlyDirectionWrong) {
-                dbpBtbStats.s3PredWrongTage++;
-            } else {
-                dbpBtbStats.s3PredWrongMbtb++;
-            }
-        } else if (actualBranch.isIndirect) {
-            dbpBtbStats.s3PredWrongIttage++;
-        } else {
-            dbpBtbStats.s3PredWrongMbtb++;
-        }
-    }else if (s3PredSource == -1) {
+    switch (classifyS3WrongSource(entry, actualBranch, actuallyTaken)) {
+      case BpuBlameSource::BTB:
         dbpBtbStats.s3PredWrongMbtb++;
+        break;
+      case BpuBlameSource::TAGE:
+        dbpBtbStats.s3PredWrongTage++;
+        break;
+      case BpuBlameSource::SC:
+        dbpBtbStats.s3PredWrongSc++;
+        break;
+      case BpuBlameSource::ITTAGE:
+        dbpBtbStats.s3PredWrongIttage++;
+        break;
+      case BpuBlameSource::RAS:
+        dbpBtbStats.s3PredWrongRas++;
+        break;
     }
 }
 

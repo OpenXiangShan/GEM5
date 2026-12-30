@@ -484,6 +484,30 @@ DecoupledBPUWithBTB::generateFinalPredAndCreateBubbles(ThreadID tid)
     threads[tid].numOverrideBubbles = first_hit_stage;
 }
 
+int
+DecoupledBPUWithBTB::selectS3Source(
+    ThreadID tid, const FullBTBPrediction &pred,
+    bool use_live_dynamic_meta) const
+{
+    const auto taken_entry = pred.getTakenEntry();
+    if (!taken_entry.valid)
+        return -1;
+    const auto &br = taken_entry.branch;
+    if (br.isReturn && ras->isEnabled())
+        return ras->getComponentIdx();
+    if (use_live_dynamic_meta && br.isIndirect && !br.isReturn &&
+        ittage->hitAtPc(tid, br.pc)) {
+        return ittage->getComponentIdx();
+    }
+    if (br.isCond) {
+        if (use_live_dynamic_meta && mgsc->usedSc(tid, br.pc))
+            return mgsc->getComponentIdx();
+        if (tage->isEnabled())
+            return tage->getComponentIdx();
+    }
+    return mbtb->isEnabled() ? mbtb->getComponentIdx() : -1;
+}
+
 void
 DecoupledBPUWithBTB::setPredictionSources(ThreadID tid)
 {
@@ -503,38 +527,7 @@ DecoupledBPUWithBTB::setPredictionSources(ThreadID tid)
         }
     }
 
-    bool found_s3_taken = false;
-    bool na_s3_taken_but_have_cond = false;
-
-    for (const auto &entry : predsOfEachStage[2].btbEntries) {
-        if (entry.branch.isDirect || entry.branch.isIndirect || entry.baseTaken) {
-            found_s3_taken = true;
-        } else if (entry.branch.isCond) {
-            // Remember conditional fallthroughs for source attribution.
-            na_s3_taken_but_have_cond = true;
-        }
-    }
-
-    if (found_s3_taken) {
-        auto pred_taken_entry = finalPred.getTakenEntry();
-        if (pred_taken_entry.valid) {
-            if (pred_taken_entry.branch.isReturn) {
-                finalPred.s3Source = ras->getComponentIdx();
-            } else if (pred_taken_entry.branch.isIndirect && ittage->tageHit(tid)) {
-                finalPred.s3Source = ittage->getComponentIdx();
-            } else if (pred_taken_entry.branch.isCond) {
-                finalPred.s3Source = tage->getComponentIdx();
-            } else {
-                finalPred.s3Source = mbtb->getComponentIdx();
-            }
-        } else {
-            if (na_s3_taken_but_have_cond) {
-                finalPred.s3Source = tage->getComponentIdx();
-            } else {
-                finalPred.s3Source = -1;
-            }
-        }
-    }
+    finalPred.s3Source = selectS3Source(tid, finalPred, true);
 }
 
 void
@@ -642,7 +635,7 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
     secondPred.predSource = 0;
     secondPred.overrideReason = OverrideReason::NO_OVERRIDE;
     secondPred.s1Source = pairtage->getComponentIdx();
-    secondPred.s3Source = pairtage->getComponentIdx();
+    secondPred.s3Source = -1;
     if (!pairtage->getSecondBlock(tid, secondPred)) {
         return;
     }
@@ -664,6 +657,8 @@ DecoupledBPUWithBTB::enqueueSecondBlock(ThreadID tid)
             return;
         }
     }
+
+    secondPred.s3Source = selectS3Source(tid, secondPred, false);
 
     // Every component records the meta the second block recovers from
     for (int i = 0; i < numComponents; ++i) {
@@ -818,6 +813,23 @@ DecoupledBPUWithBTB::handleSquash(
     DPRINTF(DecoupleBP,
             "After squash, ftqId(next alloc)=%lu, fetchHeadFtqId=%lu, s0pc=%#lx\n",
             ftq.backId(tid) + 1, ftq.frontId(tid), redirect_pc);
+}
+
+DecoupledBPUWithBTB::BpuBlameSource
+DecoupledBPUWithBTB::classifyControlRedirectBlame(
+    const DynInstPtr &inst, bool actually_taken) const
+{
+    if (!inst || !inst->staticInst)
+        return BpuBlameSource::BTB;
+    const ThreadID tid = inst->threadNumber;
+    const FetchTargetId target_id = inst->getFtqId();
+    if (!ftq.hasTarget(target_id, tid))
+        return BpuBlameSource::BTB;
+    const auto &entry = ftq.get(target_id, tid);
+    const BranchInfo actualBranch = makeBranchInfo(
+        inst->pcState().instAddr(), 0, inst, inst->staticInst,
+        inst->getInstBytes());
+    return classifyS3WrongSource(entry, actualBranch, actually_taken);
 }
 
 void

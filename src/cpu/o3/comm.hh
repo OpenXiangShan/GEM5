@@ -117,6 +117,13 @@ enum StallReason {
     FtqUpdateBubble,  // F
     ICacheStructuralConflict,  // F
     FusionBubble,  // F
+    BTBMissBubble,  // BS
+    TAGEMissBubble,  // BS
+    SCMissBubble,  // BS
+    ITTAGEMissBubble,  // BS
+    RASMissBubble,  // BS
+    MemVioRedirectBubble,  // F
+    OtherRedirectBubble,  // F
     NumStallReasons
 };
 

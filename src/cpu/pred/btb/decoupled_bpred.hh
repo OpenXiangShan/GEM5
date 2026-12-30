@@ -240,6 +240,8 @@ class DecoupledBPUWithBTB : public BPredUnit
      * - Updates prediction state
      */
     void generateFinalPredAndCreateBubbles(ThreadID tid);
+    int selectS3Source(ThreadID tid, const FullBTBPrediction &pred,
+                       bool use_live_dynamic_meta) const;
     void setPredictionSources(ThreadID tid);
     void fastTrainPredictors(ThreadID tid);
 
@@ -359,6 +361,7 @@ class DecoupledBPUWithBTB : public BPredUnit
         statistics::Vector2d s1PredWrongBySourceAndReason;
         statistics::Scalar s3PredWrongMbtb;
         statistics::Scalar s3PredWrongTage;
+        statistics::Scalar s3PredWrongSc;
         statistics::Scalar s3PredWrongIttage;
         statistics::Scalar s3PredWrongRas;
 
@@ -503,6 +506,15 @@ class DecoupledBPUWithBTB : public BPredUnit
             _uint64_data["fetchTick"] = e.fetchTick;
         }
     };
+
+    enum class BpuBlameSource : uint8_t { BTB, TAGE, SC, ITTAGE, RAS };
+
+    BpuBlameSource classifyS3WrongSource(
+        const FetchTarget &entry, const BranchInfo &actualBranch,
+        bool actuallyTaken) const;
+
+    BpuBlameSource classifyControlRedirectBlame(
+        const DynInstPtr &inst, bool actually_taken) const;
 
     // redirect the target
     void controlSquash(unsigned fsq_id,

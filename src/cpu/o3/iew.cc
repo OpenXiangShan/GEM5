@@ -426,7 +426,14 @@ IEW::IEWStats::IEWStats(CPU *cpu)
         {StallReason::FtqFullStall, "FtqFullStall"},
         {StallReason::FtqUpdateBubble, "FtqUpdateBubble"},
         {StallReason::ICacheStructuralConflict, "ICacheStructuralConflict"},
-        {StallReason::FusionBubble, "FusionBubble"}
+        {StallReason::FusionBubble, "FusionBubble"},
+        {StallReason::BTBMissBubble, "BTBMissBubble"},
+        {StallReason::TAGEMissBubble, "TAGEMissBubble"},
+        {StallReason::SCMissBubble, "SCMissBubble"},
+        {StallReason::ITTAGEMissBubble, "ITTAGEMissBubble"},
+        {StallReason::RASMissBubble, "RASMissBubble"},
+        {StallReason::MemVioRedirectBubble, "MemVioRedirectBubble"},
+        {StallReason::OtherRedirectBubble, "OtherRedirectBubble"}
     };
 
     assert(stallReasonStr.size() == NumStallReasons);
