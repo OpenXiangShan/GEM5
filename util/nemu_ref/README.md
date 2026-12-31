@@ -81,6 +81,22 @@ python3 util/nemu_ref/resolve.py normal-dedup --root /tmp/nemu-release
 本地普通单核运行可将 `GCBV_REF_SO` 设置为 `resolve.py normal` 的输出。
 旧的 shell 环境变量不会被自动覆盖；指向旧 ABI 的变量须显式更新。
 
+## 同步到大小机房
+
+维护者在大机房 node 的可信 GEM5 工作区执行。也可以直接让 [gem5-nemu-ref 技能](../../.agents/skills/gem5-nemu-ref/SKILL.md) “按当前 lock 同步两个机房”。
+
+```bash
+bash util/nemu_ref/sync.sh --publish
+```
+
+脚本按当前 lock 拉取缺少的 Git 对象，调用 build.py 构建所有变体，在本机和 open06
+分别校验整份文件清单并原子安装。已有版本内容一致时只校验，有差异就停止。
+需要 Bash、jq、Git、GNU 工具、上述编译环境、已核实的 open06 SSH 连接和两边共享目录的写权限。
+
+- 省略参数或用 `--prepare` 只准备本地包。源码缓存和原包保存在 `${XDG_DATA_HOME:-$HOME/.local/share}/gem5/nemu-ref/`。
+- 补传时用原账号在相同配方下重跑 `--publish`。保留私有原包，丢失时从可信备份恢复。
+- `--check` 只读核对两边。没有私有包时，以 node 的文件为比较基准，只能确认两边一致且能通过当前选库检查。
+
 ## memdedup 的边界
 
 单核使用 `normal-dedup` 时必须加 `--enable-mem-dedup`；使用 `normal`

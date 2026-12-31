@@ -1,0 +1,4 @@
+interface:
+  display_name: "GEM5 NEMU REF"
+  short_description: "按当前 GEM5 lock 构建 NEMU REF 并同步到大小机房"
+  default_prompt: "使用 $gem5-nemu-ref 检查当前 GEM5 的 NEMU REF 配方和两个机房的发布状态。"
