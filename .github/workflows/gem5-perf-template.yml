@@ -216,7 +216,16 @@ jobs:
             export PYTHONPATH="$PWD:/nfs/home/yanyue/.local/lib/python3.12/site-packages:${PYTHONPATH:-}"
             {
               if [[ -n "$PARTIAL" ]]; then echo "$PARTIAL"; fi
-              bash -e "example-scripts/$SCORE_SCRIPT" "$tmp/spec_all" "$ARCHIVE/cluster.json"
+              if [[ "$EXPORT_PERF_METRICS" == true && -z "$PARTIAL" && "$SCORE_SCRIPT" == gem5-score-ci.sh ]]; then
+                # Run the SPEC06 scorer with weighted output from the same pass.
+                ulimit -n 4096
+                mkdir -p results
+                python3 batch.py -s "$tmp/spec_all" -o results/points.csv
+                python3 simpoint_cpt/compute_weighted.py -r results/points.csv \
+                  -j "$ARCHIVE/cluster.json" --score results/points-score.csv -o results/weighted.csv
+              else
+                bash -e "example-scripts/$SCORE_SCRIPT" "$tmp/spec_all" "$ARCHIVE/cluster.json"
+              fi
             } > "$score"
           fi
           if [[ "$EXPORT_PERF_METRICS" == true && -z "$PARTIAL" ]]; then

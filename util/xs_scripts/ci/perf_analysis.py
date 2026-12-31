@@ -14,6 +14,13 @@ STAT_LINE = re.compile(
     r"^(\S+)\s+([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)"
     r"\s*(?:#\s*(.*))?$"
 )
+WEIGHTED_METRICS = {
+    "branch_MPKI": "Branch MPKI",
+    "frontendBound": "Frontend",
+    "badSpecBound": "Bad spec",
+    "backendBound": "Backend",
+    "memoryBound": "Memory",
+}
 
 
 def read_stats(path):
@@ -43,47 +50,6 @@ def workload_ipc(metrics):
     return ipc.get("value")
 
 
-def normalized_metrics(metrics):
-    """Add per-million-instruction values for count metrics."""
-    committed = metrics.get(
-        "system.cpu.committedInsts", metrics.get("system.cpu.committedInsts::total", {})
-    )
-    insts = committed.get("value")
-    normalized = {}
-    if not insts or insts <= 0:
-        return normalized
-    for name, item in metrics.items():
-        if "(Count)" in item["description"]:
-            normalized[name + ".per_minst"] = {
-                "value": item["value"] * 1_000_000 / insts,
-                "description": "count per million committed instructions",
-            }
-    return normalized
-
-
-def comparable_metrics(metrics):
-    """Use rates as-is and normalize count metrics by committed instructions."""
-    result = {
-        name: item
-        for name, item in metrics.items()
-        if "(Count)" not in item["description"]
-    }
-    result.update(normalized_metrics(metrics))
-    return result
-
-
-def metric_changes(before, after):
-    """Yield the name, values and relative change for each comparable metric."""
-    for name in before.keys() & after.keys():
-        old = before[name]["value"]
-        new = after[name]["value"]
-        if old == 0 or not math.isfinite(old) or not math.isfinite(new):
-            continue
-        delta = new / old - 1
-        if math.isfinite(delta):
-            yield name, old, new, delta
-
-
 def read_legacy_scores(path):
     """Read the final SPEC table and per-GHz averages from a legacy score.txt."""
     parts = re.split(r"^=+ (SPEC\d+) =+$", path.read_text(), flags=re.M)
@@ -102,6 +68,21 @@ def read_legacy_scores(path):
         elif match := re.fullmatch(r"Estimated (\w+) score per GHz:\s+(\S+)", line):
             averages[match[1].lower() + "_avg"] = float(match[2])
     return suite, scores, averages
+
+
+def weighted_counters(path):
+    """Keep the benchmark diagnostics produced by the SPEC scorer."""
+    counters = {}
+    with path.open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            metrics = {}
+            for name in WEIGHTED_METRICS:
+                value = float(row.get(name) or "nan")
+                upper = 1 if name.endswith("Bound") else math.inf
+                if math.isfinite(value) and 0 <= value <= upper:
+                    metrics[name] = value
+            counters[row[""]] = metrics
+    return counters
 
 
 def score_summary(score_script, names):
@@ -123,7 +104,14 @@ def score_summary(score_script, names):
                     "targets/*.yaml", "utils/*.py"):
         for path in sorted(Path().glob(pattern)):
             digest.update(path.read_bytes())
-    return {"scores": scores, "score_inputs": digest.hexdigest()}
+    summary = {"scores": scores, "score_inputs": digest.hexdigest()}
+    weighted = score_file.with_name("weighted.csv")
+    if weighted.is_file():
+        try:
+            summary["counters"] = weighted_counters(weighted)
+        except (OSError, ValueError, KeyError, csv.Error) as error:
+            print(f"::warning::Weighted counters unavailable: {error}")
+    return summary
 
 
 def comparison_args(extra_args):
