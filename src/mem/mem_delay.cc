@@ -49,7 +49,9 @@ MemDelay::MemDelay(const MemDelayParams &p)
       responsePort(name() + "-cpu_side_port", *this),
       reqQueue(*this, requestPort),
       respQueue(*this, responsePort),
-      snoopRespQueue(*this, requestPort)
+      snoopRespQueue(*this, requestPort),
+      ignorePacketDelay(p.ignore_packet_delay),
+      passThroughFunctional(p.pass_through_functional)
 {
 }
 
@@ -91,7 +93,8 @@ MemDelay::RequestPort::recvTimingResp(PacketPtr pkt)
 {
     // technically the packet only reaches us after the header delay,
     // and typically we also need to deserialise any payload
-    const Tick receive_delay = pkt->headerDelay + pkt->payloadDelay;
+    const Tick receive_delay = parent.ignorePacketDelay ?
+        0 : pkt->headerDelay + pkt->payloadDelay;
     pkt->headerDelay = pkt->payloadDelay = 0;
 
     const Tick when = curTick() + parent.delayResp(pkt) + receive_delay;
@@ -147,7 +150,8 @@ MemDelay::ResponsePort::recvTimingReq(PacketPtr pkt)
     // technically the packet only reaches us after the header
     // delay, and typically we also need to deserialise any
     // payload
-    Tick receive_delay = pkt->headerDelay + pkt->payloadDelay;
+    const Tick receive_delay = parent.ignorePacketDelay ?
+        0 : pkt->headerDelay + pkt->payloadDelay;
     pkt->headerDelay = pkt->payloadDelay = 0;
 
     const Tick when = curTick() + parent.delayReq(pkt) + receive_delay;
@@ -160,7 +164,7 @@ MemDelay::ResponsePort::recvTimingReq(PacketPtr pkt)
 void
 MemDelay::ResponsePort::recvFunctional(PacketPtr pkt)
 {
-    if (parent.trySatisfyFunctional(pkt)) {
+    if (!parent.passThroughFunctional && parent.trySatisfyFunctional(pkt)) {
         pkt->makeResponse();
     } else {
         parent.requestPort.sendFunctional(pkt);
@@ -183,6 +187,8 @@ SimpleMemDelay::SimpleMemDelay(const SimpleMemDelayParams &p)
     : MemDelay(p),
       readReqDelay(p.read_req),
       readRespDelay(p.read_resp),
+      readReqCycles(p.read_req_cycles),
+      readRespCycles(p.read_resp_cycles),
       writeReqDelay(p.write_req),
       writeRespDelay(p.write_resp)
 {
@@ -192,7 +198,7 @@ Tick
 SimpleMemDelay::delayReq(PacketPtr pkt)
 {
     if (pkt->isRead()) {
-        return readReqDelay;
+        return readReqDelay + cyclesToTicks(readReqCycles);
     } else if (pkt->isWrite()) {
         return writeReqDelay;
     } else {
@@ -204,7 +210,7 @@ Tick
 SimpleMemDelay::delayResp(PacketPtr pkt)
 {
     if (pkt->isRead()) {
-        return readRespDelay;
+        return readRespDelay + cyclesToTicks(readRespCycles);
     } else if (pkt->isWrite()) {
         return writeRespDelay;
     } else {
