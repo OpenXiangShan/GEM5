@@ -223,13 +223,16 @@ std::string VectorArithMicroInst::generateDisassembly(Addr pc,
 std::string VectorArithMacroInst::generateDisassembly(Addr pc,
         const Loader::SymbolTable *symtab) const
 {
+    // Only the micro-ops have register indices. The first uses the group bases.
+    const auto &first = microops.front();
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(destRegIdx(0)) << ", ";
+    ss << mnemonic << ' ' << registerName(first->destRegIdx(0)) << ", ";
     if (machInst.funct3 == 0x3) {
         // OPIVI
-      ss  << registerName(srcRegIdx(0)) << ", " << machInst.vecimm;
+        ss << registerName(first->srcRegIdx(0)) << ", " << machInst.vecimm;
     } else {
-      ss  << registerName(srcRegIdx(1)) << ", " << registerName(srcRegIdx(0));
+        ss << registerName(first->srcRegIdx(1)) << ", "
+           << registerName(first->srcRegIdx(0));
     }
     if (machInst.vm == 0) ss << ", v0.t";
     return ss.str();

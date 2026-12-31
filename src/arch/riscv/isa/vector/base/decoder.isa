@@ -270,6 +270,9 @@ decode QUADRANT {
                     0x0: vadd_vv({{
                         Vd_vu[i] = Vs2_vu[i] + Vs1_vu[i];
                     }}, OPIVV, VectorIntegerArithOp);
+                    0x1: vandn_vv({{
+                        Vd_vu[i] = Vs2_vu[i] & ~Vs1_vu[i];
+                    }}, OPIVV, VectorIntegerArithOp);
                     0x2: vsub_vv({{
                         Vd_vu[i] = Vs2_vu[i] - Vs1_vu[i];
                     }}, OPIVV, VectorIntegerArithOp);
@@ -340,6 +343,12 @@ decode QUADRANT {
                         }}, OPIVV, VectorIntegerArithOp);
                         // the unmasked versions (vm=1) are reserved
                     }
+                    0x14: vror_vv({{
+                        const unsigned shift = Vs1_vu[i] & (sew - 1);
+                        const uint64_t value = Vs2_vu[i];
+                        Vd_vu[i] = (value >> shift) |
+                            (value << ((sew - shift) & (sew - 1)));
+                    }}, OPIVV, VectorIntegerArithOp);
                     0x17: decode VM {
                         0x0: vmerge_vvm({{
                             Vd_vu[i] = elem_mask(v0, ei)
@@ -1003,6 +1012,14 @@ decode QUADRANT {
                         0x07: vsext_vf2({{
                             Vd_vi[i] = Vs2_vext[i + offset];
                         }}, OPMVV, VectorIntegerExtensionOp);
+                    }
+                    format VectorIntFormat {
+                        0x0c: vclz_v({{
+                            Vd_vu[i] = clz64(Vs2_vu[i]) - (64 - sew);
+                        }}, OPMVV, VectorIntegerArithOp);
+                        0x0e: vcpop_v({{
+                            Vd_vu[i] = popCount(Vs2_vu[i]);
+                        }}, OPMVV, VectorIntegerArithOp);
                     }
                 }
                 0x14: decode VS1 {
@@ -1823,6 +1840,10 @@ decode QUADRANT {
                             (Vs2_vi[i] > Rs1_vi));
                     }}, OPIVX, VectorIntegerArithOp);
                 }
+                0x35: VectorIntWideningFormat::vwsll_vx({{
+                    Vd_vwu[i] = vwu(Vs2_vu[i + offset])
+                            << (Rs1_vu & (2 * sew - 1));
+                }}, OPIVX, VectorIntegerArithOp);
             }
             // OPFVF
             0x5: decode VFUNCT6 {

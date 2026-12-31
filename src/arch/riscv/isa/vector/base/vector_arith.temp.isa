@@ -1,5 +1,27 @@
 output header {{
 
+// Check the register groups before expanding the instruction for rename.
+inline bool
+validZvbbGroups(ExtMachInst inst)
+{
+    const bool vv = inst.funct3 == 0; // OPIVV
+    const bool widening = inst.funct3 == 4; // vwsll.vx
+    const unsigned src_regs = vtype_regs_per_group(inst.vtype8);
+    const unsigned dst_regs = widening && vtype_vlmul(inst.vtype8) >= 0 ?
+        2 * src_regs : src_regs;
+    if (dst_regs > 8 || inst.vd % dst_regs || inst.vs2 % src_regs ||
+        (vv && inst.vs1 % src_regs))
+        return false;
+
+    // The mask cannot also be a data operand with a different EEW.
+    if (!inst.vm && (!inst.vd || !inst.vs2 || (vv && !inst.vs1)))
+        return false;
+
+    // With aligned groups, only a shared base overlaps the low half.
+    // This also rejects all overlap for a fractional source EMUL.
+    return !widening || inst.vd != inst.vs2;
+}
+
 #define ASSIGN_VD_BIT(idx, bit) \
     ((Vd[(idx)/8] & ~(1 << (idx)%8)) | ((bit) << (idx)%8))
 
@@ -60,6 +82,29 @@ borrow_out(Type a, Type b, bool borrow_in = false) {
         : (*reinterpret_cast<TypeU*>(&a) <  *reinterpret_cast<TypeU*>(&b));
 }
 
+}};
+
+def template ZvbbCheckGroups {{
+    if (!validZvbbGroups(machInst))
+        return new Unknown(machInst);
+}};
+
+def template ZvbbCheckState {{
+    STATUS status = xc->readMiscReg(MISCREG_STATUS);
+    if (status.vs == 0) {
+        return std::make_shared<IllegalInstFault>("Vector state is off", machInst);
+    }
+    if (xc->readMiscReg(MISCREG_VIRMODE)) {
+        VSSTATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
+        if (vsstatus.vs == 0) {
+            return std::make_shared<IllegalInstFault>(
+                "Vector state is off in virtual mode", machInst);
+        }
+    }
+    // Like NEMU, we do not resume these arithmetic instructions mid-vector.
+    if (readVectorStart(xc) != 0) {
+        return std::make_shared<IllegalInstFault>("Nonzero vstart", machInst);
+    }
 }};
 
 def template VectorIntMacroDeclare {{
@@ -167,8 +212,8 @@ public:
         const loader::SymbolTable *symtab) const override
     {
         std::stringstream ss;
-        ss << mnemonic << ' ' << registerName(destRegIdx(0)) << ", "
-            << registerName(srcRegIdx(0));
+        ss << mnemonic << ' ' << registerName(RegId(VecRegClass, machInst.vd))
+           << ", " << registerName(RegId(VecRegClass, machInst.vs2));
         if (machInst.vm == 0) ss << ", v0.t";
         return ss.str();
     }
