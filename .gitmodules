@@ -1,0 +1,3 @@
+[submodule "ext/mcsim/MCSim"]
+	path = ext/mcsim/MCSim
+	url = https://github.com/OpenXiangShan/MCSim.git

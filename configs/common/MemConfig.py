@@ -34,6 +34,7 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import m5.objects
+from m5.util import fatal
 from common import ObjectList
 from common import HMC
 
@@ -46,6 +47,9 @@ def create_mem_intf(intf, r, i, intlv_bits, intlv_size,
     options.  This function is invoked multiple times in config_mem function
     to create an array of controllers.
     """
+
+    if hasattr(m5.objects, "MCSim") and issubclass(intf, m5.objects.MCSim):
+        fatal("MCSim is only supported by the Classic memory configuration")
 
     import math
     intlv_low_bit = int(math.log(intlv_size, 2))
@@ -156,6 +160,21 @@ def config_mem(options, system):
         subsystem = system
         xbar = system.membus
 
+    if opt_mem_type == "MCSim":
+        if opt_mem_channels != 1 or len(system.mem_ranges) != 1:
+            fatal("MCSim requires --mem-channels=1 and one contiguous RAM range")
+        if not (getattr(options, "caches", False) or
+                getattr(options, "l2cache", False) or
+                getattr(options, "l3cache", False)):
+            fatal("MCSim requires a cache hierarchy to handle timing LL/SC requests")
+        if (opt_nvm_type or opt_tlm_memory or opt_external_memory_system or
+                opt_elastic_trace_en):
+            fatal("MCSim requires Classic RAM without elastic trace")
+        subsystem.mem_ctrls = [
+            m5.objects.MCSim(range=system.mem_ranges[0], port=xbar.mem_side_ports)
+        ]
+        return
+
     if opt_tlm_memory:
         system.external_memory = m5.objects.ExternalSlave(
             port_type="tlm_slave",
@@ -176,7 +195,6 @@ def config_mem(options, system):
     nbr_mem_ctrls = opt_mem_channels
 
     import math
-    from m5.util import fatal
     intlv_bits = int(math.log(nbr_mem_ctrls, 2))
     if 2 ** intlv_bits != nbr_mem_ctrls:
         fatal("Number of memory channels must be a power of 2")
