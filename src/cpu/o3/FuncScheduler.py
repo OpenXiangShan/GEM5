@@ -104,8 +104,8 @@ class Scheduler(SimObject):
     useOldDisp = Param.Bool(False, "Use old dispatch algorithm")
     enableMainRdpOpt = Param.Bool(False, "Enable TX dynamic read port optimization")
     enableFpSpecWakeup = Param.Bool(
-        True, "Enable speculative wakeup for scalar FP instructions from "
-        "FMUL/FMA producers"
+        True, "Enable early FMA addend wakeup and M2 inheritance from "
+        "scalar FMUL/FMA producers"
     )
 
     enableFpDivSqrtPipelining = Param.Bool(
