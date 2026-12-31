@@ -414,6 +414,8 @@ class System : public SimObject, public PCEventScope
 
     bool enabledMemDedup() const { return enableMemDedup; }
 
+    bool hasCompressedPager() const { return dedupMemManager.compressedPager != nullptr; }
+
     bool multiCore() const { return numCPUs > 1; }
 
     bool multiContextDifftest() const
