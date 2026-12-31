@@ -43,8 +43,17 @@ namespace replacement_policy
 class XSDRRIP : public Base
 {
   public:
-    enum class Access { Demand, Release, Prefetch, PrefetchRelease, Unknown };
-    static Access classify(bool release, bool prefetch);
+    enum class Access
+    {
+        Demand,
+        Release,
+        Prefetch,
+        PrefetchRelease,
+        InstGet,
+        Unknown
+    };
+    static Access classify(bool release, bool prefetch,
+                           bool inst_get = false);
 
     // Working mode
     enum Mode
@@ -156,7 +165,8 @@ class XSDRRIP : public Base
      */
     bool useBRRIP(const std::shared_ptr<ReplacementData>& replacement_data) const;
 
-    uint8_t getRRPV(Access access, bool reuse, bool use_brrip) const;
+    uint8_t getHitRRPV(Access access, bool reuse, bool use_brrip) const;
+    uint8_t getFillRRPV(Access access, bool use_brrip) const;
 
   public:
     typedef XSDRRIPRPParams Params;

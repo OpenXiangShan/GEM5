@@ -7,6 +7,7 @@
 
 #include "mem/cache/replacement_policies/xs_drrip_rp.hh"
 
+#include <array>
 #include <cassert>
 #include <memory>
 
@@ -73,29 +74,70 @@ XSDRRIP::useBRRIP(const std::shared_ptr<ReplacementData>& replacement_data) cons
 }
 
 XSDRRIP::Access
-XSDRRIP::classify(bool release, bool prefetch)
+XSDRRIP::classify(bool release, bool prefetch, bool inst_get)
 {
-    if (prefetch)
-        return release ? Access::PrefetchRelease : Access::Prefetch;
-    return release ? Access::Release : Access::Demand;
+    if (release)
+        return prefetch ? Access::PrefetchRelease : Access::Release;
+    if (inst_get)
+        return Access::InstGet;
+    return prefetch ? Access::Prefetch : Access::Demand;
 }
 
 static XSDRRIP::Access
 packetAccess(PacketPtr pkt)
 {
-    return pkt ? XSDRRIP::classify(pkt->isWrite() || pkt->isEviction(),
-                                   pkt->req->isPrefetch())
-               : XSDRRIP::Access::Unknown;
+    if (!pkt)
+        return XSDRRIP::Access::Unknown;
+
+    // XiangShan L1I sends demand and FDIP misses to CoupledL2 as TileLink
+    // Get (ICacheMshr.scala), which Directory.scala excludes from updateHit
+    // and refills with refill_prefetch=false.
+    const bool release = pkt->isWrite() || pkt->isEviction();
+    const bool prefetch = pkt->req && pkt->req->isPrefetch();
+    const bool inst_get = pkt->req && pkt->req->isInstFetch();
+    return XSDRRIP::classify(release, prefetch, inst_get);
 }
 
 uint8_t
-XSDRRIP::getRRPV(Access access, bool reuse, bool use_brrip) const
+XSDRRIP::getHitRRPV(Access access, bool reuse, bool use_brrip) const
 {
-    if (access == Access::Demand || (access == Access::Release && reuse))
+    // Mirrors CoupledL2 Replacer.scala get_next_state on hit (refill=0):
+    // - Acquire hit (req_type[2:0]==0) or Release reuse (req_type==12) -> 0
+    // - Release first-use (req_type==4) or PrefetchRelease
+    //   (req_type[2:0]==6) -> SRRIP: 2, BRRIP: 3
+    // Access::InstGet and Access::Prefetch are handled early in touch().
+    switch (access) {
+      case Access::Demand:
         return 0;
-    if (!reuse && (access == Access::Prefetch ||
-                   access == Access::PrefetchRelease))
+      case Access::Release:
+        return reuse ? 0 : (use_brrip ? 3 : 2);
+      case Access::PrefetchRelease:
+      case Access::Unknown:
+      default:
+        assert(access != Access::InstGet && access != Access::Prefetch);
+        return use_brrip ? 3 : 2;
+    }
+}
+
+uint8_t
+XSDRRIP::getFillRRPV(Access access, bool use_brrip) const
+{
+    // Mirrors CoupledL2 Replacer.scala get_next_state on refill (refill=1):
+    // - Non-prefetch refill (req_type[2:0]==1, incl. InstGet) -> 0
+    // - Prefetch refill (req_type[2:0]==3, HintAck && dsWen) -> 1
+    // - Release first-use (req_type==4) or PrefetchRelease
+    //   (req_type[2:0]==6) -> SRRIP: 2, BRRIP: 3
+    switch (access) {
+      case Access::Demand:
+      case Access::InstGet:
+        return 0;
+      case Access::Prefetch:
         return 1;
+      case Access::Release:
+      case Access::PrefetchRelease:
+      case Access::Unknown:
+        return use_brrip ? 3 : 2;
+    }
     return use_brrip ? 3 : 2;
 }
 
@@ -114,22 +156,40 @@ void
 XSDRRIP::touch(const std::shared_ptr<ReplacementData>& replacement_data,
                const PacketPtr pkt)
 {
+    // XiangShan ICache uses TileLink-UL (ICache.scala:38-42) and never sends
+    // Channel C Releases. Ignore classic read-only L1I clean evictions
+    // (including stale FDIP discard evicts) without updating RRPV, originBit,
+    // or hitsByAccess.
+    if (pkt && pkt->isCleanEviction() &&
+        ((pkt->req && pkt->req->isInstFetch()) ||
+         pkt->isPrefetchDiscardEvict())) {
+        return;
+    }
     touch(replacement_data, packetAccess(pkt));
 }
 
 void
 XSDRRIP::touch(const std::shared_ptr<ReplacementData>& replacement_data,
-              Access access)
+               Access access)
 {
     ++duelingStats.hitsByAccess[static_cast<unsigned>(access)];
+    // CoupledL2 Directory.scala excludes Get from updateHit: neither RRPV
+    // nor originBit changes on an instruction Get hit.
+    if (access == Access::InstGet) {
+        return;
+    }
+
     std::shared_ptr<XSDRRIPReplData> casted_replacement_data =
         std::static_pointer_cast<XSDRRIPReplData>(replacement_data);
 
-    // Decide which logic to use based on mode and pre-computed set type
-    bool use_brrip = useBRRIP(replacement_data);
-
-    // Determine RRPV based on access characteristics and mode
-    casted_replacement_data->rrpv = SatCounter8(2, getRRPV(access, casted_replacement_data->originBit, use_brrip));
+    // CoupledL2 Replacer.scala keeps RRPV unchanged on Hint hit while
+    // Directory.scala still updates originBit = hit_s3 (true).
+    if (access != Access::Prefetch) {
+        bool use_brrip = useBRRIP(replacement_data);
+        casted_replacement_data->rrpv = SatCounter8(
+            2, getHitRRPV(access, casted_replacement_data->originBit,
+                          use_brrip));
+    }
 
     // Update originBit: mark this block as accessed
     casted_replacement_data->originBit = true;
@@ -185,8 +245,9 @@ XSDRRIP::reset(const std::shared_ptr<ReplacementData>& replacement_data,
     // Decide which logic to use based on mode and pre-computed set type
     bool use_brrip = useBRRIP(replacement_data);
 
-    // Determine RRPV based on access characteristics and mode
-    casted_replacement_data->rrpv = SatCounter8(2, getRRPV(access, casted_replacement_data->originBit, use_brrip));
+    // Determine RRPV based on refill access type and mode
+    casted_replacement_data->rrpv =
+        SatCounter8(2, getFillRRPV(access, use_brrip));
 
     casted_replacement_data->valid = true;
 }
@@ -295,11 +356,16 @@ XSDRRIP::XSDRRIPStats::XSDRRIPStats(statistics::Group* parent)
     ADD_STAT(hitsByAccess, "Replacement touches by transaction type"),
     ADD_STAT(fillsByAccess, "Replacement insertions by transaction type")
 {
+    static constexpr std::array<const char *, 6> labels = {
+        "demand", "release", "prefetch", "prefetchRelease",
+        "instGet", "unknown"
+    };
+    static_assert(labels.size() ==
+                  static_cast<unsigned>(Access::Unknown) + 1);
     for (auto *stat : {&hitsByAccess, &fillsByAccess}) {
-        stat->init(static_cast<unsigned>(Access::Unknown) + 1);
+        stat->init(labels.size());
         unsigned i = 0;
-        for (const char *label : {"demand", "release", "prefetch",
-                                  "prefetchRelease", "unknown"})
+        for (const char *label : labels)
             stat->subname(i++, label);
     }
 }
