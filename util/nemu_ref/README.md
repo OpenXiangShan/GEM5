@@ -2,21 +2,31 @@
 
 ## 版本与构建配置
 
-`lock.json` 是唯一源码版本入口。普通单核、H、SMT/多核都使用同一个
+`lock.json` 是唯一源码版本入口。普通单核、XSCC、H、SMT/多核和 Matrix 都使用同一个
 NEMU commit，依赖库也固定 commit；不要求将 NEMU 加入 GEM5 submodule。
 
 | 变体 | 用途 | memdedup | RVV agnostic | Multicore difftest | 内存窗口 |
 | --- | --- | --- | --- | --- | --- |
-| `normal` | 普通单核、RVV、solver、PGO、Quick Check | 关闭 | 开启 | 关闭 | 8 GiB |
-| `normal-dedup` | 普通 SPEC06/17/26、RVV 性能切片 | 开启 | 开启 | 关闭 | 8 GiB |
+| `normal` | 普通单核、RVV、solver、PGO | 关闭 | 开启 | 关闭 | 8 GiB |
+| `normal-dedup` | 普通 SPEC06/17/26、RVV 性能切片、Quick SPEC | 开启 | 开启 | 关闭 | 8 GiB |
+| `normal-dedup-32g` | XSCC SPEC06 | 开启 | 开启 | 关闭 | 32 GiB |
 | `h` | H checkpoint / H 功能测试 | 关闭 | 关闭 | 关闭 | **16 GiB** |
 | `multi` | SMT、真正多核 | 开启 | 开启 | 开启 | 16 GiB |
+| `matrix` | RISCV_MATRIX 算子 | 关闭 | 开启 | 关闭 | 8 GiB |
 
 `normal` 和 `normal-dedup` 只在内存分配方式上不同，不是两条源码版本线。
 SPEC 年份不决定 REF：普通单核统一选择 normal 系列，H 和多核按运行方式选择。
 普通配置支持现有 RVA23 workload 所需扩展，不等同于完整 RVA23 合规认证。
 
-公共配置固定 RVV、RVH、VCSR、FCSR 布局，寄存器区为 1376 字节，并支持 Sv48。
+所有变体先加载 `common.config`，再依次加载 `lock.json` 中各自的 `fragments`。
+公共配置开启 RVV、RVH、VCSR、FCSR、Sv48 和 Zcmop，允许标量非对齐 RAM 访问。
+MMIO、AMO 和向量仍有各自的对齐检查。Matrix 开启 AME，寄存器区为 1544 字节，
+其余变体为 1376 字节。构建和解析均按变体检查布局大小。
+
+XSCC 在 `normal-dedup` 基础上只覆盖内存大小，运行时需同时指定
+`--mem-size=32GB` 和 `--enable-mem-dedup`。用新性能脚本回测尚无此变体的旧提交时，
+请通过 `gcbv_ref_so` 选择与旧提交配套的 32 GiB REF，并在 `extra_args` 中开启去重。
+
 普通单核通过 `scalar.config` 保留 Smstateen、Zacas 等此前 scalar REF 的扩展；
 H/多核不继承整个 scalar 配置。`multi` 单独开启 Smstateen、Zacas、Zawrs、
 Zfa、CBO，并固定为 16GiB。使用它时 GEM5 必须指定 `--mem-size=16GB`，
@@ -44,7 +54,7 @@ GEM5 正式同步并检查 `fcsr = (frm << 5) | fflags`。NEMU REF 不再兼容
 ```bash
 python3 util/nemu_ref/build.py \
   --source /path/to/NEMU \
-  --output /tmp/nemu-release/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc \
+  --output "/tmp/nemu-release/$(jq -r .release util/nemu_ref/lock.json)" \
   --jobs 8
 ```
 
@@ -99,8 +109,8 @@ H 和 SMT profiles 使用专用 REF；PGO 训练始终使用单核 `normal`。
 
 ## 升级与回归
 
-每次升级至少检查：FCSR/布局错误拒绝、memdedup 错配拒绝、CoreMark、RVV
-小测试、SPEC06/17/26 checkpoint、H checkpoint、SMT 双线程和 Ruby/CHI 真多核。
+每次升级至少检查 FCSR/布局错误拒绝、memdedup 错配拒绝、CoreMark、RVV
+小测试、SPEC06/17/26 checkpoint、H checkpoint、SMT 双线程、Ruby/CHI 真多核、XSCC 32 GiB 和 Matrix 算子。
 memdedup A/B 固定 GEM5 二进制、源码配置、checkpoint、指令数，并比较模拟统计。
 内存评估需计入 memfd 留存页面，不能只比较 RSS；短测收益不能代表所有 workload。
 

@@ -30,10 +30,10 @@ SHARE = Path("/nfs/home/share")
 CI = SHARE / "gem5_ci"
 
 
-# Named variants use the simulator checkout's lock; XSCC pins a 32 GiB REF.
+# Resolve each variant with the simulator checkout's lock.
 @dataclass(frozen=True)
 class CheckpointMode:
-    reference: str | Path
+    reference: str
     ref_env: str
     extra_args: tuple[str, ...]
 
@@ -43,9 +43,7 @@ CHECKPOINT_MODES = {
         "normal-dedup", "GCBV_REF_SO", ("--enable-mem-dedup",)
     ),
     "single-32g": CheckpointMode(
-        CI
-        / "ref/releases/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc-single32g"
-        / "normal-dedup-32g/riscv64-nemu-interpreter-so",
+        "normal-dedup-32g",
         "GCBV_REF_SO",
         ("--enable-mem-dedup", "--mem-size=32GB"),
     ),

@@ -42,10 +42,9 @@ def build(source, output, lock, variant, jobs):
     for path, commit in lock["dependencies"].items():
         export_tree(source / path, commit, work / path)
 
+    profile = lock["variants"][variant]
     fragments = [HERE / "common.config"]
-    if variant in ("normal", "normal-dedup"):
-        fragments.append(HERE / "scalar.config")
-    fragments.append(HERE / f"{variant}.config")
+    fragments.extend(HERE / f"{name}.config" for name in profile["fragments"])
     config = work / "configs" / "gem5-ci_defconfig"
     base = work / "configs" / lock["base_defconfig"]
     # NEMU's own Kconfig parser resolves the appended overrides.
@@ -86,7 +85,7 @@ def build(source, output, lock, variant, jobs):
     reg_size = int(subprocess.check_output(
         [os.sys.executable, "-c", probe, str(so)], text=True,
     ))
-    if reg_size != 1376:
+    if reg_size != profile["register_size"]:
         raise RuntimeError(f"Unexpected register ABI size: {reg_size}")
     metadata = {
         "release": lock["release"], "commit": lock["commit"],
