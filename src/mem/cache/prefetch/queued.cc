@@ -247,11 +247,9 @@ Queued::Queued(const QueuedPrefetcherParams &p)
           [this]{ processMissingTranslations(queueSize); },
           name()),
       statsQueued(this),
-      usePFBuffer(p.use_pf_buffer),
-      PFRequestBuffer(),
-      max_pf_buffer_size(p.max_pf_buffer_size),
-      PFReqSendEvent(
-          [this]{ PFSendEventWrapper(); },
+      useXsRtlPfFramework(p.use_xs_rtl_pf_framework),
+      prefetchBufferEvent(
+          [this] { processPrefetchBuffers(); },
           name())
 
 {
@@ -999,119 +997,61 @@ Queued::notify(const PacketPtr &pkt, const PrefetchInfo &pfi)
     }
     // Calculate prefetches given this access
     std::vector<AddrPriority> addresses;
-    // if (!pkt->coalescingMSHR) {  // hit to Other cpu access
+    // Staged candidates can outlive the training packet.
     pfi.setTriggerInfo(pkt);
     calculatePrefetch(pfi, addresses, pfi.isCacheMiss() && (late_in_mshr || late_in_pfq), pf_source,
                       pkt->coalescingMSHR);
-    // }
-    if (usePFBuffer) {
-        //PFs supposed to be stored in buffer,just trigger PF send event
-        if (!PFReqSendEvent.scheduled()) {
-            //even if this cycle has trained,we assume it take 1 cycle to generate PFs
-            schedule(PFReqSendEvent, nextCycle()); 
-        } 
+
+    if (xsRtlPfFrameworkEnabled()) {
+        // Each source has already handled its candidates during prediction.
         return;
-    }
-    // Get the maximu number of prefetches that we are allowed to generate
-    size_t max_pfs = getMaxPermittedPrefetches(addresses.size());
+    } else {
+        // Apply dynamic admission before inserting into the shared queues.
+        size_t max_pfs = getMaxPermittedPrefetches(addresses.size());
 
-    // Queue up generated prefetches
-    size_t num_pfs = 0;
-    for (AddrPriority& addr_prio : addresses) {
+        // Queue up generated prefetches
+        size_t num_pfs = 0;
+        for (AddrPriority& addr_prio : addresses) {
 
-        // Block align prefetch address
-        addr_prio.addr = blockAddress(addr_prio.addr);
+            // Block align prefetch address
+            addr_prio.addr = blockAddress(addr_prio.addr);
 
-        if (!samePage(addr_prio.addr, pfi.getAddr())) {
-            statsQueued.pfSpanPage += 1;
+            if (!samePage(addr_prio.addr, pfi.getAddr())) {
+                statsQueued.pfSpanPage += 1;
 
-            if (hasBeenPrefetched(pkt->getAddr(), pkt->isSecure())) {
-                statsQueued.pfUsefulSpanPage += 1;
+                if (hasBeenPrefetched(pkt->getAddr(), pkt->isSecure())) {
+                    statsQueued.pfUsefulSpanPage += 1;
+                }
             }
-        }
 
-        bool can_cross_page = (tlb != nullptr);
-        if (can_cross_page || samePage(addr_prio.addr, pfi.getAddr())) {
-            if (shouldPfControlAdmitLocally(
-                    addr_prio.pfahead, addr_prio.pfahead_host) &&
-                !admitPfControlCandidate(addr_prio.pfSource)) {
-                continue;
+            bool can_cross_page = (tlb != nullptr);
+            if (can_cross_page || samePage(addr_prio.addr, pfi.getAddr())) {
+                if (shouldPfControlAdmitLocally(
+                        addr_prio.pfahead, addr_prio.pfahead_host) &&
+                    !admitPfControlCandidate(addr_prio.pfSource)) {
+                    continue;
+                }
+                addr_prio.pfSource =
+                    sanitizePfControlSourceType(addr_prio.pfSource);
+                PrefetchInfo new_pfi(pfi, addr_prio.addr);
+                new_pfi.setXsMetadata(Request::XsMetadata(
+                    addr_prio.pfSource, addr_prio.depth));
+                statsQueued.pfIdentified++;
+                DPRINTF(HWPrefetch, "Found a pf candidate addr: %#x, "
+                        "inserting into prefetch queue.\n", new_pfi.getAddr());
+                // Create and insert the request
+                insert(pkt, new_pfi, addr_prio);
+                num_pfs += 1;
+                if (num_pfs == max_pfs) {
+                    break;
+                }
+            } else {
+                DPRINTF(HWPrefetch, "Ignoring page crossing prefetch.\n");
             }
-            addr_prio.pfSource =
-                sanitizePfControlSourceType(addr_prio.pfSource);
-            PrefetchInfo new_pfi(pfi, addr_prio.addr);
-            new_pfi.setXsMetadata(Request::XsMetadata(addr_prio.pfSource,addr_prio.depth));
-            statsQueued.pfIdentified++;
-            DPRINTF(HWPrefetch, "Found a pf candidate addr: %#x, "
-                    "inserting into prefetch queue.\n", new_pfi.getAddr());
-            // Create and insert the request
-            insert(pkt, new_pfi, addr_prio);
-            num_pfs += 1;
-            if (num_pfs == max_pfs) {
-                break;
-            }
-        } else {
-            DPRINTF(HWPrefetch, "Ignoring page crossing prefetch.\n");
         }
     }
 }
-void
-Queued::PFSendEventWrapper()
-{
-    std::vector<AddrPriority> addresses;
-    GetPFRequestsFromBuffer(addresses);
 
-    // there may be more than 1 req in addresses because we are trying to allow max 1 PF to every cache level
-    // assert(addresses.size()==1);
-    // Get the maximu number of prefetches that we are allowed to generate
-    size_t max_pfs = getMaxPermittedPrefetches(addresses.size());
-
-    // Queue up generated prefetches
-    size_t num_pfs = 0;
-    for (AddrPriority& addr_prio : addresses) {
-            
-        PacketPtr pkt = addr_prio.pf_trigger_info.pkt;
-        PrefetchInfo pfi = PrefetchInfo(*addr_prio.pf_trigger_info.pfi_old);
-        //override address's prio to 1 
-        addr_prio.priority = 1;
-        // Block align prefetch address
-        addr_prio.addr = blockAddress(addr_prio.addr);
-
-        if (!samePage(addr_prio.addr, pfi.getAddr())) {
-            statsQueued.pfSpanPage += 1;
-
-            if (hasBeenPrefetched(pkt->getAddr(), pkt->isSecure())) {
-                statsQueued.pfUsefulSpanPage += 1;
-            }
-        }
-
-        bool can_cross_page = (tlb != nullptr);
-        if (can_cross_page || samePage(addr_prio.addr, pfi.getAddr())) {
-            if (shouldPfControlAdmitLocally(
-                    addr_prio.pfahead, addr_prio.pfahead_host) &&
-                !admitPfControlCandidate(addr_prio.pfSource)) {
-                continue;
-            }
-            addr_prio.pfSource =
-                sanitizePfControlSourceType(addr_prio.pfSource);
-            PrefetchInfo new_pfi(pfi, addr_prio.addr);
-            new_pfi.setXsMetadata(Request::XsMetadata(addr_prio.pfSource,addr_prio.depth));
-            statsQueued.pfIdentified++;
-            DPRINTF(HWPrefetch, "Found a pf candidate addr: %#x, "
-                    "inserting into prefetch queue.\n", new_pfi.getAddr());
-            insert(pkt, new_pfi, addr_prio);
-            num_pfs += 1;
-            if (num_pfs == max_pfs) {
-                break;
-            }
-        } else {
-            DPRINTF(HWPrefetch, "Ignoring page crossing prefetch.\n");
-        }
-    }
-    if (hasPFRequestsInBuffer() && !PFReqSendEvent.scheduled()) {
-        schedule(PFReqSendEvent, nextCycle()); // schedule next PF send event
-    } 
-}
 bool
 Queued::hasPendingPacket()
 {
@@ -1131,6 +1071,47 @@ Queued::admitIncomingPrefetchPacket(const PacketPtr &pkt)
         source = pkt->getPFSource();
     }
     return admitPfControlCandidate(source);
+}
+
+void
+Queued::sendPrefetchHint(PacketPtr pkt, unsigned destination, Tick ready)
+{
+    if (hintDownStream) {
+        prefetchStats.pfaheadOffloaded++;
+        hintDownStream->recvPrefetchHint(pkt, destination, ready);
+    } else {
+        delete pkt;
+    }
+}
+
+void
+Queued::recvPrefetchHint(PacketPtr pkt, unsigned destination, Tick ready)
+{
+    const auto &req = pkt->req;
+    const Addr addr = req->hasVaddr() ? req->getVaddr() : req->getPaddr();
+    const PrefetchInfo pfi(pkt, addr, true, req->getXsMetadata());
+    DeferredPacket hint(this, pfi, ready, 1);
+    hint.pkt = pkt;
+    hint.pfahead = true;
+    hint.pfahead_host = destination;
+    rxHint(&hint);
+}
+
+void
+Queued::schedulePrefetchBufferProcessing()
+{
+    // All sources of this composite share one arbitration event per edge.
+    if (!prefetchBufferEvent.scheduled()) {
+        schedule(prefetchBufferEvent, nextCycle());
+    }
+}
+
+void
+Queued::notifyPrefetchReady(Tick ready)
+{
+    if (packetReady) {
+        packetReady(ready);
+    }
 }
 
 PacketPtr
@@ -1331,6 +1312,12 @@ Queued::usePrefetchTlb(PrefetchSourceType source) const
            source == DespacitoStream;
 }
 
+BaseTLB *
+Queued::translationTlb(PrefetchSourceType source) const
+{
+    return prefetchTlb && usePrefetchTlb(source) ? prefetchTlb : tlb;
+}
+
 void
 Queued::processMissingTranslations(unsigned max)
 {
@@ -1341,12 +1328,8 @@ Queued::processMissingTranslations(unsigned max)
         // Increase the iterator first because dp.startTranslation can end up
         // calling finishTranslation, which will erase "it"
         it++;
-        // Use the producer on the actual VA candidate, not the target cache.
-        // A PA hint never enters this missing-translation queue.
-        BaseTLB *target = prefetchTlb &&
-            usePrefetchTlb(dp.translationRequest->getPFSource()) ?
-            prefetchTlb : tlb;
-        dp.startTranslation(target);
+        const auto source = dp.translationRequest->getPFSource();
+        dp.startTranslation(translationTlb(source));
         count += 1;
     }
 }

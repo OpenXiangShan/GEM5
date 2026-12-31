@@ -101,7 +101,6 @@ def main(set_params=setKmhV5ForwardParams):
     args.l2_size = '2MB'
     args.l3_size = '32MB'
     args.kmh_align = False
-    args.l2_wrapper_prefetch_train = True
     args.l1d_enable_lldp = True
     args.l2_enable_lldp = True
 

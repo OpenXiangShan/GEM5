@@ -125,36 +125,32 @@ void
 XSStridePrefetcher::sendPFWithFilter(const PrefetchInfo &pfi, Addr addr, std::vector<AddrPriority> &addresses,
                                       int prio, PrefetchSourceType src, int ahead_level)
 {
-    // Count generated prefetch
     prefetchStats.pfGenerated++;
-    Addr filter_key = sharedBlockFilterKey(pfi, addr);
-    pfi.setTriggerInfo_PFsrc(src);
-    if (ahead_level > 1){
-        stridestream_pfFilter_l2l3->Insert(regionAddress(addr), uint64_t(1) << regionOffset(addr),0,true,false,pfi.isSecure(),ahead_level, &pfi.trigger_info);
-        if (filterL2->contains(filter_key)) {
-            DPRINTF(XSStridePrefetcher, "Skip recently prefetched: %lx\n", addr);
-            // Count filtered prefetch
-            prefetchStats.pfFiltered++;
-        } else {
-            DPRINTF(XSStridePrefetcher, "Send pf: %lx\n", addr);
-            filterL2->insert(filter_key, 0);
-            addresses.push_back(AddrPriority(addr, prio, src));
-            assert(ahead_level == 2 || ahead_level == 3);
-            addresses.back().pfahead_host = ahead_level;
-            addresses.back().pfahead = true;
-        }
-    } else {
-        stridestream_pfFilter_l1->Insert(regionAddress(addr), uint64_t(1) << regionOffset(addr),0,true,false,pfi.isSecure(),ahead_level, &pfi.trigger_info);
-        if (filter->contains(filter_key)) {
-            DPRINTF(XSStridePrefetcher, "Skip recently prefetched: %lx\n", addr);
-            // Count filtered prefetch
-            prefetchStats.pfFiltered++;
-        } else {
-            DPRINTF(XSStridePrefetcher, "Send pf: %lx\n", addr);
-            filter->insert(filter_key, 0);
-            addresses.push_back(AddrPriority(addr, prio, src));
-            addresses.back().pfahead = false;
-        }
+    if (xsRtlPfFrameworkEnabled()) {
+        // A Stride prediction contributes one bit to the region mask.
+        pfi.setTriggerInfo_PFsrc(src);
+        insertRegion(regionAddress(addr) * regionSize,
+                     uint64_t(1) << regionOffset(addr), ahead_level,
+                     pfi.trigger_info);
+        return;
+    }
+
+    const bool ahead = ahead_level > 1;
+    auto *target_filter = ahead ? filterL2 : filter;
+    const Addr filter_key = sharedBlockFilterKey(pfi, addr);
+    if (target_filter->contains(filter_key)) {
+        DPRINTF(XSStridePrefetcher, "Skip recently prefetched: %lx\n", addr);
+        prefetchStats.pfFiltered++;
+        return;
+    }
+
+    DPRINTF(XSStridePrefetcher, "Send pf: %lx\n", addr);
+    target_filter->insert(filter_key, 0);
+    addresses.emplace_back(addr, prio, src);
+    addresses.back().pfahead = ahead;
+    if (ahead) {
+        assert(ahead_level == 2 || ahead_level == 3);
+        addresses.back().pfahead_host = ahead_level;
     }
 }
 
