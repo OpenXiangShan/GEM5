@@ -1,0 +1,30 @@
+name: gem5 PGO Profile Refresh
+
+on:
+  schedule:
+    # Refresh shared PGO profdata every 2 days at 03:17 UTC+8 (19:17 UTC)
+    - cron: '17 19 */2 * *'
+  workflow_dispatch:
+
+concurrency:
+  group: gem5-pgo-profile-${{ github.repository_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  refresh_pgo_profile:
+    runs-on: [self-hosted, node]
+    timeout-minutes: 60
+    name: Refresh shared PGO profdata
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-dramsim
+      - name: Generate and publish shared PGO profdata
+        env:
+          GEM5_PGO_MODE: profile-only
+          GEM5_PGO_CACHE_DIR: /nfs/home/share/gem5_ci/performance_data/pgo-cache/${{ github.repository_id }}
+        run: bash util/pgo/basic_pgo_new.sh

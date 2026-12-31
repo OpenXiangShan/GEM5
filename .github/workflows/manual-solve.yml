@@ -148,6 +148,9 @@ jobs:
           echo "GCBV_REF_SO=$REF_SO" >> "$GITHUB_ENV"
 
       - name: Build GEM5 fast
+        env:
+          GEM5_PGO_MODE: use-cache
+          GEM5_PGO_CACHE_DIR: /nfs/home/share/gem5_ci/performance_data/pgo-cache/${{ github.repository_id }}
         run: |
           export GEM5_HOME=$(pwd)
           bash util/pgo/basic_pgo_new.sh

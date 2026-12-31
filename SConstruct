@@ -129,6 +129,10 @@ AddOption('--no-compress-debug', action='store_true',
           help="Don't compress debug info in build files")
 AddOption('--with-lto', action='store_true',
           help='Enable Link-Time Optimization')
+AddOption('--march', action='store', default=None,
+          help='Target CPU architecture for -march= (e.g. native, znver2, znver3)')
+AddOption('--native-opt', action='store_true',
+          help='Optimize for the host CPU or the CPU selected by --march')
 AddOption('--verbose', action='store_true',
           help='Print full tool command lines')
 AddOption('--without-python', action='store_true',
@@ -170,6 +174,9 @@ from gem5_scons.builders import ConfigFile, AddLocalRPATH, SwitchingHeaders
 from gem5_scons.builders import Blob
 from gem5_scons.sources import TagImpliesTool
 from gem5_scons.util import compareVersions, readCommand
+
+if GetOption('pgo_prof') and GetOption('pgo_use') is not None:
+    error('--pgo-prof and --pgo-use are mutually exclusive')
 
 # Disable warnings when targets can be built with multiple environments but
 # with the same actions. This can happen intentionally if, for instance, a
@@ -532,6 +539,13 @@ for variant_path in variant_paths:
         with gem5_scons.Configure(env) as conf:
             conf.CheckCxxFlag('-Wno-c99-designator')
             conf.CheckCxxFlag('-Wno-defaulted-function-deleted')
+            if GetOption('pgo_use') is not None:
+                for flag in (
+                    '-Wno-profile-instr-unprofiled',
+                    '-Wno-profile-instr-out-of-date',
+                    '-Wno-error=backend-plugin',
+                ):
+                    conf.CheckCxxFlag(flag)
 
         env.Append(TCMALLOC_CCFLAGS=['-fno-builtin'])
 
