@@ -50,7 +50,7 @@ from common import ObjectList
 from common.PrefetcherConfig import *
 
 def _get_hwp(hwp_option):
-    if hwp_option == None:
+    if hwp_option in (None, 'None'):
         return NULL
 
     hwpClass = ObjectList.hwp_list.get(hwp_option)
