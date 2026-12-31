@@ -540,10 +540,11 @@ BaseSimpleCPU::difftestRecordAndStep()
     assert(enableDifftest);
     diffInfo.inst = curStaticInst;
     diffInfo.pc = &threadContexts[curThread]->pcState();
-    assert(curStaticInst->numDestRegs() <= MaxDestRegisters);
-    for (int i = 0; i < curStaticInst->numSrcRegs(); i++) {
+    for (int i = 0; i < curStaticInst->numDestRegs(); i++) {
         const auto &dest = curStaticInst->destRegIdx(i);
         if ((dest.isFloatReg() || dest.isIntReg()) && !dest.isZeroReg()) {
+            // Non-scalar destinations do not occupy scalar result slots.
+            assert(static_cast<unsigned>(i) < MaxDestRegisters);
             diffInfo.scalarResults[i] = threadContexts[curThread]->getReg(dest);
         }
     }

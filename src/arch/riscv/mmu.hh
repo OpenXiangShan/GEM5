@@ -108,6 +108,8 @@ class MMU : public BaseMMU
     Fault translateAtomic(const RequestPtr &req, ThreadContext *tc,
                           Mode mode) override
     {
+        if (functional)
+            return translateFunctional(req, tc, mode);
         return selectL1(req, mode)->translateAtomic(req, tc, mode);
     }
 

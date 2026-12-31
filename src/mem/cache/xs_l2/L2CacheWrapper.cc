@@ -75,6 +75,11 @@ L2CacheWrapper::scheduleSendPrefetch(Tick ready)
 void
 L2CacheWrapper::processSendPrefetchEvent()
 {
+    // A deferred send can outlive the last timing request on CPU switch.
+    // Leave it queued until a timing request schedules the sender again.
+    if (!system->isTimingMode())
+        return;
+
     if (prefetch_blocked) {
         return;
     }

@@ -530,6 +530,8 @@ AtomicSimpleCPU::writeMem(uint8_t *data, unsigned size, Addr addr,
 
             if (res && !req->isSwap()) {
                 *res = req->getExtraData();
+                if (req->isLLSC() && enableDifftest)
+                    setSCSuccess(*res != 0, req->getPaddr(), curThread);
             }
         }
 
