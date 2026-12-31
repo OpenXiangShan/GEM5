@@ -153,7 +153,10 @@ Queued::DeferredPacket::createPkt(Addr paddr, unsigned blk_size, RequestorID req
     if (pkt != nullptr) {
         DPRINTFR(HWPrefetch, "Overwriting existing prefetch pkt when it is NOT null!\n");
     }
-    pkt = new Packet(req, MemCmd::HardPFReq);
+    const MemCmd pf_cmd =
+        (owner->cache && owner->cache->isReadOnlyCache()) ?
+        MemCmd::HardPFReq : MemCmd::HardPFExReq;
+    pkt = new Packet(req, pf_cmd);
     pkt->allocate();
     if (tag_prefetch && pfInfo.hasPC()) {
         // Tag prefetch packet with  accessing pc

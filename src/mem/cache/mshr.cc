@@ -344,7 +344,7 @@ MSHR::allocate(Addr blk_addr, unsigned blk_size, PacketPtr target,
     inService = false;
     downstreamPending = false;
     const bool is_inst_prefetch =
-        target->cmd == MemCmd::HardPFReq && target->req->isInstFetch();
+        target->isHWPrefetchReq() && target->req->isInstFetch();
     allocationOwner = is_inst_prefetch ? AllocationOwner::InstPrefetch :
                                          AllocationOwner::Demand;
 
@@ -353,7 +353,7 @@ MSHR::allocate(Addr blk_addr, unsigned blk_size, PacketPtr target,
 
     // Don't know of a case where we would allocate a new MSHR for a
     // snoop (mem-side request), so set source according to request here
-    Target::Source source = (target->cmd == MemCmd::HardPFReq) ?
+    Target::Source source = target->isHWPrefetchReq() ?
         Target::FromPrefetcher : Target::FromCPU;
     DPRINTF(MSHR, "New MSHR allocated: %s, from cpu: %i\n", target->print(), Target::FromCPU);
     targets.add(target, when_ready, _order, source, true, alloc_on_fill);
@@ -432,7 +432,7 @@ MSHR::allocateTarget(PacketPtr pkt, Tick whenReady, Counter _order,
 {
     // assume we'd never issue a prefetch when we've got an
     // outstanding miss
-    assert(pkt->cmd != MemCmd::HardPFReq);
+    assert(!pkt->isHWPrefetchReq());
 
     // if there's a request already in service for this MSHR, we will
     // have to defer the new target until after the response if any of
@@ -763,6 +763,11 @@ MSHR::copyServiceableTargets(PacketPtr pkt)
 {
     TargetList ready_targets;
     ready_targets.init(blkAddr, blkSize);
+
+    if (targets.empty()) {
+        return ready_targets;
+    }
+
     // If the downstream MSHR got an invalidation request then we only
     // service the first of the FromCPU targets and any other
     // non-FromCPU target. This way the remaining FromCPU targets
@@ -778,13 +783,15 @@ MSHR::copyServiceableTargets(PacketPtr pkt)
         // Leave the Locked RMW Read until the corresponding Locked Write
         // request comes in
         if (it->pkt->cmd != MemCmd::LockedRMWReadReq) {
+            ++it;
             while (it != targets.end()) {
-                if (it->source == Target::FromCPU) {
-                    it++;
+                if (it->source == Target::FromCPU ||
+                    it->source == Target::FromPrefetcher) {
+                    ++it;
                 } else {
                     assert(it->source == Target::FromSnoop);
                     pushReadyTargets(ready_targets, *it);
-                    it++;
+                    ++it;
                 }
             }
         }
@@ -802,9 +809,10 @@ MSHR::copyServiceableTargets(PacketPtr pkt)
                 // line is now "locked".
                 break;
             }
-            it++;
+            ++it;
         }
     }
+    ready_targets.populateFlags();
 
     return ready_targets;
 }

@@ -295,7 +295,7 @@ NoncoherentCache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt,
           case MSHR::Target::FromPrefetcher:
             // handle deferred requests comming from a prefetcher
             // attached to this cache
-            assert(tgt_pkt->cmd == MemCmd::HardPFReq);
+            assert(tgt_pkt->isHWPrefetchReq());
 
             from_pref = true;
 
