@@ -540,6 +540,17 @@ Cache::recvTimingReq(PacketPtr pkt)
         return;
     }
 
+    // A dirty writeback supersedes an unsent prefetch, even if
+    // the cache cannot allocate a block for the writeback.
+    if (level() == 2 && pkt->cmd == MemCmd::WritebackDirty &&
+        mshrQueue.havePending()) {
+        MSHR *mshr = mshrQueue.findMatch(pkt->getAddr(), pkt->isSecure());
+        if (mshr && !mshr->inService && mshr->hasFromPref() &&
+            mshr->getNumTargets() == 1) {
+            squashPrefetch(mshr);
+        }
+    }
+
     BaseCache::recvTimingReq(pkt);
 }
 
@@ -1601,6 +1612,20 @@ Cache::isCachedAbove(PacketPtr pkt, bool is_timing)
     }
 }
 
+void
+Cache::squashPrefetch(MSHR *mshr)
+{
+    PacketPtr pf = mshr->getTarget()->pkt;
+    assert(!mshr->inService && pf->cmd == MemCmd::HardPFReq);
+
+    if (openLLC)
+        openLLC->cancelPrefetch(mshr);
+    if (mshrQueue.forceDeallocateTarget(mshr) && !hasPartitionedL1IMSHRs()) {
+        clearBlocked(Blocked_NoMSHRs);
+    }
+    delete pf;
+}
+
 bool
 Cache::sendMSHRQueuePacket(MSHR* mshr)
 {
@@ -1612,9 +1637,11 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
     if (tgt_pkt->cmd == MemCmd::HardPFReq && forwardSnoops) {
         DPRINTF(Cache, "%s: MSHR %s\n", __func__, tgt_pkt->print());
 
-        // we should never have hardware prefetches to allocated
-        // blocks
-        assert(!tags->findBlock(mshr->blkAddr, mshr->isSecure));
+        // A dirty writeback can install the line after the S3 lookup.
+        if (tags->findBlock(mshr->blkAddr, mshr->isSecure)) {
+            squashPrefetch(mshr);
+            return false;
+        }
 
         // We need to check the caches above us to verify that
         // they don't have a copy of this block in the dirty state
@@ -1629,12 +1656,6 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
         // state
         snoop_pkt.senderState = mshr;
         cpuSidePort.sendTimingSnoopReq(&snoop_pkt);
-
-        // Check to see if the prefetch was squashed by an upper cache (to
-        // prevent us from grabbing the line) or if a Check to see if a
-        // writeback arrived between the time the prefetch was placed in
-        // the MSHRs and when it was selected to be sent or if the
-        // prefetch was squashed by an upper cache.
 
         // It is important to check cacheResponding before
         // prefetchSquashed. If another cache has committed to
@@ -1662,19 +1683,7 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
                     "Deallocating mshr target %#x.\n",
                     mshr->blkAddr);
 
-            // Deallocate the mshr target
-            if (openLLC)
-                openLLC->cancelPrefetch(mshr);
-            if (mshrQueue.forceDeallocateTarget(mshr) &&
-                !hasPartitionedL1IMSHRs()) {
-                // Clear block if this deallocation resulted freed an
-                // mshr when all had previously been utilized
-                clearBlocked(Blocked_NoMSHRs);
-            }
-
-            // given that no response is expected, delete Request and Packet
-            delete tgt_pkt;
-
+            squashPrefetch(mshr);
             return false;
         }
     }

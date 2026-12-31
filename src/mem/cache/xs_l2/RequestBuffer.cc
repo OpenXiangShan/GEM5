@@ -1,5 +1,7 @@
 #include "mem/cache/xs_l2/RequestBuffer.hh"
 
+#include <algorithm>
+
 #include "base/trace.hh"
 
 namespace gem5
@@ -9,6 +11,13 @@ RequestBuffer::RequestBuffer(unsigned size)
 {
 }
 
+RequestBuffer::~RequestBuffer()
+{
+    for (const auto &entry : buffer) {
+        if (entry.source == TaskSource::L2PF)
+            delete entry.pkt;
+    }
+}
 
 bool
 RequestBuffer::isFull() const
@@ -28,6 +37,33 @@ RequestBuffer::size() const
     return buffer.size();
 }
 
+bool
+RequestBuffer::canAcceptPrefetch() const
+{
+    // Total buffer occupancy throttles only incoming prefetches.
+    constexpr unsigned PrefetchOccupancyLimit = 2;
+    return !isFull() && size() < PrefetchOccupancyLimit;
+}
+
+bool
+RequestBuffer::hasMatch(PacketPtr pkt, unsigned block_size) const
+{
+    return std::any_of(buffer.begin(), buffer.end(), [=](const Entry &entry) {
+        return entry.pkt->matchBlockAddr(pkt, block_size);
+    });
+}
+
+std::optional<unsigned>
+RequestBuffer::nextReadyIndex(bool allow_prefetch) const
+{
+    // Demand can bypass throttled prefetches. Otherwise preserve FIFO order.
+    for (unsigned index = 0; index < size(); ++index) {
+        if (allow_prefetch || buffer[index].source != TaskSource::L2PF)
+            return index;
+    }
+    return std::nullopt;
+}
+
 void
 RequestBuffer::push(PacketPtr pkt, TaskSource source)
 {
@@ -36,17 +72,10 @@ RequestBuffer::push(PacketPtr pkt, TaskSource source)
 }
 
 void
-RequestBuffer::pop()
+RequestBuffer::pop(unsigned index)
 {
-    fatal_if(empty(), "RequestBuffer is empty");
-    buffer.pop_front();
-}
-
-RequestBuffer::Entry
-RequestBuffer::front() const
-{
-    fatal_if(empty(), "RequestBuffer is empty");
-    return buffer.front();
+    assert(index < size());
+    buffer.erase(buffer.begin() + index);
 }
 
 } // namespace gem5

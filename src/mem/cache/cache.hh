@@ -154,6 +154,9 @@ class Cache : public BaseCache
      */
     bool isCachedAbove(PacketPtr pkt, bool is_timing = true);
 
+    /** Remove only the unsent prefetch target. */
+    void squashPrefetch(MSHR *mshr);
+
   public:
     /** Instantiates a basic cache object. */
     Cache(const CacheParams &p);

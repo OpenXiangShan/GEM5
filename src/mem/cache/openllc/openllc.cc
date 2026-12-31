@@ -1,5 +1,7 @@
 #include "mem/cache/openllc/openllc.hh"
 
+#include <memory>
+
 #include "base/trace.hh"
 #include "debug/OpenLLC.hh"
 #include "mem/cache/base.hh"
@@ -122,11 +124,14 @@ OpenLLC::startPrefetch(const RequestSlot &req, ResponseSlot &resp)
     ++stats.pfIssued;
     // Tag and MSHR checks consume S1 even if Classic suppresses the
     // request. A stash header does not write the client directory.
-    bool hit = false;
-    resp.stash = cache->handlePrefetch(req.pkt, hit, clockEdge(Cycles(4)));
+    const auto result = cache->handlePrefetch(
+        std::unique_ptr<Packet>(req.pkt), BaseCache::PrefetchIssuePath::OpenLLC,
+        clockEdge(Cycles(4)));
+    resp.stash = result.mshr;
     resp.pkt = nullptr;
     DPRINTF(OpenLLC, "pfIssue %#x miss=%d hit=%d\n", req.block,
-            resp.stash != nullptr, hit);
+            resp.stash != nullptr,
+            result.status == BaseCache::PrefetchOutcome::CacheHit);
     if (resp.stash) {
         ++stats.pfMiss;
         resp.allocate = clockEdge(Cycles(3));
