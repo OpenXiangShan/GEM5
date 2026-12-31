@@ -171,6 +171,13 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             deferred = bool(args.warmup_insts_no_switch and args.warmup_insts_no_switch > 0)
         shadow = getattr(args, "lvp_period_shadow", False)
         perfect = getattr(args, "lvp_period_perfect", False)
+        path_threshold = getattr(args, "lvp_path_threshold", 0)
+        associative = getattr(args, "lvp_path_associative", False)
+        if associative and not path_threshold:
+            m5.util.fatal("Associative load paths require a positive path threshold")
+        if path_threshold and (not period or not 1 <= path_threshold <= 65535 or
+                               shadow or perfect or args.oracle_lvp or args.oracle_lvp_sample):
+            m5.util.fatal("Load path prediction requires finite Periodic alone")
         if shadow or perfect:
             if ((shadow and perfect) or (perfect and not period) or
                     not args.enable_value_prediction or threshold or penalty):
@@ -208,7 +215,8 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             cpu.valuePred = CompositeValuePredictor(
                 predictors=[IdealConstantLVP(
                     contextThreshold=threshold, periodThreshold=period,
-                    periodPenalty=penalty,
+                    periodPenalty=penalty, pathThreshold=path_threshold,
+                    pathAssociative=associative,
                     periodEntries=entries, periodMax=max_lag,
                 )],
                 arb=CVPConfidenceArb(counterBits=6),

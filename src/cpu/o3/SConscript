@@ -90,6 +90,7 @@ if env['CONF']['TARGET_ISA'] != 'null':
     Source('trace/CommitTrace.cc')
 
     DebugFlag('CommitRate')
+    DebugFlag('LVPCommit')
     DebugFlag('IEW')
     DebugFlag('IQ')
     DebugFlag('LSQ')

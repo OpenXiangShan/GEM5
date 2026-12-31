@@ -81,6 +81,7 @@
 #include "debug/Faults.hh"
 #include "debug/HtmCpu.hh"
 #include "debug/InstCommited.hh"
+#include "debug/LVPCommit.hh"
 #include "debug/O3PipeView.hh"
 #include "params/BaseO3CPU.hh"
 #include "sim/core.hh"
@@ -2447,6 +2448,10 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
         feedback.wouldHaveBeenCorrect = feedback.applied &&
             !head_inst->vpMisprediction;
 
+        DPRINTFR(LVPCommit, "%llu %llu %llx %llx %llx %u %llx\n",
+                 head_inst->fetchTick, curTick(), updateInfo.pc, head_inst->effAddr,
+                 updateInfo.actualValue, unsigned(feedback.applied),
+                 feedback.predictedValue);
         valuePred->update(updateInfo, head_inst->vpRecord.get(), feedback);
         valuePred->stats.VPsupported++;
         if (head_inst->vpApplied) {

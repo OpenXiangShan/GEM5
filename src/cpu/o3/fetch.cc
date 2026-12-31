@@ -71,6 +71,7 @@
 #include "debug/Fetch.hh"
 #include "debug/FetchFault.hh"
 #include "debug/FetchVerbose.hh"
+#include "debug/LVPCommit.hh"
 #include "debug/O3CPU.hh"
 #include "debug/O3PipeView.hh"
 #include "debug/TraceReader.hh"
@@ -3514,7 +3515,7 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
     numInst++;
 
 #if TRACING_ON
-    if (debug::O3PipeView) {
+    if (debug::O3PipeView || debug::LVPCommit) {
         instruction->fetchTick = curTick();
     }
 #endif

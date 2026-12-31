@@ -69,7 +69,17 @@ class IdealConstantLVP : public VPUnit
     };
     struct Pending
     {
-        std::deque<std::pair<uint64_t, Addr>> loads;
+        struct Load
+        {
+            uint64_t seq;
+            Addr pc;
+            uint64_t history;
+            bool usedPath = false;
+            bool hasPeriod = false;
+            RegVal periodValue = 0;
+        };
+        uint64_t history = 0;
+        std::deque<Load> loads;
         std::unordered_map<Addr, unsigned> counts;
         void remove(Addr pc);
     };
@@ -79,7 +89,18 @@ class IdealConstantLVP : public VPUnit
         unsigned score = 0;
     };
     static constexpr unsigned CreditSlots = 256;
-    const unsigned matches, slots, maxLag, penalty;
+    struct PathEntry
+    {
+        uint64_t key = 0;
+        RegVal value = 0;
+        unsigned count = 0;
+    };
+    static constexpr unsigned PathSlots = 1024;
+    const unsigned matches, slots, maxLag, penalty, pathThreshold;
+    const bool associative;
+    std::vector<PathEntry> paths;
+    statistics::Scalar pathIssued, pathCorrect;
+    PathEntry &pathEntry(uint64_t key, ThreadID tid, bool train);
     std::vector<Credit> credits;
     Credit &credit(Addr pc, ThreadID tid);
     static uint16_t creditTag(Addr pc) { return (pc >> 9) ^ (pc >> 25); }

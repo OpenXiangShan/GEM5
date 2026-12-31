@@ -27,6 +27,11 @@ IdealConstantLVP::IdealConstantLVP(const Params &params)
                      "Correct applied context predictions at commit"),
       matches(params.periodThreshold), slots(params.periodEntries),
       maxLag(params.periodMax), penalty(params.periodPenalty),
+      pathThreshold(params.pathThreshold), associative(params.pathAssociative),
+      pathIssued(this, "pathIssued", statistics::units::Count::get(),
+                 "Applied load path predictions at commit"),
+      pathCorrect(this, "pathCorrect", statistics::units::Count::get(),
+                  "Correct load path predictions at commit"),
       periodIssued(this, "periodIssued", statistics::units::Count::get(),
                    "Applied period predictions at commit"),
       periodCorrect(this, "periodCorrect", statistics::units::Count::get(),
@@ -34,6 +39,10 @@ IdealConstantLVP::IdealConstantLVP(const Params &params)
       satCounterBits(params.satCounterBits),
       resetConfidence(params.resetConfidence)
 {
+    fatal_if(pathThreshold && (!matches || pathThreshold > 65535),
+             "Invalid path threshold");
+    if (pathThreshold)
+        paths.resize(numThreads * PathSlots);
     fatal_if(penalty && (!matches || penalty > 32767), "Invalid period penalty");
     if (penalty)
         credits.resize(numThreads * CreditSlots);
@@ -47,6 +56,30 @@ IdealConstantLVP::IdealConstantLVP(const Params &params)
             e.streak.resize(maxLag + 1);
         }
     }
+}
+
+static uint64_t
+mixPath(uint64_t x)
+{
+    x ^= x >> 23;
+    x *= 0x9e3779b97f4a7c15ULL;
+    return x ^ (x >> 32);
+}
+
+IdealConstantLVP::PathEntry &
+IdealConstantLVP::pathEntry(uint64_t key, ThreadID tid, bool train)
+{
+    const unsigned ways = associative ? 2 : 1;
+    auto *set = &paths[tid * PathSlots + mixPath(key) % (PathSlots / ways) * ways];
+    if (!associative || (set[0].count && set[0].key == key))
+        return set[0];
+    if (set[1].count && set[1].key == key)
+        return set[1];
+    // Evict the weaker path and age the survivor on allocation.
+    const unsigned victim = set[1].count < set[0].count;
+    if (train && set[1 - victim].count > 1)
+        --set[1 - victim].count;
+    return set[victim];
 }
 
 IdealConstantLVP::Credit &
@@ -74,8 +107,8 @@ void
 IdealConstantLVP::trainPeriod(const VPUpdateInfo &info)
 {
     auto &q = pending[info.tid];
-    fatal_if(q.loads.empty() || q.loads.front().first != info.seqNo ||
-             q.loads.front().second != info.pc,
+    fatal_if(q.loads.empty() || q.loads.front().seq != info.seqNo ||
+             q.loads.front().pc != info.pc,
              "Periodic load retirement mismatch at %#lx sn=%llu", info.pc, info.seqNo);
     q.remove(info.pc);
     q.loads.pop_front();
@@ -137,20 +170,31 @@ IdealConstantLVP::predict(const VPPredictRequest &request)
         // Keep this independent of table replacement and committed history.
         auto &q = pending[request.tid];
         const unsigned ahead = q.counts[request.pc]++;
-        q.loads.emplace_back(request.seqNo, request.pc);
+        q.loads.push_back({request.seqNo, request.pc, q.history});
+        auto &load = q.loads.back();
         const auto &e = periodEntry(request.pc, request.tid);
         if (!candidate.result.speculative && e.pc == request.pc && e.best) {
             const unsigned offset = e.best - ahead % e.best;
             const RegVal value = e.values[(e.next + maxLag - offset) % maxLag];
-            candidate.record = std::make_unique<PeriodRecord>();
-            // Keep the Fetch candidate for training even when we abstain.
-            candidate.record->predictedValue = value;
-            if (penalty) {
-                const auto &c = credit(request.pc, request.tid);
-                if (c.tag != creditTag(request.pc) || c.score < penalty)
-                    return candidate;
+            load.hasPeriod = true;
+            load.periodValue = value;
+            if (!penalty || (credit(request.pc, request.tid).tag == creditTag(request.pc) &&
+                             credit(request.pc, request.tid).score >= penalty)) {
+                candidate.record = std::make_unique<PeriodRecord>();
+                candidate.result = {true, value};
             }
-            candidate.result = {true, value};
+        }
+        if (pathThreshold) {
+            const uint64_t pc = mixPath(request.pc);
+            const uint64_t key = q.history ^ pc;
+            q.history = (q.history << (associative ? 4 : 2)) ^ pc;
+            if (!candidate.result.speculative) {
+                const auto &p = pathEntry(key, request.tid, false);
+                if (p.key == key && p.count >= pathThreshold) {
+                    load.usedPath = true;
+                    candidate.result = {true, p.value};
+                }
+            }
         }
     }
     if (threshold && !candidate.result.speculative) {
@@ -216,12 +260,28 @@ IdealConstantLVP::update(const VPUpdateInfo &updateInfo,
         const VPPredictionRecord *record, const VPFeedback &feedback)
 {
     if (matches) {
-        if (penalty && isPeriod(record)) {
+        const auto &q = pending[updateInfo.tid];
+        fatal_if(q.loads.empty(), "Missing pending load");
+        const auto &load = q.loads.front();
+        if (pathThreshold) {
+            const auto key = load.history ^ mixPath(updateInfo.pc);
+            auto &p = pathEntry(key, updateInfo.tid, true);
+            if (p.key != key || p.value != updateInfo.actualValue)
+                p = {key, updateInfo.actualValue, 1};
+            else if (p.count < (associative ? std::max(4096u, pathThreshold) : pathThreshold))
+                ++p.count;
+            if (load.usedPath && feedback.applied) {
+                ++pathIssued;
+                if (feedback.wouldHaveBeenCorrect)
+                    ++pathCorrect;
+            }
+        }
+        if (penalty && load.hasPeriod) {
             auto &c = credit(updateInfo.pc, updateInfo.tid);
             const auto tag = creditTag(updateInfo.pc);
             if (c.tag != tag)
                 c = {tag, 0};
-            if (record->predictedValue == updateInfo.actualValue)
+            if (load.periodValue == updateInfo.actualValue)
                 c.score = std::min(2 * penalty - 1, c.score + 1);
             else
                 c.score -= std::min(penalty, c.score);
@@ -269,8 +329,9 @@ IdealConstantLVP::squash(ThreadID tid, const uint64_t seq_no)
     if (!matches)
         return;
     auto &q = pending[tid];
-    while (!q.loads.empty() && q.loads.back().first > seq_no) {
-        q.remove(q.loads.back().second);
+    while (!q.loads.empty() && q.loads.back().seq > seq_no) {
+        q.history = q.loads.back().history;
+        q.remove(q.loads.back().pc);
         q.loads.pop_back();
     }
 }

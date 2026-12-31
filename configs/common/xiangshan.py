@@ -999,6 +999,10 @@ def xiangshan_system_init(*, smt=False):
     parser.add_argument("--lvp-period-penalty", type=int, default=0,
                         help="Enable PC credit gating with this miss cost (0 disables)")
     parser.add_argument("--lvp-period-entries", type=int, default=64)
+    parser.add_argument("--lvp-path-associative", action="store_true",
+                        help="Use two ways and 16-load history in the path predictor")
+    parser.add_argument("--lvp-path-threshold", type=int, default=0,
+                        help="Stable observations before predicting per load path")
     parser.add_argument("--lvp-period-max", type=int, default=32)
     parser.add_argument("--lvp-context-threshold", type=int, default=0,
                         help="Enable finite change-only context after N matches (1..512) with Constant LVP")

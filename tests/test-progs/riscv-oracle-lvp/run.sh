@@ -501,3 +501,37 @@ else:
 PY
 done
 echo "Finite period prediction and recovery passed"
+
+# Force Periodic to abstain. Validate both load-path tables and trace accounting.
+for mode in direct associative; do
+    dir="$out/path-$mode"
+    extra=()
+    if [[ $mode == associative ]]; then
+        extra=(--lvp-path-associative)
+    fi
+    "$gem5" --outdir="$dir" --debug-flags=LVPCommit --debug-file=loads.txt \
+        configs/example/kmhv3.py --mem-type=SimpleMemory --enable-difftest \
+        --enable-mem-dedup --difftest-ref-so="$ref" --enable-value-prediction \
+        --lvp-period-threshold=2048 --lvp-path-threshold=32 "${extra[@]}" \
+        --warmup-insts-no-switch=512 --raw-cpt --generic-rv-cpt="$out/context.bin" \
+        --maxinsts=50000 > "$dir.log" 2>&1 || { tail -40 "$dir.log"; exit 1; }
+    grep -q 'because m5_exit instruction encountered' "$dir.log"
+    python3 - "$dir" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+raw = (path / "stats.txt").read_text()
+roi = raw.split("Begin Simulation Statistics")[-1]
+s = {p[0]: p[1] for line in roi.splitlines() if len(p := line.split()) >= 2}
+prefix = "system.cpu.valuePred.predictors."
+assert int(s[prefix + "pathIssued"]) == int(s[prefix + "pathCorrect"]) > 400
+assert int(s[prefix + "periodIssued"]) == 0
+n = sum(map(int, re.findall(r"^system\.cpu\.valuePred\.VPsupported\s+(\d+)", raw, re.M)))
+rows = [line.split() for line in (path / "loads.txt").read_text().splitlines()
+        if re.match(r"^\d+ \d+ ", line)]
+assert len(rows) == n and all(len(r) == 7 and int(r[0]) < int(r[1]) for r in rows)
+PY
+done
+echo "Load path prediction and commit trace accounting passed"
