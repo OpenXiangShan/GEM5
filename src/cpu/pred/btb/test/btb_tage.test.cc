@@ -630,6 +630,110 @@ TEST_F(BTBTAGETest, SamePcUsesThreadTagsOnlyInSharedStorage)
     }
 }
 
+TEST_F(BTBTAGETest, AdaptiveAllocationGeneralizesAndUsesBranchMispredicted)
+{
+    const Addr start = 0x1000;
+    for (unsigned numTables : {4u, 8u}) {
+        BTBTAGE pred(numTables);
+        // All candidate rows contain strong, replaceable non-matches.
+        for (unsigned t = 0; t < pred.tageTable.size(); ++t) {
+            const Addr tag = pred.getTageTag(start, t, 0, 0, 0, 0) ^ 1;
+            for (auto &way : pred.tageTable[t][pred.getTageIndex(start, t)])
+                way = BTBTAGE::TageEntry(tag, 3, start + 4);
+        }
+        auto entry = createBTBEntry(start, true, true, 1);
+        ASSERT_TRUE(predictTAGE(&pred, start, {entry}, history, stagePreds));
+        auto stream = createStream(start, entry, pred.getPredictionMeta());
+
+        // Corrected raw miss (not mispredicted): sampled, not allocated on
+        // the first default-LFSR step.
+        const auto corrected = createPreparedUpdate(stream, entry, false, false);
+        pred.update(PredictionUpdateContext(stream), corrected);
+        EXPECT_EQ(pred.tageStats.allocCorrected, 1u);
+        EXPECT_EQ(pred.tageStats.allocSampled, 0u);
+        EXPECT_EQ(pred.tageStats.updateAllocSuccess, 0u);
+
+        // True misprediction at low pressure installs two entries without
+        // decaying strong victims in remaining tables.
+        const auto mispred = createPreparedUpdate(stream, entry, false, true);
+        pred.update(PredictionUpdateContext(stream), mispred);
+        EXPECT_EQ(pred.tageStats.updateAllocSuccess, 2u);
+        EXPECT_EQ(pred.tageStats.allocMultiple, 1u);
+        unsigned changed = 0;
+        for (unsigned t = 0; t < pred.tageTable.size(); ++t) {
+            for (const auto &way :
+                 pred.tageTable[t][pred.getTageIndex(start, t)]) {
+                changed += way.counter != 3;
+            }
+        }
+        EXPECT_EQ(changed, 2u);
+
+        // High pressure caps installation budget at one entry and lowers
+        // pressure by two on success.
+        pred.allocation[0].pressure = 16;
+        pred.update(PredictionUpdateContext(stream), mispred);
+        EXPECT_EQ(pred.tageStats.updateAllocSuccess, 3u);
+        EXPECT_EQ(pred.tageStats.allocMultiple, 1u);
+        EXPECT_EQ(pred.allocation[0].pressure, 14);
+
+        // Repeated corrected misses eventually trigger LFSR64 sampling.
+        const uint64_t allocsBefore = pred.tageStats.updateAllocSuccess;
+        for (unsigned i = 0; i < 200 && pred.tageStats.allocSampled == 0; ++i) {
+            pred.update(PredictionUpdateContext(stream), corrected);
+        }
+        EXPECT_EQ(pred.tageStats.allocSampled, 1u);
+        EXPECT_GT(pred.tageStats.updateAllocSuccess, allocsBefore);
+    }
+}
+
+TEST_F(BTBTAGETest, AllocationStateFollowsSmtStoragePartitioning)
+{
+    const Addr start = 0x1000;
+    const auto entry = createBTBEntry(start, true, true, 1);
+    const uint64_t initialLfsr = LFSR64().lfsr;
+
+    for (bool partitioned : {true, false}) {
+        BTBTAGE pred(4);
+        pred.setSmtTidPartitioned(partitioned);
+
+        // Block all ways in all tables so a misprediction increases pressure.
+        for (unsigned t = 0; t < pred.tageTable.size(); ++t) {
+            for (ThreadID tid : {0, 1}) {
+                const Addr row = pred.getTageIndex(start, t, 0, tid);
+                const Addr tag = pred.getTageTag(start, t, 0, 0, 0, tid) ^ 1;
+                for (auto &way : pred.tageTable[t][row]) {
+                    way = BTBTAGE::TageEntry(tag, 3, start + 4);
+                    way.useful = true;
+                }
+            }
+        }
+
+        for (auto &stage : stagePreds) {
+            stage.tid = 1;
+        }
+        ASSERT_TRUE(predictTAGE(&pred, start, {entry}, history, stagePreds));
+        auto stream1 = createStream(start, entry, pred.getPredictionMeta(1));
+        stream1.tid = 1;
+
+        pred.update(PredictionUpdateContext(stream1),
+                    createPreparedUpdate(stream1, entry, false, false));
+        pred.update(PredictionUpdateContext(stream1),
+                    createPreparedUpdate(stream1, entry, false, true));
+
+        if (partitioned) {
+            EXPECT_EQ(pred.allocation[0].pressure, 0);
+            EXPECT_EQ(pred.allocation[0].sampleLfsr.lfsr, initialLfsr);
+            EXPECT_EQ(pred.allocation[1].pressure, 4);
+            EXPECT_NE(pred.allocation[1].sampleLfsr.lfsr, initialLfsr);
+        } else {
+            EXPECT_EQ(pred.allocation[0].pressure, 4);
+            EXPECT_NE(pred.allocation[0].sampleLfsr.lfsr, initialLfsr);
+            EXPECT_EQ(pred.allocation[1].pressure, 0);
+            EXPECT_EQ(pred.allocation[1].sampleLfsr.lfsr, initialLfsr);
+        }
+    }
+}
+
 // Test basic prediction functionality
 TEST_F(BTBTAGETest, BasicPrediction) {
     // Create a conditional branch entry biased towards taken
