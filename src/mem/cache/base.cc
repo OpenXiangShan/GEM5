@@ -4053,6 +4053,10 @@ BaseCache::CacheReqPacketQueue::sendDeferredPacket()
     // from the MSHR queue or write queue
     assert(deferredPacketReadyTime() == MaxTick);
 
+    // A pending prefetch wakeup may fire after switching to Atomic.
+    if (!cache.system->isTimingMode())
+        return;
+
     // check for request packets (requests & writebacks)
     QueueEntry* entry = cache.getNextQueueEntry();
 
