@@ -269,8 +269,7 @@ Fault
     fault = initiateMemRead(xc, EA, new_mem_size, memAccessFlags,
                                   byte_enable);
 
-    %(vfof_set_code)s;
-    %(vfof_zero_idx_check_code)s;
+    %(vfof_fault_code)s
 
     return fault;
 }
@@ -318,18 +317,10 @@ Fault
     uint32_t elem_num_per_vreg = VLEN / eew_;
     uint32_t eewb = eew_ / 8;
     uint32_t mem_size = %(calc_memsize_code)s;
+    %(vfof_adjust_mem_size_code)s
     mem_size = vm_zero ? 0 : mem_size;
 
-    // For a fault-only-first load, the completion packet represents only
-    // the successfully translated prefix of this micro-op. A null packet
-    // means this micro-op completed zero elements after an earlier element
-    // of the architectural instruction had already succeeded.
-    %(vfof_adjust_mem_size_code)s
-
     if (pkt) {
-        // A VLEFF partial fault may return a packet representing the full
-        // split request, while only the prefix before the fault is valid
-        // architecturally.  Copy exactly the successful prefix.
         assert(mem_size <= pkt->getSize());
         memcpy(Mem.as<uint8_t>(), pkt->getPtr<uint8_t>(), mem_size);
     } else {
@@ -397,7 +388,6 @@ class %(class_name)s : public %(base_class)s
 private:
     RegId srcRegIdxArr[8];
     RegId destRegIdxArr[2];
-    std::unique_ptr<size_t> fault_elem_idx;
 public:
     %(class_name)s(ExtMachInst _machInst, uint8_t _microIdx, VectorMicroInfo& _vmi)
     : %(base_class)s("%(mnemonic)s", _machInst, %(op_class)s, _microIdx)
@@ -414,8 +404,6 @@ public:
         SET_VL_SRC();
         SET_OLDDST_SRC();
         SET_VM_SRC();
-
-        fault_elem_idx = std::make_unique<size_t>(0);
     }
 
     Fault execute(ExecContext *, Trace::InstRecord *) const override;
@@ -448,21 +436,13 @@ Fault
     const std::vector<bool> byte_enable(mem_size, true);
     Fault fault = xc->readMem(EA, Mem.as<uint8_t>(), mem_size, memAccessFlags,
                               byte_enable);
-    if (mem_size > 0) {
-        %(vfof_set_code)s;
-        %(vfof_zero_idx_check_code)s;
-        %(vfof_get_code)s;
+    %(vfof_fault_code)s
+    %(vfof_get_code)s
 
-        size_t elem_num_per_vreg = VLEN / width_EEW(machInst.width);
-
-        size_t ei;
-        for (size_t i = 0; i < std::min(elem_num_per_vreg, *fault_elem_idx); i++) {
-            ei = i + elem_num_per_vreg * microIdx;
-            %(memacc_code)s;
-        }
-    } else {
-        %(vfof_get_code)s;
-        assert(fault == NoFault);
+    size_t ei;
+    for (size_t i = 0; i < completed_elems; i++) {
+        ei = i + elem_num_per_vreg * microIdx;
+        %(memacc_code)s;
     }
 
     %(op_wb)s;

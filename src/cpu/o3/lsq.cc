@@ -4121,6 +4121,13 @@ LSQ::SplitDataRequest::buildPackets()
                   _inst->getHtmTransactionUid());
             }
         }
+        if (isLoad() && isPartialFault()) {
+            // Only fragments before the first fault have packets. Keep
+            // the original request intact but expose only the translated
+            // prefix to completeAcc, including after cache retries.
+            assert(_packets.size() < _reqs.size());
+            _mainPacket->setSize(getVaddr(_packets.size()) - base_address);
+        }
     }
     assert(_packets.size() > 0);
 }
