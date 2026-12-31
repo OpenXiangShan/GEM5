@@ -132,7 +132,7 @@ AddOption('--with-lto', action='store_true',
 AddOption('--march', action='store', default=None,
           help='Target CPU architecture for -march= (e.g. native, znver2, znver3)')
 AddOption('--native-opt', action='store_true',
-          help='Enable host-native performance flags (-march=native -mtune=native -fno-plt -fomit-frame-pointer)')
+          help='Optimize for the host CPU or the CPU selected by --march')
 AddOption('--verbose', action='store_true',
           help='Print full tool command lines')
 AddOption('--without-python', action='store_true',
@@ -153,8 +153,6 @@ AddOption('--pprof', action='store_true',
           help='Enable support for the pprof profiler')
 AddOption('--pgo-prof', action='store_true',
           help='Enable pgo profiling generation')
-AddOption('--pgo-dir', action='store', default=None,
-          help='Directory for generated PGO profile files (used with --pgo-prof)')
 AddOption('--pgo-use', action='store', default=None,
           help='Use pgo profiling results')
 AddOption('--unit-test', action='store_true',
@@ -176,6 +174,9 @@ from gem5_scons.builders import ConfigFile, AddLocalRPATH, SwitchingHeaders
 from gem5_scons.builders import Blob
 from gem5_scons.sources import TagImpliesTool
 from gem5_scons.util import compareVersions, readCommand
+
+if GetOption('pgo_prof') and GetOption('pgo_use') is not None:
+    error('--pgo-prof and --pgo-use are mutually exclusive')
 
 # Disable warnings when targets can be built with multiple environments but
 # with the same actions. This can happen intentionally if, for instance, a
@@ -294,8 +295,6 @@ main.Prepend(CPPPATH=Dir('include'))
 # Initialize the Link-Time Optimization (LTO) flags
 main['LTO_CCFLAGS'] = []
 main['LTO_LINKFLAGS'] = []
-main['NATIVE_OPT_CCFLAGS'] = []
-main['NATIVE_OPT_LINKFLAGS'] = []
 
 # According to the readme, tcmalloc works best if the compiler doesn't
 # assume that we're using the builtin malloc and friends. These flags
@@ -540,27 +539,10 @@ for variant_path in variant_paths:
         with gem5_scons.Configure(env) as conf:
             conf.CheckCxxFlag('-Wno-c99-designator')
             conf.CheckCxxFlag('-Wno-defaulted-function-deleted')
-            for flag in (
-                '-Wno-error=unqualified-std-cast-call',
-                '-Wno-error=deprecated-literal-operator',
-                '-Wno-error=nontrivial-memcall',
-                '-Wno-error=enum-constexpr-conversion',
-                '-Wno-error=vla-cxx-extension',
-                '-Wno-error=single-bit-bitfield-constant-conversion',
-                '-Wno-error=unused-but-set-variable',
-                '-Wno-error=unused-but-set-parameter',
-                '-Wno-error=nan-infinity-disabled',
-                '-Wno-error=missing-template-arg-list-after-template-kw',
-                '-Wno-error=c++20-extensions',
-                '-Wno-error=gnu-offsetof-extensions',
-            ):
-                conf.CheckCxxFlag(flag)
             if GetOption('pgo_use') is not None:
                 for flag in (
                     '-Wno-profile-instr-unprofiled',
                     '-Wno-profile-instr-out-of-date',
-                    '-Wno-error=profile-instr-unprofiled',
-                    '-Wno-error=profile-instr-out-of-date',
                     '-Wno-error=backend-plugin',
                 ):
                     conf.CheckCxxFlag(flag)
@@ -591,17 +573,6 @@ for variant_path in variant_paths:
                          if 'PKG_CONFIG_PATH' in env['ENV'] and
                          env['ENV']['PKG_CONFIG_PATH'] else '')
                     break
-
-    march = GetOption('march')
-    if GetOption('native_opt'):
-        native_cc = [f'-march={march or "native"}', f'-mtune={march or "native"}',
-                     '-fno-plt', '-fomit-frame-pointer']
-        native_ld = [f'-march={march or "native"}', f'-mtune={march or "native"}']
-        env['NATIVE_OPT_CCFLAGS'] = native_cc
-        env['NATIVE_OPT_LINKFLAGS'] = native_ld
-    elif march:
-        env['NATIVE_OPT_CCFLAGS'] = [f'-march={march}', f'-mtune={march}']
-        env['NATIVE_OPT_LINKFLAGS'] = [f'-march={march}', f'-mtune={march}']
 
     # Add sanitizers flags
     sanitizers=[]

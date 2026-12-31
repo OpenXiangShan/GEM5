@@ -685,19 +685,8 @@ if env['GCC']:
     # opt and fast share the same cc flags, also add the optimization to the
     # linkflags as LTO defers the optimization to link time
     for target in ['opt', 'fast']:
-        envs[target].Append(CCFLAGS=['-O3', '${LTO_CCFLAGS}', '${NATIVE_OPT_CCFLAGS}'])
-        envs[target].Append(LINKFLAGS=['-O3', '${LTO_LINKFLAGS}', '${NATIVE_OPT_LINKFLAGS}'])
-        if GetOption('pgo_prof'):
-            pgo_flag = (f'-fprofile-generate={GetOption("pgo_dir")}'
-                        if GetOption('pgo_dir') else '-fprofile-generate')
-            envs[target].Append(CCFLAGS=[pgo_flag], LINKFLAGS=[pgo_flag])
-        elif GetOption('pgo_use') is not None:
-            pgo_flag = f'-fprofile-use={GetOption("pgo_use")}'
-            envs[target].Append(
-                CCFLAGS=[pgo_flag, '-fprofile-correction',
-                         '-Wno-error=missing-profile',
-                         '-Wno-error=coverage-mismatch'],
-                LINKFLAGS=[pgo_flag, '-fprofile-correction'])
+        envs[target].Append(CCFLAGS=['-O3', '${LTO_CCFLAGS}'])
+        envs[target].Append(LINKFLAGS=['-O3', '${LTO_LINKFLAGS}'])
 
 elif env['CLANG']:
     envs['debug'].Append(CCFLAGS=['-g', '-O0'])
@@ -714,28 +703,51 @@ elif env['CLANG']:
             ])
     else:
         for target in ['opt', 'fast']:
-            envs[target].Append(CCFLAGS=['-O3', '${LTO_CCFLAGS}', '${NATIVE_OPT_CCFLAGS}'])
-            envs[target].Append(LINKFLAGS=['-O3', '${LTO_LINKFLAGS}', '${NATIVE_OPT_LINKFLAGS}'])
-
-    for target in ['opt', 'fast']:
-        if GetOption('pgo_prof'):
-            pgo_flag = (f'-fprofile-generate={GetOption("pgo_dir")}'
-                        if GetOption('pgo_dir') else '-fprofile-generate')
-            envs[target].Append(CCFLAGS=[pgo_flag])
-            envs[target].Append(LINKFLAGS=[pgo_flag])
-        elif GetOption('pgo_use') is not None:
-            pgo_flag = f'-fprofile-use={GetOption("pgo_use")}'
-            envs[target].Append(CCFLAGS=[
-                pgo_flag,
-                '-fsplit-machine-functions',
-                '-mllvm', '-enable-ext-tsp-block-placement=true',
-            ])
-            envs[target].Append(LINKFLAGS=[
-                pgo_flag,
-                '-fsplit-machine-functions',
-            ])
+            envs[target].Append(CCFLAGS=['-O3', '${LTO_CCFLAGS}'])
+            envs[target].Append(LINKFLAGS=['-O3', '${LTO_LINKFLAGS}'])
 else:
     error('Unknown compiler, please fix compiler options')
+
+march = GetOption('march')
+if GetOption('native_opt') and not march:
+    march = 'native'
+
+profile = GetOption('pgo_use')
+if (GetOption('pgo_prof') or profile is not None) and not env['CLANG']:
+    error('PGO requires Clang')
+if profile is not None:
+    profile = os.path.join(Dir('#').abspath, profile)
+    if os.path.isdir(profile):
+        profile = os.path.join(profile, 'default.profdata')
+    if not os.path.isfile(profile):
+        error(f'PGO profile not found: {profile}')
+    # Sign compile and link actions by content, independent of snapshot
+    # paths and timestamps preserved when replacing a cached profile.
+    pgo_flag = SCons.Subst.SpecialAttrWrapper(
+        f'-fprofile-use={profile}',
+        f'-fprofile-use={File(profile).get_content_hash()}')
+
+for target in ['opt', 'fast']:
+    opt = envs[target]
+    if march:
+        arch = [f'-march={march}']
+        if march == 'native':
+            arch.append('-mtune=native')
+        opt.Append(CCFLAGS=arch, LINKFLAGS=arch)
+    if GetOption('native_opt'):
+        opt.Append(CCFLAGS=['-fno-plt', '-fomit-frame-pointer'])
+
+    if GetOption('pgo_prof'):
+        opt.Append(CCFLAGS=['-fprofile-generate'],
+                   LINKFLAGS=['-fprofile-generate'])
+    elif profile is not None:
+        flags = [pgo_flag, '-fsplit-machine-functions']
+        opt.Append(CCFLAGS=flags, LINKFLAGS=flags)
+        placement = '-enable-ext-tsp-block-placement=true'
+        if GetOption('with_lto'):
+            opt.Append(LINKFLAGS=[f'-Wl,-plugin-opt={placement}'])
+        else:
+            opt.Append(CCFLAGS=['-mllvm', placement])
 
 
 # To speed things up, we only instantiate the build environments we need. We

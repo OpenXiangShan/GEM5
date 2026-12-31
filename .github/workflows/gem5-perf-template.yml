@@ -121,7 +121,7 @@ jobs:
       - name: Build GEM5 fast
         env:
           GEM5_PGO_MODE: ${{ inputs.refresh_pgo_profile && 'refresh' || 'use-cache' }}
-          GEM5_PGO_PROFDATA: /nfs/home/share/gem5_ci/performance_data/pgo-cache/${{ github.repository_id }}/gem5_single.profdata
+          GEM5_PGO_CACHE_DIR: /nfs/home/share/gem5_ci/performance_data/pgo-cache/${{ github.repository_id }}
         run: |
           export GEM5_HOME="$PWD"
           GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py normal)"
