@@ -1480,6 +1480,14 @@ BaseCache::recvAtomic(PacketPtr pkt)
     PacketList writebacks;
     bool satisfied = access(pkt, blk, lat, writebacks);
 
+    // Atomic hits have no later timing hit callback to drop an
+    // exclusive copy after transferring ownership to the upper cache.
+    if (satisfied && blk && blk->needInvalidate()) {
+        if (blk->wasPrefetched())
+            blk->clearPrefetched();
+        invalidateBlock(blk);
+    }
+
     if (pkt->isClean() && blk && blk->isSet(CacheBlk::DirtyBit)) {
         // A cache clean opearation is looking for a dirty
         // block. If a dirty block is encountered a WriteClean
