@@ -981,6 +981,13 @@ void
 Fetch::drainResume()
 {
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        if (dbpbtb->drainStalled(tid)) {
+            dbpbtb->setDrainStall(tid, false);
+            if (cpu->getContext(tid)->status() == gem5::ThreadContext::Active &&
+                !cpu->isWaitingForInterrupt(tid)) {
+                setThreadStatus(tid, Running);
+            }
+        }
         icachePrefetchNeedsResync[tid] = true;
     }
 }
@@ -1035,6 +1042,7 @@ Fetch::takeOverFrom()
 void
 Fetch::drainStall(ThreadID tid)
 {
+    dbpbtb->setDrainStall(tid, true);
 }
 
 void
@@ -2142,9 +2150,14 @@ Fetch::checkSignalsAndUpdate(ThreadID tid)
     // Check squash signals from commit.
     bool commitSquashed = handleCommitSignals(tid);
 
+    // Consume the final commit squash before declaring fetch idle.
     if (commitSquashed) {
+        if (dbpbtb->drainStalled(tid))
+            setThreadStatus(tid, Idle);
         return true;
     }
+    if (dbpbtb->drainStalled(tid) && fetchStatus[tid] == Idle)
+        return false;
 
     if (handleDecodeSquash(tid)) {
         return true;

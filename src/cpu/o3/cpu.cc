@@ -1134,7 +1134,10 @@ CPU::drain()
             }
         }
 
-        wakeCPU();
+        // A second drain pass may find new work after tryDrain()
+        // descheduled the tick while the activity recorder was active.
+        if (!tickEvent.scheduled())
+            schedule(tickEvent, nextCycle());
         activityRec.activity();
 
         DPRINTF(Drain, "CPU not drained\n");
@@ -1172,8 +1175,16 @@ CPU::tryDrain()
     // A Matrix command may write a register after draining starts.
     checkMatrixDrain();
 #endif
-    if (!isCpuDrained())
+    // Store buffer eviction otherwise depends on pressure or timeout
+    // once fetch has stopped. Wait for the normal writeback responses.
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        iew.flushStores(tid);
+
+    if (!isCpuDrained()) {
+        if (!tickEvent.scheduled())
+            schedule(tickEvent, clockEdge(Cycles(1)));
         return false;
+    }
 
     if (tickEvent.scheduled())
         deschedule(tickEvent);

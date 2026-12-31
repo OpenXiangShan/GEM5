@@ -632,6 +632,9 @@ Commit::drainResume()
 {
     drainPending = false;
     drainImminent = false;
+    // Time spent on another CPU is not a commit stall.
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        lastCommitCycle[tid] = cpu->curCycle();
 }
 
 void

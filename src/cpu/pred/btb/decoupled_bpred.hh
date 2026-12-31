@@ -159,6 +159,7 @@ class DecoupledBPUWithBTB : public BPredUnit
         bool nextPredictionAfterSquash{false};
         bool blockPredictionPending{false};
         bool redirectPending{false};
+        bool drainStalled{false};
     } threads[MaxThreads];
 
     std::vector<HistoryManager> historyManagers;
@@ -631,6 +632,11 @@ class DecoupledBPUWithBTB : public BPredUnit
     void notifyResolveFailure(ThreadID tid);
     void blockPredictionOnce(ThreadID tid);
     void setRedirectPending(ThreadID tid, bool pending);
+    void setDrainStall(ThreadID tid, bool stalled)
+    {
+        threads[tid].drainStalled = stalled;
+    }
+    bool drainStalled(ThreadID tid) const { return threads[tid].drainStalled; }
 
     /**
      * @brief Types of control flow instructions for misprediction tracking

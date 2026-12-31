@@ -263,7 +263,7 @@ DecoupledBPUWithBTB::canStartPrediction(ThreadID tid) const
     const auto &thread = threads[tid];
     return isThreadActive(tid) &&
            !thread.squashing &&
-           !thread.redirectPending &&
+           !thread.drainStalled && !thread.redirectPending &&
            !thread.validprediction &&
            !ftqFull(tid);
 }
@@ -1367,6 +1367,15 @@ DecoupledBPUWithBTB::resetPC(Addr new_pc)
 void
 DecoupledBPUWithBTB::resetPC(ThreadID tid, Addr new_pc)
 {
+    // Discard the old instruction stream on CPU takeover. Keep trained tables.
+    ftq.clear(tid);
+    clearPreds(tid);
+    threads[tid].validprediction = false;
+    threads[tid].blockPredictionPending = false;
+    threads[tid].numOverrideBubbles = 0;
+    // Keep the initial dry run at startup, but discard a final drain squash.
+    if (threads[tid].drainStalled)
+        threads[tid].squashing = false;
     threads[tid].s0PC = new_pc;
     threads[tid].redirectPending = false;
 }
