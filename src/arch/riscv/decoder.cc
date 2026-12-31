@@ -96,8 +96,22 @@ Decoder::moreBytes(const PCStateBase &pc, Addr fetchPC)
     DPRINTF(Decode, "Requesting bytes 0x%08x from address %#x\n", inst,
         fetchPC);
 
-    // We assume fetchPC is always the actual instruction address,
-    // so we can directly work with the instruction
+    // O3 supplies a complete instruction at its PC. Simple CPUs supply
+    // aligned words and advance fetchOffset when decode() needs more.
+    if (fetchPC != pc.instAddr()) {
+        if (fetchPC + 2 == pc.instAddr()) {
+            inst >>= 16;
+            if (!compressed(inst)) {
+                emi.instBits = inst;
+                instDone = false;
+                outOfBytes = true;
+                return;
+            }
+        } else {
+            assert(fetchPC == pc.instAddr() + 2);
+            inst = (inst << 16) | emi.instBits;
+        }
+    }
     emi.instBits = inst;
 
     // For compressed instruction, we only need the lower 16 bits
@@ -107,7 +121,7 @@ Decoder::moreBytes(const PCStateBase &pc, Addr fetchPC)
     }
 
     // For any instruction (compressed or not), we've received enough data
-    instDone = true;    // decoder->instReady() is always true
+    instDone = true;
 
     // For 32-bit instructions, we still need all 4 bytes
     // For 16-bit instructions, we already have enough bytes
