@@ -82,10 +82,12 @@ class OracleNemu final : public NemuProxy
 };
 
 OracleLVP::OracleLVP(const Params &p)
-    : VPUnit(p), source(p.periodSource), sampleOnly(p.sample),
+    : VPUnit(p), source(p.periodSource), passThrough(p.passThrough),
+      sampleOnly(p.sample),
       lastValueOnly(p.classes == "last_value"),
       oracleStats(this)
 {
+    fatal_if(passThrough && !source, "Shadow control needs a real predictor");
     fatal_if(source && (sampleOnly || !p.classes.empty()),
              "Periodic filtering cannot be mixed with Oracle classes or sampling");
     fatal_if(sampleOnly && !p.classes.empty(), "Sampling cannot issue Oracle values");
@@ -123,7 +125,7 @@ OracleLVP::predict(const valuepred::VPPredictRequest &request)
     if (!source)
         return {};
     auto candidate = source->predict(request);
-    if (source->isPeriod(candidate.record.get())) {
+    if (!passThrough && source->isPeriod(candidate.record.get())) {
         // Default to abstaining on wrong paths, MMIO and excluded loads.
         candidate.result.speculative = false;
         candidate.record->offeredPrediction = false;
@@ -294,7 +296,8 @@ OracleLVP::step(const DynInstPtr &inst, InstSeqNum seq)
         fatal_if(!isScalarLoad(inst), "OracleLVP replay changed at PC %#lx", pc);
         if (source) {
             auto *record = inst->vpRecord.get();
-            if (source->isPeriod(record) && record->predictedValue == entry.value) {
+            if (!passThrough && source->isPeriod(record) &&
+                record->predictedValue == entry.value) {
                 inst->vpResult.speculative = true;
                 record->offeredPrediction = true;
                 ++oracleStats.issued;
@@ -433,7 +436,7 @@ OracleLVP::update(const valuepred::VPUpdateInfo &info,
                   const valuepred::VPFeedback &feedback)
 {
     if (source) {
-        fatal_if(source->isPeriod(record) && feedback.applied &&
+        fatal_if(!passThrough && source->isPeriod(record) && feedback.applied &&
                  (info.isMisprediction || info.actualValue != feedback.predictedValue),
                  "Filtered period mismatch at PC %#lx", info.pc);
         source->update(info, record, feedback);

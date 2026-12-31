@@ -459,13 +459,16 @@ print("Shared period passed with phase alignment and pattern break")
 PY
 
 # Verify phase advancement across overlapping loads and real misprediction recovery.
-for mode in 32 512 filtered credit; do
+for mode in 32 512 filtered credit shadow; do
     dir="$out/period-$mode"
     threshold=$mode
     extra=()
     if [[ $mode == filtered ]]; then
         threshold=32
         extra=(--lvp-period-perfect)
+    elif [[ $mode == shadow ]]; then
+        threshold=32
+        extra=(--lvp-period-shadow)
     elif [[ $mode == credit ]]; then
         threshold=32
         extra=(--lvp-period-penalty=128)
@@ -483,11 +486,11 @@ import sys
 
 roi = Path(sys.argv[1]).read_text().split("Begin Simulation Statistics")[-1]
 s = {p[0]: p[1] for line in roi.splitlines() if len(p := line.split()) >= 2}
-child = "periodSource" if sys.argv[2] == "filtered" else "predictors"
+child = "periodSource" if sys.argv[2] in ("filtered", "shadow") else "predictors"
 n, h = (int(s[f"system.cpu.valuePred.{child}." + k])
         for k in ("periodIssued", "periodCorrect"))
 flush = int(s["system.cpu.commit.squashDueToValuePrediction"])
-if sys.argv[2] == "32":
+if sys.argv[2] in ("32", "shadow"):
     assert n > 1700 and n - h == flush == 1
 elif sys.argv[2] == "filtered":
     assert n == h > 1700 and flush == 0

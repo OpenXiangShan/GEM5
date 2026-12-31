@@ -182,3 +182,7 @@ credit entries per thread. At Commit, each correct periodic candidate earns
 one credit, each wrong one loses P, with saturation in [0, 2P-1]. Fetch
 requires at least P credits. Suppressed candidates train too. Zero disables
 the gate. Credit storage and lookup are modeled without extra timing.
+
+For a matched timing control use `--lvp-period-shadow` instead of
+`--lvp-period-perfect`. This runs the same shadow and keeps all original
+predictions. Threshold zero gives a Constant-only shadow baseline.

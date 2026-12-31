@@ -54,6 +54,7 @@ class OracleLVP final : public valuepred::VPUnit
 
   private:
     valuepred::IdealConstantLVP *const source;
+    const bool passThrough;
     const bool sampleOnly;
     const bool lastValueOnly;
     std::unordered_map<Addr, RegVal> lastCommitted;

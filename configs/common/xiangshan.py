@@ -992,6 +992,8 @@ def xiangshan_system_init(*, smt=False):
     Options.addXiangshanTraceOptions(parser)
     parser.add_argument("--lvp-period-threshold", type=int, default=0,
                         help="Enable shared periods after N consecutive matches (0 disables)")
+    parser.add_argument("--lvp-period-shadow", action="store_true",
+                        help="Run the same shadow REF without filtering predictions")
     parser.add_argument("--lvp-period-perfect", action="store_true",
                         help="Use a shadow REF to reject wrong periodic candidates")
     parser.add_argument("--lvp-period-penalty", type=int, default=0,

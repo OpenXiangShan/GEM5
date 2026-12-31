@@ -169,12 +169,17 @@ def setKmhV3Params(args, system, *, scheduler_cls=KMHV3Scheduler):
             m5.util.fatal("Period Oracle needs positive matches and maximum lag 2..128")
         if periodic or stride or classes in ("perfect_stride", "perfect_context", "context_change"):
             deferred = bool(args.warmup_insts_no_switch and args.warmup_insts_no_switch > 0)
-        if getattr(args, "lvp_period_perfect", False):
-            if (not period or args.num_cpus != 1 or args.smt or args.enable_spmt or
+        shadow = getattr(args, "lvp_period_shadow", False)
+        perfect = getattr(args, "lvp_period_perfect", False)
+        if shadow or perfect:
+            if ((shadow and perfect) or (perfect and not period) or
+                    not args.enable_value_prediction or threshold or penalty):
+                m5.util.fatal("Choose one shadow mode with Constant or finite Periodic")
+            if (args.num_cpus != 1 or args.smt or args.enable_spmt or
                     args.enable_h_gcpt or not args.enable_difftest or args.oracle_lvp or
                     args.oracle_lvp_sample):
-                m5.util.fatal("Periodic filtering requires real Periodic and single-hart DiffTest")
-            cpu.valuePred = OracleLVP(periodSource=IdealConstantLVP(
+                m5.util.fatal("Shadow execution requires single-hart DiffTest")
+            cpu.valuePred = OracleLVP(passThrough=shadow, periodSource=IdealConstantLVP(
                 periodThreshold=period, periodEntries=entries, periodMax=max_lag))
         elif getattr(args, "oracle_lvp_sample", False):
             if (args.num_cpus != 1 or args.smt or args.enable_spmt or

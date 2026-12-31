@@ -9,6 +9,7 @@ class OracleLVP(ValuePredictor):
     cxx_class = "gem5::o3::OracleLVP"
     cxx_header = "cpu/o3/oracle_lvp.hh"
     abstract = False
+    passThrough = Param.Bool(False, "Run shadow REF without filtering candidates")
     periodSource = Param.IdealConstantLVP(NULL, "Filter only finite periodic candidates")
     sample = Param.Bool(False, "Measure load patterns without a shadow REF")
     windowSize = Param.Unsigned(128, "Committed values per sampled PC")
