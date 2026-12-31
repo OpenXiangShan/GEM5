@@ -388,7 +388,7 @@ class TLB : public BaseTLB
     TlbEntry *lookupBackPre(Addr vpn, uint64_t asid, bool hidden);
     bool autoOpenNextline();
     TlbEntry *lookupL2TLB(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden, int f_level, bool sign_used,
-                          uint8_t translateMode);
+        uint8_t translateMode, std::array<PTE, l2tlbLineSize> *l0_ptes = nullptr);
 
     void setOldPriv(ThreadContext *tc);
     void useNewPriv(ThreadContext *tc);
