@@ -335,17 +335,6 @@ Cache::handleTimingReqHit(PacketPtr pkt, CacheBlk *blk, Tick request_time, bool 
     // lookup
     assert(!pkt->req->isUncacheable());
 
-    // A dirty writeback can install the line before the L2 prefetch
-    // issues. Release the prefetch-only MSHR before another eviction.
-    if (level() == 2 && pkt->cmd == MemCmd::WritebackDirty &&
-        mshrQueue.havePending()) {
-        MSHR *mshr = mshrQueue.findMatch(pkt->getAddr(), pkt->isSecure());
-        if (mshr && !mshr->inService && mshr->hasFromPref() &&
-            mshr->getNumTargets() == 1) {
-            squashPrefetch(mshr);
-        }
-    }
-
     BaseCache::handleTimingReqHit(pkt, blk, request_time, first_acc_after_pf);
 }
 
@@ -549,6 +538,17 @@ Cache::recvTimingReq(PacketPtr pkt)
         // section above to ensure all other copies in the system are
         // invalidated
         return;
+    }
+
+    // A dirty writeback supersedes an unsent prefetch, even if
+    // the cache cannot allocate a block for the writeback.
+    if (level() == 2 && pkt->cmd == MemCmd::WritebackDirty &&
+        mshrQueue.havePending()) {
+        MSHR *mshr = mshrQueue.findMatch(pkt->getAddr(), pkt->isSecure());
+        if (mshr && !mshr->inService && mshr->hasFromPref() &&
+            mshr->getNumTargets() == 1) {
+            squashPrefetch(mshr);
+        }
     }
 
     BaseCache::recvTimingReq(pkt);
