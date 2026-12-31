@@ -399,6 +399,7 @@ class TraceInstruction
 
     /** Instruction size in bytes (e.g., 2 for compressed, 4 for standard) */
     uint8_t instSizeBytes;
+    uint8_t storeAddrSrcCount = 0;
 
     /** Raw instruction encoding carried by the trace itself (when
      *  available). Some formats (e.g., TRACERTL/NEMU) record the real
@@ -469,6 +470,7 @@ class TraceInstruction
     uint8_t getPiece() const { return piece; }
     bool isValid() const { return valid; }
     uint8_t getInstSizeBytes() const { return instSizeBytes; }
+    uint8_t getStoreAddrSrcCount() const { return storeAddrSrcCount; }
 
     // Additional getters for O3CPU
     bool getHasImmediateOperand() const { return hasImmediateOperand; }
@@ -554,6 +556,7 @@ class TraceInstruction
     void setSeqNum(uint64_t _seqNum) { seqNum = _seqNum; }
     void setPiece(uint8_t _piece) { piece = _piece; }
     void setInstSizeBytes(uint8_t size) { instSizeBytes = size; }
+    void setStoreAddrSrcCount(uint8_t count) { storeAddrSrcCount = count; }
     void setValid(bool _valid) { valid = _valid; }
 
     Addr getFallThroughPC() const { return pc + instSizeBytes; }
@@ -602,6 +605,7 @@ class TraceInstruction
         hasImmediateOperand = false;
         immediateValue = 0;
         instSizeBytes = 4;
+        storeAddrSrcCount = 0;
         instBits = 0;
         hasInstBits = false;
         valid = false;

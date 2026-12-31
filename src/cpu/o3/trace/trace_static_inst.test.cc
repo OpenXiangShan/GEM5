@@ -192,6 +192,87 @@ TEST(TraceStaticInst, PreservesMemSizeAndClampsToVlenb)
               TraceStaticInst::DEFAULT_MEM_ACCESS_BYTES);
 }
 
+TEST(TraceStaticInst, SplitsStoresUsingMappedAddressPrefix)
+{
+    TraceInstruction cbp(0x100, TraceInstruction::InstType::STORE);
+    cbp.setRegAbi(TraceInstruction::RegAbi::CBP2025);
+    cbp.setStoreAddrSrcCount(1);
+    cbp.addStoreAddress(0x2000, 16);
+    cbp.addRawSrcReg(31);
+    cbp.addRawSrcReg(32);
+    cbp.addRawSrcReg(33);
+    cbp.addRawDstReg(31); // base-update store writes back SP on STA.
+    auto cbp_key = TraceStaticInst::buildKey(cbp);
+    TraceStaticInst cbp_inst(cbp_key);
+    EXPECT_EQ(cbp_key.storeAddrSrcs, 1u);
+    EXPECT_TRUE(cbp_inst.isSplitStoreAddr());
+    EXPECT_EQ(cbp_inst.splitStoreAddrSrcCount(), 1u);
+    EXPECT_EQ(cbp_inst.splitStoreDataBytes(), 16u);
+    EXPECT_EQ(cbp_inst.opClass(), gem5::FloatMemWriteOp);
+    EXPECT_EQ(cbp_inst.numDestRegs(), 1);
+
+    TraceInstruction indexed_ok(0x102, TraceInstruction::InstType::STORE);
+    indexed_ok.setRegAbi(TraceInstruction::RegAbi::CBP2025);
+    indexed_ok.setStoreAddrSrcCount(2);
+    indexed_ok.addStoreAddress(0x2010, 4);
+    indexed_ok.addRawSrcReg(3);
+    indexed_ok.addRawSrcReg(1);
+    indexed_ok.addRawSrcReg(0); // AArch64 X0 -> VecRegClass(0) as store data.
+    auto indexed_ok_key = TraceStaticInst::buildKey(indexed_ok);
+    TraceStaticInst indexed_ok_inst(indexed_ok_key);
+    EXPECT_EQ(indexed_ok_key.storeAddrSrcs, 2u);
+    EXPECT_TRUE(indexed_ok_inst.isSplitStoreAddr());
+    EXPECT_EQ(indexed_ok_inst.splitStoreAddrSrcCount(), 2u);
+    EXPECT_EQ(indexed_ok_inst.splitStoreDataBytes(), 4u);
+    EXPECT_EQ(indexed_ok_inst.srcRegIdx(2), RegId(VecRegClass, 0));
+
+    TraceInstruction indexed(0x104, TraceInstruction::InstType::STORE);
+    indexed.setRegAbi(TraceInstruction::RegAbi::CBP2025);
+    indexed.setStoreAddrSrcCount(2);
+    indexed.addRawSrcReg(31);
+    indexed.addRawSrcReg(65); // XZR is skipped inside the address prefix.
+    indexed.addRawSrcReg(2);
+    auto indexed_key = TraceStaticInst::buildKey(indexed);
+    TraceStaticInst indexed_inst(indexed_key);
+    EXPECT_EQ(indexed_key.storeAddrSrcs, 1u);
+    EXPECT_EQ(indexed_inst.numSrcRegs(), 2u);
+    EXPECT_EQ(indexed_inst.srcRegIdx(1), RegId(IntRegClass, 2));
+    EXPECT_TRUE(indexed_inst.isSplitStoreAddr());
+
+    // Legacy fallback path must also count only mapped address sources.
+    TraceInstruction fallback(0x106, TraceInstruction::InstType::STORE);
+    fallback.setStoreAddrSrcCount(2);
+    fallback.addSrcReg(31);
+    fallback.addSrcReg(0); // x0 is skipped inside the address prefix.
+    fallback.addSrcReg(2);
+    auto fallback_key = TraceStaticInst::buildKey(fallback);
+    TraceStaticInst fallback_inst(fallback_key);
+    EXPECT_EQ(fallback_key.storeAddrSrcs, 1u);
+    EXPECT_EQ(fallback_inst.numSrcRegs(), 2u);
+    EXPECT_EQ(fallback_inst.srcRegIdx(1), RegId(IntRegClass, 2));
+    EXPECT_TRUE(fallback_inst.isSplitStoreAddr());
+
+    TraceInstruction no_data(0x108, TraceInstruction::InstType::STORE);
+    no_data.setRegAbi(TraceInstruction::RegAbi::CBP2025);
+    no_data.setStoreAddrSrcCount(2);
+    no_data.addRawSrcReg(31);
+    no_data.addRawSrcReg(65);
+    EXPECT_FALSE(TraceStaticInst(
+        TraceStaticInst::buildKey(no_data)).isSplitStoreAddr());
+
+    TraceInstruction champ(0x10c, TraceInstruction::InstType::STORE);
+    champ.setRegAbi(TraceInstruction::RegAbi::ChampSim);
+    champ.addRawSrcReg(6);
+    champ.addRawSrcReg(32);
+    EXPECT_FALSE(TraceStaticInst(
+        TraceStaticInst::buildKey(champ)).isSplitStoreAddr());
+
+    // Defensive constructor guard against malformed keys.
+    auto bad_key = indexed_key;
+    bad_key.storeAddrSrcs = bad_key.numSrc;
+    EXPECT_FALSE(TraceStaticInst(bad_key).isSplitStoreAddr());
+}
+
 TEST(TracePCState, NativeDecodeReplacesMetadataLength)
 {
     for (const bool compressed : {true, false}) {

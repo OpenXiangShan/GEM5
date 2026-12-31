@@ -537,20 +537,26 @@ DynInst::completeAcc(PacketPtr pkt)
 void DynInst::buildStoreAddrUop()
 {
     assert(staticInst->isSplitStoreAddr());
-    assert(numSrcRegs() == 2);
+    const uint8_t first_data = staticInst->splitStoreAddrSrcCount();
+    assert(first_data > 0 && first_data < numSrcRegs());
 
     // The original store becomes the store-address uop.  It should depend only
-    // on src0, the address base.  src1 is the store data source and has already
-    // been copied into the store-data uop by createStoreDataUop().
-    if (!this->readySrcIdx(1)) this->markSrcRegReady(1);
-    this->renameSrcReg(1, VirtRegId(UnifiedRenameMap::getInvalid()));
+    // on the address sources. Data sources were copied by createStoreDataUop().
+    for (uint8_t i = first_data; i < numSrcRegs(); ++i) {
+        if (!this->readySrcIdx(i)) this->markSrcRegReady(i);
+        this->renameSrcReg(i, VirtRegId(UnifiedRenameMap::getInvalid()));
+    }
 }
 
 DynInstPtr DynInst::createStoreDataUop()
 {
     assert(staticInst->isSplitStoreAddr());
+    const uint8_t first_data = staticInst->splitStoreAddrSrcCount();
+    assert(first_data > 0 && first_data < numSrcRegs());
+    const uint8_t data_srcs = numSrcRegs() - first_data;
+    assert(data_srcs <= RiscvISA::StoreData::MAX_SRC_REGS);
     Arrays arrays;
-    arrays.numSrcs = 1;
+    arrays.numSrcs = data_srcs;
     arrays.numDests = 0;
     StaticInstPtr stdinst = new RiscvISA::StoreData(this->staticInst);
     DynInstPtr stduop = new (arrays) DynInst(arrays, stdinst, macroop, *this->pc, *this->predPC, this->seqNum, cpu);
@@ -567,12 +573,12 @@ DynInstPtr DynInst::createStoreDataUop()
         stduop->copyTraceMetadataCacheFrom(*this);
     }
 
-    // The store-data uop's only source is the original store's data source.
-    // For RISC-V stores, src0 is the address base and src1 is the data value.
-    stduop->renameSrcReg(0, this->extRenamedSrcIdx(1));
-
-    if (this->readySrcIdx(1)) {
-        stduop->markSrcRegReady(0);
+    for (uint8_t i = 0; i < data_srcs; ++i) {
+        const uint8_t src_idx = first_data + i;
+        stduop->renameSrcReg(i, this->extRenamedSrcIdx(src_idx));
+        if (this->readySrcIdx(src_idx)) {
+            stduop->markSrcRegReady(i);
+        }
     }
 
     // Both uops refer to the same store queue entry: STA fills address/request

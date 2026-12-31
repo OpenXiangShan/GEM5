@@ -160,6 +160,8 @@ class StaticInst : public RefCounted, public StaticInstFlags
     bool isLoad()         const { return flags[IsLoad]; }
     bool isStore()        const { return flags[IsStore]; }
     bool isSplitStoreAddr() const { return flags[IsSplitStoreAddr]; }
+    virtual uint8_t splitStoreAddrSrcCount() const { return 1; }
+    virtual uint8_t splitStoreDataBytes() const { return operWid() / 8; }
     bool isAtomic()       const { return flags[IsAtomic]; }
     bool isLoadReserved() const { return flags[IsLoadReserved]; }
     bool isStoreConditional()     const { return flags[IsStoreConditional]; }
