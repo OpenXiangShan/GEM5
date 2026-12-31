@@ -53,7 +53,7 @@ class BTBTAGE : public TimedBaseBTBPredictor
     // Test constructor
     BTBTAGE(unsigned numPredictors = 4, unsigned numWays = 2,
             unsigned tableSize = 1024, unsigned numBanks = 4,
-            bool usePathHistory = true);
+            bool usePathHistory = true, bool tidPartitioned = false);
 #else
     // Production constructor
     typedef BTBTAGEParams Params;
@@ -77,6 +77,7 @@ class BTBTAGE : public TimedBaseBTBPredictor
             bool taken() const {
                 return counter >= 0;
             }
+            bool isWeak() const { return counter == 0 || counter == -1; }
     };
 
     // Contains information about a TAGE table lookup
@@ -108,6 +109,7 @@ class BTBTAGE : public TimedBaseBTBPredictor
             bool taken;            // Final prediction (taken/not taken) = use_alt ? alt_provided ? alt_taken : base_taken : main_taken
             bool altPred;          // Alternative prediction = alt_provided ? alt_taken : base_taken;
             bool basePred;         // Base BTB direction at prediction time
+            bool baseConf = false; // Base confidence for update-on-read
             int finalProviderTable; // Table that supplied the final prediction, -1 means base BTB
             bool finalProviderIsAlt; // Whether final prediction came from alternate provider
             Addr useAltIdx;        // useAltOnNa index consulted at prediction time
@@ -124,10 +126,11 @@ class BTBTAGE : public TimedBaseBTBPredictor
                             bool useAlt, bool taken, bool altPred,
                             bool basePred,
                             int finalProviderTable, bool finalProviderIsAlt,
-                            Addr useAltIdx, short useAltCtr, uint64_t hitTableMask) :
+                            Addr useAltIdx, short useAltCtr, uint64_t hitTableMask,
+                            bool baseConf = false) :
                             btb_pc(btb_pc), mainInfo(mainInfo), altInfo(altInfo),
                             useAlt(useAlt), taken(taken), altPred(altPred),
-                            basePred(basePred),
+                            basePred(basePred), baseConf(baseConf),
                             finalProviderTable(finalProviderTable),
                             finalProviderIsAlt(finalProviderIsAlt),
                             useAltIdx(useAltIdx), useAltCtr(useAltCtr),
@@ -295,8 +298,7 @@ class BTBTAGE : public TimedBaseBTBPredictor
 
     const unsigned maxBranchPositions;  // Maximum branch positions per 64-byte block
 
-    // Table for tracking when to use alternative prediction on provider weak
-    // use_alt_on_na: indexed by PC, 7-bit signed saturating counter [-64, 63]
+    // Two signed counters per provider, selected by alternate confidence.
     const unsigned useAltOnNaSize;
     const unsigned useAltOnNaWidth;
     std::vector<short> useAlt;
@@ -331,7 +333,7 @@ class BTBTAGE : public TimedBaseBTBPredictor
     // Decrement counter with saturation
     bool satDecrement(int min, short &counter);
 
-    // Get index for useAlt table
+    // Only BTBTAGEUpperBound still indexes the chooser by PC.
     Addr getUseAltIdx(Addr pc) const;
 
     // Cache for TAGE indices
@@ -502,14 +504,14 @@ private:
     TagePrediction generateSinglePrediction(const BranchInfo &btb_entry,
                                            const Addr &startPC,
                                            bool baseTaken,
+                                           bool baseConf,
                                            const std::shared_ptr<TageMeta> predMeta = nullptr,
                                            ThreadID tid = 0) const;
 
     // Helper method to update predictor state for a single entry
-    bool updatePredictorStateAndCheckAllocation(const BranchInfo &entry,
-                                 bool actual_taken,
-                                 const TagePrediction &pred,
-                                 bool control_mispred);
+    bool updatePredictorStateAndCheckAllocation(
+        bool actual_taken, const TagePrediction &pred, bool control_mispred,
+        std::vector<int> &useAltDelta);
 
     // Helper method to handle new entry allocation
     bool handleNewEntryAllocation(const Addr &startPC,
