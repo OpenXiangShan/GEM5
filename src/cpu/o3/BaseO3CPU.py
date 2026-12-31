@@ -169,9 +169,9 @@ class BaseO3CPU(BaseCPU):
     fetchWidth = Param.Unsigned(16, "Fetch width")
     fetchBufferSize = Param.Unsigned(66, "Fetch buffer size in bytes")
     enableTwoFetch = Param.Bool(False,
-        "Enable two consecutive FTQ targets from one fetch buffer")
+        "Enable RTL-aligned two-fetch for two consecutive same-page FTQ targets")
     twoFetchMaxBytes = Param.Unsigned(64,
-        "Maximum fetch-buffer window covered by two-fetch")
+        "Maximum combined instruction bytes covered by two-fetch")
     fetchQueueSize = Param.Unsigned(48, "Fetch queue size in micro-ops "
                                     "per-thread")
     enablePredecode = Param.Bool(False,

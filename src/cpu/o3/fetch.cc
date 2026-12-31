@@ -74,6 +74,8 @@
 #include "debug/O3CPU.hh"
 #include "debug/O3PipeView.hh"
 #include "debug/TraceReader.hh"
+#include "mem/cache/base.hh"
+#include "mem/cache/icache_banks.hh"
 #include "mem/cache/prefetch/fdip.hh"
 #include "mem/packet.hh"
 #include "params/BaseO3CPU.hh"
@@ -149,12 +151,11 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
     panic_if(fetchBufferSize < 4 || fetchBufferSize % 2,
              "fetchBufferSize must be even and at least four bytes");
     panic_if(enableTwoFetch &&
-             (twoFetchMaxBytes == 0 ||
-              fetchBufferSize < 2 ||
-              twoFetchMaxBytes > fetchBufferSize - 2),
-             "twoFetchMaxBytes (%u) requires a fetch buffer of at least "
-             "%u bytes, but fetchBufferSize is %u",
-             twoFetchMaxBytes, twoFetchMaxBytes + 2, fetchBufferSize);
+             (twoFetchMaxBytes < 4 || twoFetchMaxBytes % 2 ||
+              twoFetchMaxBytes > fetchBufferSize),
+             "twoFetchMaxBytes (%u) must be even, at least 4, and at most "
+             "fetchBufferSize (%u)",
+             twoFetchMaxBytes, fetchBufferSize);
     panic_if(numFetchTargetThreads == 0 ||
              numFetchTargetThreads > numThreads ||
              numFetchTargetThreads > 2,
@@ -243,8 +244,10 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
     assert(params.decoder.size());
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         decoder[tid] = params.decoder[tid];
-        // Set the size and allocate data for each fetch buffer instance
-        threads[tid].data = std::make_unique<uint8_t[]>(fetchBufferSize);
+        // Allocate byte storage for both fetch slots per thread.
+        for (auto &slot : threads[tid].slots) {
+            slot.data = std::make_unique<uint8_t[]>(fetchBufferSize);
+        }
     }
 
     initDecodeScheduler();
@@ -463,9 +466,11 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
     ADD_STAT(fetchTargetRequestBlocked, statistics::units::Count::get(),
              "Prepared FTQ heads whose cache request could not be started"),
     ADD_STAT(twoFetchAttempts, statistics::units::Count::get(),
-             "Predicted-taken FTQ boundaries considered for limited two-fetch"),
+             "Demand fetches evaluated for RTL-aligned two-fetch"),
     ADD_STAT(twoFetchSuccesses, statistics::units::Count::get(),
-             "FTQ boundaries crossed using the current fetch buffer"),
+             "Demand fetches issued as paired two-fetch bundles"),
+    ADD_STAT(twoFetchFailReason, statistics::units::Count::get(),
+             "Reasons two-fetch degraded to single-fetch"),
     ADD_STAT(traceMetaStores, statistics::units::Count::get(),
              "Number of stored trace metadata records (seqNum -> traceInst)"),
     ADD_STAT(traceMetaCleanupSquashCalls, statistics::units::Count::get(),
@@ -603,7 +608,15 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
             .init(fetch->numThreads)
             .flags(statistics::total);
         fetchLineRequestsCreatedPerCycle
-            .init(0, 2 * fetch->numThreads, 1);
+            .init(0, (fetch->enableTwoFetch ? 4 : 2) * fetch->numThreads, 1);
+        twoFetchFailReason
+            .init(static_cast<unsigned>(TwoFetchFailReason::NumReasons))
+            .flags(statistics::total);
+        for (unsigned i = 0;
+             i < static_cast<unsigned>(TwoFetchFailReason::NumReasons); ++i) {
+            twoFetchFailReason.subname(
+                i, twoFetchFailReasonName(static_cast<TwoFetchFailReason>(i)));
+        }
         decodeStallRate
             .flags(statistics::total);
         fetchBubbles
@@ -886,11 +899,19 @@ Fetch::translateCacheRequests(ThreadID tid, size_t first)
     setThreadStatus(tid, WaitingCache);
     setAllFetchStalls(tid, StallReason::ITlbStall);
 
-    for (size_t i = first; i < group.lines.size(); ++i) {
-        // A synchronous fault may shrink the group. Keep the Request alive
-        // across the callback and read the group size again afterwards.
-        const auto req = group.lines[i].req;
-        cpu->mmu->translateTiming(req, cpu->thread[tid]->getTC(),
+    std::array<RequestPtr, 4> pending;
+    const size_t count = group.lines.size() - first;
+    assert(count <= pending.size());
+    for (size_t i = 0; i < count; ++i)
+        pending[i] = group.lines[first + i].req;
+
+    for (size_t i = 0; i < count; ++i) {
+        // A synchronous fault or two-fetch degradation may shrink the group.
+        // Skip requests that were already discarded.
+        auto *line = group.find(pending[i]);
+        if (!line || line->status != TlbWait)
+            continue;
+        cpu->mmu->translateTiming(pending[i], cpu->thread[tid]->getTC(),
                                   new FetchTranslation(this),
                                   BaseMMU::Execute);
     }
@@ -916,9 +937,11 @@ Fetch::processCacheCompletion(PacketPtr raw_pkt)
         // TraceFetch supplies synthetic bytes, but still waits for cache
         // coverage through the completed prefix.
         if (!isTraceMode()) {
-            const Addr offset = pkt->req->getVaddr() - buffer.startPC;
-            assert(offset + pkt->getSize() <= buffer.cacheReq.totalSize);
-            std::memcpy(buffer.data.get() + offset,
+            assert(line->slot < buffer.slots.size());
+            auto &slot = buffer.slots[line->slot];
+            const Addr offset = pkt->req->getVaddr() - slot.startPC;
+            assert(offset + pkt->getSize() <= fetchBufferSize);
+            std::memcpy(slot.data.get() + offset,
                         pkt->getConstPtr<uint8_t>(), pkt->getSize());
         }
         line->status = AccessComplete;
@@ -937,7 +960,6 @@ Fetch::updateCacheRequest(ThreadID tid)
     if (status != AccessComplete && status != AccessFailed)
         return;
 
-    buffer.validBytes = group.completedBytes();
     if (buffer.splitWaitKind) {
         const auto cycles = cpu->ticksToCycles(curTick() -
                                                buffer.splitWaitStart);
@@ -948,11 +970,24 @@ Fetch::updateCacheRequest(ThreadID tid)
         buffer.splitWaitKind = 0;
     }
     if (status == AccessFailed) {
+        const auto failed_slot = group.firstFailedSlot();
         group.discardAfterFault();
         discardRetryPackets(tid);
+        if (failed_slot && *failed_slot == 0) {
+            buffer.slots[1].reset();
+            buffer.hasSecondSlot = false;
+            buffer.secondFtqId = 0;
+        }
     }
 
-    buffer.valid = true;
+    auto &active = buffer.active();
+    active.validBytes = group.completedBytes(buffer.activeSlot);
+    active.valid = true;
+    if (buffer.activeSlot == 0 && buffer.hasSecondSlot && group.hasSlot(1)) {
+        buffer.slots[1].validBytes = group.completedBytes(1);
+        buffer.slots[1].valid = true;
+    }
+
     cpu->wakeCPU();
     switchToActive();
     setThreadStatus(tid, Running);
@@ -1083,7 +1118,6 @@ Fetch::deactivateThread(ThreadID tid)
 
 bool
 Fetch::lookupAndUpdateNextPC(const DynInstPtr &inst, PCStateBase &next_pc,
-                             bool allow_two_fetch,
                              bool &continued_to_next_target,
                              bool &false_hit)
 {
@@ -1146,60 +1180,41 @@ Fetch::lookupAndUpdateNextPC(const DynInstPtr &inst, PCStateBase &next_pc,
                                  next_pc.instAddr(), inst->seqNum, tid,
                                  currentLoopIter);
         ftqEntryFetchedInsts[tid] = 0;
-        threads[tid].valid = false;
+        threads[tid].reset();
         pendingHalfword[tid].reset();
     } else if (run_out) {
         // A split instruction still belongs to the source target. The
         // current buffer already supplies its successor.
         const bool joined = pendingHalfword[tid].has_value();
-        if (!joined && enableTwoFetch && !isTraceMode() &&
-            allow_two_fetch && predict_taken) {
-            ++fetchStats.twoFetchAttempts;
-
-            if (dbpbtb->ftqHasNext(tid)) {
-                const auto next_prediction = dbpbtb->ftqFetchBlock(tid, 1);
-                const bool target_matches =
-                    next_pc.instAddr() == next_prediction.startPC;
-                const bool valid_range =
-                    next_prediction.startPC >= prediction.startPC &&
-                    next_prediction.endPC >= next_prediction.startPC;
-                const bool fits_window = valid_range &&
-                    next_prediction.demandEndPC() - prediction.startPC <=
-                        twoFetchMaxBytes &&
-                    next_prediction.demandEndPC() - threads[tid].startPC <=
-                        threads[tid].validBytes &&
-                    next_prediction.startPC >= threads[tid].startPC &&
-                    (next_prediction.startPC / RiscvISA::PageBytes ==
-                     prediction.startPC / RiscvISA::PageBytes);
-                const bool has_fetch_capacity =
-                    numInst < fetchWidth &&
-                    fetchQueue[tid].size() < fetchQueueSize;
-                const bool can_cross_boundary =
-                    !redirectPending[tid] &&
-                    (!checkInterrupt(tid) ||
-                     delayedCommit[tid]);
-
-                continued_to_next_target = target_matches && fits_window &&
-                    has_fetch_capacity && can_cross_boundary;
-            }
-        }
-
         dbpbtb->consumeFetchTarget(ftqEntryFetchedInsts[tid], tid);
         ftqEntryFetchedInsts[tid] = 0;
         pendingHalfword[tid].reset();
+        auto &buffer = threads[tid];
         if (joined) {
             assert(dbpbtb->ftqHasFetching(tid));
-            assert(threads[tid].startPC ==
+            assert(buffer.active().startPC ==
                    dbpbtb->ftqFetchBlock(tid).startPC);
-        } else if (continued_to_next_target) {
-            dbpbtb->markTwoFetchBlock(tid);
-            threads[tid].usedForTwoFetch = true;
-            ++fetchStats.twoFetchSuccesses;
-            DPRINTF(DecoupleBP,
-                    "2Fetch: continue with FTQ %lu in the current buffer.\n",
-                    dbpbtb->ftqFetchBlock(tid).ftqId);
+        } else if (buffer.activeSlot == 0 && buffer.slots[1].valid &&
+                   dbpbtb->ftqHasFetching(tid) && !redirectPending[tid] &&
+                   (!checkInterrupt(tid) || delayedCommit[tid])) {
+            const auto next_prediction = dbpbtb->ftqFetchBlock(tid);
+            if (canAdvanceToSecondSlot(curr_pc, next_pc.instAddr(),
+                                       prediction, next_prediction,
+                                       buffer.secondFtqId)) {
+                buffer.slots[0].reset();
+                buffer.activeSlot = 1;
+                buffer.inBundleStitch = false;
+                dbpbtb->markTwoFetchBlock(tid);
+                continued_to_next_target = true;
+                DPRINTF(DecoupleBP,
+                        "2Fetch: advance to paired FTQ %lu in slot 1.\n",
+                        next_prediction.ftqId);
+            } else {
+                buffer.reset();
+                DPRINTF(DecoupleBP, "Used up fetch targets.\n");
+            }
         } else {
-            threads[tid].valid = false;
+            buffer.reset();
             DPRINTF(DecoupleBP, "Used up fetch targets.\n");
         }
     }
@@ -1235,14 +1250,6 @@ Fetch::handleSuccessfulTranslation(ThreadID tid,
                                    DemandFetchRequest::Line &line)
 {
     const auto &req = line.req;
-    // Reject accesses outside physical memory as architectural fetch faults.
-    if (!cpu->system->isMemAddr(req->getPaddr()) ||
-        !cpu->system->isMemAddr(req->getPaddr() + req->getSize() - 1)) {
-        line.fail(std::make_shared<RiscvISA::AddressFault>(
-            req->getVaddr(), 0, RiscvISA::ExceptionCode::INST_ACCESS));
-        return;
-    }
-
     auto *pkt = new Packet(req, MemCmd::ReadReq);
     pkt->allocate();
     pkt->setSendRightAway();
@@ -1260,6 +1267,92 @@ Fetch::handleSuccessfulTranslation(ThreadID tid,
         line.status = CacheWaitRetry;
         retryPkt.emplace_back(pkt);
     }
+}
+
+void
+Fetch::issueTranslatedLines(ThreadID tid)
+{
+    auto &group = threads[tid].cacheReq;
+    for (auto &line : group.lines) {
+        if (line.status == AccessFailed)
+            break;
+        if (line.status == TlbComplete)
+            handleSuccessfulTranslation(tid, line);
+    }
+    updateCacheRequest(tid);
+}
+
+void
+Fetch::dropSecondFetchSlot(ThreadID tid)
+{
+    auto &buffer = threads[tid];
+    buffer.cacheReq.discardSlot(1);
+    buffer.slots[1].reset();
+    buffer.twoFetchCandidate = false;
+    buffer.hasSecondSlot = false;
+    buffer.secondFtqId = 0;
+}
+
+void
+Fetch::degradeTwoFetchCandidate(ThreadID tid, TwoFetchFailReason reason)
+{
+    assert(threads[tid].twoFetchCandidate);
+    dropSecondFetchSlot(tid);
+    fetchStats.twoFetchFailReason[static_cast<unsigned>(reason)]++;
+}
+
+bool
+Fetch::hasIcacheDataConflict(ThreadID tid)
+{
+    if (!icachePort.isConnected())
+        return false;
+    const auto *icache = BaseCache::fromCpuSidePort(icachePort.getPeer());
+    if (!icache)
+        return false;
+
+    std::array<std::vector<icache_banks::ReadRange>, 2> ranges;
+    for (const auto &line : threads[tid].cacheReq.lines) {
+        assert(line.slot < ranges.size());
+        ranges[line.slot].push_back({
+            line.req->getVaddr(),
+            line.req->getPaddr(),
+            line.req->getSize(),
+            line.req->isSecure()
+        });
+    }
+    return icache->icacheDataConflict(ranges);
+}
+
+void
+Fetch::resolveTwoFetchCandidate(ThreadID tid)
+{
+    auto &buffer = threads[tid];
+    auto &group = buffer.cacheReq;
+    assert(buffer.twoFetchCandidate);
+
+    const bool has_mmio = std::any_of(
+        group.lines.begin(), group.lines.end(),
+        [](const DemandFetchRequest::Line &line) {
+            return line.req->isUncacheable();
+        });
+    if (has_mmio) {
+        degradeTwoFetchCandidate(tid, TwoFetchFailReason::Mmio);
+    } else if (hasIcacheDataConflict(tid)) {
+        degradeTwoFetchCandidate(tid, TwoFetchFailReason::DataConflict);
+    } else {
+        buffer.twoFetchCandidate = false;
+        buffer.hasSecondSlot = true;
+        ++fetchStats.twoFetchSuccesses;
+        unsigned slot1_lines = 0;
+        for (const auto &line : group.lines) {
+            if (line.slot == 1)
+                ++slot1_lines;
+        }
+        if (slot1_lines > 1)
+            ++fetchStats.secondDemandLineRequests;
+    }
+
+    issueTranslatedLines(tid);
 }
 
 void
@@ -1298,7 +1391,8 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req,
                          bool delayed)
 {
     const ThreadID tid = cpu->contextToThread(mem_req->contextId());
-    auto &group = threads[tid].cacheReq;
+    auto &buffer = threads[tid];
+    auto &group = buffer.cacheReq;
     auto *line = group.find(mem_req);
     if (!line || line->status != TlbWait) {
         ++fetchStats.tlbSquashes;
@@ -1310,12 +1404,32 @@ Fetch::finishTranslation(const Fault &fault, const RequestPtr &mem_req,
     if ((cpu->getTea() || cpu->getDip()) && delayed)
         line->teaPsv |= TeaEvent::bit(TeaEvent::DR_TLB);
 
-    if (fault != NoFault)
-        line->fail(fault);
-    else
-        handleSuccessfulTranslation(tid, *line);
+    // Reject accesses outside physical memory as architectural fetch faults.
+    Fault effective_fault = fault;
+    if (effective_fault == NoFault &&
+        (!cpu->system->isMemAddr(mem_req->getPaddr()) ||
+         !cpu->system->isMemAddr(mem_req->getPaddr() +
+                                 mem_req->getSize() - 1))) {
+        effective_fault = std::make_shared<RiscvISA::AddressFault>(
+            mem_req->getVaddr(), 0, RiscvISA::ExceptionCode::INST_ACCESS);
+    }
 
-    updateCacheRequest(tid);
+    if (effective_fault != NoFault) {
+        line->fail(effective_fault);
+        if (buffer.twoFetchCandidate)
+            degradeTwoFetchCandidate(tid, TwoFetchFailReason::ItlbException);
+    } else if (buffer.twoFetchCandidate) {
+        line->status = TlbComplete;
+        if (!group.hasPendingTranslation()) {
+            resolveTwoFetchCandidate(tid);
+            _status = updateFetchStatus();
+        }
+        return;
+    } else {
+        line->status = TlbComplete;
+    }
+
+    issueTranslatedLines(tid);
     _status = updateFetchStatus();
 }
 
@@ -2961,8 +3075,14 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
     // using its bytes, including instructions that span both lines.
     if ((cpu->getTea() || cpu->getDip()) &&
         (!instruction->isMicroop() || instruction->isFirstMicroop())) {
-        instruction->teaPsv = threads[tid].cacheReq.takeTeaEvents(
-            instruction->getPC(), instruction->getInstBytes());
+        auto &buffer = threads[tid];
+        instruction->teaPsv = buffer.cacheReq.takeTeaEvents(
+            instruction->getPC(), instruction->getInstBytes(),
+            buffer.activeSlot);
+        if (buffer.inBundleStitch) {
+            instruction->teaPsv |= buffer.cacheReq.takeTeaEvents(
+                instruction->getPC() + 2, 2, 1);
+        }
         if (pendingHalfword[tid])
             instruction->teaPsv |= pendingHalfword[tid]->teaPsv;
     }
@@ -3241,7 +3361,7 @@ Fetch::prepareFetchAddress(ThreadID tid, bool &status_change)
     } else if (canFetchInstructions(tid)) {
         // If the decoder needs bytes, keep this thread eligible for the
         // FTQ-to-I-cache request phase that follows instruction decoding.
-        if (!macroop[tid] && !threads[tid].valid) {
+        if (!macroop[tid] && !threads[tid].hasValidSlot()) {
             return true;
         } else if (checkInterrupt(tid) && !delayedCommit[tid]) {
             // Stall CPU if an interrupt is posted
@@ -3337,15 +3457,17 @@ Fetch::checkMemoryNeeds(ThreadID tid, PCStateBase &this_pc,
     const Addr pc = this_pc.instAddr();
     auto *dec = decoder[tid];
     auto *input = dec->moreBytesPtr();
-    const auto &buffer = threads[tid];
+    auto &buffer = threads[tid];
+    buffer.inBundleStitch = false;
+    const auto &slot = buffer.active();
     if (const auto &half = pendingHalfword[tid]) {
         assert(pc == half->pc);
         const auto stall = ensureInstructionBytes(tid, half->nextPC(), 2, 4);
         if (stall != StallReason::NoStall)
             return stall;
 
-        assert(buffer.startPC == half->nextPC());
-        const auto bytes = half->join(buffer.data.get());
+        assert(slot.startPC == half->nextPC());
+        const auto bytes = half->join(slot.data.get());
         std::memcpy(input, bytes.data(), bytes.size());
         dec->moreBytes(this_pc, pc);
         if (pc / RiscvISA::PageBytes == half->nextPC() / RiscvISA::PageBytes)
@@ -3359,12 +3481,29 @@ Fetch::checkMemoryNeeds(ThreadID tid, PCStateBase &this_pc,
     if (stall != StallReason::NoStall)
         return stall;
 
-    const auto *bytes = buffer.data.get() + (pc - buffer.startPC);
+    const auto *bytes = slot.data.get() + (pc - slot.startPC);
     const unsigned size = riscvInstructionBytes(*bytes);
     if (size == 4) {
-        if (pc - buffer.startPC + 2 == buffer.validBytes &&
-            saveFetchHalfword(tid, pc, bytes)) {
-            return StallReason::IcacheStall;
+        if (pc - slot.startPC + 2 == slot.validBytes) {
+            const auto prediction = dbpbtb->ftqFetchBlock(tid);
+            if (buffer.activeSlot == 0 && buffer.slots[1].valid &&
+                canStitchInBundleHalfword(pc, prediction.taken,
+                                          prediction.endPC,
+                                          buffer.slots[1].startPC,
+                                          buffer.slots[1].validBytes)) {
+                const std::array<uint8_t, 4> joined{
+                    bytes[0], bytes[1],
+                    buffer.slots[1].data[0], buffer.slots[1].data[1]
+                };
+                std::memcpy(input, joined.data(), joined.size());
+                dec->moreBytes(this_pc, pc);
+                buffer.inBundleStitch = true;
+                ++fetchStats.splitLineJoins;
+                return StallReason::NoStall;
+            }
+            if (saveFetchHalfword(tid, pc, bytes)) {
+                return StallReason::IcacheStall;
+            }
         }
         stall = ensureInstructionBytes(tid, pc, size, size);
         if (stall != StallReason::NoStall)
@@ -3397,9 +3536,9 @@ Fetch::saveFetchHalfword(ThreadID tid, Addr pc, const uint8_t *bytes)
             return false;
     }
 
-    half.teaPsv = buffer.cacheReq.takeTeaEvents(pc, 2);
+    half.teaPsv = buffer.cacheReq.takeTeaEvents(pc, 2, buffer.activeSlot);
     pendingHalfword[tid] = half;
-    buffer.valid = false;
+    buffer.reset();
     return true;
 }
 
@@ -3408,37 +3547,52 @@ Fetch::ensureInstructionBytes(ThreadID tid, Addr pc, unsigned size,
                               unsigned instruction_size)
 {
     auto &buffer = threads[tid];
-    if (!buffer.valid)
+    auto &slot = buffer.active();
+    if (!slot.valid)
         return StallReason::IcacheStall;
 
-    const Addr offset = pc - buffer.startPC;
-    if (pc >= buffer.startPC && offset < buffer.validBytes &&
-        size <= buffer.validBytes - offset) {
+    const Addr offset = pc - slot.startPC;
+    if (pc >= slot.startPC && offset < slot.validBytes &&
+        size <= slot.validBytes - offset) {
         buffer.refillInstructionSize = 0;
         return StallReason::NoStall;
     }
 
     auto &group = buffer.cacheReq;
     if (group.getOverallStatus() == AccessFailed) {
-        if (instruction_size)
-            buffer.refillInstructionSize = instruction_size;
-        const Fault fault = group.lines.back().fault;
-        deliverFetchFault(tid, fault);
-        return StallReason::TrapStall;
+        const auto failed_slot = group.firstFailedSlot();
+        const bool fault_for_active =
+            failed_slot &&
+            (*failed_slot == buffer.activeSlot ||
+             (buffer.activeSlot == 0 && *failed_slot == 1 &&
+              size == 4 && pc + 2 == buffer.slots[1].startPC));
+        if (fault_for_active) {
+            if (instruction_size)
+                buffer.refillInstructionSize = instruction_size;
+            const Fault fault = group.lines.back().fault;
+            deliverFetchFault(tid, fault);
+            return StallReason::TrapStall;
+        }
+        // Fault belongs to a speculative second slot not needed for this
+        // instruction; discard slot 1 and proceed with the active slot.
+        dropSecondFetchSlot(tid);
     }
 
-    if (pc < buffer.startPC || offset >= buffer.validBytes ||
+    if (pc < slot.startPC || offset >= slot.validBytes ||
         size > fetchBufferSize - offset) {
         // Recover from stale prediction metadata or a small buffer by
         // refilling from the first instruction that could not be decoded.
         ++fetchStats.fetchBufferRefills;
-        buffer.valid = false;
+        buffer.reset();
         return StallReason::IcacheStall;
     }
 
     // Request the uncovered suffix. Hash-mapped traces may split at any
     // byte, while native RISC-V normally needs the high halfword.
-    Addr missing = buffer.startPC + buffer.validBytes;
+    if (buffer.activeSlot == 0 && (buffer.hasSecondSlot || group.hasSlot(1)))
+        dropSecondFetchSlot(tid);
+
+    Addr missing = slot.startPC + slot.validBytes;
     const Addr end = pc + size;
     if (pc / RiscvISA::PageBytes != (end - 1) / RiscvISA::PageBytes) {
         ++fetchStats.instructionRefetchNextPage;
@@ -3456,10 +3610,11 @@ Fetch::ensureInstructionBytes(ThreadID tid, Addr pc, unsigned size,
     while (missing != end) {
         const auto bytes = fetchFragmentBytes(
             missing, end - missing, cacheBlkSize);
-        addCacheRequest(tid, missing, bytes, threads[tid].fetchpc->instAddr());
+        addCacheRequest(tid, missing, bytes, threads[tid].fetchpc->instAddr(),
+                        buffer.activeSlot);
         missing += bytes;
     }
-    buffer.valid = false;
+    slot.valid = false;
     translateCacheRequests(tid, index);
     return StallReason::IcacheStall;
 }
@@ -3467,7 +3622,6 @@ Fetch::ensureInstructionBytes(ThreadID tid, Addr pc, unsigned size,
 bool
 Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
                                 StaticInstPtr &curMacroop,
-                                bool allow_two_fetch,
                                 bool &continued_to_next_target)
 {
     auto *dec_ptr = decoder[tid];
@@ -3528,8 +3682,7 @@ Fetch::processSingleInstruction(ThreadID tid, PCStateBase &pc,
     // Handle branch prediction and update next_pc for both modes
     bool false_hit = false;
     predictedBranch = lookupAndUpdateNextPC(
-        instruction, *next_pc, allow_two_fetch, continued_to_next_target,
-        false_hit);
+        instruction, *next_pc, continued_to_next_target, false_hit);
 
     if (predictedBranch) {
         DPRINTF(Fetch, "[tid:%i] Branch detected with PC = %s, target = %s\n",
@@ -3621,9 +3774,7 @@ Fetch::performInstructionFetch(ThreadID tid)
             // Process a single instruction, from decoding to PC update.
             bool continued_to_next_target = false;
             const bool predicted_taken = processSingleInstruction(
-                tid, pc_state, curMacroop,
-                !threads[tid].usedForTwoFetch,
-                continued_to_next_target);
+                tid, pc_state, curMacroop, continued_to_next_target);
             stopFetchThisCycle =
                 predicted_taken && !continued_to_next_target;
 
@@ -3677,7 +3828,7 @@ Fetch::performInstructionFetch(ThreadID tid)
 bool
 Fetch::sendNextCacheRequest(ThreadID tid, const PCStateBase &pc_state) {
     auto &buffer = threads[tid];
-    if (buffer.valid || fetchStatus[tid] != Running)
+    if (buffer.hasValidSlot() || fetchStatus[tid] != Running)
         return false;
 
     if (cacheBlocked || (checkInterrupt(tid) &&
@@ -3738,35 +3889,72 @@ Fetch::sendNextCacheRequest(ThreadID tid, const PCStateBase &pc_state) {
     }
 
     const Addr start = half ? half->nextPC() : pc_state.instAddr();
-    const auto range = demandFetchRange(start, prediction.demandEndPC(),
-                                        cacheBlkSize, fetchBufferSize);
+    const bool eligible_for_two_fetch =
+        enableTwoFetch && !isTraceMode() && !half &&
+        start == prediction.startPC;
+
+    TwoFetchPlan plan;
+    if (eligible_for_two_fetch) {
+        ++fetchStats.twoFetchAttempts;
+        branch_prediction::btb_pred::FetchBlockPrediction next_prediction;
+        const branch_prediction::btb_pred::FetchBlockPrediction *next_ptr =
+            nullptr;
+        if (dbpbtb->ftqHasNext(tid)) {
+            next_prediction = dbpbtb->ftqFetchBlock(tid, 1);
+            next_ptr = &next_prediction;
+        }
+        plan = planTwoFetch(start, prediction, next_ptr, cacheBlkSize,
+                            fetchBufferSize, twoFetchMaxBytes);
+        if (!plan.paired) {
+            fetchStats.twoFetchFailReason[
+                static_cast<unsigned>(plan.failReason)]++;
+        }
+    } else {
+        plan.firstRange = demandFetchRange(
+            start, prediction.demandEndPC(), cacheBlkSize, fetchBufferSize);
+    }
+
     auto &group = buffer.cacheReq;
     group.reset();
     buffer.reset();
-    buffer.startPC = start;
+    buffer.slots[0].startPC = start;
 
     Addr addr = start;
-    for (const unsigned size : range) {
+    for (const unsigned size : plan.firstRange) {
         if (!size)
             break;
-        addCacheRequest(tid, addr, size, addr);
+        addCacheRequest(tid, addr, size, addr, 0);
         addr += size;
     }
-    if (range[1])
+    if (plan.firstRange[1])
         ++fetchStats.secondDemandLineRequests;
+
+    if (plan.paired) {
+        buffer.twoFetchCandidate = true;
+        buffer.secondFtqId = plan.secondFtqId;
+        buffer.slots[1].startPC = plan.secondStartPC;
+        Addr second_addr = plan.secondStartPC;
+        for (const unsigned size : plan.secondRange) {
+            if (!size)
+                break;
+            addCacheRequest(tid, second_addr, size, second_addr, 1);
+            second_addr += size;
+        }
+    }
 
     translateCacheRequests(tid, 0);
     return true;
 }
 
 void
-Fetch::addCacheRequest(ThreadID tid, Addr addr, unsigned size, Addr pc)
+Fetch::addCacheRequest(ThreadID tid, Addr addr, unsigned size, Addr pc,
+                       uint8_t slot)
 {
     auto req = std::make_shared<Request>(
         addr, size, Request::INST_FETCH, cpu->instRequestorId(), pc,
         cpu->thread[tid]->contextId());
     req->taskId(cpu->taskId());
-    threads[tid].cacheReq.add(req);
+    threads[tid].cacheReq.add(req, slot);
     ++fetchLineRequestsCreated;
 }
 
