@@ -55,13 +55,54 @@ namespace gem5
 
 MSHRQueue::MSHRQueue(const std::string &_label,
                      int num_entries, int reserve,
-                     int demand_reserve, std::string cache_name = "")
+                     int demand_reserve, std::string cache_name,
+                     unsigned demand_limit)
     : Queue<MSHR>(_label, num_entries, reserve, cache_name + ".mshr_queue"),
-      demandReserve(demand_reserve),
+      demandReserve(demand_reserve), demandLimit(demand_limit),
       occupancyStartTick(curTick()),
       occupancyLastUpdate(curTick()),
       occupancyEntryTicks(0)
 {}
+
+ContextID
+MSHRQueue::demandContext(const Packet *pkt) const
+{
+    // LL/SC and AMO requests are absent from MemCmd::isDemand().
+    if (demandLimit && pkt->req->hasContextId() &&
+        (pkt->isDemand() || pkt->isLLSC() || pkt->cmd == MemCmd::SwapReq)) {
+        return pkt->req->contextId();
+    }
+    return InvalidContextID;
+}
+
+bool
+MSHRQueue::demandQuotaFull(const Packet *pkt) const
+{
+    const auto context = demandContext(pkt);
+    if (context == InvalidContextID) {
+        return false;
+    }
+    const auto it = demandCredits.find(context);
+    return it != demandCredits.end() && it->second >= demandLimit;
+}
+
+ContextID
+MSHRQueue::takeDemandCredit(MSHR *mshr)
+{
+    const auto context = mshr->allocationContext;
+    mshr->allocationContext = InvalidContextID;
+    return context;
+}
+
+void
+MSHRQueue::releaseDemandCredit(ContextID context)
+{
+    if (context != InvalidContextID) {
+        auto &used = demandCredits.at(context);
+        assert(used > 0);
+        --used;
+    }
+}
 
 void
 MSHRQueue::updateOccupancyStats(Tick now)
@@ -88,6 +129,12 @@ MSHRQueue::allocate(Addr blk_addr, unsigned blk_size, PacketPtr pkt,
 
     updateOccupancyStats(curTick());
     mshr->allocate(blk_addr, blk_size, pkt, when_ready, order, alloc_on_fill);
+    mshr->allocationContext = demandContext(pkt);
+    if (mshr->allocationContext != InvalidContextID) {
+        auto &used = demandCredits[mshr->allocationContext];
+        assert(used < demandLimit);
+        ++used;
+    }
     mshr->allocIter = allocatedList.insert(allocatedList.end(), mshr);
     mshr->readyIter = addToReadyList(mshr);
 
@@ -101,6 +148,8 @@ MSHRQueue::deallocate(MSHR* mshr)
 
     DPRINTF(MSHR, "Deallocating all targets: %s", mshr->print());
     updateOccupancyStats(curTick());
+    // A refill may already have taken the credit for delayed release.
+    releaseDemandCredit(takeDemandCredit(mshr));
     Queue<MSHR>::deallocate(mshr);
     DPRINTF(MSHR, "MSHR deallocated. Number in use: %lu/%lu\n",
             allocatedList.size(), numEntries);

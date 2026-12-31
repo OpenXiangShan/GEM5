@@ -175,7 +175,7 @@ class UnifiedFreeList
      *  time (before any allocation happens). */
     unsigned numPhysRegs[RMiscRegClass + 1] = {};
 
-    /** Per-thread, per-class static cap used by the Partitioned policy. */
+    /** Per-thread, per-class cap for Partitioned and Threshold. */
     unsigned maxEntries[MaxThreads][RMiscRegClass + 1] = {};
 
     /** Per-thread, per-class occupancy accounting. Needed because
@@ -363,7 +363,7 @@ class UnifiedFreeList
     unsigned numAllocatable(RegClassType type, ThreadID tid) const;
 
     /** Returns true when thread tid cannot allocate n registers of type
-     *  due to per-thread quota exhaustion (Partitioned or DynamicBorrowing),
+     *  due to per-thread quota exhaustion,
      *  while the global free list still has sufficient free registers.
      *  Always returns false under the Dynamic policy. */
     bool isPerThreadExhausted(RegClassType type, ThreadID tid, unsigned n) const;

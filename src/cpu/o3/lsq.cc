@@ -435,6 +435,10 @@ LSQ::LSQStats::LSQStats(statistics::Group *parent, unsigned num_threads)
       ADD_STAT(sqFullCycles, statistics::units::Cycle::get(),
                "Per-thread cycles that SQ cannot accept a full enqueue "
                "bundle"),
+      ADD_STAT(lqQuotaFullCycles, statistics::units::Cycle::get(),
+               "LQ bundle blocked by thread quota with shared space available"),
+      ADD_STAT(sqQuotaFullCycles, statistics::units::Cycle::get(),
+               "SQ bundle blocked by thread quota with shared space available"),
       ADD_STAT(lsqFullCycles, statistics::units::Cycle::get(),
                "Per-thread cycles that LSQ cannot accept a full enqueue "
                "bundle"),
@@ -529,6 +533,8 @@ LSQ::LSQStats::LSQStats(statistics::Group *parent, unsigned num_threads)
     sbufferAvgEntryNum.init(num_threads);
     lqFullCycles.init(num_threads);
     sqFullCycles.init(num_threads);
+    lqQuotaFullCycles.init(num_threads).flags(statistics::nozero);
+    sqQuotaFullCycles.init(num_threads).flags(statistics::nozero);
     lsqFullCycles.init(num_threads);
     sbufferFullCycles.init(num_threads);
     sbufferEvictDuetoFlush.init(num_threads);
@@ -600,6 +606,8 @@ LSQ::LSQStats::LSQStats(statistics::Group *parent, unsigned num_threads)
         sbufferAvgEntryNum.subname(tid, thread_name);
         lqFullCycles.subname(tid, thread_name);
         sqFullCycles.subname(tid, thread_name);
+        lqQuotaFullCycles.subname(tid, thread_name);
+        sqQuotaFullCycles.subname(tid, thread_name);
         lsqFullCycles.subname(tid, thread_name);
         sbufferFullCycles.subname(tid, thread_name);
         sbufferEvictDuetoFlush.subname(tid, thread_name);
@@ -953,9 +961,15 @@ LSQ::tick()
             logicalFreeStoreEntries(tid) < enqueueWidth;
         if (thread_lq_full) {
             ++stats.lqFullCycles[tid];
+            if (sharedLSQMode() && numFreeLoadEntries() >= enqueueWidth) {
+                ++stats.lqQuotaFullCycles[tid];
+            }
         }
         if (thread_sq_full) {
             ++stats.sqFullCycles[tid];
+            if (sharedLSQMode() && numFreeStoreEntries() >= enqueueWidth) {
+                ++stats.sqQuotaFullCycles[tid];
+            }
         }
         if (thread_lq_full || thread_sq_full) {
             ++stats.lsqFullCycles[tid];
@@ -1515,6 +1529,7 @@ LSQ::insertLoad(const DynInstPtr &load_inst)
 {
     ThreadID tid = load_inst->threadNumber;
 
+    assert(!sharedLSQMode() || !lqFull(tid));
     thread[tid].insertLoad(load_inst);
 }
 
@@ -1523,6 +1538,7 @@ LSQ::insertStore(const DynInstPtr &store_inst)
 {
     ThreadID tid = store_inst->threadNumber;
 
+    assert(!sharedLSQMode() || !sqFull(tid));
     thread[tid].insertStore(store_inst);
 }
 

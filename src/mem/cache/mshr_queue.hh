@@ -46,6 +46,7 @@
 #define __MEM_CACHE_MSHR_QUEUE_HH__
 
 #include <string>
+#include <unordered_map>
 
 #include "base/types.hh"
 #include "mem/cache/mshr.hh"
@@ -102,6 +103,11 @@ class MSHRQueue : public Queue<MSHR>
      */
     const int demandReserve;
 
+    /** Includes credits held by the L1D refill pipe after deallocation. */
+    const unsigned demandLimit;
+    std::unordered_map<ContextID, unsigned> demandCredits;
+    ContextID demandContext(const Packet *pkt) const;
+
     /** Tick at which the current occupancy accounting window starts. */
     Tick occupancyStartTick;
     /** Tick of the last occupancy integral update. */
@@ -127,7 +133,8 @@ class MSHRQueue : public Queue<MSHR>
      * demand accesses.
      */
     MSHRQueue(const std::string &_label, int num_entries, int reserve,
-              int demand_reserve, std::string cache_name);
+              int demand_reserve, std::string cache_name,
+              unsigned demand_limit = 0);
 
     /**
      * Allocates a new MSHR for the request and size. This places the request
@@ -234,6 +241,12 @@ class MSHRQueue : public Queue<MSHR>
     {
         return canPrefetchWithExtraAllocated(0);
     }
+
+    bool demandQuotaFull(const Packet *pkt) const;
+
+    /** Transfer the original owner's credit to a pending refill. */
+    ContextID takeDemandCredit(MSHR *mshr);
+    void releaseDemandCredit(ContextID context);
 
     MSHRPartitionOccupancy partitionOccupancy() const
     {

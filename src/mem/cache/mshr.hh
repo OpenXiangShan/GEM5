@@ -103,6 +103,9 @@ class MSHR : public QueueEntry, public Printable
     /** Request class that originally allocated this MSHR. */
     AllocationOwner allocationOwner;
 
+    /** Original demand context, unchanged by merging and deferred targets. */
+    ContextID allocationContext = InvalidContextID;
+
     /**
      * Here we use one flag to track both if:
      *
