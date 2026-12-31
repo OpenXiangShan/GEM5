@@ -62,6 +62,7 @@
 #include "cpu/op_class.hh"
 #include "cpu/timebuf.hh"
 #include "enums/SMTQueuePolicy.hh"
+#include "sim/cur_tick.hh"
 #include "sim/eventq.hh"
 
 namespace gem5
@@ -204,13 +205,15 @@ class InstructionQueue
      */
     DynInstPtr getCacheMissInstToExecute();
 
-    /** Gets a load instruction that was referred due to data unready store
-     *  if it is now ready to execute.  NULL if none available.
-     */
-    DynInstPtr getSTLFFailInstToExecute();
+    /** Check whether any C_FF load can use this cycle's STD bypass. */
+    bool hasResidentStoreDataWaiters() const
+    {
+        return !stlfFailLdInsts.empty() &&
+               stlfFailLdInsts.front().enqueueTick < curTick();
+    }
 
-    /** Notify instruction queue that a previous block has been resolved */
-    void resolveSTLFFailInst(const InstSeqNum &store_seq_num);
+    /** Retry resident C_FF loads on STD issue or a successful SQ write. */
+    void wakeStoreDataWaiters(const DynInstPtr &store);
 
     /**
      * Replay-based MDP: record/resolve loads that need to wait for store
@@ -321,6 +324,9 @@ class InstructionQueue
 
     void resolveMdpAddrReplayStoreAddr(const DynInstPtr &store_inst);
 
+    /** Wake C_MA loads on STA arrival, deferring retry until pipeDone. */
+    void wakeStoreAddrWaiters(const DynInstPtr &store);
+
     /////////////////////////
     // Various pointers
     /////////////////////////
@@ -386,9 +392,7 @@ class InstructionQueue
     {
       DynInstPtr inst; // load inst
       InstSeqNum storeSeqNum; // the store waiting for
-      bool resolved; // store data ready or not
-
-      STLFFailLdInst(DynInstPtr inst, InstSeqNum storeSeqNum, bool resolved);
+      Tick enqueueTick; // prevent same-cycle replay on STD wakeup
     };
     /** List of load instructions that can not forward from data unready store. */
     std::list<STLFFailLdInst> stlfFailLdInsts;
@@ -397,9 +401,10 @@ class InstructionQueue
     {
       DynInstPtr inst; // load inst
       bool pipeDone = false; // reached loadWhenToReplay
+      bool earlyReady = false; // received STA wakeup before pipeDone
 
-      // Non-strict: wait for a specific set of stores to become addrReady.
-      std::unordered_set<InstSeqNum> storeSeqNums;
+      // LSQ scans in program order, so back() is the youngest blocker.
+      std::vector<InstSeqNum> storeSeqNums;
 
       // Strict: wait for storeCompletedIdx to reach a threshold.
       bool strict = false;
