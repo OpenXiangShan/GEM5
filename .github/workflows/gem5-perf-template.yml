@@ -80,6 +80,11 @@ on:
         type: number
         default: 32
         description: "Maximum concurrent gem5 jobs per distributed server."
+      refresh_pgo_profile:
+        required: false
+        type: boolean
+        default: false
+        description: "Force regenerating a fresh PGO profile instead of reusing the shared CI profdata cache."
 
 permissions:
   contents: read
@@ -114,6 +119,9 @@ jobs:
 
       - uses: ./.github/actions/build-dramsim
       - name: Build GEM5 fast
+        env:
+          GEM5_PGO_MODE: ${{ inputs.refresh_pgo_profile && 'refresh' || 'use-cache' }}
+          GEM5_PGO_PROFDATA: /nfs/home/share/gem5_ci/performance_data/pgo-cache/${{ github.repository_id }}/gem5_single.profdata
         run: |
           export GEM5_HOME="$PWD"
           GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py normal)"

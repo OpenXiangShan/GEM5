@@ -1,0 +1,85 @@
+name: gem5 PGO Profile Refresh
+
+on:
+  schedule:
+    # Refresh shared PGO profdata every 2 days at 03:17 UTC+8 (19:17 UTC)
+    - cron: '17 19 */2 * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag, or SHA to generate PGO profile from (empty uses default branch)'
+        required: false
+        type: string
+        default: ''
+      pgo_march:
+        description: 'Target -march for portable CI PGO profile generation'
+        required: false
+        type: string
+        default: 'znver2'
+      pgo_config:
+        description: 'Repo-relative gem5 config used for training run'
+        required: false
+        type: string
+        default: 'configs/example/idealkmhv3.py'
+      pgo_cpt:
+        description: 'Checkpoint/binary path used for training run'
+        required: false
+        type: string
+        default: '/nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin'
+
+concurrency:
+  group: gem5-pgo-profile-${{ github.repository_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  refresh_pgo_profile:
+    runs-on: [self-hosted, node]
+    timeout-minutes: 60
+    name: Refresh shared PGO profdata
+    env:
+      PGO_PROFDATA: /nfs/home/share/gem5_ci/performance_data/pgo-cache/${{ github.repository_id }}/gem5_single.profdata
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/build-dramsim
+
+      - name: Generate and publish shared PGO profdata
+        env:
+          INPUT_PGO_MARCH: ${{ inputs.pgo_march || 'znver2' }}
+          INPUT_PGO_CONFIG: ${{ inputs.pgo_config || 'configs/example/idealkmhv3.py' }}
+          INPUT_PGO_CPT: ${{ inputs.pgo_cpt || '/nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin' }}
+        run: |
+          export GEM5_HOME="$PWD"
+          GCBV_REF_SO="$(python3 util/nemu_ref/resolve.py normal)"
+          export GCBV_REF_SO
+          export GEM5_PGO_MODE=profile-only
+          export GEM5_PGO_PROFDATA="$PGO_PROFDATA"
+          export GEM5_PGO_MARCH="$INPUT_PGO_MARCH"
+          if [[ "$INPUT_PGO_CONFIG" = /* ]]; then
+            export GEM5_PGO_CONFIG="$INPUT_PGO_CONFIG"
+          else
+            export GEM5_PGO_CONFIG="$GEM5_HOME/$INPUT_PGO_CONFIG"
+          fi
+          export GEM5_PGO_CPT="$INPUT_PGO_CPT"
+          bash util/pgo/basic_pgo_new.sh
+
+      - name: Summarize published PGO profile
+        run: |
+          {
+            echo "### Shared PGO Profile Refreshed"
+            echo ""
+            echo "- **Path**: \`$PGO_PROFDATA\`"
+            echo "- **Size**: $(du -h "$PGO_PROFDATA" | awk '{print $1}')"
+            if [ -f "${PGO_PROFDATA}.meta" ]; then
+              echo ""
+              echo '```text'
+              cat "${PGO_PROFDATA}.meta"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

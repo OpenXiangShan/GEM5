@@ -101,6 +101,11 @@ on:
         description: 'Branch, tag or SHA to test (leave empty for current branch)'
         required: false
         type: string
+      refresh_pgo_profile:
+        description: 'Force regenerating a fresh PGO profile instead of reusing the shared CI profdata cache'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   perf_test:
@@ -119,5 +124,6 @@ jobs:
       distributed_servers: ${{ inputs.distributed_servers }}
       distributed_jobs_per_server: ${{ fromJSON(github.event.inputs.distributed_jobs_per_server || '32') }}
       pr_sha: ${{ inputs.branch || github.sha }}
+      refresh_pgo_profile: ${{ inputs.refresh_pgo_profile }}
       check_result: true
       timeout_minutes: 720
