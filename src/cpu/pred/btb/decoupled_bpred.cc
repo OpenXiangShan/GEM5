@@ -106,7 +106,10 @@ DecoupledBPUWithBTB::DecoupledBPUWithBTB(const DecoupledBPUWithBTBParams &p)
     if (tage->isEnabled()) components.push_back(tage);
     if (ras->isEnabled()) components.push_back(ras);
     if (ittage->isEnabled()) components.push_back(ittage);
-    if (mgsc->isEnabled()) components.push_back(mgsc);
+    if (mgsc->isEnabled()) {
+        mgsc->sizeCallHistories(ftqEntries + numStages + 1);
+        components.push_back(mgsc);
+    }
     numComponents = components.size();
     for (int i = 0; i < numComponents; i++) {
         components[i]->setComponentIdx(i);
@@ -728,6 +731,8 @@ DecoupledBPUWithBTB::handleSquash(
         clearPreds(tid);
         threads[tid].validprediction = false;
         threads[tid].s0PC = redirect_pc;
+        if (mgsc->isEnabled())
+            mgsc->clearCallHistory(tid);
         return;
     }
 
@@ -1422,6 +1427,8 @@ DecoupledBPUWithBTB::updateHistoryForPrediction(FetchTarget &entry,
         mgsc->specUpdateBwHist(s0BwHistory, pred, bwhist_update);
         mgsc->specUpdateIHist(pred, bwhist_update);
         mgsc->specUpdateLHist(s0LHistory, pred, ghist_update);
+        const auto terminal = pred.getTakenEntry();
+        mgsc->advanceCallHistory(tid, ghist_update, terminal.branch, terminal.valid);
     }
 
     // Update global history
@@ -1511,6 +1518,8 @@ DecoupledBPUWithBTB::recoverHistoryForSquash(
         mgsc->recoverBwHist(s0BwHistory, context, bwhistUpdate);
         mgsc->recoverIHist(context, bwhistUpdate);
         mgsc->recoverLHist(s0LHistory, context, ghistUpdate);
+        mgsc->recoverCallHistory(context, ghistUpdate, recoveryBranch,
+                                squashType == SQUASH_CTRL && actuallyTaken);
     }
 
     // Update global history with actual outcome
