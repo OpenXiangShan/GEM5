@@ -2705,8 +2705,7 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
     }
 
     std::array<PTE, l2tlbLineSize> l0_ptes;
-    const bool collect_l0_ptes =
-        !e[0] && enableL1DirectCompression && walker->isL1L2RefillEnabled();
+    const bool collect_l0_ptes = !e[0] && enableL1DirectCompression;
     for (int i_e = 1; i_e < L_L2SUM; i_e++) {
         if ((satp.mode == AddrXlateMode::SV39) && (i_e == L_L2L3 || i_e == L_L2sp3))
             continue;
