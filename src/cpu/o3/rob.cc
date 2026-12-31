@@ -42,10 +42,10 @@
 
 #include <algorithm>
 #include <list>
+#include <utility>
 
 #include "base/logging.hh"
 #include "config/gem5_enable_matrix.hh"
-#include "cpu/o3/commit.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/limits.hh"
@@ -135,8 +135,9 @@ ROB::allocateGroup_kmhv3(const DynInstPtr inst, ThreadID tid)
 
 ROB::ROB(CPU *_cpu, const BaseO3CPUParams &params)
     : robPolicy(params.smtROBPolicy),
-      borrowingDonorReserveEntries(params.smtBorrowDonorReserveEntries),
-      borrowingBaseReserveEntries(params.smtBorrowBaseReserveEntries),
+      borrowing(params.smtBorrowBaseReserveEntries,
+                params.smtBorrowDonorReserveEntries,
+                params.smtBorrowDonorHoldCycles),
       robWalkPolicy(params.robWalkPolicy),
       hybrid(params.RobCompressPolicy == ROBCompressPolicy::hybrid),
       cpu(_cpu),
@@ -162,11 +163,6 @@ ROB::ROB(CPU *_cpu, const BaseO3CPUParams &params)
         matrixAmuBuffers = std::make_unique<MatrixAmuBuffer[]>(MaxThreads);
     }
 #endif
-    for (ThreadID tid = 0; tid < MaxThreads; ++tid) {
-        borrowingDonor[tid] = false;
-        borrowingStateHoldCycle[tid] = 0;
-    }
-
     //Figure out rob policy
     if (robPolicy == SMTQueuePolicy::Dynamic) {
         //Set Max Entries to Total ROB Capacity
@@ -255,7 +251,8 @@ ROB::resetState()
         squashIt[tid] = instList[tid].end();
         squashedSeqNum[tid] = 0;
         doneSquashing[tid] = true;
-        borrowingDonor[tid] = false;
+        // ROB takeover preserves the running state-duration sample.
+        borrowing.clearDonor(tid);
     }
     numInstsInROB = 0;
     hybridSquashTarget.reset();
@@ -331,15 +328,6 @@ ROB::entryAmount(ThreadID num_threads)
 }
 
 unsigned
-ROB::activeThreadCount() const
-{
-    if (!activeThreads || activeThreads->empty()) {
-        return numThreads == 0 ? 1 : numThreads;
-    }
-    return activeThreads->size();
-}
-
-unsigned
 ROB::totalEntries() const
 {
     unsigned total = 0;
@@ -349,70 +337,32 @@ ROB::totalEntries() const
     return total;
 }
 
-bool
-ROB::canBorrow(ThreadID tid) const
-{
-    return robPolicy == SMTQueuePolicy::DynamicBorrowing &&
-           tid < numThreads;
-}
-
 unsigned
-ROB::borrowingLimit(ThreadID tid) const
+ROB::getMaxEntries(ThreadID tid) const
 {
-    if (tid >= numThreads) {
+    if (tid < 0 || tid >= numThreads) {
         return 0;
     }
-
-    if (!canBorrow(tid)) {
+    if (robPolicy != SMTQueuePolicy::DynamicBorrowing) {
         return maxEntries[tid];
     }
-
-    const unsigned active_threads = std::max(1U, activeThreadCount());
-    const unsigned base = borrowingBaseReserveEntries;
-    const unsigned donor_resume_quota =
-        std::min(base, borrowingDonorReserveEntries);
-
-    unsigned reserved = 0;
-    for (ThreadID other = 0; other < numThreads; ++other) {
-        if (other == tid) {
-            continue;
-        }
-
-        const unsigned reserve =
-            borrowingDonor[other] ? donor_resume_quota : base;
-        const unsigned used = getThreadEntries(other);
-        reserved += std::max(reserve, used);
-    }
-
-    if (reserved >= numEntries) {
-        return 0;
-    }
-
-    return numEntries - reserved;
+    return borrowing.limit(tid, numThreads, numEntries,
+        [this](ThreadID other) { return getThreadEntries(other); });
 }
 
-void 
-ROB::setBorrowingDonor(ThreadID tid, bool donor, Commit* commit)
-{ 
-    if (borrowingDonor[tid] != donor) {
-        bool old_donor = borrowingDonor[tid];
-        unsigned state_hold_cycle = borrowingStateHoldCycle[tid];
-        unsigned rob_entries_used = getThreadEntries(tid);
-        unsigned rob_entries_free = numFreeEntries(tid);
-
-        commit->recordROBBorrowingStateChangeStats(
-            tid, old_donor, state_hold_cycle,
-            rob_entries_used, rob_entries_free);
-
-        borrowingDonor[tid] = donor; 
-        borrowingStateHoldCycle[tid] = 0;
-    }
+std::optional<SmtBorrowing::Transition>
+ROB::updateBorrowing(ThreadID tid, bool gated, bool stalled)
+{
+    return borrowing.update(tid, gated, stalled, [this, tid] {
+        return std::pair{getThreadEntries(tid), numFreeEntries(tid)};
+    });
 }
 
-void 
-ROB::addBorrowingStateHoldCycle() {
-    for (int i = 0; i < numThreads; ++i) {
-        borrowingStateHoldCycle[i]++;
+void
+ROB::addBorrowingStateHoldCycle()
+{
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        borrowing.tick(tid);
     }
 }
 
@@ -429,14 +379,12 @@ ROB::canAllocate(ThreadID tid, unsigned entries) const
         return false;
     }
 
-    if (robPolicy == SMTQueuePolicy::DynamicBorrowing) {
-        if (totalEntries() + entries > numEntries) {
-            return false;
-        }
-        return used + entries <= borrowingLimit(tid);
+    if (robPolicy == SMTQueuePolicy::DynamicBorrowing &&
+        totalEntries() + entries > numEntries) {
+        return false;
     }
 
-    return used + entries <= maxEntries[tid];
+    return used + entries <= getMaxEntries(tid);
 }
 
 int
@@ -722,12 +670,7 @@ unsigned
 ROB::numFreeEntries(ThreadID tid)
 {
     if (robPolicy == SMTQueuePolicy::DynamicBorrowing) {
-        const unsigned limit = borrowingLimit(tid);
-        const unsigned used = getThreadEntries(tid);
-        if (limit <= used) {
-            return 0;
-        }
-        return limit - used;
+        return saturatingSub(getMaxEntries(tid), getThreadEntries(tid));
     }
 
     const unsigned limit = isHybrid() ?

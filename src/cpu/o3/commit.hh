@@ -480,9 +480,6 @@ class Commit
      */
     bool changedROBNumEntries[MaxThreads];
 
-    /** Donor hysteresis for dynamic ROB borrowing. */
-    unsigned borrowingDonorCycles[MaxThreads];
-
     /** Records if a thread has to squash this cycle due to a trap. */
     bool trapSquash[MaxThreads];
 
@@ -538,9 +535,6 @@ class Commit
 
     /** Number of Active Threads */
     const ThreadID numThreads;
-
-    /** Cycles to keep a stalled thread marked as a ROB borrowing donor. */
-    const unsigned smtBorrowDonorHoldCycles;
 
     /** cache depth to be consider as long latency for MLP Policy */
     unsigned mlpLongLatencyCacheDepth;
@@ -754,12 +748,6 @@ class Commit
     void traceCommitDifftest(ThreadID tid, const DynInstPtr &head_inst);
 
 public:
-    void recordROBBorrowingStateChangeStats(
-        ThreadID tid, bool old_donor,
-        unsigned state_hold_cycle,
-        unsigned rob_entries_used,
-        unsigned rob_entries_free);
-
     const CommitStats& getCommitStats() const { return stats; }
     uint64_t getTraceCommitIndex(ThreadID tid) const { return traceCommitIndex[tid]; }
 };

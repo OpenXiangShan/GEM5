@@ -70,6 +70,7 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/dyn_inst_xsmeta.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/smt_borrowing.hh"
 #include "cpu/utils.hh"
 #include "enums/SMTLSQMode.hh"
 #include "enums/SMTQueuePolicy.hh"
@@ -1332,23 +1333,8 @@ class LSQ
     bool sharedLSQMode() const;
     unsigned activeLSQThreads() const;
 
-    /** Returns whether the thread may borrow unused LQ/SQ capacity. */
-    bool canBorrowLQ(ThreadID tid) const;
-    bool canBorrowSQ(ThreadID tid) const;
-
-    /** Returns the borrowing limit for LQ entries. */
-    unsigned borrowingLimitLQ(ThreadID tid) const;
-
-    /** Returns the borrowing limit for SQ entries. */
-    unsigned borrowingLimitSQ(ThreadID tid) const;
-
-    /** Sets whether the thread may donate unused LQ/SQ capacity this cycle. */
-    void setLQBorrowingDonor(ThreadID tid, bool donor);
-    void setSQBorrowingDonor(ThreadID tid, bool donor);
-
-    /** Returns whether the thread is currently an LQ/SQ borrowing donor. */
-    bool isLQBorrowingDonor(ThreadID tid) const { return lqBorrowingDonor[tid]; }
-    bool isSQBorrowingDonor(ThreadID tid) const { return sqBorrowingDonor[tid]; }
+    void updateBorrowing(ThreadID tid, bool gated, bool lq_stalled,
+                         bool sq_stalled);
 
     /** Add cycle count for borrowing state holding cycle stats */
     void addBorrowingStateHoldCycle();
@@ -1621,29 +1607,8 @@ class LSQ
     /** The SQ threshold used in shared mode for Threshold policy. */
     const unsigned smtSQThreshold;
 
-    /** Minimum LQ entries reserved for a borrowing base thread to resume. */
-    const unsigned lqBorrowBaseReserveEntries;
-
-    /** Minimum LQ entries reserved for a borrowing donor thread to resume. */
-    const unsigned lqBorrowDonorReserveEntries;
-
-    /** Minimum SQ entries reserved for a borrowing base thread to resume. */
-    const unsigned sqBorrowBaseReserveEntries;
-
-    /** Minimum SQ entries reserved for a borrowing donor thread to resume. */
-    const unsigned sqBorrowDonorReserveEntries;
-
-    /** Whether a thread may donate unused LQ capacity this cycle. */
-    bool lqBorrowingDonor[MaxThreads];
-
-    /** Whether a thread may donate unused SQ capacity this cycle. */
-    bool sqBorrowingDonor[MaxThreads];
-
-    /** Cycle count for LQ borrowing state holding */
-    unsigned lqBorrowingStateHoldCycle[MaxThreads];
-
-    /** Cycle count for SQ borrowing state holding */
-    unsigned sqBorrowingStateHoldCycle[MaxThreads];
+    SmtBorrowing lqBorrowing;
+    SmtBorrowing sqBorrowing;
 
     struct LSQStats : public statistics::Group
     {
