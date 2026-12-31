@@ -74,6 +74,14 @@ namespace gem5
 namespace RiscvISA
 {
 
+namespace
+{
+
+constexpr RegVal EnvcfgCbze = 1ULL << 7;
+constexpr RegVal EnvcfgZicbomMask = (1ULL << 6) | (3ULL << 4);
+
+} // anonymous namespace
+
 [[maybe_unused]] const std::array<const char *, NUM_MISC_AND_HELPER_REGS> MiscRegNames = {{
     [MISCREG_PRV]           = "PRV",
     [MISCREG_VIRMODE]         = "VIRTUALIZATIONMODE",
@@ -418,6 +426,12 @@ void ISA::clear()
     miscRegFile[MISCREG_VSSTATUS] = miscRegFile[MISCREG_STATUS] & NEMU_SSTATUS_RMASK;
     miscRegFile[MISCREG_ARCHID] = 0x19;
     miscRegFile[MISCREG_VENDORID] = (16ULL << 7) | 0x6FULL;
+
+    // Match the XiangShan reset policy for the modeled Sstc and Zicboz
+    // extensions. Keep both compare values at their maximum on reset.
+    miscRegFile[MISCREG_MENVCFG] = MENVCFG_STCE | EnvcfgCbze;
+    miscRegFile[MISCREG_SENVCFG] = EnvcfgCbze;
+    miscRegFile[MISCREG_HENVCFG] = HENVCFG_STCE | EnvcfgCbze;
     miscRegFile[MISCREG_STIMECMP] = UINT64_MAX;
     miscRegFile[MISCREG_VSTIMECMP] = UINT64_MAX;
 }
@@ -611,9 +625,13 @@ ISA::readMiscReg(int misc_reg)
             else
                 return mbits(val, 63, 1);
         }
+      case MISCREG_MENVCFG:
+      case MISCREG_SENVCFG:
+        // Zicbom is not implemented, so CBCFE and CBIE read as zero.
+        return readMiscRegNoEffect(misc_reg) & ~EnvcfgZicbomMask;
       case MISCREG_HENVCFG:
         {
-            RegVal val = readMiscRegNoEffect(MISCREG_HENVCFG);
+            RegVal val = readMiscRegNoEffect(misc_reg) & ~EnvcfgZicbomMask;
             // menvcfg.STCE=0 => henvcfg.STCE reads as zero
             if (!(readMiscRegNoEffect(MISCREG_MENVCFG) & MENVCFG_STCE))
                 val &= ~HENVCFG_STCE;
@@ -845,17 +863,19 @@ ISA::setMiscReg(int misc_reg, RegVal val)
                 RegVal writeVal = (old & ~mask) | ((val << 1) & mask);
                 ic->setIP(writeVal);
             } break;
+          case MISCREG_MENVCFG:
           case MISCREG_HENVCFG:
             {
-                if (!(readMiscRegNoEffect(MISCREG_MENVCFG) & MENVCFG_STCE)) {
-                    RegVal oldHStce = readMiscRegNoEffect(MISCREG_HENVCFG) & HENVCFG_STCE;
+                if (misc_reg == MISCREG_HENVCFG &&
+                    !(readMiscRegNoEffect(MISCREG_MENVCFG) & MENVCFG_STCE)) {
+                    const RegVal oldHStce =
+                        readMiscRegNoEffect(MISCREG_HENVCFG) & HENVCFG_STCE;
                     val = (val & ~HENVCFG_STCE) | oldHStce;
                 }
-                setMiscRegNoEffect(misc_reg, val);
+                setMiscRegNoEffect(misc_reg, val & ~EnvcfgZicbomMask);
                 evaluateSstcTimers();
             }
             break;
-          case MISCREG_MENVCFG:
           case MISCREG_HTIMEDELTA:
           case MISCREG_STIMECMP:
           case MISCREG_VSTIMECMP:
@@ -989,7 +1009,8 @@ ISA::setMiscReg(int misc_reg, RegVal val)
             }
             break;
           case MISCREG_SENVCFG:
-            setMiscRegNoEffect(misc_reg, val & NEMU_SENVCFG_WMASK);
+            setMiscRegNoEffect(
+                misc_reg, val & NEMU_SENVCFG_WMASK & ~EnvcfgZicbomMask);
             break;
           case MISCREG_HSTATUS:
             {
