@@ -64,6 +64,7 @@
 #include "cpu/o3/bpu_update.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/issue_queue.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/thread_state.hh"
 #include "cpu/thread_context.hh"
@@ -154,6 +155,8 @@ Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUPara
       fetchToCommitDelay(params.commitToFetchDelay),
       mdpViolationAtCommit(params.mdp_violation_timing == "atCommit"),
       enableStoreSetTrain(params.enable_storeSet_train),
+      enableLoadFanoutTrain(
+          params.scheduler && params.scheduler->loadFanoutInstrumentationEnabled()),
       renameWidth(params.renameWidth),
       numPreDispatchThreads(params.smtNumPreDispatchThreads),
       aggregateRenameWidth(renameWidth * numPreDispatchThreads),
@@ -2393,6 +2396,11 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
 
     if (head_inst->isLoad()) {
         head_inst->clearProducerStorePC();
+        if (enableLoadFanoutTrain) {
+            if (auto *scheduler = iewStage->getScheduler()) {
+                scheduler->trainLoadFanoutAtCommit(head_inst);
+            }
+        }
     }
 
     // A fused load trains the original representative load PC, not the

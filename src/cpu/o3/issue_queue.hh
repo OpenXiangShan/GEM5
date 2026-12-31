@@ -1,8 +1,10 @@
 #ifndef __CPU_O3_ISSUE_QUEUE_HH__
 #define __CPU_O3_ISSUE_QUEUE_HH__
 
+#include <array>
 #include <cassert>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <list>
 #include <map>
@@ -23,6 +25,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/fp_wakeup.hh"
+#include "cpu/o3/limits.hh"
 #include "cpu/o3/smt_sched.hh"
 #include "cpu/reg_class.hh"
 #include "cpu/timebuf.hh"
@@ -100,6 +103,7 @@ class BaseSelector : public SimObject
     virtual void deallocate(const DynInstPtr& inst) {}
     void begin(ReadyQue* readyQ) { end = readyQ->end(); }
     virtual ReadyQue::iterator select(ReadyQue::iterator begin, int portid);
+    virtual bool canSelect(const DynInstPtr& inst) const { return true; }
 };
 
 class PAgeSelector : public BaseSelector
@@ -113,6 +117,7 @@ class PAgeSelector : public BaseSelector
     void allocate(const DynInstPtr& inst) override;
     void deallocate(const DynInstPtr& inst) override;
     ReadyQue::iterator select(ReadyQue::iterator begin, int portid) override;
+    bool canSelect(const DynInstPtr& inst) const override;
 };
 
 class IssueQue : public SimObject
@@ -125,7 +130,7 @@ class IssueQue : public SimObject
     const int inports;
     const int outports;
     const int iqsize;
-    const int replayQsize = 32;
+    const uint64_t replayQsize;
     const int scheduleToExecDelay;
     const bool deferNewEnqueueSelection;
     const std::string iqname;
@@ -213,7 +218,9 @@ class IssueQue : public SimObject
         bool blocked() const { return !blockingSeqs.empty(); }
     };
 
-    std::queue<DynInstPtr> replayQ;  // only for mem
+    // Per-IQ load/store replay queue (LRQ). FIFO order is retained unless the
+    // opt-in load-fanout LRQ priority path is enabled.
+    std::deque<DynInstPtr> replayQ;
     std::queue<DynInstPtr> vectorLoadReadyQ;
     std::queue<bool> vectorLoadReadyQReplay;
     std::queue<DynInstPtr> vectorStoreReadyQ;
@@ -231,6 +238,9 @@ class IssueQue : public SimObject
     bool orderedDispatch = false;
     Scheduler* scheduler = nullptr;
     BaseSelector* selector = nullptr;
+    bool loadFanoutEnabled = false;
+    bool loadFanoutIqPriorityEnabled = false;
+    bool loadFanoutLrqPriorityEnabled = false;
 
     // iq per-thread occupancy counter, used for fetch-side feedback stats
     InstsCounter* instsCounter = nullptr;
@@ -282,6 +292,8 @@ class IssueQue : public SimObject
     void scheduleVectorReadyQEvent();
     void releaseVectorDelayedReadyQ();
     void issueToFu();
+    bool portAvailable(const DynInstPtr& inst, int pi);
+    void selectReadyInst(ReadyQue* readyQ, ReadyQue::iterator it, int pi);
     void wakeUpDependents(const DynInstPtr& inst, bool speculative,
                           bool update_reg_cache = true);
     void selectInst();
@@ -347,6 +359,16 @@ class SpecWakeupChannel : public SimObject
 class Scheduler : public SimObject
 {
     friend class IssueQue;
+
+  public:
+    enum class LoadFanoutPriority : uint8_t
+    {
+        IQ = 1u << 0,
+        LRQ = 1u << 1,
+        Bank = 1u << 2,
+    };
+
+  private:
     class SpecWakeupCompletion;
     // structured as <instruction seqNum -> [pending speculate wakeup events]>
     using PendingWakeEventsType = std::unordered_map<uint64_t, std::unordered_set<SpecWakeupCompletion*>>;
@@ -397,6 +419,27 @@ class Scheduler : public SimObject
         statistics::Scalar lldpDualSrcRegisterArithmetic;
         statistics::Distribution lldpChainLengths;
         statistics::Vector lldpArithmeticTypes;
+        statistics::Scalar loadFanoutLastSourceWakeups;
+        statistics::Scalar loadFanoutReplayDedup;
+        statistics::Scalar loadFanoutCanceledConsumers;
+        statistics::Scalar loadFanoutCommittedLoads;
+        statistics::Scalar loadFanoutUniqueConsumers;
+        statistics::Scalar loadFanoutSpeculativeConsumers;
+        statistics::Scalar loadFanoutCommittedHigh;
+        statistics::Scalar loadFanoutPredictions;
+        statistics::Scalar loadFanoutPredictedHigh;
+        statistics::Scalar loadFanoutPredictionHits;
+        statistics::Scalar loadFanoutTrueHighPredicted;
+        statistics::Scalar loadFanoutFalseHighPredicted;
+        statistics::Scalar loadFanoutTableUpdates;
+        statistics::Scalar loadFanoutRobFallbackCycles;
+        statistics::Scalar loadFanoutAgeFallbackEvents;
+        statistics::Scalar loadFanoutIqPrioritySelects;
+        statistics::Scalar loadFanoutLrqPrioritySelects;
+        statistics::Scalar loadFanoutLsqReplayPrioritySelects;
+        statistics::Scalar loadFanoutBankPriorityCycles;
+        statistics::Scalar loadFanoutBankPrioritySends;
+        statistics::Distribution loadFanoutCommittedHistogram;
     } stats;
 
     struct disp_policy
@@ -425,8 +468,36 @@ class Scheduler : public SimObject
     };
     std::vector<FpPendingInst> instsToFu;
 
+    struct LoadFanoutRecord
+    {
+        struct Consumer
+        {
+            InstSeqNum seqNum = 0;
+            bool speculative = false;
+        };
+        ThreadID tid = 0;
+        std::vector<Consumer> consumers;
+        uint64_t tableIndex = 0;
+        uint8_t counterSnapshot = 0;
+        uint64_t speculativeConsumers = 0;
+        bool predictionValid = false;
+        bool predictedHigh = false;
+    };
+    std::unordered_map<InstSeqNum, LoadFanoutRecord> loadFanoutRecords;
+
     const bool enableFpSpecWakeup;
     const bool enableFpDivSqrtPipelining;
+    const bool enableLoadFanoutStats;
+    const bool enableLoadFanoutPredictor;
+    const uint64_t loadFanoutPriorityMask;
+    const uint64_t loadFanoutTrainThreshold;
+    const uint64_t loadFanoutPredictThreshold;
+    const uint64_t loadFanoutRobStallCycles;
+    const uint64_t loadFanoutAgeLimitCycles;
+    std::vector<uint8_t> loadFanoutTable;
+    std::array<uint64_t, MaxThreads> loadFanoutRobStallCount{};
+    std::array<bool, MaxThreads> loadFanoutRobFallback{};
+    unsigned numThreads = 1;
     FpWakeupState fpWakeState;
     struct FpRecord
     {
@@ -567,6 +638,16 @@ class Scheduler : public SimObject
     // should call at issue first/last cycle,
     void specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_queue);
     bool ready(OpClass op, ThreadID tid, int disp_seq);
+    bool isLoadFanoutEligible(const DynInstPtr& inst) const;
+    void snapshotLoadFanoutPrediction(const DynInstPtr& inst);
+    void recordLoadFanoutWakeup(const DynInstPtr& producer,
+                                const DynInstPtr& consumer,
+                                bool speculative);
+    void cancelLoadFanoutConsumer(const DynInstPtr& producer,
+                                  InstSeqNum consumerSeq);
+    void trainLoadFanout(const DynInstPtr& inst);
+    void discardLoadFanoutState(ThreadID tid, InstSeqNum squashSeqNum);
+    void updateLoadFanoutRobState();
 
   public:
     PendingWakeEventsType specWakeEvents;
@@ -587,6 +668,22 @@ class Scheduler : public SimObject
     void setAllScoreBoard(PhysRegIdPtr reg);
     void setMemDepUnit(MemDepUnit* memDepUnit) { this->memDepUnit = memDepUnit; }
     void setMainRdpOpt(bool enable);
+
+    bool loadFanoutInstrumentationEnabled() const
+    {
+        return enableLoadFanoutStats || enableLoadFanoutPredictor;
+    }
+    bool loadFanoutPriorityConfigured(LoadFanoutPriority kind) const;
+    bool loadFanoutPriorityActive(const DynInstPtr& inst,
+                                  LoadFanoutPriority kind) const;
+    bool loadFanoutRobFallbackActive(const DynInstPtr& inst) const;
+    bool loadFanoutAgeFallback(const DynInstPtr& inst) const;
+    void trainLoadFanoutAtCommit(const DynInstPtr& inst);
+    void noteLoadFanoutPrioritySelect(LoadFanoutPriority kind);
+    void noteLoadFanoutLsqReplayPrioritySelect();
+    void noteLoadFanoutAgeFallback();
+    void noteLoadFanoutBankPriorityCycle();
+    void noteLoadFanoutBankPrioritySend();
 
     void tick();
     void issueAndSelect();

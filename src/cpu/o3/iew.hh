@@ -409,7 +409,7 @@ class IEW
     void updateExeInstStats(const DynInstPtr &inst);
 
     /** Pointer to main time buffer used for backwards communication. */
-    TimeBuffer<TimeStruct> *timeBuffer;
+    TimeBuffer<TimeStruct> *timeBuffer = nullptr;
 
     /** Wire to write information heading to previous stages. */
     TimeBuffer<TimeStruct>::wire toFetch;
@@ -505,6 +505,8 @@ class IEW
   public:
 
     Scheduler* getScheduler() { return scheduler; }
+    /** Whether the ROB is full or failing to make commit progress. */
+    bool robStalled(ThreadID tid);
     void registerLatePrediction(const DynInstPtr &inst);
     void latePredictionReady(const valuepred::VPLatePredictReadyInfo &info);
     void processLatePredictionEvent();
@@ -536,6 +538,9 @@ class IEW
 
     /** Per-thread squash observed during the current IEW tick. */
     std::array<bool, MaxThreads> cycleThreadSquash{};
+
+    /** Last retired sequence observed from Commit for ROB stall detection. */
+    std::array<InstSeqNum, MaxThreads> lastRetiredSeq{};
 
     /** Records if the queues have been changed (inserted or issued insts),
      * so that IEW knows to broadcast the updated amount of free entries.

@@ -41,6 +41,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <unordered_map>
+#include <utility>
 
 #include "arch/generic/debugfaults.hh"
 #include "arch/riscv/faults.hh"
@@ -504,6 +506,14 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
 
     cpu = cpu_ptr;
     iewStage = iew_ptr;
+    if (auto *scheduler = iewStage->getScheduler()) {
+        loadFanoutBankPriorityEnabled =
+            scheduler->loadFanoutPriorityConfigured(
+                Scheduler::LoadFanoutPriority::Bank);
+        loadFanoutLrqPriorityEnabled =
+            scheduler->loadFanoutPriorityConfigured(
+                Scheduler::LoadFanoutPriority::LRQ);
+    }
 
     lsq = lsq_ptr;
 
@@ -1711,6 +1721,166 @@ LSQUnit::loadDoWriteback(const DynInstPtr &inst)
     return NoFault;
 }
 
+bool
+LSQUnit::prioritizeLoadPipeS1ForBankArbitration(
+    std::vector<DynInstPtr> &original_order)
+{
+    if (!loadFanoutBankPriorityEnabled || !iewStage ||
+        loadPipeSx.size() <= 1) {
+        return false;
+    }
+    auto *scheduler = iewStage->getScheduler();
+    if (!scheduler) {
+        return false;
+    }
+
+    // Preserve the one-shot post-squash cache hint and leave any age-sensitive
+    // or faulting cycle in its original order.
+    if (squashMark) {
+        return false;
+    }
+    auto &stage = loadPipeSx[1]->insts;
+    const size_t active_size = static_cast<size_t>(loadPipeSx[1]->size);
+    if (active_size < 2 || stage.size() < active_size) {
+        return false;
+    }
+
+    DynInstPtr oldest;
+    bool has_priority = false;
+    for (size_t idx = 0; idx < active_size; ++idx) {
+        const auto &inst = stage[idx];
+        if (!inst || inst->isSquashed()) {
+            continue;
+        }
+        if (inst->strictlyOrdered() || inst->isAtomic() || inst->isVector() ||
+            inst->getFault() != NoFault || !inst->readPredicate() ||
+            !inst->readMemAccPredicate()) {
+            return false;
+        }
+        if (!oldest || inst->ageCtr < oldest->ageCtr ||
+            (inst->ageCtr == oldest->ageCtr &&
+             inst->seqNum < oldest->seqNum)) {
+            oldest = inst;
+        }
+        has_priority |= scheduler->loadFanoutPriorityActive(
+            inst, Scheduler::LoadFanoutPriority::Bank);
+    }
+    if (!oldest || !has_priority) {
+        return false;
+    }
+    if (scheduler->loadFanoutAgeFallback(oldest)) {
+        scheduler->noteLoadFanoutAgeFallback();
+        return false;
+    }
+
+    // Keep the original dep-check block guard and additionally verify the
+    // confirmed physical byte ranges. Split, untranslated, missing-request,
+    // or zero-size loads have unknown ranges and must keep their original
+    // order; any overlapping range also stays in age order.
+    std::vector<Addr> blocks;
+    std::vector<std::pair<Addr, Addr>> ranges;
+    blocks.reserve(active_size);
+    ranges.reserve(active_size);
+    const Addr max_addr = ~Addr{0};
+    for (size_t i = 0; i < active_size; ++i) {
+        const auto &inst = stage[i];
+        if (!inst || inst->isSquashed()) {
+            continue;
+        }
+        LSQRequest *request = currentLoadRequest(inst);
+        if (!inst->effAddrValid() || inst->effSize == 0 || !request ||
+            !request->isTranslationComplete() ||
+            !request->isMemAccessRequired() || request->isSplit()) {
+            return false;
+        }
+        const Addr size = static_cast<Addr>(inst->effSize);
+        if (size > max_addr - inst->physEffAddr) {
+            return false;
+        }
+        blocks.push_back(inst->physEffAddr >> depCheckShift);
+        ranges.emplace_back(inst->physEffAddr, inst->physEffAddr + size);
+    }
+    std::sort(blocks.begin(), blocks.end());
+    if (std::adjacent_find(blocks.begin(), blocks.end()) != blocks.end()) {
+        return false;
+    }
+    std::sort(ranges.begin(), ranges.end(),
+              [](const auto &lhs, const auto &rhs) {
+                  return lhs.first < rhs.first;
+              });
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first < ranges[i - 1].second) {
+            return false;
+        }
+    }
+
+    original_order = stage;
+    // Stable two-class partition keeps the existing age order within both the
+    // high-fanout and ordinary groups. Every load still runs the original S1
+    // bank-conflict check; only the order of attempts changes.
+    std::stable_sort(
+        stage.begin(), stage.begin() + active_size,
+        [scheduler](const DynInstPtr &lhs, const DynInstPtr &rhs) {
+            const bool lhs_high = scheduler->loadFanoutPriorityActive(
+                lhs, Scheduler::LoadFanoutPriority::Bank);
+            const bool rhs_high = scheduler->loadFanoutPriorityActive(
+                rhs, Scheduler::LoadFanoutPriority::Bank);
+            return lhs_high && !rhs_high;
+        });
+    if (std::equal(stage.begin(), stage.end(), original_order.begin())) {
+        return false;
+    }
+    scheduler->noteLoadFanoutBankPriorityCycle();
+    return true;
+}
+
+void
+LSQUnit::restoreLoadPipeS1Order(
+    std::vector<DynInstPtr> &stage,
+    const std::vector<DynInstPtr> &original_order)
+{
+    if (stage.size() != original_order.size()) {
+        return;
+    }
+    std::unordered_map<const DynInst *, size_t> current_position;
+    current_position.reserve(stage.size());
+    for (size_t i = 0; i < stage.size(); ++i) {
+        if (stage[i]) {
+            current_position.emplace(stage[i].get(), i);
+        }
+    }
+    std::vector<DynInstPtr> restored(stage.size(), nullptr);
+    for (size_t i = 0; i < original_order.size(); ++i) {
+        if (!original_order[i]) {
+            continue;
+        }
+        auto it = current_position.find(original_order[i].get());
+        if (it != current_position.end()) {
+            restored[i] = stage[it->second];
+            current_position.erase(it);
+        }
+    }
+    size_t empty_pos = 0;
+    for (const auto &inst : stage) {
+        if (!inst) {
+            continue;
+        }
+        auto it = current_position.find(inst.get());
+        if (it == current_position.end()) {
+            continue;
+        }
+        while (empty_pos < restored.size() && restored[empty_pos]) {
+            ++empty_pos;
+        }
+        if (empty_pos == restored.size()) {
+            break;
+        }
+        restored[empty_pos++] = inst;
+        current_position.erase(it);
+    }
+    stage.swap(restored);
+}
+
 void
 LSQUnit::executeLoadPipeSx()
 {
@@ -1718,6 +1888,10 @@ LSQUnit::executeLoadPipeSx()
     // Stage handlers mark instruction/request state; the blocks after the
     // switch decide whether the load leaves the pipe as squashed, replayed, or
     // normally finished.
+    std::vector<DynInstPtr> s1_original_order;
+    const bool s1_reordered =
+        prioritizeLoadPipeS1ForBankArbitration(s1_original_order);
+
     Fault fault = NoFault;
     for (int i = 0; i < loadPipeSx.size(); i++) {
         auto& stage = loadPipeSx[i];
@@ -1885,6 +2059,9 @@ LSQUnit::executeLoadPipeSx()
                 DPRINTF(LoadPipeline, "Load [sn:%llu] ready to finish\n",
                         inst->seqNum);
             }
+        }
+        if (i == 1 && s1_reordered) {
+            restoreLoadPipeS1Order(stage->insts, s1_original_order);
         }
     }
 }
@@ -3112,17 +3289,24 @@ LSQUnit::trySendPacket(bool isLoad, PacketPtr data_pkt, bool &bank_conflict, boo
 {
     bool ret = true;
     bool cache_got_blocked = false;
+    bool bank_priority_send = false;
     LSQRequest *request = dynamic_cast<LSQRequest *>(data_pkt->senderState);
+    auto inst = request->instruction();
     if (isLoad) {
         bank_conflict = lsq->loadBankConflictedCheck(
             data_pkt->req->getVaddr(), data_pkt->req->getSize());
+        if (!bank_conflict && loadFanoutBankPriorityEnabled && iewStage) {
+            auto *scheduler = iewStage->getScheduler();
+            bank_priority_send = scheduler &&
+                scheduler->loadFanoutPriorityActive(
+                    inst, Scheduler::LoadFanoutPriority::Bank);
+        }
     }
     // Record the tick count at the time of sending to let
     // the subsequent cache understand the request's sending time.
     data_pkt->sendTick = curTick();
     PacketPtr pkt = data_pkt;
 
-    auto inst = request->instruction();
     pkt->flags.set(Packet::FIRST_ISSUE_SCALAR_LOAD,
         isLoad && !inst->isVector() && inst->getFault() == NoFault &&
         !pkt->req->isUncacheable() && request->isTranslationComplete() &&
@@ -3214,6 +3398,9 @@ LSQUnit::trySendPacket(bool isLoad, PacketPtr data_pkt, bool &bank_conflict, boo
             isStoreBlocked = true;
         }
         request->packetNotSent();
+    }
+    if (ret && bank_priority_send && iewStage) {
+        iewStage->getScheduler()->noteLoadFanoutBankPrioritySend();
     }
     DPRINTF(LSQUnit,
             "Memory request (pkt: %s) from inst [sn:%llu] was"
@@ -4106,53 +4293,103 @@ LSQUnit::processReplayQueues()
 {
     std::vector<DynInstPtr> instsToReplay;
 
-    // Collect remaining RAR instructions that can be completed immediately
-    auto RARReplayIt = RARReplayQueue.begin();
-    int RARReplayCount = 0;
-    while (RARReplayIt != RARReplayQueue.end() && RARReplayCount < rarDequeuePerCycle) {
-        if ((*RARReplayIt)->lqIt.idx() <= loadCompletedIdx + 1) {
-            DynInstPtr inst = *RARReplayIt;
-            instsToReplay.push_back(inst);
-            RARReplayIt = RARReplayQueue.erase(RARReplayIt);
-            RARReplayCount++;
-        } else {
-            ++RARReplayIt;
+    auto collect = [&](std::list<DynInstPtr> &queue, int limit,
+                       const auto &eligible) -> int {
+        if (limit <= 0 || queue.empty()) {
+            return 0;
         }
-    }
+
+        Scheduler *scheduler = nullptr;
+        bool priority = false;
+        if (loadFanoutLrqPriorityEnabled && iewStage) {
+            scheduler = iewStage->getScheduler();
+            priority = scheduler != nullptr;
+        }
+        if (priority && !queue.empty() &&
+            !scheduler->loadFanoutPriorityActive(
+                queue.front(), Scheduler::LoadFanoutPriority::LRQ) &&
+            scheduler->loadFanoutAgeFallback(queue.front())) {
+            scheduler->noteLoadFanoutAgeFallback();
+            priority = false;
+        }
+
+        int collected = 0;
+        if (priority) {
+            // First take positive-prediction loads, preserving age order
+            // within the high and ordinary classes.
+            for (auto it = queue.begin(); it != queue.end() && collected < limit;) {
+                const auto &inst = *it;
+                if (!inst || inst->isSquashed()) {
+                    it = queue.erase(it);
+                    continue;
+                }
+                if (eligible(inst) &&
+                    scheduler->loadFanoutPriorityActive(
+                        inst, Scheduler::LoadFanoutPriority::LRQ)) {
+                    instsToReplay.push_back(inst);
+                    it = queue.erase(it);
+                    ++collected;
+                    scheduler->noteLoadFanoutLsqReplayPrioritySelect();
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = queue.begin(); it != queue.end() && collected < limit;) {
+                const auto &inst = *it;
+                if (!inst || inst->isSquashed()) {
+                    it = queue.erase(it);
+                    continue;
+                }
+                if (eligible(inst)) {
+                    instsToReplay.push_back(inst);
+                    it = queue.erase(it);
+                    ++collected;
+                } else {
+                    ++it;
+                }
+            }
+            return collected;
+        }
+
+        for (auto it = queue.begin(); it != queue.end() && collected < limit;) {
+            if (eligible(*it)) {
+                instsToReplay.push_back(*it);
+                it = queue.erase(it);
+                ++collected;
+            } else {
+                ++it;
+            }
+        }
+        return collected;
+    };
+
+    // Collect remaining RAR instructions that can be completed immediately
+    const int RARReplayCount = collect(
+        RARReplayQueue, rarDequeuePerCycle,
+        [&](const DynInstPtr &inst) {
+            return inst->lqIt.idx() <= loadCompletedIdx + 1;
+        });
 
     // Collect remaining RAW instructions that can be completed immediately
-    auto RAWReplayIt = RAWReplayQueue.begin();
-    int RAWReplayCount = 0;
-    while (RAWReplayIt != RAWReplayQueue.end() && RAWReplayCount < rawDequeuePerCycle) {
-        if ((*RAWReplayIt)->sqIt.idx() <= storeCompletedIdx + 1) {
-            DynInstPtr inst = *RAWReplayIt;
-            instsToReplay.push_back(inst);
-            RAWReplayIt = RAWReplayQueue.erase(RAWReplayIt);
-            RAWReplayCount++;
-        } else {
-            ++RAWReplayIt;
-        }
-    }
+    const int RAWReplayCount = collect(
+        RAWReplayQueue, rawDequeuePerCycle,
+        [&](const DynInstPtr &inst) {
+            return inst->sqIt.idx() <= storeCompletedIdx + 1;
+        });
 
     // Collect instructions from RAR replay queue when space available
     assert(RARQueue.size() <= maxRARQEntries);
     const int freeRARSize = lsq->logicalFreeRAREntries(lsqID);
     const int maxRARCollect = std::min(freeRARSize, (int)rarDequeuePerCycle - RARReplayCount);
-    for (int i = 0; i < maxRARCollect && !RARReplayQueue.empty(); ++i) {
-        DynInstPtr inst = RARReplayQueue.front();
-        RARReplayQueue.pop_front();
-        instsToReplay.push_back(inst);
-    }
+    collect(RARReplayQueue, maxRARCollect,
+            [](const DynInstPtr &) { return true; });
 
     // Collect instructions from RAW replay queue when space available
     assert(RAWQueue.size() <= maxRAWQEntries);
     const int freeRAWSize = lsq->logicalFreeRAWEntries(lsqID);
     const int maxRAWCollect = std::min(freeRAWSize, (int)rawDequeuePerCycle - RAWReplayCount);
-    for (int i = 0; i < maxRAWCollect && !RAWReplayQueue.empty(); ++i) {
-        DynInstPtr inst = RAWReplayQueue.front();
-        RAWReplayQueue.pop_front();
-        instsToReplay.push_back(inst);
-    }
+    collect(RAWReplayQueue, maxRAWCollect,
+            [](const DynInstPtr &) { return true; });
 
     // Process all collected instructions
     for (const auto& inst : instsToReplay) {

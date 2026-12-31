@@ -623,6 +623,10 @@ class LSQUnit
     /** Pointer to the LSQ. */
     LSQ *lsq;
 
+    /** Cached opt-in load-fanout priority modes for default-off fast paths. */
+    bool loadFanoutBankPriorityEnabled = false;
+    bool loadFanoutLrqPriorityEnabled = false;
+
     /** Pointer to the dcache port.  Used only for sending. */
     RequestPort *dcachePort;
 
@@ -844,6 +848,12 @@ class LSQUnit
 
     /** Process instructions in RARReplayQueue and RAWReplayQueue */
     void processReplayQueues();
+
+    /** Give positive-prediction loads first bank attempt in load-pipe S1. */
+    bool prioritizeLoadPipeS1ForBankArbitration(
+        std::vector<DynInstPtr> &original_order);
+    void restoreLoadPipeS1Order(std::vector<DynInstPtr> &stage,
+                                const std::vector<DynInstPtr> &original_order);
 
     /** Add instruction to RARReplayQueue */
     void addToRARReplayQueue(const DynInstPtr &inst);

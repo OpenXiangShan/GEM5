@@ -291,6 +291,21 @@ PAgeSelector::select(ReadyQue::iterator begin, int portid)
 }
 
 bool
+PAgeSelector::canSelect(const DynInstPtr& inst) const
+{
+    if (!iqselectQ || iqselectQ->empty()) {
+        return true;
+    }
+    for (const auto& selected : *iqselectQ) {
+        if ((inst->iqtag % numInstperGroup) ==
+            (selected.second->iqtag % numInstperGroup)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool
 IssueQue::select_policy::operator()(const DynInstPtr& a, const DynInstPtr& b) const
 {
     if (a->ageCtr != b->ageCtr) {
@@ -352,6 +367,7 @@ IssueQue::IssueQue(const IssueQueParams& params)
       inports(params.inports),
       outports(params.oports.size()),
       iqsize(params.size),
+      replayQsize(params.replayQSize),
       scheduleToExecDelay(params.scheduleToExecDelay),
       deferNewEnqueueSelection(params.deferNewEnqueueSelection),
       iqname(params.name),
@@ -503,6 +519,11 @@ IssueQue::setCPU(CPU* cpu)
 {
     this->cpu = cpu;
     orderedDispatch = !dynamic_cast<const BaseO3CPUParams&>(cpu->params()).enableDispatchStage;
+    loadFanoutEnabled = scheduler->loadFanoutInstrumentationEnabled();
+    loadFanoutIqPriorityEnabled = scheduler->loadFanoutPriorityConfigured(
+        Scheduler::LoadFanoutPriority::IQ);
+    loadFanoutLrqPriorityEnabled = scheduler->loadFanoutPriorityConfigured(
+        Scheduler::LoadFanoutPriority::LRQ);
     _name = cpu->name() + ".scheduler." + getName();
     iqstats = new IssueQueStats(cpu, this, "scheduler." + this->getName());
     iqstats->instsNum.init(cpu->numThreads);
@@ -833,7 +854,7 @@ IssueQue::releaseVectorDelayedReadyQ()
         vectorReadyQSeqs.erase(inst->seqNum);
         eraseVectorSplitBlocker(inst->seqNum);
         if (replay) {
-            replayQ.push(inst);
+            replayQ.push_back(inst);
             DPRINTF(Schedule, "[sn:%llu] released to replayQ after vector delay\n",
                     inst->seqNum);
         } else {
@@ -919,17 +940,86 @@ IssueQue::issueToFu()
     bool incTagRefillBlockStats = false;
 
     while (!replayQ.empty() && replayed < outports) {
-        auto& inst = replayQ.front();
-        if (inst->isSquashed()) {
-            replayQ.pop();
-            continue;
+        auto it = replayQ.begin();
+        while (it != replayQ.end() && *it && (*it)->isSquashed()) {
+            it = replayQ.erase(it);
+        }
+        if (it == replayQ.end()) {
+            break;
         }
 
-        // Do not let replay requests starve the older issuing requests
-        if (issueHasOlderInsts(inst)) {
+        // Do not let replay requests starve the older issuing requests.
+        if (issueHasOlderInsts(*it)) {
             DPRINTF(Schedule,
                     "replay [sn:%llu] detected an older issuing request, delay this replay.\n",
-                    inst->seqNum);
+                    (*it)->seqNum);
+            break;
+        }
+
+        bool lrq_priority =
+            loadFanoutLrqPriorityEnabled;
+        bool force_age = lrq_priority &&
+            scheduler->loadFanoutRobFallbackActive(*it);
+        if (lrq_priority && !force_age) {
+            DynInstPtr oldest_ordinary;
+            for (const auto &ci : replayQ) {
+                if (!ci || ci->isSquashed() ||
+                    scheduler->loadFanoutPriorityActive(
+                        ci, Scheduler::LoadFanoutPriority::LRQ)) {
+                    continue;
+                }
+                if (!oldest_ordinary ||
+                    ci->ageCtr < oldest_ordinary->ageCtr ||
+                    (ci->ageCtr == oldest_ordinary->ageCtr &&
+                     ci->seqNum < oldest_ordinary->seqNum)) {
+                    oldest_ordinary = ci;
+                }
+            }
+            if (oldest_ordinary &&
+                scheduler->loadFanoutAgeFallback(oldest_ordinary)) {
+                scheduler->noteLoadFanoutAgeFallback();
+                force_age = true;
+            }
+        }
+        bool selected_priority = false;
+        if (lrq_priority) {
+            auto best = replayQ.end();
+            for (auto cand = replayQ.begin(); cand != replayQ.end(); ++cand) {
+                const auto &ci = *cand;
+                if (!ci || ci->isSquashed() ||
+                    (!force_age &&
+                     !scheduler->loadFanoutPriorityActive(
+                         ci, Scheduler::LoadFanoutPriority::LRQ)) ||
+                    issueHasOlderInsts(ci)) {
+                    continue;
+                }
+                if (ci->isLoad() &&
+                    (scheduler->lsq->isDcacheRefillTagWrite() ||
+                     issuedLoad >= numLoadPipe)) {
+                    continue;
+                }
+                if (ci->isStore() && issuedStore >= numStorePipe) {
+                    continue;
+                }
+                if (best == replayQ.end() ||
+                    ci->ageCtr < (*best)->ageCtr ||
+                    (ci->ageCtr == (*best)->ageCtr &&
+                     ci->seqNum < (*best)->seqNum)) {
+                    best = cand;
+                }
+            }
+            if (best != replayQ.end()) {
+                it = best;
+                selected_priority = !force_age && (it != replayQ.begin());
+            }
+        }
+
+        auto &inst = *it;
+        if (inst->isSquashed()) {
+            replayQ.erase(it);
+            continue;
+        }
+        if (issueHasOlderInsts(inst)) {
             break;
         }
 
@@ -954,7 +1044,11 @@ IssueQue::issueToFu()
 
         scheduler->addToFU(inst);
         DPRINTF(Schedule, "[sn:%llu] replayed to FU\n", inst->seqNum);
-        replayQ.pop();
+        replayQ.erase(it);
+        if (selected_priority) {
+            scheduler->noteLoadFanoutPrioritySelect(
+                Scheduler::LoadFanoutPriority::LRQ);
+        }
         replayed++;
         issued++;
     }
@@ -1044,7 +1138,7 @@ IssueQue::retryMem(const DynInstPtr& inst)
         enqueueVectorMemDelay(inst, true);
         return;
     }
-    replayQ.push(inst);
+    replayQ.push_back(inst);
 }
 
 bool
@@ -1103,6 +1197,7 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative,
     if (speculative && inst->canceled()) [[unlikely]] {
         return;
     }
+    const bool fanout_enabled = loadFanoutEnabled;
     for (int i = 0; i < inst->numDestRegs(); i++) {
         PhysRegIdPtr dst = inst->renamedDestIdx(i);
         if (dst->isFixedMapping() || dst->getNumPinnedWritesToComplete() != 1) [[unlikely]] {
@@ -1124,7 +1219,14 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative,
                 if (consumer->readySrcIdx(srcIdx)) {
                     continue;
                 }
+                const bool last_source = fanout_enabled &&
+                    static_cast<size_t>(consumer->getNumSrcRegReady()) + 1 ==
+                    consumer->numSrcRegs();
                 consumer->markSrcRegReady(srcIdx);
+                if (last_source) {
+                    scheduler->recordLoadFanoutWakeup(
+                        inst, consumer, speculative);
+                }
 
                 scheduler->stats.lldpWakeups++;
                 const bool arithmetic = !inst->isMemRef() &&
@@ -1240,6 +1342,81 @@ IssueQue::cancel(const DynInstPtr& inst)
     iqstats->canceledInst++;
 }
 
+bool
+IssueQue::portAvailable(const DynInstPtr& inst, int pi)
+{
+    const uint32_t lat = scheduler->getOutputDistance(inst);
+    const uint64_t busy_bit = (lat > 63 ? -1 : (1llu << lat));
+    return !(portBusy[pi] & busy_bit);
+}
+
+void
+IssueQue::selectReadyInst(ReadyQue* readyQ, ReadyQue::iterator it, int pi)
+{
+    auto &inst = *it;
+    DPRINTF(Schedule, "[sn %ld] was selected\n", inst->seqNum);
+    // get regfile write port
+#if GEM5_ENABLE_MATRIX
+    unsigned rMiscWrIdx = 0;
+#endif
+    for (int i = 0; i < inst->numDestRegs(); i++) {
+        auto pdst = inst->renamedDestIdx(i);
+        if (pdst->isFixedMapping()) [[unlikely]]
+            continue;
+        std::pair<int, int> rfTypePortId;
+        // write port is point to point with dstid
+        if (pdst->isIntReg() && intWrRfTPI[pi].size() > i) {
+            rfTypePortId = intWrRfTPI[pi][i];
+            scheduler->useRfWrPort(inst, pdst, rfTypePortId.first, rfTypePortId.second);
+#if GEM5_ENABLE_MATRIX
+        } else if (pdst->is(RMiscRegClass) &&
+                   rMiscWrRfTPI[pi].size() > rMiscWrIdx) {
+            rfTypePortId = rMiscWrRfTPI[pi][rMiscWrIdx++];
+            scheduler->useRfWrPort(
+                inst, pdst, rfTypePortId.first, rfTypePortId.second);
+#endif
+        }
+    }
+
+    // get regfile read port
+#if GEM5_ENABLE_MATRIX
+    unsigned rMiscRdIdx = 0;
+#endif
+    for (int i = 0; i < inst->numSrcRegs(); i++) {
+        PhysRegIdPtr psrc = inst->renamedSrcIdx(i);
+        if (psrc->isFixedMapping())
+            continue;
+        std::pair<int, int> rfTypePortId;
+        // read port is point to point with srcid
+        if (psrc->isIntReg() && intRdRfTPI[pi].size() > i) {
+            // TX dynamic port optimization: src1 can borrow src0's port if src0 is in regcache
+            if (enableMainRdpOpt && i == 1 &&
+                scheduler->containsRegCache(
+                    inst, inst->renamedSrcIdx(0))) {
+                rfTypePortId = intRdRfTPI[pi][0]; // borrow src0's port
+            } else {
+                rfTypePortId = intRdRfTPI[pi][i];
+            }
+            scheduler->useRfRdPort(inst, psrc, rfTypePortId.first, rfTypePortId.second);
+        } else if (psrc->isFloatReg() && fpRdRfTPI[pi].size() > i) {
+            rfTypePortId = fpRdRfTPI[pi][i];
+            scheduler->useRfRdPort(inst, psrc, rfTypePortId.first, rfTypePortId.second);
+#if GEM5_ENABLE_MATRIX
+        } else if (psrc->is(RMiscRegClass) &&
+                   rMiscRdRfTPI[pi].size() > rMiscRdIdx) {
+            rfTypePortId = rMiscRdRfTPI[pi][rMiscRdIdx++];
+            scheduler->useRfRdPort(
+                inst, psrc, rfTypePortId.first, rfTypePortId.second);
+#endif
+        }
+    }
+
+    scheduler->fpSelected(inst, pi);
+    selectQ.push_back({static_cast<uint32_t>(pi), inst, inst->fpWakeAttempt});
+    inst->clearInReadyQ();
+    readyQ->erase(it);
+}
+
 void
 IssueQue::selectInst()
 {
@@ -1254,99 +1431,113 @@ IssueQue::selectInst()
                     (*it)->genDisassembly(), (*it)->threadNumber);
         }
 
-        selector->begin(readyQ);
-        for (auto it = selector->select(readyQ->begin(), pi); it != readyQ->end(); it = selector->select(it, pi)) {
-            auto& inst = *it;
-            if (inst->canceled()) {
-                inst->clearInReadyQ();
-                it = readyQ->erase(it);
-                continue;
-            }
+        bool selected = false;
+        const bool iq_priority =
+            loadFanoutIqPriorityEnabled;
 
-            // The dispatch input becomes selectable only after the enqueue
-            // register boundary. Resident entries keep their wakeup timing.
-            if (deferNewEnqueueSelection &&
-                std::find(enqueuedThisCycle.begin(), enqueuedThisCycle.end(),
-                          inst->seqNum) != enqueuedThisCycle.end()) {
-                DPRINTF(Schedule, "[sn:%llu] defer selection after enqueue\n",
-                        inst->seqNum);
-                ++it;
-                continue;
-            }
-
-            uint32_t lat = scheduler->getOutputDistance(inst);
-            uint64_t busy_bit = (lat > 63 ? -1 : (1llu << lat));
-            if (!(portBusy[pi] & busy_bit)) {
-                DPRINTF(Schedule, "[sn %ld] was selected\n", inst->seqNum);
-                // get regfile write port
-#if GEM5_ENABLE_MATRIX
-                unsigned rMiscWrIdx = 0;
-#endif
-                for (int i = 0; i < inst->numDestRegs(); i++) {
-                    auto pdst = inst->renamedDestIdx(i);
-                    if (pdst->isFixedMapping()) [[unlikely]]
-                        continue;
-                    std::pair<int, int> rfTypePortId;
-                    // write port is point to point with dstid
-                    if (pdst->isIntReg() && intWrRfTPI[pi].size() > i) {
-                        rfTypePortId = intWrRfTPI[pi][i];
-                        scheduler->useRfWrPort(inst, pdst, rfTypePortId.first, rfTypePortId.second);
-#if GEM5_ENABLE_MATRIX
-                    } else if (pdst->is(RMiscRegClass) &&
-                               rMiscWrRfTPI[pi].size() > rMiscWrIdx) {
-                        rfTypePortId = rMiscWrRfTPI[pi][rMiscWrIdx++];
-                        scheduler->useRfWrPort(
-                            inst, pdst, rfTypePortId.first, rfTypePortId.second);
-#endif
-                    }
+        if (iq_priority) {
+            DynInstPtr oldest_eligible;
+            for (auto it = readyQ->begin(); it != readyQ->end(); ++it) {
+                const auto &inst = *it;
+                if (!inst || inst->isSquashed() || inst->canceled()) {
+                    continue;
                 }
-
-
-                // get regfile read port
-#if GEM5_ENABLE_MATRIX
-                unsigned rMiscRdIdx = 0;
-#endif
-                for (int i = 0; i < inst->numSrcRegs(); i++) {
-                    PhysRegIdPtr psrc = inst->renamedSrcIdx(i);
-                    if (psrc->isFixedMapping())
-                        continue;
-                    std::pair<int, int> rfTypePortId;
-                    // read port is point to point with srcid
-                    if (psrc->isIntReg() && intRdRfTPI[pi].size() > i) {
-                        // TX dynamic port optimization: src1 can borrow src0's port if src0 is in regcache
-                        if (enableMainRdpOpt && i == 1 &&
-                            scheduler->containsRegCache(
-                                inst, inst->renamedSrcIdx(0))) {
-                            rfTypePortId = intRdRfTPI[pi][0]; // borrow src0's port
-                        } else {
-                            rfTypePortId = intRdRfTPI[pi][i];
-                        }
-                        scheduler->useRfRdPort(inst, psrc, rfTypePortId.first, rfTypePortId.second);
-                    } else if (psrc->isFloatReg() && fpRdRfTPI[pi].size() > i) {
-                        rfTypePortId = fpRdRfTPI[pi][i];
-                        scheduler->useRfRdPort(inst, psrc, rfTypePortId.first, rfTypePortId.second);
-#if GEM5_ENABLE_MATRIX
-                    } else if (psrc->is(RMiscRegClass) &&
-                               rMiscRdRfTPI[pi].size() > rMiscRdIdx) {
-                        rfTypePortId = rMiscRdRfTPI[pi][rMiscRdIdx++];
-                        scheduler->useRfRdPort(
-                            inst, psrc, rfTypePortId.first, rfTypePortId.second);
-#endif
-                    }
+                if (deferNewEnqueueSelection &&
+                    std::find(enqueuedThisCycle.begin(), enqueuedThisCycle.end(),
+                              inst->seqNum) != enqueuedThisCycle.end()) {
+                    continue;
                 }
-
-                scheduler->fpSelected(inst, pi);
-                selectQ.push_back({static_cast<uint32_t>(pi), inst, inst->fpWakeAttempt});
-                inst->clearInReadyQ();
-                readyQ->erase(it);
+                if (!selector->canSelect(inst) || !portAvailable(inst, pi)) {
+                    continue;
+                }
+                oldest_eligible = inst;
                 break;
-            } else {
-                iqstats->portBusy[pi]++;
-                if (scheduler->enableFpSpecWakeup && scheduler->fpProducer(inst))
-                    scheduler->stats.fpOutputConflicts++;
             }
 
-            it++;
+            bool priority_active = true;
+            if (oldest_eligible &&
+                !scheduler->loadFanoutPriorityActive(
+                    oldest_eligible, Scheduler::LoadFanoutPriority::IQ) &&
+                scheduler->loadFanoutAgeFallback(oldest_eligible)) {
+                scheduler->noteLoadFanoutAgeFallback();
+                priority_active = false;
+            }
+
+            if (priority_active) {
+                for (auto it = readyQ->begin(); it != readyQ->end();) {
+                    auto &inst = *it;
+                    if (inst->canceled()) {
+                        inst->clearInReadyQ();
+                        it = readyQ->erase(it);
+                        continue;
+                    }
+                    if (deferNewEnqueueSelection &&
+                        std::find(enqueuedThisCycle.begin(),
+                                  enqueuedThisCycle.end(),
+                                  inst->seqNum) != enqueuedThisCycle.end()) {
+                        ++it;
+                        continue;
+                    }
+                    if (!scheduler->loadFanoutPriorityActive(
+                            inst, Scheduler::LoadFanoutPriority::IQ) ||
+                        !selector->canSelect(inst) ||
+                        !portAvailable(inst, pi)) {
+                        ++it;
+                        continue;
+                    }
+
+                    const bool changed_choice = oldest_eligible &&
+                        inst->seqNum != oldest_eligible->seqNum;
+                    selectReadyInst(readyQ, it, pi);
+                    if (changed_choice) {
+                        scheduler->noteLoadFanoutPrioritySelect(
+                            Scheduler::LoadFanoutPriority::IQ);
+                    }
+                    selected = true;
+                    break;
+                }
+            }
+        }
+
+        if (!selected) {
+            selector->begin(readyQ);
+            auto it = selector->select(readyQ->begin(), pi);
+            while (it != readyQ->end()) {
+                auto &inst = *it;
+                if (inst->canceled()) {
+                    inst->clearInReadyQ();
+                    it = readyQ->erase(it);
+                    it = selector->select(it, pi);
+                    continue;
+                }
+
+                // The dispatch input becomes selectable only after the enqueue
+                // register boundary. Resident entries keep their wakeup timing.
+                if (deferNewEnqueueSelection &&
+                    std::find(enqueuedThisCycle.begin(), enqueuedThisCycle.end(),
+                              inst->seqNum) != enqueuedThisCycle.end()) {
+                    DPRINTF(Schedule, "[sn:%llu] defer selection after enqueue\n",
+                            inst->seqNum);
+                    ++it;
+                    it = selector->select(it, pi);
+                    continue;
+                }
+
+                if (!portAvailable(inst, pi)) {
+                    iqstats->portBusy[pi]++;
+                    if (scheduler->enableFpSpecWakeup &&
+                        scheduler->fpProducer(inst)) {
+                        scheduler->stats.fpOutputConflicts++;
+                    }
+                    ++it;
+                    it = selector->select(it, pi);
+                    continue;
+                }
+
+                selectReadyInst(readyQ, it, pi);
+                selected = true;
+                break;
+            }
         }
     }
     if (auto *dip = cpu->getDip(); dip && dip->samplingDue()) {
@@ -1726,10 +1917,60 @@ Scheduler::SchedulerStats::SchedulerStats(statistics::Group* parent)
       ADD_STAT(lldpChainLengths, statistics::units::Count::get(),
                "Complete LLDP chains by length"),
       ADD_STAT(lldpArithmeticTypes, statistics::units::Count::get(),
-               "Arithmetic operation classes in LLDP chains")
+               "Arithmetic operation classes in LLDP chains"),
+      ADD_STAT(loadFanoutLastSourceWakeups, statistics::units::Count::get(),
+               "Last-source consumer wakeup events caused by loads, including "
+               "events later canceled or deduplicated"),
+      ADD_STAT(loadFanoutReplayDedup, statistics::units::Count::get(),
+               "Repeated last-source wakeups suppressed for an already-recorded "
+               "load/consumer pair"),
+      ADD_STAT(loadFanoutCanceledConsumers, statistics::units::Count::get(),
+               "Load-woken consumer entries removed by loadCancel"),
+      ADD_STAT(loadFanoutCommittedLoads, statistics::units::Count::get(),
+               "Eligible loads committed with fanout instrumentation"),
+      ADD_STAT(loadFanoutUniqueConsumers, statistics::units::Count::get(),
+               "Sum of unique consumer uops whose last source was woken by "
+               "committed loads"),
+      ADD_STAT(loadFanoutSpeculativeConsumers, statistics::units::Count::get(),
+               "Unique consumers first woken by a speculative load wakeup"),
+      ADD_STAT(loadFanoutCommittedHigh, statistics::units::Count::get(),
+               "Committed loads with fanout at or above the training threshold"),
+      ADD_STAT(loadFanoutPredictions, statistics::units::Count::get(),
+               "Eligible loads that captured a predictor snapshot at IQ insert"),
+      ADD_STAT(loadFanoutPredictedHigh, statistics::units::Count::get(),
+               "Load snapshots predicted high-fanout"),
+      ADD_STAT(loadFanoutPredictionHits, statistics::units::Count::get(),
+               "Prediction bit matched actual committed fanout threshold"),
+      ADD_STAT(loadFanoutTrueHighPredicted, statistics::units::Count::get(),
+               "Predicted-high loads whose committed fanout was high"),
+      ADD_STAT(loadFanoutFalseHighPredicted, statistics::units::Count::get(),
+               "Predicted-high loads whose committed fanout was below threshold"),
+      ADD_STAT(loadFanoutTableUpdates, statistics::units::Count::get(),
+               "2-bit saturating counter updates performed at commit"),
+      ADD_STAT(loadFanoutRobFallbackCycles, statistics::units::Count::get(),
+               "Cycles where ROBFull, a blocked ROB head, or lack of commit "
+               "progress forced load-fanout priority back to age order"),
+      ADD_STAT(loadFanoutAgeFallbackEvents, statistics::units::Count::get(),
+               "Arbitration decisions where an aged ready instruction forced "
+               "age order"),
+      ADD_STAT(loadFanoutIqPrioritySelects, statistics::units::Count::get(),
+               "Predicted-high loads selected over an older eligible IQ choice"),
+      ADD_STAT(loadFanoutLrqPrioritySelects, statistics::units::Count::get(),
+               "Predicted-high loads selected ahead of FIFO in per-IQ LRQ replayQ"),
+      ADD_STAT(loadFanoutLsqReplayPrioritySelects, statistics::units::Count::get(),
+               "Predicted-high entries selected by the LSQ RAR/RAW priority "
+               "pass (may already be the oldest candidate)"),
+      ADD_STAT(loadFanoutBankPriorityCycles, statistics::units::Count::get(),
+               "S1 load-pipe cycles reordered for predicted-high bank arbitration"),
+      ADD_STAT(loadFanoutBankPrioritySends, statistics::units::Count::get(),
+               "Predicted-high loads successfully sent without bank conflict "
+               "(not necessarily reordered)"),
+      ADD_STAT(loadFanoutCommittedHistogram, statistics::units::Count::get(),
+               "Committed load effective fanout histogram (0..32, overflow)")
 {
     lldpChainLengths.init(1, 64, 1).flags(statistics::nozero);
     lldpArithmeticTypes.init(5).flags(statistics::nozero);
+    loadFanoutCommittedHistogram.init(0, 32, 1).flags(statistics::nozero);
     const char *names[] = {"add_sub", "shift", "logic", "mul_div", "other"};
     for (unsigned i = 0; i < 5; ++i)
         lldpArithmeticTypes.subname(i, names[i]);
@@ -1751,8 +1992,38 @@ Scheduler::Scheduler(const SchedulerParams& params)
       stats(this),
       issueQues(params.IQs),
       enableFpSpecWakeup(params.enableFpSpecWakeup),
-      enableFpDivSqrtPipelining(params.enableFpDivSqrtPipelining)
+      enableFpDivSqrtPipelining(params.enableFpDivSqrtPipelining),
+      enableLoadFanoutStats(params.enableLoadFanoutStats),
+      enableLoadFanoutPredictor(params.enableLoadFanoutPredictor),
+      loadFanoutPriorityMask(params.loadFanoutPriorityMask),
+      loadFanoutTrainThreshold(params.loadFanoutTrainThreshold),
+      loadFanoutPredictThreshold(params.loadFanoutPredictThreshold),
+      loadFanoutRobStallCycles(params.loadFanoutRobStallCycles),
+      loadFanoutAgeLimitCycles(
+          static_cast<uint64_t>(params.loadFanoutAgeLimit))
 {
+    panic_if(params.loadFanoutTableSize == 0 ||
+                 (params.loadFanoutTableSize &
+                  (params.loadFanoutTableSize - 1)) != 0,
+             "loadFanoutTableSize must be a non-zero power of two, got %u",
+             params.loadFanoutTableSize);
+    panic_if(params.loadFanoutTrainThreshold == 0,
+             "loadFanoutTrainThreshold must be greater than zero");
+    panic_if(params.loadFanoutPredictThreshold < 1 ||
+                 params.loadFanoutPredictThreshold > 3,
+             "loadFanoutPredictThreshold must be in [1, 3], got %u",
+             params.loadFanoutPredictThreshold);
+    panic_if(params.loadFanoutPriorityMask > 7,
+             "loadFanoutPriorityMask must use only bits 0..2, got %u",
+             params.loadFanoutPriorityMask);
+    panic_if(params.loadFanoutPriorityMask != 0 &&
+                 !params.enableLoadFanoutPredictor,
+             "loadFanoutPriorityMask requires enableLoadFanoutPredictor=True");
+    if (enableLoadFanoutPredictor) {
+        loadFanoutTable.assign(
+            static_cast<size_t>(params.loadFanoutTableSize), uint8_t{0});
+    }
+
     dispTable.resize(MaxThreads, std::vector<IQGroup>(enums::OpClass::Num_OpClass));
     opExecTimeTable.resize(enums::OpClass::Num_OpClass, 1);
     opPipelined.resize(enums::OpClass::Num_OpClass, false);
@@ -2027,6 +2298,7 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
     this->iew = iew;
     const auto& cpuParams =
         dynamic_cast<const BaseO3CPUParams&>(cpu->params());
+    numThreads = cpuParams.numThreads;
 #if GEM5_ENABLE_MATRIX
     if (cpuParams.enableMatrixBackend) {
         for (OpClass op : {MatrixIntOp, MatrixReleaseOp, MatrixCsrOp,
@@ -2093,6 +2365,9 @@ Scheduler::resetDepGraph(uint64_t numPhysRegs)
     scoreboard.resize(numPhysRegs, true);
     bypassScoreboard.resize(numPhysRegs, true);
     earlyScoreboard.resize(numPhysRegs, true);
+    loadFanoutRecords.clear();
+    loadFanoutRobStallCount.fill(0);
+    loadFanoutRobFallback.fill(false);
     for (auto it : issueQues) {
         it->resetDepGraph(numPhysRegs);
     }
@@ -2142,6 +2417,9 @@ Scheduler::tick()
 {
     // we need to update portBusy counter each cycle
     cpu->activateStage(CPU::IEWIdx);
+    if (loadFanoutPriorityMask != 0) {
+        updateLoadFanoutRobState();
+    }
     for (auto it : issueQues) {
         it->tick();
     }
@@ -2345,6 +2623,306 @@ Scheduler::addProducer(const DynInstPtr& inst)
     }
 }
 
+bool
+Scheduler::isLoadFanoutEligible(const DynInstPtr& inst) const
+{
+    // Keep atomic and reservation loads on their existing paths.
+    // In particular, do not consult isNormalLd() here: LSQ sets it only after
+    // S0 translation, while IQ insertion happens earlier.
+    return inst && !inst->isSquashed() && inst->isLoad() &&
+           !inst->isAtomic() && !inst->isLoadReserved();
+}
+
+bool
+Scheduler::loadFanoutPriorityConfigured(LoadFanoutPriority kind) const
+{
+    return (loadFanoutPriorityMask & static_cast<uint64_t>(kind)) != 0;
+}
+
+bool
+Scheduler::loadFanoutPriorityActive(const DynInstPtr& inst,
+                                    LoadFanoutPriority kind) const
+{
+    if (!loadFanoutPriorityConfigured(kind) ||
+        !isLoadFanoutEligible(inst) ||
+        inst->strictlyOrdered()) {
+        return false;
+    }
+    auto record = loadFanoutRecords.find(inst->seqNum);
+    if (record == loadFanoutRecords.end() ||
+        !record->second.predictionValid ||
+        !record->second.predictedHigh) {
+        return false;
+    }
+    const ThreadID tid = inst->threadNumber;
+    return tid < MaxThreads && !loadFanoutRobFallback[tid];
+}
+
+bool
+Scheduler::loadFanoutAgeFallback(const DynInstPtr& inst) const
+{
+    if (!cpu || loadFanoutAgeLimitCycles == 0 || !inst ||
+        inst->readyTick == -1) {
+        return false;
+    }
+    const uint64_t ready_cycles = static_cast<uint64_t>(
+        cpu->ticksToCycles(curTick() - inst->readyTick));
+    return ready_cycles >= loadFanoutAgeLimitCycles;
+}
+
+bool
+Scheduler::loadFanoutRobFallbackActive(const DynInstPtr& inst) const
+{
+    return inst && inst->threadNumber < MaxThreads &&
+           loadFanoutRobFallback[inst->threadNumber];
+}
+
+void
+Scheduler::noteLoadFanoutPrioritySelect(LoadFanoutPriority kind)
+{
+    if (kind == LoadFanoutPriority::IQ) {
+        stats.loadFanoutIqPrioritySelects++;
+    } else if (kind == LoadFanoutPriority::LRQ) {
+        stats.loadFanoutLrqPrioritySelects++;
+    }
+}
+
+void
+Scheduler::noteLoadFanoutLsqReplayPrioritySelect()
+{
+    stats.loadFanoutLsqReplayPrioritySelects++;
+}
+
+void
+Scheduler::noteLoadFanoutAgeFallback()
+{
+    stats.loadFanoutAgeFallbackEvents++;
+}
+
+void
+Scheduler::trainLoadFanoutAtCommit(const DynInstPtr& inst)
+{
+    trainLoadFanout(inst);
+}
+
+void
+Scheduler::noteLoadFanoutBankPriorityCycle()
+{
+    stats.loadFanoutBankPriorityCycles++;
+}
+
+void
+Scheduler::noteLoadFanoutBankPrioritySend()
+{
+    stats.loadFanoutBankPrioritySends++;
+}
+
+void
+Scheduler::snapshotLoadFanoutPrediction(const DynInstPtr& inst)
+{
+    if (!enableLoadFanoutPredictor || !isLoadFanoutEligible(inst)) {
+        return;
+    }
+    auto existing = loadFanoutRecords.find(inst->seqNum);
+    if (existing != loadFanoutRecords.end() &&
+        existing->second.predictionValid) {
+        return;
+    }
+    if (existing == loadFanoutRecords.end()) {
+        existing = loadFanoutRecords.emplace(
+            inst->seqNum, LoadFanoutRecord{}).first;
+    }
+    auto &record = existing->second;
+    record.tid = inst->threadNumber;
+
+    // RISC-V compressed instructions are halfword aligned. Shift by one so
+    // adjacent 16-bit PCs do not alias, and use the representative load PC
+    // carried through decode for a fused uop. Non-fused loads fall back to
+    // their architectural PC.
+    const Addr load_pc = inst->mlpLoadPCValid ? inst->mlpLoadPC : inst->getPC();
+    record.tableIndex = (load_pc >> 1) & (loadFanoutTable.size() - 1);
+    record.counterSnapshot = loadFanoutTable[record.tableIndex];
+    record.predictionValid = true;
+    record.predictedHigh = record.counterSnapshot >= loadFanoutPredictThreshold;
+
+    stats.loadFanoutPredictions++;
+    if (record.predictedHigh) {
+        stats.loadFanoutPredictedHigh++;
+    }
+}
+
+void
+Scheduler::recordLoadFanoutWakeup(const DynInstPtr& producer,
+                                  const DynInstPtr& consumer,
+                                  bool speculative)
+{
+    if ((!enableLoadFanoutStats && !enableLoadFanoutPredictor) ||
+        !isLoadFanoutEligible(producer) || !consumer ||
+        producer->isSquashed() || consumer->isSquashed()) {
+        return;
+    }
+
+    stats.loadFanoutLastSourceWakeups++;
+    auto &record = loadFanoutRecords[producer->seqNum];
+    record.tid = producer->threadNumber;
+    auto it = std::find_if(
+        record.consumers.begin(), record.consumers.end(),
+        [consumer](const LoadFanoutRecord::Consumer &entry) {
+            return entry.seqNum == consumer->seqNum;
+        });
+    if (it != record.consumers.end()) {
+        stats.loadFanoutReplayDedup++;
+        return;
+    }
+    record.consumers.push_back({consumer->seqNum, speculative});
+    if (speculative) {
+        ++record.speculativeConsumers;
+    }
+}
+
+void
+Scheduler::cancelLoadFanoutConsumer(const DynInstPtr& producer,
+                                    InstSeqNum consumerSeq)
+{
+    if ((!enableLoadFanoutStats && !enableLoadFanoutPredictor) ||
+        !isLoadFanoutEligible(producer)) {
+        return;
+    }
+    auto record = loadFanoutRecords.find(producer->seqNum);
+    if (record == loadFanoutRecords.end()) {
+        return;
+    }
+    auto &consumers = record->second.consumers;
+    auto it = std::find_if(
+        consumers.begin(), consumers.end(),
+        [consumerSeq](const LoadFanoutRecord::Consumer &consumer) {
+            return consumer.seqNum == consumerSeq;
+        });
+    if (it == consumers.end()) {
+        return;
+    }
+    if (it->speculative) {
+        --record->second.speculativeConsumers;
+    }
+    consumers.erase(it);
+    stats.loadFanoutCanceledConsumers++;
+}
+
+void
+Scheduler::trainLoadFanout(const DynInstPtr& inst)
+{
+    if (!enableLoadFanoutStats && !enableLoadFanoutPredictor) {
+        return;
+    }
+    if (inst && inst->isSquashed()) {
+        loadFanoutRecords.erase(inst->seqNum);
+        return;
+    }
+    if (!isLoadFanoutEligible(inst)) {
+        return;
+    }
+
+    auto record = loadFanoutRecords.find(inst->seqNum);
+    const uint64_t fanout = record == loadFanoutRecords.end() ? 0 :
+        record->second.consumers.size();
+    const uint64_t speculative = record == loadFanoutRecords.end() ? 0 :
+        record->second.speculativeConsumers;
+    const bool actual_high = fanout >= loadFanoutTrainThreshold;
+    stats.loadFanoutCommittedHistogram.sample(fanout);
+    stats.loadFanoutCommittedLoads++;
+    stats.loadFanoutUniqueConsumers += fanout;
+    stats.loadFanoutSpeculativeConsumers += speculative;
+    if (actual_high) {
+        stats.loadFanoutCommittedHigh++;
+    }
+
+    if (!enableLoadFanoutPredictor) {
+        if (record != loadFanoutRecords.end()) {
+            loadFanoutRecords.erase(record);
+        }
+        return;
+    }
+    if (record == loadFanoutRecords.end() ||
+        !record->second.predictionValid) {
+        if (record != loadFanoutRecords.end()) {
+            loadFanoutRecords.erase(record);
+        }
+        return;
+    }
+
+    auto &load_record = record->second;
+    const bool predicted_high = load_record.predictedHigh;
+    if (predicted_high == actual_high) {
+        stats.loadFanoutPredictionHits++;
+    }
+    if (predicted_high && actual_high) {
+        stats.loadFanoutTrueHighPredicted++;
+    } else if (predicted_high) {
+        stats.loadFanoutFalseHighPredicted++;
+    }
+
+    uint8_t &counter = loadFanoutTable[load_record.tableIndex];
+    if (actual_high) {
+        counter = counter < 3 ? counter + 1 : 3;
+    } else {
+        counter = counter > 0 ? counter - 1 : 0;
+    }
+    stats.loadFanoutTableUpdates++;
+    loadFanoutRecords.erase(record);
+}
+
+void
+Scheduler::discardLoadFanoutState(ThreadID tid, InstSeqNum squashSeqNum)
+{
+    for (auto it = loadFanoutRecords.begin(); it != loadFanoutRecords.end();) {
+        auto &record = it->second;
+        if (record.tid != tid) {
+            ++it;
+            continue;
+        }
+        if (it->first > squashSeqNum) {
+            it = loadFanoutRecords.erase(it);
+            continue;
+        }
+        auto new_end = std::remove_if(
+            record.consumers.begin(), record.consumers.end(),
+            [&](const LoadFanoutRecord::Consumer &consumer) {
+                if (consumer.seqNum <= squashSeqNum) {
+                    return false;
+                }
+                if (consumer.speculative) {
+                    --record.speculativeConsumers;
+                }
+                return true;
+            });
+        record.consumers.erase(new_end, record.consumers.end());
+        ++it;
+    }
+}
+
+void
+Scheduler::updateLoadFanoutRobState()
+{
+    if (loadFanoutPriorityMask == 0 || loadFanoutRobStallCycles == 0) {
+        return;
+    }
+
+    for (ThreadID tid = 0; tid < numThreads && tid < MaxThreads; ++tid) {
+        if (iew && iew->robStalled(tid)) {
+            ++loadFanoutRobStallCount[tid];
+            if (loadFanoutRobStallCount[tid] >= loadFanoutRobStallCycles) {
+                loadFanoutRobFallback[tid] = true;
+            }
+        } else {
+            loadFanoutRobStallCount[tid] = 0;
+            loadFanoutRobFallback[tid] = false;
+        }
+        if (loadFanoutRobFallback[tid]) {
+            stats.loadFanoutRobFallbackCycles++;
+        }
+    }
+}
+
 void
 Scheduler::insert(const DynInstPtr& inst, int disp_seq)
 {
@@ -2356,6 +2934,10 @@ Scheduler::insert(const DynInstPtr& inst, int disp_seq)
         auto stduop = inst->createStoreDataUop();
         this->insert(stduop, disp_seq);
         inst->buildStoreAddrUop();
+    }
+
+    if (enableLoadFanoutPredictor) {
+        snapshotLoadFanoutPrediction(inst);
     }
 
     auto& iqs = dispTable[inst->threadNumber][inst->opClass()];
@@ -2654,6 +3236,7 @@ Scheduler::loadCancel(const DynInstPtr& inst)
     while (!dfs.empty()) {
         auto top = dfs.top();
         dfs.pop();
+        const bool direct_load_wake = (top == inst);
         needSquashFallback |= fpCancel(top, inst->vpMisprediction);
         // clear pending wake events scheduled by top
         auto& pendingEvents = specWakeEvents[top->seqNum];
@@ -2681,6 +3264,10 @@ Scheduler::loadCancel(const DynInstPtr& inst)
                                     // Mark canceled and propagate to its dependents.
                                     depInst->setCancel();
                                     depInst->clearSrcRegReady(srcIdx);
+                                    if (direct_load_wake) {
+                                        cancelLoadFanoutConsumer(
+                                            inst, depInst->seqNum);
+                                    }
                                     if (!depInst->lldpInputs.empty()) {
                                         depInst->lldpInputs[srcIdx] = {};
                                         depInst->selectLldpChain();
@@ -2698,6 +3285,9 @@ Scheduler::loadCancel(const DynInstPtr& inst)
                             depInst->issueQue->cancel(depInst);
                             if (depInst->readySrcIdx(srcIdx))
                                 depInst->clearSrcRegReady(srcIdx);
+                            if (direct_load_wake) {
+                                cancelLoadFanoutConsumer(inst, depInst->seqNum);
+                            }
                             if (!depInst->lldpInputs.empty()) {
                                 depInst->lldpInputs[srcIdx] = {};
                                 depInst->selectLldpChain();
@@ -2924,6 +3514,11 @@ void
 Scheduler::doSquash(SquashInfo squashInfo)
 {
     DPRINTF(Schedule, "doSquash until seqNum %lu\n", squashInfo.squashSn);
+    if (enableLoadFanoutStats || enableLoadFanoutPredictor) {
+        // A consumer woken on a wrong path must not remain in the committed
+        // load's fanout set. Sequence numbers are global.
+        discardLoadFanoutState(squashInfo.squashTid, squashInfo.squashSn);
+    }
     for (auto it : issueQues) {
         it->doSquash(squashInfo);
     }

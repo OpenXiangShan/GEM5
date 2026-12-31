@@ -932,6 +932,7 @@ IEW::takeOverFrom()
     ldstQueue.takeOverFrom();
     delayedVectorMemCompletionQ.clear();
     delayedVectorMemCompletionCount.fill(0);
+    lastRetiredSeq.fill(0);
 
     startupStage();
     cpu->activityThisCycle();
@@ -3305,6 +3306,43 @@ void
 IEW::setRob(ROB *rob)
 {
     this->rob = rob;
+}
+
+bool
+IEW::robStalled(ThreadID tid)
+{
+    if (!rob || tid >= numThreads) {
+        return false;
+    }
+    bool committed_this_cycle = false;
+    if (timeBuffer) {
+        const InstSeqNum retired = fromCommit->commitInfo[tid].retiredSeqNum;
+        if (retired != 0 && retired != lastRetiredSeq[tid]) {
+            lastRetiredSeq[tid] = retired;
+            committed_this_cycle = true;
+        }
+    }
+    if (committed_this_cycle) {
+        return false;
+    }
+    if (rob->isFull(tid)) {
+        return true;
+    }
+    if (stallSig && stallSig->blockIEW[tid] &&
+        stallSig->iewBlockReason[tid] == StallReason::ROBFull) {
+        return true;
+    }
+    // A non-empty ROB whose head instruction cannot retire is also a
+    // long-term commit stall even before the ROB reaches its allocation limit.
+    if (rob->isEmpty(tid)) {
+        return false;
+    }
+    if (!timeBuffer) {
+        const auto &head = rob->readHeadInst(tid);
+        return head && !head->readyToCommit();
+    }
+    // The ROB is non-empty and no new retirement was observed this cycle.
+    return true;
 }
 
 } // namespace o3

@@ -521,6 +521,9 @@ class Commit
     /** Whether StoreSet training is enabled for non-PHAST configurations. */
     const bool enableStoreSetTrain;
 
+    /** Whether load fanout training is enabled for this scheduler. */
+    const bool enableLoadFanoutTrain;
+
     /** Rename width, in instructions.  Used so ROB knows how many
      *  instructions to get from the rename instruction queue.
      */

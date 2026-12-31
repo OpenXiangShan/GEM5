@@ -82,6 +82,8 @@ class IssueQue(SimObject):
 
     name = Param.String("IQ name")
     size = Param.Int(16, "")
+    replayQSize = Param.Unsigned(
+        32, "Maximum per-IQ load/store replay queue occupancy before backpressure")
     inports = Param.Int(2, "")
     scheduleToExecDelay = Param.Cycles(2, "")
     deferNewEnqueueSelection = Param.Bool(
@@ -112,6 +114,47 @@ class Scheduler(SimObject):
         False,
         "Pipeline scalar FP DIV/SQRT with fixed latencies by precision; "
         "override FU descriptors while retaining shared issue/output ports",
+    )
+
+    enableLoadFanoutStats = Param.Bool(
+        False,
+        "Collect per-load unique last-source fanout statistics without changing "
+        "scheduling",
+    )
+    enableLoadFanoutPredictor = Param.Bool(
+        False,
+        "Enable the PC-indexed 2-bit load fanout predictor. Positive predictions "
+        "only affect scheduling when loadFanoutPriorityMask is non-zero.",
+    )
+    loadFanoutPriorityMask = Param.Unsigned(
+        0,
+        "Bitmask for predicted-high-fanout load scheduling: "
+        "1=IQ ready queue, 2=per-IQ LRQ replayQ and LSQ replay arbitration, "
+        "4=S1 bank-conflict arbitration. Zero preserves baseline behavior.",
+    )
+    loadFanoutTableSize = Param.Unsigned(
+        4096,
+        "Number of PC-indexed 2-bit saturating counters (must be a power of two)",
+    )
+    loadFanoutTrainThreshold = Param.Unsigned(
+        3,
+        "Unique last-source consumer count at or above which a committed load "
+        "trains the counter high",
+    )
+    loadFanoutPredictThreshold = Param.Unsigned(
+        3,
+        "2-bit counter value at or above which a load is predicted high-fanout "
+        "(1..3)",
+    )
+    loadFanoutRobStallCycles = Param.Unsigned(
+        32,
+        "Consecutive ROBFull, blocked-head, or no-commit cycles before "
+        "load-fanout priority falls back to age order; zero disables this fallback",
+    )
+    loadFanoutAgeLimit = Param.Cycles(
+        64,
+        "Ready age after which an older eligible instruction forces age-order "
+        "arbitration; zero disables this anti-starvation fallback",
     )
 
     intRegfileBanks = Param.Int(1, "number of integer register file banks")
