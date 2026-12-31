@@ -987,20 +987,14 @@ Walker::dol2TLBHit()
         //assert(l2tlbFault == NoFault);
         if (l2tlbFault == NoFault && enableL1L2replace) {
             // Refill L1 from the value copy taken when the event was queued.
-            if (dol2TLBHitrequestors.entry.translateMode == allstage) {
-                tlb->insert(dol2TLBHitrequestors.entry.vaddr,
-                            dol2TLBHitrequestors.entry, false, allstage);
-            } else {
-                TlbEntry l1_entry;
-                if (tlb->isL1DirectCompressionEnabled() &&
-                    tlb->buildSingleL1CompressedEntry(dol2TLBHitrequestors.req->getVaddr(),
-                                                      dol2TLBHitrequestors.entry, direct, l1_entry)) {
-                    tlb->insert(l1_entry.vaddr, l1_entry, false, direct);
-                    tlb->recordL1CompressedEntry(l1_entry);
-                } else if (!tlb->isL1DirectCompressionEnabled()) {
-                    tlb->insert(dol2TLBHitrequestors.entry.vaddr,
-                                dol2TLBHitrequestors.entry, false, direct);
-                }
+            const TlbEntry &entry = dol2TLBHitrequestors.entry;
+            if (entry.translateMode == allstage) {
+                tlb->insert(entry.vaddr, entry, false, allstage);
+            } else if (!tlb->isL1DirectCompressionEnabled()) {
+                tlb->insert(entry.vaddr, entry, false, direct);
+            } else if (entry.isCompressed) {
+                tlb->insert(entry.vaddr, entry, false, direct);
+                tlb->recordL1CompressedEntry(entry);
             }
         }
 

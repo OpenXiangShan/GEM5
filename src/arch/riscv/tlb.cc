@@ -530,7 +530,7 @@ TLB::autoOpenNextline()
 
 TlbEntry *
 TLB::lookupL2TLB(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden, int f_level, bool sign_used,
-                 uint8_t translateMode)
+                 uint8_t translateMode, std::array<PTE, l2tlbLineSize> *l0_ptes)
 {
     Addr tem;
     // f_vpnl2l? : vpn[3] vpn[2] vpn[1] vpn[0] offset
@@ -611,6 +611,8 @@ TLB::lookupL2TLB(Addr vpn, uint16_t asid, BaseMMU::Mode mode, bool hidden, int f
                 }
                 if (write_sign)
                     m_entry_l2l0->preSign = true;
+                if (l0_ptes)
+                    (*l0_ptes)[i] = m_entry_l2l0->pte;
             }
             if (!hidden) {
                 if (mode == BaseMMU::Write) {
@@ -1749,6 +1751,7 @@ TLB::buildL1CompressedEntry(Addr vaddr, const TlbEntry &base_entry,
     compressed_entry.vaddr = l1CompressedBlockBase(normalized_vaddr);
     compressed_entry.logBytes = PageShift + L2TLB_BLK_OFFSET;
     compressed_entry.level = 0;
+    compressed_entry.trieHandle = nullptr;
 
     return true;
 }
@@ -2024,7 +2027,14 @@ TLB::L2TLBSendRequest(Fault fault, TlbEntry *e_l2tlb, const RequestPtr &req,
     if (hitInSp) {
         if (fault == NoFault) {
             paddr = e_l2tlb->paddr << PageShift | (vaddr & mask(e_l2tlb->logBytes));
-            walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, paddr, *e_l2tlb,
+            TlbEntry compressed_entry;
+            const TlbEntry *refill_entry = e_l2tlb;
+            if (enableL1DirectCompression && !e_l2tlb->isCompressed &&
+                buildSingleL1CompressedEntry(req->getVaddr(), *e_l2tlb,
+                                             direct, compressed_entry)) {
+                refill_entry = &compressed_entry;
+            }
+            walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, paddr, *refill_entry,
                                        direct, captureTranslationContext(tc, req, mode), 1);
             delayed = true;
             return std::make_pair(true, fault);
@@ -2694,11 +2704,16 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
         forwardPrePrecision = checkPrePrecision(l2tlb->removeNoUseForwardPre, l2tlb->forwardUsedPre);
     }
 
+    std::array<PTE, l2tlbLineSize> l0_ptes;
+    const bool collect_l0_ptes = !e[0] && enableL1DirectCompression;
     for (int i_e = 1; i_e < L_L2SUM; i_e++) {
         if ((satp.mode == AddrXlateMode::SV39) && (i_e == L_L2L3 || i_e == L_L2sp3))
             continue;
-        if (!e[0])
-            e[i_e] = l2tlb->lookupL2TLB(vaddr, satp.asid, mode, false, i_e, true, direct);
+        if (!e[0]) {
+            e[i_e] = l2tlb->lookupL2TLB(
+                vaddr, satp.asid, mode, false, i_e, true, direct,
+                collect_l0_ptes && i_e == L_L2L0 ? &l0_ptes : nullptr);
+        }
 
         if (probe_directional_pre) {
             forward_pre[i_e] = l2tlb->lookupL2TLB(forward_pre_block, satp.asid, mode, true, i_e, true, direct);
@@ -2722,8 +2737,16 @@ TLB::doTranslate(const RequestPtr &req, ThreadContext *tc,
                 if (fault == NoFault) {
                     paddr = e[0]->paddr << PageShift | (vaddr & mask(e[0]->logBytes));
                     DPRINTF(TLBVerbosel2, "vaddr %#x,paddr %#x,pc %#x\n", vaddr, paddr, req->getPC());
+                    TlbEntry compressed_entry;
+                    const TlbEntry *refill_entry = e[0];
+                    if (collect_l0_ptes &&
+                        buildL1CompressedEntry(
+                            vaddr, *e[0], l0_ptes, direct, L2L0CheckLevel,
+                            compressed_entry)) {
+                        refill_entry = &compressed_entry;
+                    }
                     walker->doL2TLBHitSchedule(*this, req, tc, translation, mode, paddr,
-                                               *e[L_L2L0], direct,
+                                               *refill_entry, direct,
                                                captureTranslationContext(tc, req, mode), 1);
                     DPRINTF(TLBVerbosel2, "finish Schedule\n");
                     delayed = true;
