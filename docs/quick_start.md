@@ -220,7 +220,7 @@ export NEMU_HOME=`pwd`
 make riscv64-gem5-ref_defconfig # 配置NEMU作为reference model 模式
 make -j 10
 # 设置GEM5需要的环境变量
-export GCB_REF_SO=`realpath build/riscv64-nemu-interpreter-so`
+export GCBV_REF_SO=`realpath build/riscv64-nemu-interpreter-so`
 ```
 
 ### 使用Spike进行Difftest：
