@@ -45,6 +45,7 @@
 
 #include "base/statistics.hh"
 #include "cpu/o3/comm.hh"
+#include "cpu/o3/decode_fusion_stats.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/fetch.hh"
 #include "cpu/o3/limits.hh"
@@ -340,8 +341,7 @@ class Decode
         /** Stat for number of times a branch mispredict is detected. */
         statistics::Scalar branchMispred;
 
-        statistics::Scalar numFusedInsts;
-        statistics::Vector fusedInsts;
+        DecodeFusionStats fusion;
         /** Stat for number of times decode detected a non-control instruction
          * incorrectly predicted as a branch.
          */
@@ -390,8 +390,6 @@ class Decode
     } stats;
 
     std::array<std::vector<StallReason>, MaxThreads> decodeStalls;
-
-    std::unordered_map<const char*, uint64_t> fusionType;
 
     StallReason blockReason{NoStall};
 

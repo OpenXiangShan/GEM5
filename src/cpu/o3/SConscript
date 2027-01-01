@@ -117,6 +117,12 @@ if env['CONF']['TARGET_ISA'] != 'null':
     Source('checker.cc')
 
 GTest('smt_borrowing.test', 'smt_borrowing.test.cc')
+GTest('decode_fusion_stats.test', 'decode_fusion_stats.test.cc',
+      '../../base/stats/group.cc', '../../base/stats/info.cc',
+      '../../base/stats/storage.cc', '../../base/statistics.cc',
+      '../../base/time.cc', '../../base/hostinfo.cc', '../../base/output.cc',
+      '../../sim/core.cc', '../../sim/sim_object.cc', '../../sim/globals.cc',
+      '../../sim/tags.cc', '../../sim/root.cc', with_tag('gem5 trace'))
 
 # Unit tests for trace reader (ChampSim)
 # Keep this outside the ISA guard so it can build under NULL for unittests

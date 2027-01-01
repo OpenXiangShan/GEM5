@@ -143,17 +143,6 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
         decodeWidth * stallGroupDepth);
         eachstallSize[i] = boost::circular_buffer<int>(stallGroupDepth);
     }
-
-
-    statistics::registerDumpCallback([this]() {
-        int idx = 0;
-        for (auto it : this->fusionType) {
-            this->stats.fusedInsts.subname(idx, it.first);
-            this->stats.fusedInsts[idx] = it.second;
-            idx++;
-        }
-        this->fusionType.clear();
-    });
 }
 
 void
@@ -212,10 +201,7 @@ Decode::DecodeStats::DecodeStats(CPU *cpu, const BaseO3CPUParams &params,
                "Number of times decode resolved a branch"),
       ADD_STAT(branchMispred, statistics::units::Count::get(),
                "Number of times decode detected a branch misprediction"),
-      ADD_STAT(numFusedInsts, statistics::units::Count::get(),
-               "Number of fused instructions handled by decode"),
-      ADD_STAT(fusedInsts, statistics::units::Count::get(),
-               "Number of times decode fused instructions by type"),
+      fusion(this),
       ADD_STAT(controlMispred, statistics::units::Count::get(),
                "Number of times decode detected an instruction incorrectly "
                "predicted as a control"),
@@ -294,7 +280,6 @@ Decode::DecodeStats::DecodeStats(CPU *cpu, const BaseO3CPUParams &params,
     squashedInsts.prereq(squashedInsts);
     mispredictedByPC.flags(statistics::total);
     mispredictedByNPC.flags(statistics::total);
-    fusedInsts.init(128).flags(statistics::nozero);
 
     smtidleCycles
             .init(4)
@@ -1617,13 +1602,7 @@ Decode::applyFusion(const DynInstPtr &first_inst,
 
     dynamic_cast<RiscvISA::FusionInst*>(fused_inst.get())->setFusedInst(instruction);
 
-    stats.numFusedInsts++;
-
-    if (fusionType.find(fused_inst->getMnemonic()) == fusionType.end()) {
-        fusionType[fused_inst->getMnemonic()] = 1;
-    } else {
-        fusionType[fused_inst->getMnemonic()]++;
-    }
+    stats.fusion.record(fused_inst->getMnemonic());
     return instruction;
 }
 
