@@ -78,7 +78,8 @@ python3 util/nemu_ref/resolve.py normal
 python3 util/nemu_ref/resolve.py normal-dedup --root /tmp/nemu-release
 ```
 
-本地普通单核运行可将 `GCBV_REF_SO` 设置为 `resolve.py normal` 的输出。
+本地普通单核运行可将 `resolve.py normal` 的输出传给
+`--difftest-ref-so`。`resolve.py` 只返回路径，不会修改当前 shell 环境。
 旧的 shell 环境变量不会被自动覆盖；指向旧 ABI 的变量须显式更新。
 
 ## memdedup 的边界

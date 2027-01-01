@@ -63,7 +63,6 @@ def run_cmd(env: config.EnvironmentConfig,
         env_setup = [
             # f"export GEM5_HOME={env_config.gem5_home}",
             f"export {restorer['type']}={restorer['path']}",
-            f"export {ref_so['type']}={ref_so['path']}"
         ]
 
         # Directory preparation
@@ -79,6 +78,7 @@ def run_cmd(env: config.EnvironmentConfig,
             "--redirect-stderr",
             script_path,
             f"--generic-rv-cpt={cpt}",
+            f"--difftest-ref-so={ref_so}",
         ] + script_params + ["&"]
 
         gem5_cmd = " ".join(gem5_cmd)

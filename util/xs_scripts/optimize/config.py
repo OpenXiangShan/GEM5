@@ -33,7 +33,7 @@ class EnvironmentConfig:
     bin_home: str
     gem5_data_proc_home: str
     restorer: dict[str, str]
-    ref_so: dict[str, str]
+    ref_so: str
 
 
 @dataclass
@@ -268,12 +268,16 @@ def load_yaml(config_file: str) -> tuple[EnvironmentConfig, RunningConfig, list[
     with open(config_file, 'r') as f:
         config = yaml.safe_load(f)
 
+    ref_so = config["environment"]["ref_so"]
+    if isinstance(ref_so, dict):
+        ref_so = ref_so["path"]
+
     env = EnvironmentConfig(
         gem5_home=config["environment"]["gem5_home"],
         bin_home=config["environment"]["bin_home"],
         gem5_data_proc_home=config["environment"]["gem5_data_proc_home"],
         restorer=config["environment"]["restorer"],
-        ref_so=config["environment"]["ref_so"]
+        ref_so=ref_so
     )
 
     run = RunningConfig(
@@ -330,9 +334,7 @@ def print_config(config_file: str):
     print(f"restorer:")
     print(f"  type: {env.restorer['type']}")
     print(f"  path: {env.restorer['path']}")
-    print(f"ref_so:")
-    print(f"  type: {env.ref_so['type']}")
-    print(f"  path: {env.ref_so['path']}")
+    print(f"ref_so: {env.ref_so}")
 
     print_header("Running")
     print(f"gem5_bin:            {run.gem5_bin}")

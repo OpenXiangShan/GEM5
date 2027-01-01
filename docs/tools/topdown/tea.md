@@ -53,8 +53,9 @@ For a GCPT slice, specify the checkpoint path and omit `--raw-cpt`:
     --enable-tea --tea-sample-period=16
 ```
 
-These commands use the normal difftest configuration, such as an existing
-`GCBV_REF_SO` setting. TEA requires no additional reference model or restorer.
+These commands use the normal difftest configuration, such as an explicit
+`--difftest-ref-so` argument or `NEMU_HOME`. TEA requires no additional
+reference model or restorer.
 Normal single-core GCPT slices use their embedded restorer.
 
 | Option | Default | Meaning |

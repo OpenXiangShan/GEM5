@@ -27,7 +27,7 @@ optimization:        # 【可选】参数优化空间（仅在 bayesianOpt.py �
 | `bin_home`  | 字符串 | 包含仿真可执行文件的目录路径 |
 | `gem5_data_proc_home` | 字符串 | [gem5_data_proc](https://github.com/shinezyy/gem5_data_proc) 仓库目录 |
 | `restorer`  | 字典  | 检查点恢复工具的配置     |
-| `ref_so`    | 字典  | 参考共享对象的配置      |
+| `ref_so`    | 字符串 | Difftest 参考共享对象路径 |
 
 ### 示例
 
@@ -39,12 +39,10 @@ environment:
   restorer:
     type: "GCB_RESTORER"
     path: ""  # 如果检查点已包含恢复器，则留空
-  ref_so: 
-    type: "GCBV_REF_SO"
-    path: "/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so"
+  ref_so: "/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so"
 ```
 
-查看 `restorer` 和 `ref_so` 类型详情：
+查看 `restorer` 类型详情：
 👉 [香山Gem5 README.md](https://github.com/OpenXiangShan/GEM5/blob/xs-dev/README.md#environment-variables)
 
 ---

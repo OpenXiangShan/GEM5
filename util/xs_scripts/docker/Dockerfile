@@ -76,8 +76,7 @@ COPY gcpt ${gcpt_dir}/gcpt
 COPY ${nemu_ref} ${nemu_ref_dir}/nemu_ref
 ENV GCB_RESTORER=${gcpt_dir}/gcpt
 ENV GCBV_RESTORER=${gcpt_dir}/gcpt
-ENV GCB_REF_SO=${nemu_ref_dir}/nemu_ref 
-ENV GCBV_REF_SO=${nemu_ref_dir}/nemu_ref 
+ENV NEMU_REF_PATH=${nemu_ref_dir}/nemu_ref
 
 # run xsgem5
 WORKDIR /results
@@ -87,6 +86,7 @@ CMD bash -c ' \
     conda activate py38 && \
     cd "${gem5_home}" && \
     /usr/bin/python3 -m util.xs_scripts.ci.run_batch "$config_path" \
-      "/checkpoints/$checkpoints_tag/$workloads_lst" "/checkpoints/$checkpoints_tag" "/results/$run_tag" && \
+      "/checkpoints/$checkpoints_tag/$workloads_lst" "/checkpoints/$checkpoints_tag" "/results/$run_tag" \
+      --difftest-ref-so="${NEMU_REF_PATH}" && \
     chmod -R 777 /results \
 '

@@ -61,9 +61,7 @@ environment:
   restorer:
     type: "GCB_RESTORER"
     path: ""  # if checkpoint has included restorer, leave it empty
-  ref_so: 
-    type: "GCBV_REF_SO"
-    path: "/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so"
+  ref_so: "/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so"
 
 running:
   gem5_bin: "" # replace with your gem5 binary

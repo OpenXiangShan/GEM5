@@ -344,13 +344,31 @@ def resolve_xiangshan_ref_so(args: argparse.Namespace):
         print("Obtained ref_so from args.difftest_ref_so: ", ref_so)
     elif (args.num_cpus > 1 or args.smt) and "GCBV_MULTI_CORE_REF_SO" in os.environ:
         ref_so = os.environ["GCBV_MULTI_CORE_REF_SO"]
-        print("Obtained ref_so from GCBV_MULTI_CORE_REF_SO: ", ref_so)
+        warn(
+            "GCBV_MULTI_CORE_REF_SO=%s is deprecated and currently takes "
+            "precedence over NEMU_HOME. Use the --difftest-ref-so option "
+            "or set NEMU_HOME to the intended multi-core NEMU build; this "
+            "variable will be removed in a future release.",
+            ref_so,
+        )
     elif "GCBV_REF_SO" in os.environ:
         ref_so = os.environ["GCBV_REF_SO"]
-        print("Obtained ref_so from GCBV_REF_SO: ", ref_so)
+        warn(
+            "GCBV_REF_SO=%s is deprecated and currently takes precedence "
+            "over NEMU_HOME. Use the --difftest-ref-so option or set "
+            "NEMU_HOME to the intended NEMU build; this variable will be "
+            "removed in a future release.",
+            ref_so,
+        )
     elif "GCBH_REF_SO" in os.environ:
         ref_so = os.environ["GCBH_REF_SO"]
-        print("Obtained ref_so from GCBH_REF_SO: ", ref_so)
+        warn(
+            "GCBH_REF_SO=%s is deprecated and currently takes precedence "
+            "over NEMU_HOME. Use the --difftest-ref-so option or set "
+            "NEMU_HOME to an RVH-capable NEMU build; this variable will "
+            "be removed in a future release.",
+            ref_so,
+        )
     elif "NEMU_HOME" in os.environ:
         ref_so = os.path.join(os.environ["NEMU_HOME"], "build/riscv64-nemu-interpreter-so")
         print("Obtained ref_so from NEMU_HOME: ", ref_so)
@@ -358,8 +376,7 @@ def resolve_xiangshan_ref_so(args: argparse.Namespace):
         fatal("No valid ref_so file specified for the functional model to "
               "compare against. Please 1) either specify a valid ref_so file using "
               "the --difftest-ref-so option;\n"
-              "2) or specify GCBV_REF_SO/GCBV_MULTI_CORE_REF_SO/GCBH_REF_SO that points to the ref_so file;\n"
-              "3) or specify NEMU_HOME that contains build/riscv64-nemu-interpreter-so")
+              "2) or specify NEMU_HOME that contains build/riscv64-nemu-interpreter-so")
     return ref_so
 
 

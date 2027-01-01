@@ -285,7 +285,7 @@ Users must properly prepare workloads before running GEM5, plz read [Workflows](
 
 ### Environment variables
 
-Users should set the following environment variables before running GEM5:
+Use `--difftest-ref-so` or `NEMU_HOME` to select the Difftest reference model. The legacy `GCBV_REF_SO`, `GCBV_MULTI_CORE_REF_SO`, and `GCBH_REF_SO` variables remain supported for compatibility but are deprecated.
 
 - $GCBV_REF_SO: The reference design used in Difftest, which is the path to the `.so` file of NEMU or spike.
 - $GCBV_MULTI_CORE_REF_SO: The reference design for multi-core.
@@ -351,9 +351,8 @@ git clone https://github.com/OpenXiangShan/ready-to-run.git
 # download the latest single-core NEMU reference
 curl -fL --retry 3 -o riscv64-nemu-interpreter-so \
     https://github.com/OpenXiangShan/GEM5/releases/latest/download/riscv64-nemu-interpreter-so
-export GCBV_REF_SO="$(pwd)/riscv64-nemu-interpreter-so"
 # run the workload
-./build/RISCV/gem5.opt ./configs/example/kmhv3.py --raw-cpt --generic-rv-cpt=./ready-to-run/coremark-2-iteration.bin
+./build/RISCV/gem5.opt ./configs/example/kmhv3.py --difftest-ref-so=`realpath riscv64-nemu-interpreter-so` --raw-cpt --generic-rv-cpt=./ready-to-run/coremark-2-iteration.bin
 # get the ipc
 grep 'cpu.ipc' m5out/stats.txt
 ```
@@ -450,8 +449,9 @@ git clone https://github.com/OpenXiangShan/riscv-isa-sim.git -b gem5-ref spike
 cd spike/difftest && make CPU=XIANGSHAN
 ```
 Then use `difftest/build/riscv64-spike-so` similarly as NEMU.
-``` shell
-export GCBV_REF_SO=`realpath difftest/build/riscv64-spike-so`
+
+```text
+--difftest-ref-so=`realpath difftest/build/riscv64-spike-so`
 ```
 # FAQ
 

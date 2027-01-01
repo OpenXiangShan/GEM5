@@ -16,7 +16,7 @@ build/RISCV/gem5.opt configs/example/kmhv3.py \
 ```
 
 Difftest is enabled by default. Configure its reference model with
-`--difftest-ref-so=<reference.so>` or `GCBV_REF_SO`; use `--disable-difftest`
+`--difftest-ref-so=<reference.so>` or `NEMU_HOME`; use `--disable-difftest`
 when running without a reference model.
 
 DIP and TEA require the classic memory system because Ruby does not
