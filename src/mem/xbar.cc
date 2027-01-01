@@ -149,9 +149,12 @@ BaseXBar::Layer<SrcType, DstType>::Layer(DstType& _port, BaseXBar& _xbar,
     port(_port), xbar(_xbar), _name(xbar.name() + "." + _name), state(IDLE),
     waitingForPeer(NULL), maxRequestsPerCycle(1), currentCycleReqCount(0),
     releaseEvent([this]{ releaseLayer(); }, name()),
+    ADD_STAT(channelConflicts, statistics::units::Count::get(),
+             "Transactions blocked only by address channel contention"),
     ADD_STAT(occupancy, statistics::units::Tick::get(), "Layer occupancy (ticks)"),
     ADD_STAT(utilization, statistics::units::Ratio::get(), "Layer utilization")
 {
+    channelConflicts.flags(statistics::nozero);
     occupancy
         .flags(statistics::nozero);
 
@@ -198,12 +201,19 @@ void BaseXBar::Layer<SrcType, DstType>::occupyLayer(Tick until)
 
 template <typename SrcType, typename DstType>
 bool
-BaseXBar::Layer<SrcType, DstType>::tryTiming(SrcType* src_port)
+BaseXBar::Layer<SrcType, DstType>::tryTiming(SrcType* src_port, Addr addr)
 {
+    // Unmapped sources consume aggregate bandwidth without reserving a lane.
+    const bool mapped = channelBit >= 0 &&
+        (channelSource == -1 || channelSource == src_port->getId());
+    const unsigned channel = mapped ? 1U << ((addr >> channelBit) & 1) : 0;
+
     // Multi-port support: allow additional requests if under capacity
     if (state == BUSY &&
         waitingForPeer == NULL &&
-        currentCycleReqCount < maxRequestsPerCycle) {
+        currentCycleReqCount < maxRequestsPerCycle &&
+        !(usedChannels & channel)) {
+        usedChannels |= channel;
         currentCycleReqCount++;
         DPRINTF(BaseXBar, "%s: Multi-port request %d/%d from %s\n",
                 name(), currentCycleReqCount, maxRequestsPerCycle,
@@ -219,6 +229,10 @@ BaseXBar::Layer<SrcType, DstType>::tryTiming(SrcType* src_port)
 
     // Block if layer is busy (capacity exhausted) or waiting for peer retry
     if (state == BUSY || waitingForPeer != NULL) {
+        if (!waitingForPeer && currentCycleReqCount < maxRequestsPerCycle &&
+            (usedChannels & channel)) {
+            ++channelConflicts;
+        }
         // the port should not be waiting already
         assert(std::find(waitingForLayer.begin(), waitingForLayer.end(),
                          src_port) == waitingForLayer.end());
@@ -231,7 +245,8 @@ BaseXBar::Layer<SrcType, DstType>::tryTiming(SrcType* src_port)
         return false;
     }
 
-    // Layer is idle, accept first request
+    // First request after idle or an immediate retry.
+    usedChannels = channel;
     state = BUSY;
     currentCycleReqCount = 1;
     return true;
@@ -283,6 +298,7 @@ BaseXBar::Layer<SrcType, DstType>::releaseLayer()
     state = IDLE;
     // Clear multi-request counter when layer becomes idle
     currentCycleReqCount = 0;
+    usedChannels = 0;
 
     // bus layer is now idle, so if someone is waiting we can retry
     if (!waitingForLayer.empty()) {

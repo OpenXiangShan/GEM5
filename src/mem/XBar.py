@@ -51,6 +51,8 @@ class LayerBandwidthConfig(SimObject):
     direction = Param.String("Layer direction: 'req' or 'resp'")
     port_index = Param.Int("Port index (0-based)")
     max_per_cycle = Param.Unsigned("Max transactions per cycle")
+    channel_bit = Param.Int(-1, "Address bit selecting two channels (-1 disables)")
+    channel_source = Param.Int(-1, "Limit channel checks to this source port (-1 for all)")
 
 class BaseXBar(ClockedObject):
     type = 'BaseXBar'
