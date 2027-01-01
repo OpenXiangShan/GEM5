@@ -16,6 +16,7 @@
 #include "mem/cache/prefetch/associative_set.hh"
 #include "mem/cache/prefetch/queued.hh"
 #include "mem/packet.hh"
+#include "params/BertiCoveragePrefetcher.hh"
 #include "params/BertiPrefetcher.hh"
 
 namespace gem5
@@ -124,6 +125,7 @@ class BertiPrefetcher : public Queued
 
 
     Cycles hitSearchLatency;
+    const uint8_t minCoverage;
     const bool aggressivePF;
     const bool useByteAddr;
     const bool triggerPht;
@@ -177,7 +179,8 @@ class BertiPrefetcher : public Queued
 
     boost::compute::detail::lru_cache<Addr, Addr> *filter;
 
-    BertiPrefetcher(const BertiPrefetcherParams &p);
+    explicit BertiPrefetcher(const BertiPrefetcherParams &p,
+                             uint8_t min_coverage = 0);
 
     void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses) override
     {
@@ -219,6 +222,15 @@ class BertiPrefetcher : public Queued
         }
     }
 
+};
+
+// Keep the optional threshold out of the native Berti configuration.
+class BertiCoveragePrefetcher : public BertiPrefetcher
+{
+  public:
+    explicit BertiCoveragePrefetcher(const BertiCoveragePrefetcherParams &p)
+        : BertiPrefetcher(p, p.min_coverage)
+    {}
 };
 
 }

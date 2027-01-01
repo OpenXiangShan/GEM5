@@ -534,6 +534,11 @@ def _configure_xs_composite(prefetcher, options, pf_buffer_enabled):
     else:
         _configure_xs_composite_default(prefetcher, options)
 
+    if options.l1d_berti_min_coverage is not None:
+        prefetcher.enable_sstride = False
+        prefetcher.enable_berti = True
+        prefetcher.berti = BertiCoveragePrefetcher(
+            is_sub_prefetcher=True, min_coverage=options.l1d_berti_min_coverage)
     if options.l1d_enable_spp:
         prefetcher.enable_spp = True
     if options.l1d_enable_cplx:
