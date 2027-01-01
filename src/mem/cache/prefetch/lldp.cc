@@ -89,27 +89,27 @@ LLDPrefetcher::findConsumer(const Entry &entry, Addr pc) const
 void
 LLDPrefetcher::dependenceTrain(const o3::XsDynInstMetaPtr &meta)
 {
-    if (!meta || !meta->lldpLoad || !meta->lldpChain.valid ||
+    if (!meta || !meta->lldpLoad || !meta->lldpChain ||
         meta->lldpContext == InvalidContextID)
         return;
     if (meta->squashed) {
         stats.trainSquashed++;
         return;
     }
-    if (meta->lldpChain.dualSrcRegisterOps != 0) {
+    if (meta->lldpChain->dualSrcRegisterOps != 0) {
         stats.dualSourceTrainRejected++;
         DPRINTF(LLDPrefetcher, "reject dual-source PCp=%#x PCc=%#x len=%u dual=%u imm=%u\n",
-                meta->lldpChain.producerPC, meta->instAddr, meta->lldpChain.length,
-                meta->lldpChain.dualSrcRegisterOps, meta->lldpChain.singleSrcImmediateOps);
+                meta->lldpChain->producerPC, meta->instAddr, meta->lldpChain->length,
+                meta->lldpChain->dualSrcRegisterOps, meta->lldpChain->singleSrcImmediateOps);
         return;
     }
-    if (!meta->lldpChain.trainable())
+    if (!meta->lldpChain->trainable())
         return;
     if (input.size() >= trainingQueueSize) {
         stats.trainDropped++;
         return;
     }
-    input.push_back({meta, meta->lldpChain, meta->instAddr,
+    input.push_back({meta, *meta->lldpChain, meta->instAddr,
                      meta->lldpContext, meta->lldpLoadImm});
     stats.trainAccepted++;
     if (!learningEvent.scheduled())

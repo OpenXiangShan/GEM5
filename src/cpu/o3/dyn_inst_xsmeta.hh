@@ -70,7 +70,7 @@ class XsDynInstMeta : public RefCounted
 
     // Owned by the instruction from Classic RMW serialization to retirement.
     std::unique_ptr<AmoDifftestData> difftestAmo;
-    lldp::Chain lldpChain;
+    std::unique_ptr<const lldp::Chain> lldpChain;
     int64_t lldpLoadImm{0};
     ContextID lldpContext{InvalidContextID};
     bool lldpLoad{false};
