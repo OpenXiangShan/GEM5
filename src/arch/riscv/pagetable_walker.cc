@@ -84,15 +84,39 @@ Walker::WalkerStats::WalkerStats(statistics::Group *parent)
     : statistics::Group(parent),
       ADD_STAT(ptwMemCount, statistics::units::Count::get(),
                "Number of PTW memory requests sent"),
+      ADD_STAT(ptwMemCompletedCount, statistics::units::Count::get(),
+               "Number of PTW memory reads completed"),
       ADD_STAT(ptwMemCycle, statistics::units::Cycle::get(),
                "Cycles with at least one PTW memory request in flight"),
+      ADD_STAT(ptwMemLatencyCycles, statistics::units::Cycle::get(),
+               "Total PTW memory request round-trip latency"),
       ADD_STAT(ptwAvgMemLatency,
                statistics::units::Rate<
                    statistics::units::Cycle,
                    statistics::units::Count>::get(),
-               "Average PTW memory latency",
-               ptwMemCycle / ptwMemCount)
+               "Average PTW memory request round-trip latency",
+               ptwMemLatencyCycles / ptwMemCompletedCount),
+      ADD_STAT(ptwMemLatency,
+               "Distribution of PTW memory request round-trip latency"),
+      ADD_STAT(walkLatency, "Distribution of page-table walk latency"),
+      ADD_STAT(l2TlbHitLatency,
+               "Distribution of scheduled L2 TLB hit response and refill latency"),
+      ADD_STAT(itlbL2HitLatency,
+               "Distribution of single-stage ITLB L2 hit response and refill latency"),
+      ADD_STAT(dtlbL2HitLatency,
+               "Distribution of single-stage DTLB L2 hit response and refill latency"),
+      ADD_STAT(itlbTwoStageL2HitLatency,
+               "Distribution of two-stage ITLB L2 hit response and refill latency"),
+      ADD_STAT(dtlbTwoStageL2HitLatency,
+               "Distribution of two-stage DTLB L2 hit response and refill latency")
 {
+    ptwMemLatency.init(0, 1000, 10).flags(statistics::nozero);
+    walkLatency.init(0, 2000, 10).flags(statistics::nozero);
+    l2TlbHitLatency.init(0, 1000, 10).flags(statistics::nozero);
+    itlbL2HitLatency.init(0, 1000, 10).flags(statistics::nozero);
+    dtlbL2HitLatency.init(0, 1000, 10).flags(statistics::nozero);
+    itlbTwoStageL2HitLatency.init(0, 1000, 10).flags(statistics::nozero);
+    dtlbTwoStageL2HitLatency.init(0, 1000, 10).flags(statistics::nozero);
 }
 
 bool
@@ -197,7 +221,8 @@ bool
 Walker::hasPendingDemandPtwMiss() const
 {
     // Both queues maintain strict [demands..., prefetches...] ordering.
-    return (!ptwMissQueue.empty() && ptwMissQueue.front().req &&
+    return (ptwMissQueueReplay && !ptwMissQueueReplay->isPrefetch()) ||
+           (!ptwMissQueue.empty() && ptwMissQueue.front().req &&
             !ptwMissQueue.front().req->isPrefetch()) ||
            (!ptwMissQueueWaiters.empty() &&
             ptwMissQueueWaiters.front().req &&
@@ -324,21 +349,23 @@ Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *tra
     entry.mode = mode;
 
     const bool entry_is_prefetch = req && req->isPrefetch();
+    const bool returning_replay = front && ptwMissQueueReplay == req;
+    // A dequeued request holds its slot until its cache lookup finishes.
+    const bool slot_reserved = ptwMissQueueReplay && !returning_replay;
+    const bool queue_full =
+        ptwMissQueue.size() + slot_reserved >= ptwMissQueueSize;
 
-    if (!front &&
-        (ptwMissQueue.size() >= ptwMissQueueSize ||
-         (entry_is_prefetch && !ptwMissQueueWaiters.empty()))) {
-        if (entry_is_prefetch) {
-            // Speculative hardware prefetches must never spill into the
-            // unbounded waiter queue, where demand saturation would starve
-            // them and grow prefetcher squash lists without bound.
-            DPRINTF(PageTableWalker,
-                    "PTW MissQueue full, drop prefetch vaddr %#lx "
-                    "(queue=%u waiters=%u)\n",
-                    req->getVaddr(), ptwMissQueue.size(),
-                    ptwMissQueueWaiters.size());
-            return false;
-        }
+    if (entry_is_prefetch && (queue_full || !ptwMissQueueWaiters.empty())) {
+        // Give waiting demands first use of the replay slot.
+        DPRINTF(PageTableWalker,
+                "PTW MissQueue full, drop prefetch vaddr %#lx "
+                "(queue=%u waiters=%u)\n",
+                req->getVaddr(), ptwMissQueue.size(),
+                ptwMissQueueWaiters.size());
+        return false;
+    }
+
+    if (queue_full) {
         if (!ptwMissQueue.empty() &&
             ptwMissQueue.back().req && ptwMissQueue.back().req->isPrefetch()) {
             // Keep demand misses ahead of queued prefetches; drop the evicted
@@ -366,7 +393,7 @@ Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *tra
     }
 
     insertMissQueueWithDemandPrio(ptwMissQueue, entry, front);
-    if (front && retryingPtwMissQueue)
+    if (returning_replay && ptwMissQueue.front().req == req)
         ptwMissQueueHeadRequeued = true;
     DPRINTF(PageTableWalker,
             "Enqueue PTW miss vaddr %#lx queue size %u\n",
@@ -375,9 +402,33 @@ Walker::enqueuePtwMiss(TLB &source, ThreadContext *tc, BaseMMU::Translation *tra
 }
 
 void
+Walker::schedulePtwMissQueueLookup(Tick ready, std::function<void()> lookup)
+{
+    assert(ptwMissQueueReplay && !ptwMissQueueLookupPending);
+    ptwMissQueueLookupPending = true;
+    auto recheck = [this, lookup = std::move(lookup)] {
+        // The running callback owns the slot and may schedule another lookup.
+        retryingPtwMissQueue = true;
+        ptwMissQueueLookupPending = false;
+        ptwMissQueueHeadRequeued = false;
+        lookup();
+        retryingPtwMissQueue = false;
+        if (ptwMissQueueLookupPending)
+            return;
+        ptwMissQueueReplay.reset();
+        if (!ptwMissQueueHeadRequeued)
+            retryPtwMissQueue();
+    };
+    schedule(new EventFunctionWrapper(std::move(recheck),
+                                       name() + ".missQueueLookup", true),
+             ready);
+}
+
+void
 Walker::retryPtwMissQueue()
 {
-    if (!enablePtwLevelLimit || retryingPtwMissQueue)
+    if (!enablePtwLevelLimit || retryingPtwMissQueue ||
+        ptwMissQueueLookupPending)
         return;
 
     while (!ptwMissQueueWaiters.empty() &&
@@ -391,16 +442,35 @@ Walker::retryPtwMissQueue()
 
     retryingPtwMissQueue = true;
     while (!ptwMissQueue.empty()) {
-        const size_t size_before = ptwMissQueue.size();
         ptwMissQueueHeadRequeued = false;
         MissQueueEntry entry = ptwMissQueue.front();
         ptwMissQueue.pop_front();
+        ptwMissQueueReplay = entry.req;
         DPRINTF(PageTableWalker,
                 "Dequeue PTW miss vaddr %#lx queue size %u\n",
                 entry.req->getVaddr(), ptwMissQueue.size());
-        entry.source->retryTimingPtwMiss(entry.tc, entry.translation, entry.req, entry.mode);
-        if (ptwMissQueueHeadRequeued ||
-            ptwMissQueue.size() >= size_before)
+        auto lookup = [entry] {
+            if (entry.translation->squashed()) {
+                entry.translation->finish(NoFault, entry.req, entry.tc,
+                                          entry.mode);
+                return;
+            }
+            entry.source->retryTimingPtwMiss(entry.tc, entry.translation,
+                                              entry.req, entry.mode);
+        };
+        const auto lookup_cycles = entry.source->getL2LookupCycles();
+        if (lookup_cycles != 0) {
+            schedulePtwMissQueueLookup(
+                curTick() + cyclesToTicks(Cycles(lookup_cycles)),
+                std::move(lookup));
+            break;
+        }
+
+        lookup();
+        if (ptwMissQueueLookupPending)
+            break;
+        ptwMissQueueReplay.reset();
+        if (ptwMissQueueHeadRequeued)
             break;
         while (!ptwMissQueueWaiters.empty() &&
                ptwMissQueue.size() < ptwMissQueueSize) {
@@ -535,12 +605,16 @@ void
 Walker::doL2TLBHitSchedule(TLB &source, const RequestPtr &req, ThreadContext *tc, BaseMMU::Translation *translation,
                            BaseMMU::Mode mode, Addr paddr, const TlbEntry &entry,
                            uint8_t translateMode, const TLB::TranslationContext &context,
-                           int delaytick)
+                           unsigned refill_cycles)
 {
     DPRINTF(PageTableWalker2, "schedule %d\n", curCycle());
     L2TlbState l2state;
     l2state.source = &source;
-    const Tick ready = curTick() + cyclesToTicks(Cycles(delaytick));
+    l2state.isDataTlb = source.isDataTlb();
+    l2state.twoStage = context.twoStage;
+    l2state.enqueueTick = curTick();
+    const Tick ready = l2state.enqueueTick +
+                       cyclesToTicks(Cycles(refill_cycles));
     l2state.readyTick = ready;
     l2state.req = req;
     l2state.tc = tc;
@@ -605,6 +679,10 @@ Walker::finishWalkerState(WalkerState *senderWalk, PacketPtr response)
         }
     }
     releasePtwLevel(senderWalk);
+    if (senderWalk->isTiming()) {
+        stats.walkLatency.sample(
+            ticksToCycles(curTick() - senderWalk->walkStartTick));
+    }
     delete senderWalk;
     for (auto &requestor : staleRequestors) {
         if (!requestor.fromForwardPreReq && !requestor.fromBackPreReq) {
@@ -632,6 +710,10 @@ Walker::recvTimingResp(PacketPtr pkt)
         updatePtwMemCycleStats();
         assert(outstandingPtwMemReqs > 0);
         outstandingPtwMemReqs--;
+        const auto latency = ticksToCycles(curTick() - senderState->sendTick);
+        stats.ptwMemCompletedCount++;
+        stats.ptwMemLatencyCycles += latency;
+        stats.ptwMemLatency.sample(latency);
     }
 
     std::vector<PacketPtr> waiterResponses;
@@ -652,9 +734,26 @@ Walker::recvTimingResp(PacketPtr pkt)
     }
     l0ReadGroups.remove(senderState);
 
-    finishWalkerState(senderState->senderWalk, pkt);
+    auto handleResponse = [this](WalkerState *walk,
+                                              PacketPtr response) {
+        const auto cycles = walk->source->getL2RefillCycles();
+        if (cycles == 0 || !walk->isFinalLeafResponse(response)) {
+            finishWalkerState(walk, response);
+            return;
+        }
+
+        // Model the refill wait by deferring processing of the final PTE.
+        const Tick ready = curTick() + cyclesToTicks(Cycles(cycles));
+        schedule(new EventFunctionWrapper([this, walk, response] {
+            finishWalkerState(walk, response);
+            retryPtwLevelBlockedStates();
+            retryPtwMissQueue();
+        }, name() + ".ptwL1Refill", true), ready);
+    };
+
+    handleResponse(senderState->senderWalk, pkt);
     for (size_t i = 0; i < senderState->coalescedReads.size(); ++i)
-        finishWalkerState(senderState->coalescedReads[i].first, waiterResponses[i]);
+        handleResponse(senderState->coalescedReads[i].first, waiterResponses[i]);
     delete senderState;
     retryPtwLevelBlockedStates();
     retryPtwMissQueue();
@@ -707,6 +806,7 @@ bool Walker::sendTiming(WalkerState* sendingState, PacketPtr pkt)
         return false;
 
     WalkerSenderState* walker_state = new WalkerSenderState(sendingState);
+    walker_state->sendTick = curTick();
     if (l0Read) {
         walker_state->readAddr = pkt->getAddr();
         walker_state->readSize = pkt->getSize();
@@ -749,6 +849,7 @@ Walker::WalkerState::initState(TLB &origin, ThreadContext *_tc, const RequestPtr
     source = &origin;
     if (!requestors.empty())
         requestors.back().source = source;
+    walkStartTick = curTick();
     if (_req)
         walkContext = source->captureTranslationContext(_tc, _req, _mode);
     if (_req && _req->get_two_stage_state()) {
@@ -949,6 +1050,19 @@ Walker::dol2TLBHit()
     for (auto &dol2TLBHitrequestors : due) {
         TLB *const tlb = dol2TLBHitrequestors.source;
         assert(dol2TLBHitrequestors.readyTick <= curTick());
+        const auto latency = ticksToCycles(
+            curTick() - dol2TLBHitrequestors.enqueueTick);
+        stats.l2TlbHitLatency.sample(latency);
+        if (dol2TLBHitrequestors.twoStage) {
+            if (dol2TLBHitrequestors.isDataTlb)
+                stats.dtlbTwoStageL2HitLatency.sample(latency);
+            else
+                stats.itlbTwoStageL2HitLatency.sample(latency);
+        } else if (dol2TLBHitrequestors.isDataTlb) {
+            stats.dtlbL2HitLatency.sample(latency);
+        } else {
+            stats.itlbL2HitLatency.sample(latency);
+        }
         DPRINTF(PageTableWalker2, "L2 hit due for %s vaddr %#x ready %llu\n",
                 tlb->name(), dol2TLBHitrequestors.req->getVaddr(),
                 dol2TLBHitrequestors.readyTick);
@@ -2260,7 +2374,7 @@ Walker::WalkerState::queueMidGLookup()
     delete read;
     read = nullptr;
     midGStagePending = true;
-    const Tick ready = l2->reserveMidGLookupTick(curTick(), walker->clockPeriod());
+    const Tick ready = l2->reserveGStageLookupTick(curTick(), walker->clockPeriod());
     walker->schedule(new EventFunctionWrapper([this] {
         Walker *owner = walker;
         owner->finishWalkerState(this, nullptr);
@@ -2595,6 +2709,25 @@ Walker::WalkerState::setupWalk(Addr ppn, Addr vaddr, int f_level, bool from_l2tl
         read->allocate();
     }
     return NoFault;
+}
+
+bool
+Walker::WalkerState::isFinalLeafResponse(PacketPtr pkt) const
+{
+    const bool two_stage = translateMode == twoStageMode;
+    if (!pkt->isRead() || pkt->isError() || !pkt->hasData() || nextline ||
+        resultStale || ((fromPre || fromBackPre) && !preHitInPtw) ||
+        (two_stage && (!inGstage || !(finishGVA || isVsatp0Mode)))) {
+        return false;
+    }
+
+    const Addr addr = two_stage ? gPaddr : entry.vaddr;
+    const int pte_level = two_stage ? twoStageLevel : level;
+    const auto index =
+        (addr >> (pte_level * LEVEL_BITS + PageShift)) & VADDR_CHOOSE_MASK;
+    const PTE pte = two_stage && tlbHit ? static_cast<uint64_t>(tlbHitPte) :
+        pkt->getLE_l2tlb<uint64_t>(index);
+    return pte.v && (pte.r || pte.x) && (pte.r || !pte.w);
 }
 
 bool
