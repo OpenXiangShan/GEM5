@@ -1200,6 +1200,8 @@ class BTBMGSC(TimedBaseBTBPredictor):
     enableGTable = Param.Bool(True, "Enable G (global) table")
     enablePTable = Param.Bool(True, "Enable P (path) table")
     enableBiasTable = Param.Bool(True, "Enable Bias table")
+    enableBiasXorLaneHash = Param.Bool(
+        False, "Fold halfword PC bits into only the Bias table lane index")
     enablePCThreshold = Param.Bool(False, "Enable PC-indexed threshold table")
     focusBranchPC = Param.Addr(0, "Only write MGSCTRACE for this branch PC when non-zero")
 
