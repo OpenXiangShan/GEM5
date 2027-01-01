@@ -198,6 +198,7 @@ class CustomBenchmarkTest(unittest.TestCase):
                 score_script="gem5-score-ci-17.sh",
                 trace_format="",
                 benchmark_type=self.resolve().benchmark_type,
+                score_ready="true",
                 partial="",
             ),
         )
@@ -314,7 +315,7 @@ class RunnerTest(unittest.TestCase):
                 launch.assert_not_called()
                 self.assertEqual(result.status, stopped)
 
-    def test_archive_timeout_withholds_strict_score_and_preserves_exit(self):
+    def test_archive_timeout_reports_missing_stats(self):
         cfg = RunnerConfig(launch_interval=0)
         jobs = [self.job("visible", "pass"), self.job("missing", "pass")]
         results = run_jobs(jobs, cfg, 1)
@@ -327,7 +328,6 @@ class RunnerTest(unittest.TestCase):
             rc = verify_results(self.root, results, "", True, timeout=0)
         self.assertEqual((self.root / "passed.lst").read_text(), "visible\n")
         self.assertEqual(rc, 1)
-        self.assertFalse((self.root / "score.txt").exists())
         self.assertIn("Scorable 1/2", (self.root / "summary").read_text())
         self.assertIn(
             "missing: exit=0 on local, archive stats missing",
@@ -365,7 +365,7 @@ class RunnerTest(unittest.TestCase):
         )
         self.assertIn("Overall IPC (equal trace weights): 2.000000", output)
 
-    def test_non_strict_spec_labels_partial_score(self):
+    def test_partial_spec_score_preserves_strict_exit_status(self):
         results = [
             Result(self.job(n, "pass"), status, rc, "local", 0, 1)
             for n, status, rc in [
@@ -375,30 +375,41 @@ class RunnerTest(unittest.TestCase):
         ]
         directory = self.root / "ok/m5out"
         directory.mkdir(parents=True)
-        (directory / "stats.txt").write_text(
-            "---------- End Simulation Statistics ----------\n"
-        )
+        footer = "---------- End Simulation Statistics ----------\n"
+        (directory / "stats.txt").write_text(footer)
+        (directory.parent / "stats.txt").write_text(footer)
         outputs = self.root / "outputs"
         with patch.dict(
             os.environ,
             GITHUB_OUTPUT=str(outputs),
             GITHUB_STEP_SUMMARY=str(self.root / "summary"),
         ):
-            self.assertEqual(verify_results(self.root, results, "", False), 0)
-            self.assertIn(
-                "partial=Partial score. Scorable 1/2", outputs.read_text()
-            )
-            self.assertEqual((self.root / "passed.lst").read_text(), "ok\n")
+            for strict, expected_exit in [(True, 1), (False, 0)]:
+                with self.subTest(strict=strict):
+                    outputs.write_text("")
+                    rc = verify_results(self.root, results, "", strict)
+                    self.assertEqual(rc, expected_exit)
+                    self.assertEqual(
+                        outputs.read_text(),
+                        "score_ready=true\n"
+                        "partial=Partial score. Scorable 1/2 selected workloads.\n",
+                    )
+                    self.assertEqual(
+                        (self.root / "passed.lst").read_text(), "ok\n"
+                    )
             self.assertIn("exit=23", (self.root / "summary").read_text())
+
+            outputs.write_text("")
             self.assertEqual(
-                verify_results(
-                    self.root, results, "tracertl", False, timeout=0
-                ),
-                1,
+                verify_results(self.root, results, "tracertl", False), 1
             )
+            self.assertEqual(outputs.read_text(), "score_ready=false\npartial=\n")
+
+            outputs.write_text("")
             self.assertEqual(
                 verify_results(self.root, results[1:], "", False), 1
             )
+            self.assertEqual(outputs.read_text(), "score_ready=false\npartial=\n")
 
     def test_busy_host_is_probed_again(self):
         config = RunnerConfig(
@@ -450,6 +461,133 @@ class RunnerTest(unittest.TestCase):
             )
         self.assertEqual([r.status for r in results], ["completed"] * 2)
         probe.assert_called_once()
+
+    def run_perf_pool(
+        self, idle, memory, count=6, expand=True, config=None, **kwargs
+    ):
+        self.now = 0
+
+        def advance(_):
+            self.now += 30
+
+        def launch(*args):
+            return Mock(
+                stdin=None, poll=lambda: 0 if self.now >= 1500 else None
+            )
+
+        cfg = config or RunnerConfig(
+            servers="node001-node004",
+            jobs_per_server=1,
+            probe_interval=0,
+            launch_interval=0,
+        )
+        with patch("ci.runner.time") as clock, patch(
+            "ci.runner.random.uniform", return_value=300
+        ), patch("ci.runner.random.shuffle"), patch(
+            "ci.hosts.probe_idle_cpus", side_effect=idle
+        ), patch(
+            "ci.hosts.probe_memory", side_effect=memory
+        ), patch(
+            "ci.runner.start", side_effect=launch
+        ), patch(
+            "ci.runner.stop"
+        ):
+            clock.monotonic.side_effect = lambda: self.now
+            clock.sleep.side_effect = advance
+            return run_jobs(
+                [self.job(str(i), "pass") for i in range(count)],
+                cfg,
+                4,
+                expand_single_host=expand,
+                deadline=2400,
+                log=lambda _: None,
+                **kwargs,
+            )
+
+    def test_single_host_expansion_checks_one_alternate_at_a_time(self):
+        probes = []
+
+        def idle(node, *args):
+            if not self.now:
+                return int(node == "node001"), ""
+            probes.append((self.now, node))
+            return (None, "timeout") if node == "node002" else (1, "")
+
+        def memory(node, *args):
+            return node != "node003", "low memory"
+
+        results = self.run_perf_pool(idle, memory)
+        self.assertEqual(
+            probes, [(300, "node002"), (600, "node003"), (900, "node004")]
+        )
+        self.assertEqual(
+            {r.server_name for r in results}, {"node001", "node004"}
+        )
+        self.assertEqual(len({r.job.workload_name for r in results}), 6)
+        self.assertTrue(all(r.status == "completed" for r in results))
+
+    def test_no_alternate_after_server_domain_expansion(self):
+        config = RunnerConfig(
+            servers="a,a.test",
+            server_domain="test",
+            jobs_per_server=1,
+            probe_interval=0,
+            launch_interval=0,
+        )
+        results = self.run_perf_pool(
+            lambda *_: (1, ""), lambda *_: (True, ""), config=config
+        )
+        self.assertEqual([r.server_name for r in results], ["a.test"] * 6)
+        self.assertTrue(all(r.status == "completed" for r in results))
+
+    def test_single_host_memory_cooldown_allows_expansion(self):
+        retries = []
+
+        def idle(node, *args):
+            return int(node == "node001" or self.now > 0), ""
+
+        def memory(node, *args):
+            if node == "node001":
+                retries.append(self.now)
+                self.now += 10
+                return False, "timeout"
+            return True, ""
+
+        results = self.run_perf_pool(idle, memory, fallback_to_local=2)
+        self.assertTrue(all(r.server_name == "node002" for r in results))
+        self.assertTrue(all(r.status == "completed" for r in results))
+        self.assertEqual(retries[:4], [0, 70, 140, 210])
+        self.assertTrue(all(b - a >= 70 for a, b in zip(retries, retries[1:])))
+
+    def test_no_expansion_for_fixed_pool_healthy_pool_or_short_tail(self):
+        for hosts, count, expand in (
+            (1, 6, False),
+            (2, 6, True),
+            (1, 2, True),
+        ):
+            with self.subTest(hosts=hosts, count=count, expand=expand):
+                idle = Mock(
+                    side_effect=lambda n, *_: (int(n[-1]) <= hosts, "")
+                )
+                results = self.run_perf_pool(
+                    idle, lambda *_: (True, ""), count, expand
+                )
+                self.assertEqual(idle.call_count, 4)
+                self.assertTrue(all(r.status == "completed" for r in results))
+
+    def test_cancel_during_expansion_does_not_launch(self):
+        def idle(node, *args):
+            if self.now:
+                self.now += 1
+                return 1, ""
+            return int(node == "node001"), ""
+
+        memory = Mock(return_value=(True, ""))
+        results = self.run_perf_pool(
+            idle, memory, cancelled=lambda: self.now > 300
+        )
+        memory.assert_called_once()
+        self.assertTrue(all(r.status == "cancelled" for r in results))
 
     def test_refresh_counts_occupied_slots(self):
         cfg = RunnerConfig(

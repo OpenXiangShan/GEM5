@@ -41,6 +41,7 @@
 
 #include "cpu/o3/inst_queue.hh"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -104,13 +105,10 @@ InstructionQueue::CacheMissLdInstsHash::operator()(const DynInstPtr& ptr) const
     return ptr->getLqIdx();
 }
 
-InstructionQueue::STLFFailLdInst::STLFFailLdInst(DynInstPtr inst, InstSeqNum storeSeqNum, bool resolved)
-    : inst(inst), storeSeqNum(storeSeqNum), resolved(resolved) {}
-
 InstructionQueue::MdpAddrReplayLdInst::MdpAddrReplayLdInst(
     const DynInstPtr &inst, const std::vector<InstSeqNum> &store_seq_nums)
     : inst(inst), pipeDone(false),
-      storeSeqNums(store_seq_nums.begin(), store_seq_nums.end()),
+      storeSeqNums(store_seq_nums),
       strict(false), requiredStoreCompletedIdx(0)
 {
 }
@@ -693,10 +691,6 @@ InstructionQueue::scheduleReadyInsts()
         mem_inst->issueQue->retryMem(mem_inst);
     }
 
-    while ((mem_inst = getSTLFFailInstToExecute())) {
-        mem_inst->issueQue->retryMem(mem_inst);
-    }
-
     // See if any cache blocked instructions are able to be executed
     while ((mem_inst = getBlockedMemInstToExecute())) {
         mem_inst->issueQue->retryMem(mem_inst);
@@ -728,6 +722,10 @@ InstructionQueue::scheduleReadyInsts()
 
         if (issued_inst->isSquashed()) {
             ++iqStats.squashedInstsIssued;
+        } else if (enableReplayBasedMDP && issued_inst->isSplitStoreAddr()) {
+            // Both normal and replayed STAs reach the FU one cycle after
+            // winning their port, the point corresponding to OG1.
+            wakeStoreAddrWaiters(issued_inst);
         }
 
         if (issued_inst->isFloating()) {
@@ -836,6 +834,34 @@ InstructionQueue::notifyExecuted(const DynInstPtr &inst)
 }
 
 void
+InstructionQueue::wakeStoreAddrWaiters(const DynInstPtr &store)
+{
+    auto &waits = mdpAddrReplayLdInsts[store->threadNumber];
+    if (waits.empty() || !storeQueueWriteReady(store)) {
+        return;
+    }
+
+    for (auto it = waits.begin(); it != waits.end();) {
+        const bool match = it->strict
+            ? it->requiredStoreCompletedIdx == store->sqIt.idx()
+            : !it->storeSeqNums.empty() && it->storeSeqNums.back() == store->seqNum;
+        if (!match || it->inst->isSquashed()) {
+            ++it;
+            continue;
+        }
+        DPRINTF(IQ, "C_MA load [sn:%llu] woken by STA [sn:%llu] pipeDone=%d\n",
+                it->inst->seqNum, store->seqNum, it->pipeDone);
+        if (it->pipeDone) {
+            it->inst->issueQue->retryMem(it->inst);
+            it = waits.erase(it);
+        } else {
+            it->earlyReady = true;
+            ++it;
+        }
+    }
+}
+
+void
 InstructionQueue::resolveMdpAddrReplayStoreAddr(const DynInstPtr &store_inst)
 {
     if (!store_inst || store_inst->isSquashed()) {
@@ -857,7 +883,8 @@ InstructionQueue::resolveMdpAddrReplayStoreAddr(const DynInstPtr &store_inst)
             continue;
         }
 
-        auto store_it = it->storeSeqNums.find(store_sn);
+        auto store_it = std::find(it->storeSeqNums.begin(),
+                                  it->storeSeqNums.end(), store_sn);
         if (store_it != it->storeSeqNums.end()) {
             if (it->inst->memDepInfo.predicted) {
                 auto &info = it->inst->memDepInfo;
@@ -1030,7 +1057,7 @@ InstructionQueue::stlfFailLdReplay(const DynInstPtr &deferred_inst, const InstSe
 {
     DPRINTF(IQ, "Load[sn:%llu] unable to forward from data unready store[sn:%llu],"
             " insert to Replay Queue\n", deferred_inst->seqNum, store_seq_num);
-    stlfFailLdInsts.emplace_back(deferred_inst, store_seq_num, false);
+    stlfFailLdInsts.push_back({deferred_inst, store_seq_num, curTick()});
 }
 
 void
@@ -1098,36 +1125,26 @@ InstructionQueue::getCacheMissInstToExecute()
     return nullptr;
 }
 
-DynInstPtr
-InstructionQueue::getSTLFFailInstToExecute()
-{
-    for (auto it = stlfFailLdInsts.begin(); it != stlfFailLdInsts.end();
-         ++it) {
-        if ((*it).resolved || (*it).inst->isSquashed()) {
-            DPRINTF(IQ, "STDFwdFailed load inst [sn:%llu] PC %s is ready to "
-                    "execute\n", (*it).inst->seqNum, (*it).inst->pcState());
-            DynInstPtr mem_inst = std::move((*it).inst);
-            stlfFailLdInsts.erase(it);
-            return mem_inst;
-        }
-        if (!(*it).resolved) {
-            DPRINTF(
-                IQ,
-                "inst [sn:%llu] PC %s is waiting for store [sn:%llu] to be ready\n",
-                (*it).inst->seqNum, (*it).inst->pcState(), (*it).storeSeqNum);
-        }
-    }
-    return nullptr;
-}
-
 void
-InstructionQueue::resolveSTLFFailInst(const InstSeqNum &store_seq_num)
+InstructionQueue::wakeStoreDataWaiters(const DynInstPtr &store)
 {
-    for (auto it = stlfFailLdInsts.begin(); it != stlfFailLdInsts.end();
-         ++it) {
-        if ((*it).storeSeqNum == store_seq_num) {
-            (*it).resolved = true;
+    for (auto it = stlfFailLdInsts.begin(); it != stlfFailLdInsts.end();) {
+        // Entries are in arrival order. Loads added this cycle will see
+        // the STD write next cycle, before load arbitration.
+        if (it->enqueueTick == curTick()) {
+            break;
         }
+        if (it->storeSeqNum != store->seqNum ||
+            it->inst->threadNumber != store->threadNumber) {
+            ++it;
+            continue;
+        }
+        if (!it->inst->isSquashed()) {
+            DPRINTF(IQ, "C_FF load [sn:%llu] woken by STD [sn:%llu]\n",
+                    it->inst->seqNum, store->seqNum);
+            it->inst->issueQue->retryMem(it->inst);
+        }
+        it = stlfFailLdInsts.erase(it);
     }
 }
 
@@ -1190,14 +1207,10 @@ InstructionQueue::mdpAddrReplayPipeDone(const DynInstPtr &load_inst)
         }
 
         it->pipeDone = true;
-        if (it->strict) {
-            if (mdpStoreCompletedIdx[tid] >= it->requiredStoreCompletedIdx) {
-                DPRINTF(IQ, "Load[sn:%llu] MDP strict addr replay ready (pipeDone)\n",
-                        load_inst->seqNum);
-                load_inst->issueQue->retryMem(load_inst);
-                replay_ld_insts.erase(it);
-            }
-        } else if (it->storeSeqNums.empty()) {
+        const bool resolved = it->strict
+            ? mdpStoreCompletedIdx[tid] >= it->requiredStoreCompletedIdx
+            : it->storeSeqNums.empty();
+        if (it->earlyReady || resolved) {
             DPRINTF(IQ, "Load[sn:%llu] MDP addr replay ready (pipeDone)\n",
                     load_inst->seqNum);
             load_inst->issueQue->retryMem(load_inst);
@@ -1359,6 +1372,11 @@ InstructionQueue::doSquash(ThreadID tid)
     squashInfo.squashTid = tid;
     squashInfo.squashSn  = squashedSeqNum[tid];
     scheduler->doSquash(squashInfo);
+
+    stlfFailLdInsts.remove_if([&](const auto &wait) {
+        return wait.inst->threadNumber == tid &&
+               wait.inst->seqNum > squashedSeqNum[tid];
+    });
 
     auto &replay_ld_insts = mdpAddrReplayLdInsts[tid];
     for (auto it = replay_ld_insts.begin(); it != replay_ld_insts.end();) {

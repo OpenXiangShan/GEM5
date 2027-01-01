@@ -675,9 +675,31 @@ CPU::tick()
     serviceMatrixBackend();
 #endif
 
-    fetchTimebuffer.advance();
-    decodeTimebuffer.advance();
-    renameTimebuffer.advance();
+    // Keep the storage of per-thread stall vectors across cycles.
+    // Writers append instructions in order, so only the prefix owns refs.
+    auto reset = [](auto &slot) {
+        while (slot.size > 0)
+            slot.insts[--slot.size] = nullptr;
+        for (auto &reasons : slot.fetchStallReason)
+            reasons.clear();
+    };
+    auto resetDecode = [&](auto &slot) {
+        reset(slot);
+        for (auto &reasons : slot.decodeStallReason)
+            reasons.clear();
+    };
+    fetchTimebuffer.advance([&](FetchStruct &slot) {
+        slot.fetchFault = nullptr;
+        slot.fetchFaultSN = 0;
+        slot.clearFetchFault = false;
+        reset(slot);
+    });
+    decodeTimebuffer.advance(resetDecode);
+    renameTimebuffer.advance([&](RenameStruct &slot) {
+        resetDecode(slot);
+        for (auto &reasons : slot.renameStallReason)
+            reasons.clear();
+    });
     iewTimebuffer.advance();
     timeBuffer.advance();
 

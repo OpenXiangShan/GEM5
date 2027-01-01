@@ -47,6 +47,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <queue>
 #include <tuple>
 
@@ -105,8 +106,6 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
       iewToCommitDelay(params.iewToCommitDelay),
       wbWidth(params.wbWidth),
       vectorMemCompletionDelay(params.vectorMemCompletionDelay),
-      smtLQBorrowDonorHoldCycles(params.smtLQBorrowDonorHoldCycles),
-      smtSQBorrowDonorHoldCycles(params.smtSQBorrowDonorHoldCycles),
       lsqBorrowDonorSkipRenameGate(params.lsqBorrowDonorSkipRenameGate),
       enableStoreSetTrain(params.enable_storeSet_train),
       mdpViolationAtCommit(params.mdp_violation_timing == "atCommit"),
@@ -149,8 +148,6 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         fetchRedirect[tid] = false;
         serializeOnNextInst[tid] = false;
-        lqBorrowingDonorCycles[tid] = 0;
-        sqBorrowingDonorCycles[tid] = 0;
     }
 
     assert(renameToIEWDelay == 1);
@@ -704,6 +701,44 @@ IEW::processLatePredictionEvent()
     }
 }
 
+namespace
+{
+
+/*
+ * Integer loads write back a value of their own width. A signed load
+ * (lb/lh/lw and their compressed forms) sign-extends it; an unsigned load
+ * (lbu/lhu/lwu, likewise) zero-extends it. Nothing on StaticInst records
+ * which one, so the distinction comes from the mnemonic: every unsigned
+ * integer load's name ends in 'u'.
+ *
+ * A floating-point load NaN-boxes its result instead, so the same test would
+ * reject legitimate predictions. Only integer memory reads are constrained;
+ * everything else is reported as a full register, which no prediction can
+ * violate.
+ */
+void
+loadValueShape(const StaticInst *inst, uint8_t &bytes, bool &isSigned)
+{
+    bytes = 8;
+    isSigned = false;
+    if (inst->opClass() != MemReadOp) {
+        return;
+    }
+    const int32_t bits = inst->operWid();
+    if (bits != 8 && bits != 16 && bits != 32 && bits != 64) {
+        return;
+    }
+    bytes = bits / 8;
+
+    const char *name = inst->getMnemonic();
+    const char *suffix = name ? std::strrchr(name, '_') : nullptr;
+    const char *op = suffix ? suffix + 1 : name;
+    const std::size_t length = op ? std::strlen(op) : 0;
+    isSigned = length >= 2 && op[0] == 'l' && op[length - 1] != 'u';
+}
+
+} // namespace
+
 void
 IEW::processLatePredictions()
 {
@@ -903,8 +938,6 @@ IEW::takeOverFrom()
 
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         fetchRedirect[tid] = false;
-        lqBorrowingDonorCycles[tid] = 0;
-        sqBorrowingDonorCycles[tid] = 0;
     }
 
     updateLSQNextCycle = false;
@@ -1923,6 +1956,8 @@ IEW::dispatchInstFromRename(ThreadID tid, unsigned max_insts,
                 dispatch_info.seqNo = inst->seqNum;
                 dispatch_info.tid = tid;
                 dispatch_info.cycle = static_cast<uint64_t>(cpu->curCycle());
+                loadValueShape(inst->staticInst.get(),
+                        dispatch_info.valueBytes, dispatch_info.valueSigned);
                 valuePred->dispatch(dispatch_info, inst->vpRecord.get());
                 if (inst->vpApplied) {
                     notifyPredictionApplied(inst);
@@ -2114,6 +2149,8 @@ IEW::classifyInstToDispQue(ThreadID tid, unsigned max_insts,
                 dispatch_info.seqNo = inst->seqNum;
                 dispatch_info.tid = tid;
                 dispatch_info.cycle = static_cast<uint64_t>(cpu->curCycle());
+                loadValueShape(inst->staticInst.get(),
+                        dispatch_info.valueBytes, dispatch_info.valueSigned);
                 valuePred->dispatch(dispatch_info, inst->vpRecord.get());
                 if (inst->vpApplied) {
                     notifyPredictionApplied(inst);
@@ -2621,8 +2658,10 @@ IEW::executeInsts()
                 readyToFinish(inst);
             } else {
                 DPRINTF(IEW, "Execute: Split store data, [sn:%lli]\n", inst->seqNum);
-                // STD is ready, wake up corresponding load if any
-                instQueue.resolveSTLFFailInst(inst->seqNum);
+                // A physical-SQ replay has not supplied any data yet.
+                if (inst->sqIt->dataReady()) {
+                    instQueue.wakeStoreDataWaiters(inst);
+                }
                 if (inst->sqIt->splitStoreFinish()) {
                     readyToFinish(inst->sqIt->instruction());
                 }
@@ -2791,50 +2830,16 @@ IEW::tick()
     scheduler->tick();
     ldstQueue.tick();
 
-    // Update LSQ borrowing donor status for LQ and SQ.
-    // A thread becomes a donor if it has no buffered rename instructions and
-    // was stalled last cycle. The stall reasons are read from prevIewInfo
-    // (getWire(-1) of IEW's own slot): toFetch is the current-cycle write
-    // port whose iewInfo is written later by dispatchInsts(), so reading it
-    // here would always observe NoStall. Hold cycles provide hysteresis to
-    // avoid frequent donor state transitions, mirroring the ROB donor logic
-    // in Commit::tick().
+    // Gate on buffered Rename work before accepting this cycle's bundle.
+    // dispatchInsts() writes the current wire later, so read last cycle's.
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        bool has_buffered_rename =
+        const bool gated =
             !lsqBorrowDonorSkipRenameGate && !fixedbuffer[tid].empty();
-
-        bool lq_donor = false;
-        bool sq_donor = false;
-        if (has_buffered_rename) {
-            // The thread still has rename instructions buffered and will
-            // keep consuming LQ/SQ entries; drop any pending donor marking.
-            lqBorrowingDonorCycles[tid] = 0;
-            sqBorrowingDonorCycles[tid] = 0;
-        } else {
-            // For LQ: determine if thread should be a donor
-            lq_donor = smtHasBorrowThrottleLQStall(prevIewInfo->iewInfo[tid]);
-            if (lq_donor) {
-                lqBorrowingDonorCycles[tid] = smtLQBorrowDonorHoldCycles;
-            } else if (lqBorrowingDonorCycles[tid] > 0) {
-                --lqBorrowingDonorCycles[tid];
-            }
-            lq_donor = lqBorrowingDonorCycles[tid] > 0;
-
-            // For SQ: determine if thread should be a donor
-            sq_donor = smtHasBorrowThrottleSQStall(prevIewInfo->iewInfo[tid]);
-            if (sq_donor) {
-                sqBorrowingDonorCycles[tid] = smtSQBorrowDonorHoldCycles;
-            } else if (sqBorrowingDonorCycles[tid] > 0) {
-                --sqBorrowingDonorCycles[tid];
-            }
-            sq_donor = sqBorrowingDonorCycles[tid] > 0;
-        }
-
-        ldstQueue.setLQBorrowingDonor(tid, lq_donor);
-        ldstQueue.setSQBorrowingDonor(tid, sq_donor);
+        const auto &info = prevIewInfo->iewInfo[tid];
+        ldstQueue.updateBorrowing(tid, gated,
+            !gated && smtHasBorrowThrottleLQStall(info),
+            !gated && smtHasBorrowThrottleSQStall(info));
     }
-
-    // Add borrowing state hold cycle for LSQ
     ldstQueue.addBorrowingStateHoldCycle();
 
     // dispatch

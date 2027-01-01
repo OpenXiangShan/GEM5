@@ -175,8 +175,11 @@ class TimeBuffer
         return _id;
     }
 
+    // Allow a buffer to recycle the outgoing slot in place when the
+    // producer knows which fields have to be reset before reuse.
+    template <typename Reset>
     void
-    advance()
+    advance(Reset reset)
     {
         if (++base >= size)
             base = 0;
@@ -184,9 +187,17 @@ class TimeBuffer
         int ptr = base + future;
         if (ptr >= (int)size)
             ptr -= size;
-        (reinterpret_cast<T *>(index[ptr]))->~T();
-        std::memset(index[ptr], 0, sizeof(T));
-        new (index[ptr]) T;
+        reset(*reinterpret_cast<T *>(index[ptr]));
+    }
+
+    void
+    advance()
+    {
+        advance([](T &slot) {
+            slot.~T();
+            std::memset(static_cast<void *>(&slot), 0, sizeof(T));
+            new (&slot) T;
+        });
     }
 
   protected:

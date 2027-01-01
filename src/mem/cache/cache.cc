@@ -60,6 +60,7 @@
 #include "mem/cache/base.hh"
 #include "mem/cache/cache_blk.hh"
 #include "mem/cache/mshr.hh"
+#include "mem/cache/openllc/openllc.hh"
 #include "mem/cache/tags/base.hh"
 #include "mem/cache/write_queue_entry.hh"
 #include "mem/request.hh"
@@ -1662,6 +1663,8 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
                     mshr->blkAddr);
 
             // Deallocate the mshr target
+            if (openLLC)
+                openLLC->cancelPrefetch(mshr);
             if (mshrQueue.forceDeallocateTarget(mshr) &&
                 !hasPartitionedL1IMSHRs()) {
                 // Clear block if this deallocation resulted freed an

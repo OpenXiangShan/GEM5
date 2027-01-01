@@ -262,7 +262,7 @@ DynInst::operator new(size_t count, Arrays &arrays)
     new (arrays.destIdx) VirtRegId[num_dests];
     new (arrays.prevDestIdx) VirtRegId[num_dests];
     new (arrays.srcIdx) VirtRegId[num_srcs];
-    new (arrays.readySrcIdx) uint8_t[num_srcs];
+    new (arrays.readySrcIdx) uint8_t[ready_src_idx_size];
 
     return buf;
 }

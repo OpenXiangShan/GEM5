@@ -164,6 +164,7 @@ class IssueQue : public SimObject
 
     std::vector<DynInstPtr> skidBuffer;
     TimeBuffer<IssueStream> inflightIssues;
+    unsigned issueTicksRemaining = 0;
     TimeBuffer<IssueStream>::wire toIssue;
     TimeBuffer<IssueStream>::wire toFu;
 
@@ -222,6 +223,8 @@ class IssueQue : public SimObject
     std::queue<DynInstPtr> vectorDelayedReadyQ;
     std::queue<bool> vectorDelayedReadyQReplay;
     std::unordered_set<InstSeqNum> vectorReadyQSeqs;
+    // Cleared only after observing all vector queues empty.
+    bool vectorWorkPending = false;
     EventFunctionWrapper vectorReadyQEvent;
 
     CPU* cpu = nullptr;
@@ -408,6 +411,7 @@ class Scheduler : public SimObject
     std::vector<bool> opPipelined;
     std::vector<std::vector<IQGroup>> dispTable;
     std::vector<IssueQue*> issueQues;
+    IQGroup storeDataFirst;
     std::vector<std::vector<IssueQue*>> wakeMatrix;
     uint32_t combinedFus;
 

@@ -199,7 +199,52 @@ def config_aligned_l2(options, system, l2_cache_class):
         # Connect the wrapper to the L1-L2 bus
         l2_wrapper.cpu_side = system.tol2bus_list[i].mem_side_ports
 
+def connect_openllc(system, cpu_port, mem_port, options=None):
+    """Keep a single Classic tag store with slice bits below the local set."""
+    cache = system.l3
+    if (int(cache.size) != 32 * 1024**2 or int(cache.assoc) != 16
+            or int(system.cache_line_size) != 64):
+        fatal("OpenLLC requires 32 MiB, 16 ways and 64-byte lines")
+    # Keep all 4 x 16 response slots usable. Classic excludes a demand
+    # reserve and one extra entry from prefetch allocation.
+    if cache.prefetcher != NULL and int(cache.mshrs) == 64:
+        cache.mshrs = 64 + int(cache.demand_mshr_reserve) + 1
+    cache.num_slices = -1
+    cache.tag_latency = 4
+    cache.data_latency = 4
+    cache.response_latency = 4
+    cache.replacement_policy = TreePLRURP(num_leaves=16, first_invalid=True)
+    system.openllc = OpenLLC(clk_domain=cache.clk_domain, cache=cache)
+    if options is not None:
+        # The single client's directory has twice the sets of one L2 bank.
+        # Classic L2 stores the whole capacity, aligned L2 already splits it.
+        if options.classic_l2:
+            l2 = system.l2_caches[0]
+            banks = options.l2_slices
+        else:
+            l2 = system.l2_wrappers[0].slices[0].inner_cache
+            banks = 1
+        line_size = int(system.cache_line_size)
+        stride = banks * int(l2.assoc) * line_size
+        if stride <= 0 or int(l2.size) % stride:
+            fatal("OpenLLC requires an integral number of sets per L2 bank")
+        client_sets = 2 * (int(l2.size) // stride)
+        if not client_sets or client_sets & (client_sets - 1):
+            fatal("OpenLLC requires a power-of-two client directory set count")
+        # RequestArb compares only the set bits shared by both directories.
+        l3_sets = int(cache.size) // (4 * int(cache.assoc) * line_size)
+        system.openllc.conflict_sets = min(client_sets, l3_sets)
+    system.openllc.cpu_side = cpu_port
+    system.openllc.inner_cpu_port = cache.cpu_side
+    system.openllc.inner_mem_port = cache.mem_side
+    system.openllc.mem_side = mem_port
+
+
 def config_cache(options, system):
+    openllc = getattr(options, "openllc", False)
+    if openllc and (not options.l3cache or not options.l2cache
+                    or options.num_cpus != 1 or options.no_l3cache):
+        fatal("--openllc requires one CPU, L2 and L3")
     if options.external_memory_system and (options.caches or options.l2cache):
         print("External caches and internal caches are exclusive options.\n")
         sys.exit(1)
@@ -277,8 +322,13 @@ def config_cache(options, system):
                 assert int(system.tol3bus.response_latency) >= 4
                 system.tol3bus.response_latency -= 4
             system.tol3bus.snoop_filter.max_capacity = "32MB"
-            system.l3.cpu_side = system.tol3bus.mem_side_ports
-            system.l3.mem_side = system.membus.cpu_side_ports
+            if openllc:
+                system.tol3bus.separate_writeback_data = True
+                connect_openllc(system, system.tol3bus.mem_side_ports,
+                                system.membus.cpu_side_ports, options)
+            else:
+                system.l3.cpu_side = system.tol3bus.mem_side_ports
+                system.l3.mem_side = system.membus.cpu_side_ports
 
             system.l3.do_fast_writeline = not options.kmh_align
 

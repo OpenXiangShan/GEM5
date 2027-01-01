@@ -310,6 +310,7 @@ class CoherentXBar : public BaseXBar
 
     /** Is this crossbar the point of coherency? **/
     const bool pointOfCoherency;
+    const bool separateWritebackData;
 
     /** Is this crossbar the point of unification? **/
     const bool pointOfUnification;

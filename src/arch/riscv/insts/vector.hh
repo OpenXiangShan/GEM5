@@ -258,18 +258,10 @@ class VectorVMUNARY0MacroInst : public VectorMacroInst
             Addr pc, const loader::SymbolTable *symtab) const override;
 };
 
-class VectorSlideMacroInst : public VectorMacroInst
+class VectorSlideMacroInst : public VectorArithMacroInst
 {
   protected:
-    VectorSlideMacroInst(const char* mnem, ExtMachInst _machInst,
-                         OpClass __opClass)
-        : VectorMacroInst(mnem, _machInst, __opClass)
-    {
-        this->flags[IsVector] = true;
-    }
-
-    std::string generateDisassembly(
-            Addr pc, const loader::SymbolTable *symtab) const override;
+    using VectorArithMacroInst::VectorArithMacroInst;
 };
 
 class VectorSlideMicroInst : public VectorMicroInst

@@ -24,9 +24,26 @@ class XsStreamPrefetcher : public Queued
 {
   protected:
     const unsigned int regionSize;
+    const int initialDepth;
     int depth;
-    int badPreNum;
-    bool enableAutoDepth;
+    const bool enableAutoDepth;
+
+    static constexpr unsigned DEPTH_WINDOW_DEMANDS = 4096;
+    static constexpr unsigned DEPTH_MIN_SAMPLES = 128;
+    static constexpr unsigned DEPTH_LOW_MATCH_PCT = 40;
+    static constexpr unsigned DEPTH_HIGH_MATCH_PCT = 75;
+    static constexpr unsigned DEPTH_LATE_PCT = 20;
+    static constexpr unsigned DEPTH_CONFIRM_WINDOWS = 4;
+    static constexpr unsigned DEPTH_COOLDOWN_WINDOWS = 2;
+
+    unsigned demands = 0;
+    unsigned useful = 0;
+    unsigned unused = 0;
+    unsigned lateMatches = 0;
+    unsigned votes = 0;
+    unsigned cooldown = 0;
+    void updateDepth();
+
     bool enableL3StreamPre;
     const bool allowCrossRegion;
     const bool strictActive;
@@ -34,9 +51,6 @@ class XsStreamPrefetcher : public Queued
     const unsigned l3Depth;
     const int l2Ratio = 2;
     const int l3Ratio = 3;
-    const int DEPTHRIGHT = 1 << 9;
-    const int DEPTHLEFT = 1;
-    const int DEPTHSTEP = 1;
     const int L1BLKDEGREE = 2;
     const int L2BLKDEGREE = 4;
     const int L3BLKDEGREE = 8;
@@ -46,10 +60,6 @@ class XsStreamPrefetcher : public Queued
     const int REGIONTAGOFFSET = 10;
     const int REGIONTAGNUM = 16;
     const int ACTIVETHRESHOLD = 12;
-    const int VALIDITYCHECKINTERVAL = 1000;
-    const double LATECOVERAGE = 0.4;
-    const int LATEMISSTHRESHOLD = 200;
-    const int LATEHITTHRESHOLD = 900;
     const int LOWMASK = 0x3ff;
     const int HIGHMASK = 0x7ff;
     const int VADDRHASHOFFSET = 5;
@@ -94,15 +104,20 @@ class XsStreamPrefetcher : public Queued
 
   public:
     boost::compute::detail::lru_cache<Addr, Addr> *filter;
-    const unsigned pfFilterSize{256};
-    boost::compute::detail::lru_cache<Addr, Addr> streamBlkFilter;
     XsStreamPrefetcher(const XsStreamPrefetcherParams &p);
-    using Queued::calculatePrefetch;
-    void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses) override
+
+    void onDemand()
     {
-        panic("not implemented");
-    };
-    void calculatePrefetch(const PrefetchInfo &pfi, std::vector<AddrPriority> &addresses, int late_num);
+        if (enableAutoDepth && ++demands == DEPTH_WINDOW_DEMANDS)
+            updateDepth();
+    }
+    void onUseful() { if (enableAutoDepth) ++useful; }
+    void onUnused() { if (enableAutoDepth) ++unused; }
+    void onLate() { if (enableAutoDepth) ++lateMatches; }
+
+    using Queued::calculatePrefetch;
+    void calculatePrefetch(const PrefetchInfo &pfi,
+                           std::vector<AddrPriority> &addresses) override;
     PrefetchFilter* stridestream_pfFilter_l1;
     PrefetchFilter* stridestream_pfFilter_l2l3;
 };

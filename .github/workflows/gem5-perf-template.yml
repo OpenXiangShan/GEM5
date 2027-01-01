@@ -172,6 +172,7 @@ jobs:
 
       - name: Score performance test
         id: score
+        if: ${{ !cancelled() && steps.perf.outputs.score_ready == 'true' }}
         working-directory: .perf-workflow
         shell: bash
         env:

@@ -63,6 +63,7 @@
 
 #endif
 #include "cpu/o3/rob_hybrid.hh"
+#include "cpu/o3/smt_borrowing.hh"
 #include "cpu/reg_class.hh"
 #include "enums/ROBCompressPolicy.hh"
 #include "enums/ROBWalkPolicy.hh"
@@ -77,8 +78,6 @@ namespace o3
 {
 
 class CPU;
-
-class Commit;
 
 struct DerivO3CPUParams;
 
@@ -119,19 +118,8 @@ class ROB
     /** Per-thread ROB status. */
     Status robStatus[MaxThreads];
 
-    /** Whether a thread may donate unused ROB headroom this cycle. */
-    bool borrowingDonor[MaxThreads];
-
-    /** ROB resource sharing policy for SMT mode. */
     SMTQueuePolicy robPolicy;
-
-    /** Minimum entries a donor thread keeps for restarting after a stall. */
-    const unsigned borrowingDonorReserveEntries;
-
-    /** Minimum entries a base thread keeps for restarting after a stall. */
-    const unsigned borrowingBaseReserveEntries;
-
-    unsigned borrowingStateHoldCycle[MaxThreads];
+    SmtBorrowing borrowing;
 
     ROBWalkPolicy robWalkPolicy;
 
@@ -152,10 +140,7 @@ class ROB
     bool allocateGroup_MohBoE(const DynInstPtr inst, ThreadID tid);
     bool allocateGroup_kmhv3(const DynInstPtr inst, ThreadID tid);
 
-    unsigned activeThreadCount() const;
-    unsigned borrowingLimit(ThreadID tid) const;
     unsigned totalEntries() const;
-    bool canBorrow(ThreadID tid) const;
 
   public:
     /** ROB constructor.
@@ -255,19 +240,11 @@ class ROB
     unsigned numFreeEntries(ThreadID tid);
 
     /** Returns the maximum number of entries for a specific thread. */
-    unsigned getMaxEntries(ThreadID tid)
-    {
-        if (tid >= numThreads) {
-            return 0;
-        }
-        return canBorrow(tid) ? borrowingLimit(tid) : maxEntries[tid];
-    }
+    unsigned getMaxEntries(ThreadID tid) const;
 
-    /** Returns whether the thread may borrow unused ROB capacity. */
-    void setBorrowingDonor(ThreadID tid, bool donor, Commit* commit);
-    bool isBorrowingDonor(ThreadID tid) const { return borrowingDonor[tid]; }
+    std::optional<SmtBorrowing::Transition> updateBorrowing(
+        ThreadID tid, bool gated, bool stalled);
 
-    /** add cycle count for borrowing state holding cycle stats */
     void addBorrowingStateHoldCycle();
 
     /** Returns whether the thread can reserve the requested ROB entries. */

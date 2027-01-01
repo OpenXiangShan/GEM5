@@ -661,10 +661,12 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       rawqPolicy(params.smtRAWQPolicy),
       smtLQThreshold(params.smtLQThreshold),
       smtSQThreshold(params.smtSQThreshold),
-      lqBorrowBaseReserveEntries(params.smtLQBorrowBaseReserveEntries),
-      lqBorrowDonorReserveEntries(params.smtLQBorrowDonorReserveEntries),
-      sqBorrowBaseReserveEntries(params.smtSQBorrowBaseReserveEntries),
-      sqBorrowDonorReserveEntries(params.smtSQBorrowDonorReserveEntries),
+      lqBorrowing(params.smtLQBorrowBaseReserveEntries,
+                  params.smtLQBorrowDonorReserveEntries,
+                  params.smtLQBorrowDonorHoldCycles),
+      sqBorrowing(params.smtSQBorrowBaseReserveEntries,
+                  params.smtSQBorrowDonorReserveEntries,
+                  params.smtSQBorrowDonorHoldCycles),
       stats(nullptr, params.numThreads),
       LQEntries(params.LQEntries),
       physicalSQEntries(params.SQEntries),
@@ -678,13 +680,6 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       numThreads(params.numThreads)
 {
     assert(numThreads > 0 && numThreads <= MaxThreads);
-    // Initialize LSQ borrowing state for LQ and SQ separately
-    for (ThreadID tid = 0; tid < MaxThreads; ++tid) {
-        lqBorrowingDonor[tid] = false;
-        sqBorrowingDonor[tid] = false;
-        lqBorrowingStateHoldCycle[tid] = 0;
-        sqBorrowingStateHoldCycle[tid] = 0;
-    }
     panic_if(physicalSQEntries == 0,
              "SQEntries must be greater than zero\n");
     panic_if(storeQueueMultiple == 0 || !isPowerOf2(storeQueueMultiple),
@@ -753,22 +748,22 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
             cpu_ptr->cacheLineSize(), dcacheBankBytes, numBank);
 
     if (lsqPolicy == SMTQueuePolicy::DynamicBorrowing) {
-        panic_if(lqBorrowBaseReserveEntries * numThreads > LQEntries,
+        panic_if(lqBorrowing.baseReserve * numThreads > LQEntries,
                 "lqBorrowBaseReserveEntries * numThreads must be not more than "
                 "LQEntries, but now %d * %d > %d\n",
-                lqBorrowBaseReserveEntries, numThreads, LQEntries);
-        panic_if(lqBorrowDonorReserveEntries * numThreads > LQEntries,
+                lqBorrowing.baseReserve, numThreads, LQEntries);
+        panic_if(lqBorrowing.donorReserve * numThreads > LQEntries,
                 "lqBorrowDonorReserveEntries * numThreads must be not more than "
                 "LQEntries, but now %d * %d > %d\n",
-                lqBorrowDonorReserveEntries, numThreads, LQEntries);
-        panic_if(sqBorrowBaseReserveEntries * numThreads > SQEntries,
+                lqBorrowing.donorReserve, numThreads, LQEntries);
+        panic_if(sqBorrowing.baseReserve * numThreads > SQEntries,
                 "sqBorrowBaseReserveEntries * numThreads must be not more than "
                 "SQEntries, but now %d * %d > %d\n",
-                sqBorrowBaseReserveEntries, numThreads, SQEntries);
-        panic_if(sqBorrowDonorReserveEntries * numThreads > SQEntries,
+                sqBorrowing.baseReserve, numThreads, SQEntries);
+        panic_if(sqBorrowing.donorReserve * numThreads > SQEntries,
                 "sqBorrowDonorReserveEntries * numThreads must be not more than "
                 "SQEntries, but now %d * %d > %d\n",
-                sqBorrowDonorReserveEntries, numThreads, SQEntries);
+                sqBorrowing.donorReserve, numThreads, SQEntries);
     }
 
     cpu->addStatGroup("lsq", &stats);
@@ -927,11 +922,8 @@ LSQ::takeOverFrom()
 
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         thread[tid].takeOverFrom();
-        // Reset LSQ borrowing state
-        lqBorrowingDonor[tid] = false;
-        sqBorrowingDonor[tid] = false;
-        lqBorrowingStateHoldCycle[tid] = 0;
-        sqBorrowingStateHoldCycle[tid] = 0;
+        lqBorrowing.reset(tid);
+        sqBorrowing.reset(tid);
     }
 }
 
@@ -2606,127 +2598,31 @@ LSQ::sharedLSQAllocation(unsigned entries, LSQQueueType queueType) const
     }
 }
 
-bool
-LSQ::canBorrowLQ(ThreadID tid) const
-{
-    return lsqPolicy == SMTQueuePolicy::DynamicBorrowing &&
-           tid < numThreads;
-}
-
-bool
-LSQ::canBorrowSQ(ThreadID tid) const
-{
-    return lsqPolicy == SMTQueuePolicy::DynamicBorrowing &&
-           tid < numThreads;
-}
-
-unsigned
-LSQ::borrowingLimitLQ(ThreadID tid) const
-{
-    if (tid >= numThreads) {
-        return 0;
-    }
-
-    if (!canBorrowLQ(tid)) {
-        return logicalMaxLoadEntries(tid);
-    }
-
-    const unsigned base = lqBorrowBaseReserveEntries;
-    const unsigned donor_resume_quota =
-        std::min(base, lqBorrowDonorReserveEntries);
-
-    unsigned reserved = 0;
-    for (ThreadID other = 0; other < numThreads; ++other) {
-        if (other == tid) {
-            continue;
-        }
-
-        const unsigned reserve =
-            lqBorrowingDonor[other] ? donor_resume_quota : base;
-        const unsigned used = thread[other].numLoads();
-        reserved += std::max(reserve, used);
-    }
-
-    if (reserved >= LQEntries) {
-        return 0;
-    }
-
-    return LQEntries - reserved;
-}
-
-unsigned
-LSQ::borrowingLimitSQ(ThreadID tid) const
-{
-    if (tid >= numThreads) {
-        return 0;
-    }
-
-    if (!canBorrowSQ(tid)) {
-        return logicalMaxStoreEntries(tid);
-    }
-
-    const unsigned base = sqBorrowBaseReserveEntries;
-    const unsigned donor_resume_quota =
-        std::min(base, sqBorrowDonorReserveEntries);
-
-    unsigned reserved = 0;
-    for (ThreadID other = 0; other < numThreads; ++other) {
-        if (other == tid) {
-            continue;
-        }
-
-        const unsigned reserve =
-            sqBorrowingDonor[other] ? donor_resume_quota : base;
-        const unsigned used = thread[other].numStores();
-        reserved += std::max(reserve, used);
-    }
-
-    if (reserved >= SQEntries) {
-        return 0;
-    }
-
-    return SQEntries - reserved;
-}
-
 void
-LSQ::setLQBorrowingDonor(ThreadID tid, bool donor)
+LSQ::updateBorrowing(ThreadID tid, bool gated, bool lq_stalled, bool sq_stalled)
 {
-    if (lqBorrowingDonor[tid] != donor) {
-        bool old_donor = lqBorrowingDonor[tid];
-        unsigned state_hold_cycle = lqBorrowingStateHoldCycle[tid];
-        unsigned lq_entries_used = thread[tid].numLoads();
-        unsigned lq_entries_free = logicalFreeLoadEntries(tid);
-
+    const auto lq = lqBorrowing.update(tid, gated, lq_stalled, [this, tid] {
+        return std::pair<unsigned, unsigned>{
+            thread[tid].numLoads(), logicalFreeLoadEntries(tid)};
+    });
+    if (lq) {
+        const unsigned index = 2 * lq->oldDonor;
         stats.lqBorrowingStateChange[tid]++;
-        stats.lqStateHoldCycle[old_donor].sample(state_hold_cycle);
-        stats.lqEntriesWhileStateChange[(int)(old_donor) * 2]
-            .sample(lq_entries_used);
-        stats.lqEntriesWhileStateChange[(int)(old_donor) * 2 + 1]
-            .sample(lq_entries_free);
-
-        lqBorrowingDonor[tid] = donor;
-        lqBorrowingStateHoldCycle[tid] = 0;
+        stats.lqStateHoldCycle[lq->oldDonor].sample(lq->duration);
+        stats.lqEntriesWhileStateChange[index].sample(lq->used);
+        stats.lqEntriesWhileStateChange[index + 1].sample(lq->free);
     }
-}
 
-void
-LSQ::setSQBorrowingDonor(ThreadID tid, bool donor)
-{
-    if (sqBorrowingDonor[tid] != donor) {
-        bool old_donor = sqBorrowingDonor[tid];
-        unsigned state_hold_cycle = sqBorrowingStateHoldCycle[tid];
-        unsigned sq_entries_used = thread[tid].numStores();
-        unsigned sq_entries_free = logicalFreeStoreEntries(tid);
-
+    const auto sq = sqBorrowing.update(tid, gated, sq_stalled, [this, tid] {
+        return std::pair<unsigned, unsigned>{
+            thread[tid].numStores(), logicalFreeStoreEntries(tid)};
+    });
+    if (sq) {
+        const unsigned index = 2 * sq->oldDonor;
         stats.sqBorrowingStateChange[tid]++;
-        stats.sqStateHoldCycle[old_donor].sample(state_hold_cycle);
-        stats.sqEntriesWhileStateChange[(int)(old_donor) * 2]
-            .sample(sq_entries_used);
-        stats.sqEntriesWhileStateChange[(int)(old_donor) * 2 + 1]
-            .sample(sq_entries_free);
-
-        sqBorrowingDonor[tid] = donor;
-        sqBorrowingStateHoldCycle[tid] = 0;
+        stats.sqStateHoldCycle[sq->oldDonor].sample(sq->duration);
+        stats.sqEntriesWhileStateChange[index].sample(sq->used);
+        stats.sqEntriesWhileStateChange[index + 1].sample(sq->free);
     }
 }
 
@@ -2734,8 +2630,8 @@ void
 LSQ::addBorrowingStateHoldCycle()
 {
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        lqBorrowingStateHoldCycle[tid]++;
-        sqBorrowingStateHoldCycle[tid]++;
+        lqBorrowing.tick(tid);
+        sqBorrowing.tick(tid);
     }
 
     // Sample the per-cycle donor state combination of all threads, using the
@@ -2744,8 +2640,8 @@ LSQ::addBorrowingStateHoldCycle()
     int lq_state = 0;
     int sq_state = 0;
     for (ThreadID tid = numThreads - 1; tid >= 0; tid--) {
-        lq_state = (lq_state << 1) + (int)(lqBorrowingDonor[tid]);
-        sq_state = (sq_state << 1) + (int)(sqBorrowingDonor[tid]);
+        lq_state = (lq_state << 1) + lqBorrowing.isDonor(tid);
+        sq_state = (sq_state << 1) + sqBorrowing.isDonor(tid);
     }
     stats.lqBorrowingState[lq_state]++;
     stats.sqBorrowingState[sq_state]++;
@@ -2790,61 +2686,33 @@ LSQ::logicalMaxRAWEntries(ThreadID tid) const
 unsigned
 LSQ::logicalFreeLoadEntries(ThreadID tid) const
 {
-    const unsigned thread_free = std::max(0,
-        static_cast<int>(logicalMaxLoadEntries(tid)) - thread[tid].numLoads());
-    if (!sharedLSQMode()) {
-        return thread_free;
+    const bool shared = sharedLSQMode();
+    const bool borrow = shared && lsqPolicy == SMTQueuePolicy::DynamicBorrowing;
+    const unsigned limit = borrow ?
+        lqBorrowing.limit(tid, numThreads, LQEntries,
+            [this](ThreadID other) { return thread[other].numLoads(); }) :
+        logicalMaxLoadEntries(tid);
+    const unsigned free = saturatingSub(limit, thread[tid].numLoads());
+    if (!shared || !free) {
+        return free;
     }
-
-    // For DynamicBorrowing policy, use borrowing limit
-    if (lsqPolicy == SMTQueuePolicy::DynamicBorrowing) {
-        const unsigned limit = borrowingLimitLQ(tid);
-        const unsigned used = thread[tid].numLoads();
-        if (limit <= used) {
-            return 0;
-        }
-        const unsigned borrow_free = limit - used;
-        // Also ensure we don't exceed shared free space
-        const unsigned shared_used = numLoads();
-        const unsigned shared_free = std::max(
-            0, static_cast<int>(LQEntries) - static_cast<int>(shared_used));
-        return std::min(borrow_free, shared_free);
-    }
-
-    const unsigned shared_used = numLoads();
-    const unsigned shared_free = std::max(
-        0, static_cast<int>(LQEntries) - static_cast<int>(shared_used));
-    return std::min(thread_free, shared_free);
+    return std::min(free, saturatingSub(LQEntries, numLoads()));
 }
 
 unsigned
 LSQ::logicalFreeStoreEntries(ThreadID tid) const
 {
-    const unsigned thread_free = std::max(0,
-        static_cast<int>(logicalMaxStoreEntries(tid)) - thread[tid].numStores());
-    if (!sharedLSQMode()) {
-        return thread_free;
+    const bool shared = sharedLSQMode();
+    const bool borrow = shared && lsqPolicy == SMTQueuePolicy::DynamicBorrowing;
+    const unsigned limit = borrow ?
+        sqBorrowing.limit(tid, numThreads, SQEntries,
+            [this](ThreadID other) { return thread[other].numStores(); }) :
+        logicalMaxStoreEntries(tid);
+    const unsigned free = saturatingSub(limit, thread[tid].numStores());
+    if (!shared || !free) {
+        return free;
     }
-
-    // For DynamicBorrowing policy, use borrowing limit
-    if (lsqPolicy == SMTQueuePolicy::DynamicBorrowing) {
-        const unsigned limit = borrowingLimitSQ(tid);
-        const unsigned used = thread[tid].numStores();
-        if (limit <= used) {
-            return 0;
-        }
-        const unsigned borrow_free = limit - used;
-        // Also ensure we don't exceed shared free space
-        const unsigned shared_used = numStores();
-        const unsigned shared_free = std::max(
-            0, static_cast<int>(SQEntries) - static_cast<int>(shared_used));
-        return std::min(borrow_free, shared_free);
-    }
-
-    const unsigned shared_used = numStores();
-    const unsigned shared_free = std::max(
-        0, static_cast<int>(SQEntries) - static_cast<int>(shared_used));
-    return std::min(thread_free, shared_free);
+    return std::min(free, saturatingSub(SQEntries, numStores()));
 }
 
 unsigned
