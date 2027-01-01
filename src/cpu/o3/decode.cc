@@ -69,6 +69,33 @@ namespace gem5
 namespace o3
 {
 
+namespace
+{
+
+void
+fillDecodeOutputLanes(std::vector<StallReason> &dst, unsigned width,
+                      unsigned emitted, unsigned fused,
+                      StallReason tail_reason,
+                      const std::vector<StallReason> &from_fetch,
+                      bool propagate_fetch_tail)
+{
+    const StallReason fallback =
+        (emitted == 0 && propagate_fetch_tail) ? tail_reason :
+        (tail_reason == StallReason::NoStall ?
+             StallReason::OtherFragStall : tail_reason);
+    const StallReason local =
+        propagate_fetch_tail ? StallReason::NoStall : fallback;
+    dst.resize(width, fallback);
+    fillActiveStageLanes(dst, 0, width, emitted, local, from_fetch,
+                         fallback);
+    if (emitted > 0 && emitted < width && fused > 0) {
+        const unsigned n = std::min<unsigned>(width - emitted, fused);
+        std::fill_n(dst.begin() + emitted, n, StallReason::FusionBubble);
+    }
+}
+
+} // anonymous namespace
+
 Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
     : compactionEnabled(params.enableDecodeFusionCompaction &&
                         params.numThreads == 1 && !params.enableTraceMode),
@@ -821,11 +848,17 @@ Decode::tick()
         if (active) {
             active_tids.push_back(i);
             active_arbiter.observe(i, smtBorrowPriority(fromIEW->iewInfo[i]));
-        } else if (block) {
-            setAllStalls(i, stallSig->decodeBlockReason[i]);
-            if (blocked_tid == InvalidThreadID) {
+        } else {
+            const auto &ci = fromCommit->commitInfo[i];
+            const StallReason reason = selectInactiveStageReason(
+                ci.squash || ci.robSquashing, ci.squashCause,
+                block && (!fixedbuffer[i].empty() || !stallBuffer[i].empty()),
+                stallSig->decodeBlockReason[i], StallReason::OtherStall);
+            fillActiveStageLanes(decodeStalls[i], 0, decodeWidth, 0, reason,
+                                 fromFetch->fetchStallReason[i],
+                                 StallReason::OtherFetchStall);
+            if (block && blocked_tid == InvalidThreadID)
                 blocked_tid = i;
-            }
         }
     }
     const ThreadID primary_tid = active_arbiter.selected();
@@ -866,8 +899,12 @@ Decode::tick()
         DPRINTF(Decode, "Processing [tid:%i]\n", tid);
         setAllStalls(tid, StallReason::NoStall);
         const unsigned before = toRenameIndex;
+        const unsigned emitted_before = static_cast<unsigned>(toRename->size);
         decodeInsts(tid, decodeWidth);
         const unsigned decoded = toRenameIndex - before;
+        const unsigned emitted =
+            static_cast<unsigned>(toRename->size) - emitted_before;
+        const unsigned fused = (decoded >= emitted) ? (decoded - emitted) : 0;
         decoded_this_cycle += decoded;
         decoded_threads_this_cycle += decoded != 0;
         measureDecodeBubbles(decoded, tid);
@@ -876,23 +913,17 @@ Decode::tick()
                 decodeWidth - decoded, stallBuffer[tid].size()));
         }
 
-        // Populate unused decode lanes with the per-lane fetch stall
-        // reasons so frontend/fragment stalls propagate to rename and
-        // IEW.  Per-thread port of the lane-fill logic dropped by the
-        // strict SpMT refactor; without it, partially-decoded threads
-        // (1..decodeWidth-1 insts, no decode-level stall) leave the tail
-        // lanes as NoStall and downstream Topdown attribution
-        // undercounts fetch-bound stalls, even in single-thread runs.
-        if (!decodeStalls[tid].empty() &&
-            decodeStalls[tid][0] == StallReason::NoStall) {
-            const auto &fetch_stalls = fromFetch->fetchStallReason[tid];
-            for (unsigned lane = 0; lane < decodeStalls[tid].size(); ++lane) {
-                decodeStalls[tid][lane] = lane < decoded ?
-                    StallReason::NoStall :
-                    lane < fetch_stalls.size() ? fetch_stalls[lane] :
-                    StallReason::NoStall;
-            }
-        }
+        // Fill FusionBubble and tail fetch/local stall lanes for Rename/IEW.
+        const StallReason local_stall = decodeStalls[tid][0];
+        const bool input_drained =
+            fixedbuffer[tid].empty() && local_stall == StallReason::NoStall;
+        const StallReason tail_reason = local_stall != StallReason::NoStall ?
+            local_stall :
+            (input_drained && emitted == 0 ? StallReason::OtherFetchStall :
+                                             StallReason::OtherFragStall);
+        fillDecodeOutputLanes(decodeStalls[tid], decodeWidth, emitted, fused,
+                              tail_reason, fromFetch->fetchStallReason[tid],
+                              input_drained);
 
         if (!fixedbuffer[tid].empty()) {
             stallSig->blockFetch[tid] = true;
@@ -1115,9 +1146,11 @@ Decode::tickCompaction()
     CompactionStop stop = CompactionStop::InputEmpty;
     const bool active = std::find(activeThreads->begin(), activeThreads->end(),
                                   ThreadID(0)) != activeThreads->end();
+    bool ran_compaction = false;
     if (fromCommit->commitInfo[0].squash) {
         stop = CompactionStop::Squash;
-        blockReason = StallReason::CommitSquash;
+        blockReason =
+            squashCauseToStallReason(fromCommit->commitInfo[0].squashCause);
         ++stats.squashCycles;
     } else if (stallSig->blockDecode[0] || !active) {
         stop = CompactionStop::BackendBlocked;
@@ -1135,6 +1168,7 @@ Decode::tickCompaction()
             }
         }
     } else {
+        ran_compaction = true;
         decodeCompactedInsts(raw, discarded, fused, stop);
         ++stats.runCycles;
     }
@@ -1154,8 +1188,19 @@ Decode::tickCompaction()
     stats.instsDecodedPerCycle.sample(raw);
     measureDecodeBubbles(toRenameIndex, 0);
 
-    for (unsigned lane = toRenameIndex; lane < decodeWidth; ++lane) {
-        decodeStalls[0][lane] = blockReason;
+    if (ran_compaction) {
+        fillDecodeOutputLanes(
+            decodeStalls[0], decodeWidth, toRenameIndex, fused, blockReason,
+            fromFetch->fetchStallReason[0],
+            stop == CompactionStop::InputEmpty);
+    } else {
+        const auto &ci = fromCommit->commitInfo[0];
+        const StallReason reason = selectInactiveStageReason(
+            ci.squash || ci.robSquashing, ci.squashCause,
+            !compactionBuffer.empty(), blockReason, StallReason::OtherStall);
+        fillActiveStageLanes(decodeStalls[0], 0, decodeWidth, 0, reason,
+                             fromFetch->fetchStallReason[0],
+                             StallReason::OtherFetchStall);
     }
     toRename->decodeStallReason = decodeStalls;
 

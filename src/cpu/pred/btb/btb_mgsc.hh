@@ -553,6 +553,20 @@ class BTBMGSC : public TimedBaseBTBPredictor
     void recoverFoldedHist(const boost::dynamic_bitset<> &history);
     unsigned getNumEntriesFirstLocalHistories() { return numEntriesFirstLocalHistories; };
 
+    bool usedSc(ThreadID tid, Addr branch_pc) const
+    {
+        return isEnabled() && tid < threadMeta.size() &&
+               predsUsedSc(threadMeta[tid].get(), branch_pc);
+    }
+
+    bool metaUsedSc(const std::shared_ptr<void> &raw_meta,
+                    Addr branch_pc) const
+    {
+        return isEnabled() && raw_meta &&
+               predsUsedSc(static_cast<const MgscMeta *>(raw_meta.get()),
+                           branch_pc);
+    }
+
 #ifdef UNIT_TEST
     struct TestAccess
     {
@@ -622,6 +636,14 @@ class BTBMGSC : public TimedBaseBTBPredictor
         std::vector<FoldedHistSnapshot> indexGFoldedHist;
         std::vector<FoldedHistSnapshot> indexPFoldedHist;
     };
+
+    static bool predsUsedSc(const MgscMeta *meta, Addr branch_pc)
+    {
+        if (!meta)
+            return false;
+        const auto it = meta->preds.find(branch_pc);
+        return it != meta->preds.end() && it->second.use_mgsc;
+    }
 
     std::vector<std::shared_ptr<MgscMeta>> threadMeta;
     ThreadID predictorTid(const std::vector<FullBTBPrediction> &stagePreds) const;

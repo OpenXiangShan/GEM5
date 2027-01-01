@@ -533,10 +533,19 @@ Rename::tick()
             stallSig->blockDecode[i] ? block_reason : StallReason::NoStall;
         toDecode->renameInfo[i].blockReason = stallSig->decodeBlockReason[i];
         if (block && !fixedbuffer[i].empty()) {
-            if (auto *dip = cpu->getDip()) {
-                dip->renameBlock(fixedbuffer[i].front(), !can_rename || rab_full);
-            }
-            setAllStalls(i, block_reason);
+            if (auto *dip = cpu->getDip())
+                dip->renameBlock(fixedbuffer[i].front(),
+                                 !can_rename || rab_full);
+        }
+        const auto &ci = fromCommit->commitInfo[i];
+        if (!active || ci.squash || ci.robSquashing) {
+            const StallReason reason = selectInactiveStageReason(
+                ci.squash || ci.robSquashing, ci.squashCause,
+                block && !fixedbuffer[i].empty(), block_reason,
+                StallReason::OtherStall);
+            fillActiveStageLanes(renameStalls[i], 0, renameWidth, 0, reason,
+                                 fromDecode->decodeStallReason[i],
+                                 StallReason::OtherFetchStall);
         }
         if (active) {
             active_tids.push_back(i);
@@ -627,19 +636,11 @@ Rename::tick()
         renamed_this_cycle += renamed;
         threads_renamed += renamed != 0;
 
-        if (stallSig->blockRename[tid]) {
-            setAllStalls(tid, stallSig->renameBlockReason[tid]);
-            stats.smtStallEvents[stallSig->renameBlockReason[tid]].sample(tid);
-        } else if (!renameStalls[tid].empty() &&
-                   renameStalls[tid][0] == StallReason::NoStall) {
-            const auto &decode_stalls = fromDecode->decodeStallReason[tid];
-            for (unsigned lane = 0; lane < renameStalls[tid].size(); ++lane) {
-                renameStalls[tid][lane] = lane < renamed ?
-                    StallReason::NoStall :
-                    lane < decode_stalls.size() ? decode_stalls[lane] :
-                    StallReason::NoStall;
-            }
-        }
+        const StallReason local_stall = renameStalls[tid][0];
+        fillActiveStageLanes(renameStalls[tid], 0, renameStalls[tid].size(),
+                             renamed, local_stall,
+                             fromDecode->decodeStallReason[tid],
+                             StallReason::OtherFragStall);
         stallSig->decodeBlockReason[tid] =
             stallSig->blockDecode[tid] ? blockReason : StallReason::NoStall;
         toDecode->renameInfo[tid].blockReason =

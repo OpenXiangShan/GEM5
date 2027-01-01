@@ -275,6 +275,15 @@ public:
 
     void recoverFoldedHist(const bitset& history);
     bool tageHit(ThreadID tid);
+    bool hitAtPc(ThreadID tid, Addr branch_pc) const
+    {
+        if (!isEnabled() || tid >= threadMeta.size() || !threadMeta[tid]) {
+            return false;
+        }
+        const auto &preds = threadMeta[tid]->preds;
+        const auto it = preds.find(branch_pc);
+        return it != preds.end() && it->second.mainInfo.found;
+    }
 
     // void checkFoldedHist(const bitset& history);
 };

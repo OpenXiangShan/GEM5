@@ -994,6 +994,40 @@ TEST(BTBMGSCTest, SpecUpdatePHistUsesReturnTargetOverride)
                            "return target override");
 }
 
+TEST(BTBMGSCTest, UsedScAndMetaUsedScQueries)
+{
+    BTBMGSC mgsc;
+    const Addr branch_pc = 0x1000;
+    const Addr unknown_pc = 0x1008;
+    EXPECT_FALSE(mgsc.usedSc(0, branch_pc));
+    EXPECT_FALSE(mgsc.usedSc(o3::MaxThreads, branch_pc));
+    EXPECT_FALSE(mgsc.metaUsedSc(nullptr, branch_pc));
+
+    boost::dynamic_bitset<> history(64, 0);
+    std::vector<FullBTBPrediction> stage_preds(2);
+    for (auto &pred : stage_preds) {
+        pred.bbStart = branch_pc;
+        pred.btbEntries = {makeCondBTBEntry(branch_pc)};
+        pred.tageInfoForMgscs[branch_pc] =
+            TageInfoForMGSC(false, false, true, false, false, false);
+    }
+    mgsc.putPCHistory(branch_pc, history, stage_preds);
+    auto bypass_meta = mgsc.getPredictionMeta(0);
+    ASSERT_NE(bypass_meta, nullptr);
+    EXPECT_FALSE(mgsc.usedSc(0, branch_pc));
+    EXPECT_FALSE(mgsc.metaUsedSc(bypass_meta, branch_pc));
+    EXPECT_FALSE(mgsc.usedSc(0, unknown_pc));
+
+    BTBMGSC::TestAccess::forceUseSC(mgsc) = true;
+    mgsc.putPCHistory(branch_pc, history, stage_preds);
+    auto used_meta = mgsc.getPredictionMeta(0);
+    ASSERT_NE(used_meta, nullptr);
+    EXPECT_TRUE(mgsc.usedSc(0, branch_pc));
+    EXPECT_TRUE(mgsc.metaUsedSc(used_meta, branch_pc));
+    EXPECT_FALSE(mgsc.metaUsedSc(used_meta, unknown_pc));
+    EXPECT_FALSE(mgsc.metaUsedSc(bypass_meta, branch_pc));
+}
+
 }  // namespace test
 }  // namespace btb_pred
 }  // namespace branch_prediction
