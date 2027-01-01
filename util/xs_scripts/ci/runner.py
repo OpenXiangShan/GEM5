@@ -24,6 +24,7 @@ DEFAULT_DISTRIBUTED_SERVERS = (
 )
 MEMORY_RETRY_DELAY = 60
 EXPANSION_INTERVAL = (300, 450)
+FALLBACK_REMOTE_LIMIT = 2
 CHECKPOINT_ENV = (
     "GCBV_REF_SO",
     "GCBV_MULTI_CORE_REF_SO",
@@ -205,6 +206,21 @@ def cancellation_signals():
             signal.signal(sig, handler)
 
 
+def _fallback_remotes(nodes):
+    # The CI pool uses both short names and FQDNs for the same machines.
+    # Never give the launcher a second set of slots via SSH.
+    seen = {socket.gethostname().split(".")[0].lower(), "localhost", "::1"}
+    for node in nodes:
+        host = node.rsplit("@", 1)[-1].lower()
+        if host.startswith("127."):
+            continue
+        if not host.replace(".", "").isdigit():
+            host = host.split(".")[0]
+        if host not in seen:
+            seen.add(host)
+            yield node
+
+
 def run_jobs(
     jobs,
     config,
@@ -220,6 +236,9 @@ def run_jobs(
     if parallelism < 1:
         raise ValueError("parallelism must be positive")
     nodes = config.names()
+    expand_single_host = expand_single_host and "local" not in nodes
+    if expand_single_host:
+        nodes = list(dict.fromkeys(nodes))
     slots = config.jobs_per_server or max(1, ceil(parallelism / len(nodes)))
     minimum = (
         slots if config.require_idle_cpus < 0 else config.require_idle_cpus
@@ -230,6 +249,7 @@ def run_jobs(
     results = []
     failed = assigned = 0
     capacities = {"local": slots} if nodes == ["local"] else {}
+    local_fallback = False
     retry_after = {}
     memory_retry_after = {}
     next_probe = next_launch = 0
@@ -257,6 +277,18 @@ def run_jobs(
         capacity = occupied[node] + idle
         return min(limit, capacity) if capacity >= minimum else 0
 
+    def needs_expansion():
+        if not local_fallback:
+            return sum(cap > 0 for cap in capacities.values()) == 1
+        # Keep the local slots and at most two remote hosts. A failed SSH
+        # launch can zero a host's capacity while older jobs still run.
+        remotes = sum(
+            bool(cap or occupied[n])
+            for n, cap in capacities.items()
+            if n != "local"
+        )
+        return remotes < FALLBACK_REMOTE_LIMIT
+
     def candidates():
         nonlocal now, next_expansion
         for node in sorted(
@@ -269,25 +301,31 @@ def run_jobs(
                 continue
             yield node, capacities[node]
 
-        # A full or memory-blocked perf host can strand hours of work.
+        # A full or memory-blocked perf pool can strand hours of work.
         # Try one alternate at a time, without refreshing the whole pool.
         if (
             expand_single_host
             and now >= max(next_expansion, next_launch)
             and len(queue) > slots
-            and len(capacities) > 1
-            and "local" not in nodes
-            and sum(cap > 0 for cap in capacities.values()) == 1
+            and 0 in capacities.values()
+            and needs_expansion()
         ):
-            if not alternates:
-                alternates.extend(
-                    n for n, cap in capacities.items() if not cap
-                )
+            # Rejoin the rotation once the last job on a failed host exits.
+            eligible = [
+                n
+                for n, cap in capacities.items()
+                if not cap and not occupied[n]
+            ]
+            if not eligible:
+                return
+            if set(alternates) != set(eligible):
+                alternates.clear()
+                alternates.extend(eligible)
                 random.shuffle(alternates)
             node = alternates[0]
             alternates.rotate(-1)
             capacity = 0
-            if not occupied[node] and now >= memory_retry_after.get(node, 0):
+            if now >= memory_retry_after.get(node, 0):
                 capacity = probe(node)
                 now = time.monotonic()
             next_expansion = now + random.uniform(*EXPANSION_INTERVAL)
@@ -319,7 +357,10 @@ def run_jobs(
                 if not capacities[node]:
                     capacities[node] = capacity
                     alternates.clear()
-                    log(f"Expanded single-host pool with {node}")
+                    pool = (
+                        "local fallback" if local_fallback else "single-host"
+                    )
+                    log(f"Expanded {pool} pool with {node}")
                 return node
             # Keep CPU capacity so memory rejection cannot trigger fallback.
             memory_retry_after[node] = now + MEMORY_RETRY_DELAY
@@ -378,7 +419,9 @@ def run_jobs(
                     and code == 255
                     and not (job.work_dir / "running").exists()
                 ):
-                    capacities[node] = 0
+                    # A late failure must not restore a discarded remote.
+                    if node in capacities:
+                        capacities[node] = 0
                     retry_after[node] = now + config.retry_delay
                     if not config.probe_interval:
                         next_probe = retry_after[node]
@@ -409,6 +452,7 @@ def run_jobs(
                 and not free_slot
                 and now >= next_probe
                 and nodes != ["local"]
+                and not local_fallback
                 and (config.probe_interval or not any(capacities.values()))
             ):
                 with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
@@ -417,9 +461,17 @@ def run_jobs(
                 if cancelled() or (deadline is not None and now >= deadline):
                     continue
                 if not any(capacities.values()) and fallback_to_local:
-                    nodes = ["local"]
-                    slots = parallelism = fallback_to_local
-                    capacities = {"local": slots}
+                    # Stop full scans. Only initial fallback retains remote
+                    # candidates, their slot size and the global job limit.
+                    local_fallback = True
+                    if expand_single_host and not assigned:
+                        nodes = ["local", *_fallback_remotes(nodes)]
+                    else:
+                        expand_single_host = False
+                        nodes = ["local"]
+                        parallelism = fallback_to_local
+                    capacities = dict.fromkeys(nodes, 0)
+                    capacities["local"] = fallback_to_local
                     log("No eligible remote host; running locally")
                 next_probe = time.monotonic() + (
                     config.probe_interval or config.retry_delay

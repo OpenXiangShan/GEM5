@@ -15,6 +15,7 @@ sys.path.insert(
     0, str(Path(__file__).resolve().parents[3] / "util/xs_scripts")
 )
 from ci import benchmarks as MODULE
+from ci import run_perf_ci
 from ci.perf_analysis import comparison_args
 from ci.run_perf_ci import prepare_command
 from ci.perf_archive import (
@@ -27,6 +28,7 @@ from ci.runner import (
     Job,
     Result,
     RunnerConfig,
+    _fallback_remotes,
     run_jobs,
     start,
     stop,
@@ -127,6 +129,41 @@ class CustomBenchmarkTest(unittest.TestCase):
             self.cluster.write_text(json.dumps(profile))
             with self.assertRaises(ValueError):
                 list(MODULE.workloads(self.resolve()))
+
+    def test_perf_parallelism_reserves_only_recoverable_slots(self):
+        args = Namespace(
+            repo=self.base,
+            benchmark_type="custom-spec17",
+            checkpoint_path=str(self.root),
+            json_path="",
+            workload_list=None,
+            specific_benchmarks="",
+            report_simulator_speed=False,
+            distributed_jobs_per_server=32,
+            local_jobs=63,
+            dry_run=False,
+            check_result=True,
+        )
+        with patch.object(
+            run_perf_ci, "prepare_command", return_value=([], [], {}, None)
+        ), patch.object(
+            run_perf_ci, "create_archive", return_value=self.base
+        ), patch.object(
+            run_perf_ci, "verify_results", return_value=0
+        ), patch.object(
+            run_perf_ci, "run_jobs"
+        ) as run:
+            for servers, limit in (
+                ("", 63),
+                ("a", 95),
+                ("a,b", 127),
+                ("a,b,c,d", 128),
+            ):
+                with self.subTest(servers=servers):
+                    args.distributed_servers = servers
+                    self.assertEqual(run_perf_ci.run(args), 0)
+                    self.assertEqual(run.call_args.args[2], limit)
+                    self.assertEqual(run.call_args.args[1].probe_interval, 0)
 
     def test_cli_publishes_verified_inputs_for_yaml(self):
         repo = self.base / "gem5"
@@ -463,7 +500,16 @@ class RunnerTest(unittest.TestCase):
         probe.assert_called_once()
 
     def run_perf_pool(
-        self, idle, memory, count=6, expand=True, config=None, **kwargs
+        self,
+        idle,
+        memory,
+        count=6,
+        expand=True,
+        config=None,
+        parallelism=4,
+        start_job=None,
+        hostname="launcher",
+        **kwargs,
     ):
         self.now = 0
 
@@ -481,14 +527,18 @@ class RunnerTest(unittest.TestCase):
             probe_interval=0,
             launch_interval=0,
         )
-        with patch("ci.runner.time") as clock, patch(
+        with patch(
+            "ci.runner.socket.gethostname", return_value=hostname
+        ), patch("ci.runner.time") as clock, patch(
             "ci.runner.random.uniform", return_value=300
-        ), patch("ci.runner.random.shuffle"), patch(
+        ), patch(
+            "ci.runner.random.shuffle"
+        ), patch(
             "ci.hosts.probe_idle_cpus", side_effect=idle
         ), patch(
             "ci.hosts.probe_memory", side_effect=memory
         ), patch(
-            "ci.runner.start", side_effect=launch
+            "ci.runner.start", side_effect=start_job or launch
         ), patch(
             "ci.runner.stop"
         ):
@@ -497,12 +547,282 @@ class RunnerTest(unittest.TestCase):
             return run_jobs(
                 [self.job(str(i), "pass") for i in range(count)],
                 cfg,
-                4,
+                parallelism,
                 expand_single_host=expand,
                 deadline=2400,
                 log=lambda _: None,
                 **kwargs,
             )
+
+    def test_local_fallback_keeps_running_and_adds_two_remotes(self):
+        probes = []
+
+        def idle(node, *_):
+            if self.now:
+                probes.append((self.now, node))
+            return int(self.now > 0), ""
+
+        memory = Mock(return_value=(True, ""))
+        results = self.run_perf_pool(
+            idle, memory, count=9, parallelism=6, fallback_to_local=2
+        )
+        self.assertEqual(probes, [(300, "node001"), (600, "node002")])
+        # No job finishes until 1500. Both locals must survive expansion.
+        self.assertEqual(
+            sorted(
+                (r.started_at, r.server_name, r.finished_at)
+                for r in results
+                if r.started_at < 1500
+            ),
+            [
+                (0, "local", 1500),
+                (0, "local", 1500),
+                (300, "node001", 1500),
+                (600, "node002", 1500),
+            ],
+        )
+        self.assertTrue(
+            any(
+                r.server_name == "local" and r.started_at >= 1500
+                for r in results
+            )
+        )
+        self.assertEqual(len(results), 9)
+        self.assertEqual(len({r.job.workload_name for r in results}), 9)
+        self.assertTrue(all(r.status == "completed" for r in results))
+        self.assertEqual(
+            memory.call_count, sum(r.server_name != "local" for r in results)
+        )
+
+    def test_local_fallback_respects_memory_cooldown_and_aliases(self):
+        config = RunnerConfig(
+            servers="runner,runner.test,a,a.test",
+            server_domain="test",
+            jobs_per_server=1,
+            probe_interval=0,
+            launch_interval=0,
+        )
+        probes = []
+
+        def idle(node, *_):
+            probes.append((self.now, node))
+            return int(self.now > 0), ""
+
+        def memory(node, *_):
+            self.assertEqual(node, "a.test")
+            return self.now > 300, "low memory"
+
+        # Make the cooldown outlast one expansion interval.
+        with patch("ci.runner.MEMORY_RETRY_DELAY", 400):
+            results = self.run_perf_pool(
+                idle,
+                memory,
+                config=config,
+                hostname="runner",
+                fallback_to_local=2,
+            )
+        self.assertCountEqual(
+            probes,
+            [
+                (0, "runner.test"),
+                (0, "a.test"),
+                (300, "a.test"),
+                (900, "a.test"),
+            ],
+        )
+        self.assertEqual(
+            min(r.started_at for r in results if r.server_name != "local"), 900
+        )
+        self.assertTrue(all(r.status == "completed" for r in results))
+
+    def test_local_fallback_skips_launcher_fqdn_and_short_aliases(self):
+        config = RunnerConfig(
+            servers="node038,node038.test,a,a.test,b",
+            jobs_per_server=1,
+            probe_interval=0,
+        )
+        results = self.run_perf_pool(
+            lambda *_: (int(self.now > 0), ""),
+            lambda *_: (True, ""),
+            config=config,
+            hostname="node038.test",
+            fallback_to_local=1,
+        )
+        self.assertEqual({r.server_name for r in results}, {"local", "a", "b"})
+
+    def test_fallback_remotes_filter_aliases_and_keep_distinct_ips(self):
+        nodes = [
+            "ci@runner",
+            "localhost",
+            "127.0.1.1",
+            "::1",
+            "ci@A.test",
+            "a",
+            "10.0.0.1",
+            "10.0.0.2",
+        ]
+        with patch("ci.runner.socket.gethostname", return_value="RUNNER.test"):
+            self.assertEqual(
+                list(_fallback_remotes(nodes)),
+                ["ci@A.test", "10.0.0.1", "10.0.0.2"],
+            )
+
+    def test_local_fallback_keeps_remote_cpu_and_memory_limits(self):
+        config = RunnerConfig(
+            servers="a,b", jobs_per_server=2, probe_interval=0
+        )
+        checks = []
+
+        def memory(node, *_):
+            checks.append((self.now, node))
+            if len(checks) == 2:
+                self.now += 10
+                return False, "timeout"
+            return True, ""
+
+        results = self.run_perf_pool(
+            lambda node, *_: (
+                0 if not self.now else 1 if node == "a" else 8,
+                "",
+            ),
+            memory,
+            config=config,
+            fallback_to_local=1,
+        )
+        # One idle CPU on a is insufficient. b must wait 60s from the
+        # end of the failed check before filling its second slot.
+        self.assertEqual(checks[:3], [(600, "b"), (630, "b"), (700, "b")])
+        self.assertEqual(
+            [
+                r.started_at
+                for r in results
+                if r.server_name == "b" and r.started_at < 1500
+            ],
+            [600, 700],
+        )
+        self.assertTrue(all(r.status == "completed" for r in results))
+
+    def test_local_fallback_needs_opt_in_backlog_and_global_room(self):
+        for expand, count, parallelism, probes in (
+            (False, 8, 4, 0),
+            (True, 3, 4, 0),  # One queued job equals the remote slot count.
+            (True, 4, 4, 1),
+            (True, 8, 3, 1),  # Two locals and one remote fill the limit.
+        ):
+            with self.subTest(expand=expand, count=count, limit=parallelism):
+                idle = Mock(side_effect=lambda *_: (int(self.now > 0), ""))
+                results = self.run_perf_pool(
+                    idle,
+                    lambda *_: (True, ""),
+                    count,
+                    expand,
+                    parallelism=parallelism,
+                    fallback_to_local=2,
+                )
+                self.assertEqual(idle.call_count, 4 + probes)
+                self.assertEqual(
+                    len({r.server_name for r in results}), 1 + probes
+                )
+                self.assertTrue(all(r.status == "completed" for r in results))
+
+    def test_local_fallback_counts_draining_host_after_ssh_failure(self):
+        config = RunnerConfig(
+            servers="a,b,c",
+            jobs_per_server=2,
+            probe_interval=0,
+            launch_interval=0,
+        )
+        launches = []
+
+        def launch(job, node, *_):
+            launches.append(node)
+            if node == "b" and launches.count("b") == 2:
+                return Mock(stdin=None, poll=lambda: 255)
+            return Mock(
+                stdin=None, poll=lambda: 0 if self.now >= 1500 else None
+            )
+
+        results = self.run_perf_pool(
+            lambda *_: (2 if self.now else 0, ""),
+            lambda *_: (True, ""),
+            count=10,
+            config=config,
+            parallelism=6,
+            fallback_to_local=1,
+            start_job=launch,
+        )
+        # b still runs its first job, so c must not become a third host.
+        self.assertNotIn("c", launches)
+        self.assertEqual(len(launches), 11)
+        self.assertEqual(len({r.job.workload_name for r in results}), 10)
+        self.assertTrue(all(r.status == "completed" for r in results))
+
+    def test_late_ssh_failure_after_dispatch_keeps_fallback_local(self):
+        def launch(job, node, *_):
+            if node == "local":
+                return Mock(
+                    stdin=None, poll=lambda: 0 if self.now >= 900 else None
+                )
+            # Lose the first launch, then the second after fallback at 60s.
+            end = 30 if job.workload_name == "0" else 90
+            return Mock(
+                stdin=None, poll=lambda: 255 if self.now >= end else None
+            )
+
+        idle = Mock(side_effect=lambda *_: (2 if not self.now else 0, ""))
+        results = self.run_perf_pool(
+            idle,
+            lambda *_: (True, ""),
+            config=RunnerConfig(
+                servers="a",
+                jobs_per_server=2,
+                probe_interval=0,
+                launch_interval=0,
+            ),
+            fallback_to_local=2,
+            start_job=launch,
+        )
+        self.assertEqual(idle.call_count, 2)
+        self.assertEqual(len(results), 6)
+        self.assertEqual({r.server_name for r in results}, {"local"})
+        self.assertTrue(all(r.status == "completed" for r in results))
+
+    def test_expansion_skips_draining_host_until_it_finishes(self):
+        probes = []
+
+        def idle(node, *_):
+            if self.now:
+                probes.append((self.now, node))
+            return (2 if self.now and node == "a" else 0), ""
+
+        def launch(job, node, config, attempt):
+            if node == "a" and job.workload_name == "2" and not attempt:
+                return Mock(stdin=None, poll=lambda: 255)
+            end = 750 if node == "a" else 1500
+            return Mock(
+                stdin=None, poll=lambda: 0 if self.now >= end else None
+            )
+
+        for servers, expected in (
+            ("a,b", [(300, "a"), (600, "b"), (900, "a")]),
+            ("a", [(300, "a"), (750, "a")]),
+        ):
+            with self.subTest(servers=servers):
+                probes.clear()
+                results = self.run_perf_pool(
+                    idle,
+                    lambda *_: (True, ""),
+                    config=RunnerConfig(
+                        servers=servers,
+                        jobs_per_server=2,
+                        probe_interval=0,
+                        launch_interval=0,
+                    ),
+                    fallback_to_local=1,
+                    start_job=launch,
+                )
+                self.assertEqual(probes[: len(expected)], expected)
+                self.assertTrue(all(r.status == "completed" for r in results))
 
     def test_single_host_expansion_checks_one_alternate_at_a_time(self):
         probes = []

@@ -12,6 +12,7 @@ from .perf_archive import ARCHIVES, create_archive, verify_results
 from .benchmarks import CHECKPOINT_MODES, resolve_benchmark, workloads
 from .runner import (
     CHECKPOINT_ENV,
+    FALLBACK_REMOTE_LIMIT,
     Job,
     RunnerConfig,
     cancellation_signals,
@@ -81,10 +82,18 @@ def run(args):
             print(line, flush=True)
             print(line, file=launcher)
 
+        # A small server list still needs room for recovered remote jobs
+        # alongside local fallback. Each host keeps its own slot limit.
+        recovery_slots = (
+            0
+            if nodes == ["local"]
+            else slots * min(FALLBACK_REMOTE_LIMIT, len(nodes))
+        )
+        parallelism = max(slots * len(nodes), args.local_jobs + recovery_slots)
         results = run_jobs(
             jobs,
             config,
-            slots * len(nodes),
+            parallelism,
             fallback_to_local=args.local_jobs,
             expand_single_host=True,
             cancelled=event.is_set,
