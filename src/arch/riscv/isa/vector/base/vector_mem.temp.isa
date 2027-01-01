@@ -931,21 +931,7 @@ public:
 
 }};
 
-def template VstoreMicroExecute {{
-
-#if %(is_vecIndex)s
-
-template<typename ElemType>
-Fault
-%(class_name)s<ElemType>::execute(ExecContext *xc, Trace::InstRecord *traceData)const
-
-#else
-
-Fault
-%(class_name)s::execute(ExecContext *xc, Trace::InstRecord *traceData) const
-
-#endif
-{
+def template VstoreMicroAccessPrep {{
 #if %(is_vecIndex)s
     using vu = std::make_unsigned_t<ElemType>;
 #endif
@@ -988,6 +974,24 @@ Fault
             std::fill(it, it + eewb, true);
         }
     }
+}};
+
+def template VstoreMicroExecute {{
+
+#if %(is_vecIndex)s
+
+template<typename ElemType>
+Fault
+%(class_name)s<ElemType>::execute(ExecContext *xc, Trace::InstRecord *traceData)const
+
+#else
+
+Fault
+%(class_name)s::execute(ExecContext *xc, Trace::InstRecord *traceData) const
+
+#endif
+{
+%(store_access_prep)s
 
     Fault fault;
     fault = xc->writeMem(Mem.as<uint8_t>(), mem_size, EA, memAccessFlags,
@@ -1014,49 +1018,7 @@ Fault
 
 #endif
 {
-#if %(is_vecIndex)s
-    using vu = std::make_unsigned_t<ElemType>;
-#endif
-
-    %(op_decl)s;
-    %(op_rd)s;
-
-    Addr EA;
-
-#if %(is_vecIndex)s
-    uint32_t vs2ElemIdx = vmi.rs % (VLEN / eew);
-#endif
-
-    %(ea_code)s;
-
-    uint32_t eew_ = eew;
-#if %(is_vecIndex)s
-    eew_ = sizeof(vu) * 8;
-#endif
-    const uint32_t eewb = eew_/8;
-
-    %(divrVl)s;
-
-    // calc_memsize(vmi.rs, vmi.re, eew_, rVl);
-    uint32_t mem_size = %(calc_memsize_code)s;
-
-#if %(is_vecWhole)s
-#else
-    VM_REQUIRED();
-#endif
-
-    std::vector<bool> byte_enable(mem_size, false);
-
-    size_t ei;
-    for (size_t i = 0; i < mem_size / eewb; i++) {
-        uint32_t vs3ElemIdx = (vmi.rs % (VLEN / eew_)) + i;
-        ei = i + vmi.rs;
-        if (%(wb_elem_mask)s) {
-            %(memacc_code)s;
-            auto it = byte_enable.begin() + i * eewb;
-            std::fill(it, it + eewb, true);
-        }
-    }
+%(store_access_prep)s
 
     Fault fault = NoFault;
     if (mem_size > 0) {
