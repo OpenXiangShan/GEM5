@@ -143,7 +143,7 @@ def prepare_command(repo, profile, args):
             )
         mode_name = "smt"
     mode = CHECKPOINT_MODES[mode_name]
-    custom_ref = mode.ref_env == "GCBV_REF_SO" and args.gcbv_ref_so
+    custom_ref = mode_name in ("single", "single-32g") and args.gcbv_ref_so
     if custom_ref:
         ref = Path(args.gcbv_ref_so)
     elif isinstance(mode.reference, Path):
@@ -156,7 +156,6 @@ def prepare_command(repo, profile, args):
         ref = Path(output.strip())
     if not ref.is_absolute() or not ref.is_file():
         raise ValueError(f"unreadable reference: {ref}")
-    env[mode.ref_env] = str(ref)
     if mode_name == "smt":
         # Multi-context configs require the key even for an embedded restorer.
         env["GCB_MULTI_CORE_RESTORER"] = ""
@@ -165,6 +164,11 @@ def prepare_command(repo, profile, args):
         for arg in mode.extra_args
         if not (custom_ref and arg == "--enable-mem-dedup")
     )
+    ref_arg = f"--difftest-ref-so={ref}"
+    if mode_name == "h":
+        extra.append(ref_arg)
+    else:
+        extra.insert(0, ref_arg)
     return cmd + [str(config)], extra, env, ref
 
 

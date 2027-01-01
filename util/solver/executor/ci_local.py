@@ -23,7 +23,7 @@ from util.solver.runtime.overlay import write_overlay
 from util.solver.types import ParsedProblem, TrialExecutionResult, TrialRequest
 
 
-DEFAULT_GCBV_REF_SO = str(ref_path("normal"))
+DEFAULT_DIFFTEST_REF_SO = str(ref_path("normal"))
 DEFAULT_GEM5_DATA_PROC = "/nfs/home/share/gem5_ci/gem5_data_proc"
 
 
@@ -156,6 +156,7 @@ class CiLocalParallelExecutor(BaseExecutor):
             str(self.gem5_binary()),
             str(self.config_path(problem)),
             f"--generic-rv-cpt={checkpoint_path}",
+            f"--difftest-ref-so={DEFAULT_DIFFTEST_REF_SO}",
         ]
         if bind_output is not None or overlay_path is not None:
             cmd.append(f"--solver-problem-ref={self.problem_ref(problem)}")
@@ -182,7 +183,6 @@ class CiLocalParallelExecutor(BaseExecutor):
         env = simulation_env()
         env.setdefault("GEM5_HOME", str(self.repo_root))
         env.setdefault("GEM5_BUILD_TYPE", self.build_type)
-        env.setdefault("GCBV_REF_SO", DEFAULT_GCBV_REF_SO)
         env.setdefault("M5_OVERRIDE_PY_SOURCE", "true")
         return env
 

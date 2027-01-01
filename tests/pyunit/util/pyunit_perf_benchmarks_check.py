@@ -204,8 +204,8 @@ class CustomBenchmarkTest(unittest.TestCase):
         self.assertIn(f"Archiving performance data to {directory}", stdout)
         self.assertTrue(directory.name.endswith("_kmhv3_run42"))
         self.assertIn(
-            "extra_args: --enable-dip --enable-dynamic-pf=True "
-            "--enable-bpu-profiler\n",
+            f"extra_args: --difftest-ref-so={self.image} --enable-dip "
+            "--enable-dynamic-pf=True --enable-bpu-profiler\n",
             (directory / "metadata.txt").read_text(),
         )
         self.assertEqual(
@@ -604,30 +604,38 @@ class RunnerTest(unittest.TestCase):
         ):
             (self.root / "smt_idealkmhv3.py").touch()
             multi = {
-                "GCBV_MULTI_CORE_REF_SO": str(ref),
                 "GCB_MULTI_CORE_RESTORER": "",
             }
-            for profile, config_name, extra, active in [
+            for profile, config_name, extra, active, expect_mem in [
                 (
                     "gcc12-spec06-1.0c",
                     config.name,
                     "--smt",
-                    {"GCBV_REF_SO": str(ref)},
+                    {},
+                    False,
                 ),
                 (
                     "spec06-gcc16-rv64gcb-h-0.3c",
                     config.name,
                     "",
-                    {"GCBH_REF_SO": str(ref)},
+                    {},
+                    True,
                 ),
                 (
                     "spec06-gcc16-rv64gcb-h-1.0c",
                     config.name,
                     "",
-                    {"GCBH_REF_SO": str(ref)},
+                    {},
+                    True,
                 ),
-                ("gcc12-spec06-smt-0.3c", config.name, "", multi),
-                ("gcc12-spec06-1.0c", "smt_idealkmhv3.py", "", multi),
+                ("gcc12-spec06-smt-0.3c", config.name, "", multi, True),
+                (
+                    "gcc12-spec06-1.0c",
+                    "smt_idealkmhv3.py",
+                    "",
+                    multi,
+                    True,
+                ),
             ]:
                 args.config_path = config_name
                 args.extra_args = extra
@@ -637,8 +645,10 @@ class RunnerTest(unittest.TestCase):
                 self.assertEqual(
                     {k: env[k] for k in CHECKPOINT_ENV if k in env}, active
                 )
-                if "GCBH_REF_SO" in active:
+                self.assertIn(f"--difftest-ref-so={ref}", flags)
+                if expect_mem:
                     self.assertIn("--mem-size=16GB", flags)
+                if profile.startswith("spec06-gcc16-rv64gcb-h"):
                     self.assertFalse(
                         any(f.startswith("--gcpt-restorer") for f in flags)
                     )
@@ -699,16 +709,26 @@ class RunnerTest(unittest.TestCase):
             MODULE.CHECKPOINT_MODES, {xscc.mode: replace(mode, reference=ref)}
         ):
             _, extra, env, _ = prepare_command(self.root, xscc, args)
-            self.assertEqual(env["GCBV_REF_SO"], str(ref))
-            self.assertEqual(extra, ["--enable-mem-dedup", "--mem-size=32GB"])
+            self.assertNotIn("GCBV_REF_SO", env)
+            self.assertEqual(
+                extra,
+                [
+                    f"--difftest-ref-so={ref}",
+                    "--enable-mem-dedup",
+                    "--mem-size=32GB",
+                ],
+            )
         smt = MODULE.resolve_benchmark("gcc16-spec17-smt-1.0c")
         with patch(
             "ci.run_perf_ci.subprocess.check_output", return_value=str(ref)
         ) as resolve:
             _, extra, env, _ = prepare_command(self.root, smt, args)
         self.assertEqual(resolve.call_args.args[0][-1], "multi")
-        self.assertEqual(env["GCBV_MULTI_CORE_REF_SO"], str(ref))
-        self.assertEqual(extra, ["--mem-size=16GB"])
+        self.assertNotIn("GCBV_MULTI_CORE_REF_SO", env)
+        self.assertEqual(
+            extra,
+            [f"--difftest-ref-so={ref}", "--mem-size=16GB"],
+        )
         self.assertEqual(smt.score_script, "gem5-score-ci-17.sh")
 
     def test_local_and_ssh_commands_clear_inactive_environment(self):

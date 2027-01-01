@@ -397,7 +397,7 @@ controller 会自动设置：
 
 - `GEM5_HOME`
 - `GEM5_BUILD_TYPE`
-- `GCBV_REF_SO` 默认值
+- `--difftest-ref-so` 默认参考库路径
 - `M5_OVERRIDE_PY_SOURCE=true`
 
 其中 `M5_OVERRIDE_PY_SOURCE=true` 的作用是让 gem5 运行时优先使用当前源码里的 Python 配置，而不是依赖旧的嵌入式 Python 模块。

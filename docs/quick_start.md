@@ -71,7 +71,7 @@ tail -n 100 m5out/linux-demo/simout
 ```
 
 正常结果包括 `Hello, XiangShan!` 和 `m5_exit instruction encountered`。
-此流程会启动 guest Linux 内核，无需 `GCBV_REF_SO`、`NEMU_HOME`、`AM_HOME`
+此流程会启动 guest Linux 内核，无需 `NEMU_HOME`、`AM_HOME`
 或 restorer；`--disable-difftest` 直接关闭对照检查，无需修改配置文件。
 保持输入文件名为 `linux.bin`，`kmhv3.py` 会根据这个名称自动配置 Linux DTB。
 普通 GCPT 切片不应加 `--raw-cpt`。
@@ -186,11 +186,9 @@ SE结果仍不能替代`kmhv3.py`的FS/GCPT性能结果。
 # 下载我们提供的二进制文件
 git clone https://github.com/OpenXiangShan/ready-to-run.git
 # 准备nemu参考设计，直接下载我们编译好的so文件
-wget https://github.com/OpenXiangShan/GEM5/releases/download/2024-10-16/riscv64-nemu-interpreter-c1469286ca32-so
-# 设置环境变量，指向nemu参考设计
-export GCBV_REF_SO=`realpath riscv64-nemu-interpreter-c1469286ca32-so`
+curl -fL --retry 3 -o riscv64-nemu-interpreter-so https://github.com/OpenXiangShan/GEM5/releases/latest/download/riscv64-nemu-interpreter-so
 # 运行workload，注意输入的是bin文件
-./build/RISCV/gem5.opt ./configs/example/kmhv3.py --raw-cpt --generic-rv-cpt=./ready-to-run/coremark-2-iteration.bin
+./build/RISCV/gem5.opt ./configs/example/kmhv3.py --difftest-ref-so=`realpath riscv64-nemu-interpreter-so` --raw-cpt --generic-rv-cpt=./ready-to-run/coremark-2-iteration.bin
 # 获取IPC
 grep 'cpu.ipc' m5out/stats.txt
 ```
@@ -219,8 +217,9 @@ cd NEMU
 export NEMU_HOME=`pwd`
 make riscv64-gem5-ref_defconfig # 配置NEMU作为reference model 模式
 make -j 10
-# 设置GEM5需要的环境变量
-export GCB_REF_SO=`realpath build/riscv64-nemu-interpreter-so`
+
+# 配置脚本会自动从 NEMU_HOME 解析并加载参考库：
+# $NEMU_HOME/build/riscv64-nemu-interpreter-so
 ```
 
 ### 使用Spike进行Difftest：
@@ -228,8 +227,9 @@ export GCB_REF_SO=`realpath build/riscv64-nemu-interpreter-so`
 ```bash
 git clone https://github.com/OpenXiangShan/riscv-isa-sim.git -b gem5-ref spike
 cd spike/difftest && make CPU=XIANGSHAN
-# 设置环境变量
-export GCBV_REF_SO=`realpath difftest/build/riscv64-spike-so`
+
+# 运行 GEM5 时，在命令行中传入:
+# --difftest-ref-so=`realpath difftest/build/riscv64-spike-so`
 ```
 
 ## 构建GCPT恢复器

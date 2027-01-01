@@ -34,29 +34,25 @@ CI = SHARE / "gem5_ci"
 @dataclass(frozen=True)
 class CheckpointMode:
     reference: str | Path
-    ref_env: str
     extra_args: tuple[str, ...]
 
 
 CHECKPOINT_MODES = {
     "single": CheckpointMode(
-        "normal-dedup", "GCBV_REF_SO", ("--enable-mem-dedup",)
+        "normal-dedup", ("--enable-mem-dedup",)
     ),
     "single-32g": CheckpointMode(
         CI
         / "ref/releases/af9d4ce51fc2-gem5-r4-multi16g-zfa-cbo-sstc-single32g"
         / "normal-dedup-32g/riscv64-nemu-interpreter-so",
-        "GCBV_REF_SO",
         ("--enable-mem-dedup", "--mem-size=32GB"),
     ),
     "smt": CheckpointMode(
-        "multi", "GCBV_MULTI_CORE_REF_SO", ("--mem-size=16GB",)
+        "multi", ("--mem-size=16GB",)
     ),
     "h": CheckpointMode(
         "h",
-        "GCBH_REF_SO",
         (
-            "--difftest-ref-so={ref}",
             "--maxinsts=40000000",
             "--mem-size=16GB",
             "--dramsim3-ini={repo}/ext/dramsim3/xiangshan_configs/xiangshan_DDR4_8Gb_x8_3200_2ch.ini",

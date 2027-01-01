@@ -27,12 +27,11 @@ Matrix 的私有 Cache 当前需要接入 classic L2。`--raw-cpt` 用于平坦�
 Matrix 版本的 GEM5 使用 1544 字节寄存器布局的 NEMU REF，即使运行时关闭 Matrix 后端也是如此。共享 CI 服务器可直接使用下面的 REF，其他环境可换成本地编译的共享库。
 
 ```bash
-export GCBV_REF_SO=/nfs/share/gem5_ci/ref/matrix/af9d4ce51fc2/riscv64-nemu-interpreter-so
 ./build/RISCV_MATRIX/gem5.opt -r -d m5out/matrix-difftest \
     configs/example/kmhv2.py --matrix --classic-l2 \
     --raw-cpt --generic-rv-cpt="$image" --warmup-insts-no-switch=0 \
     --mem-type=SimpleMemory --mem-size=512MB \
-    --enable-difftest --difftest-ref-so="$GCBV_REF_SO"
+    --enable-difftest --difftest-ref-so=`realpath riscv64-nemu-interpreter-so`
 ```
 
 在 `m5out/matrix-difftest/simout` 确认启动时打印了 `NEMU register state: 1544 bytes`，并查看程序自检结果和 `m5_exit instruction encountered`。`MatrixDiff` 汇总中，`submitted`、`completed`、`checked` 应相等，`memorySent` 应等于 `memoryCompleted`，`pendingChecks`、`pendingOwners`、`pendingMemory` 应为零。
@@ -71,7 +70,6 @@ cat "configs/$(jq -r .base_defconfig "$lock")" matrix.config > configs/riscv64-g
 make riscv64-gem5-matrix-ref_defconfig
 diff -u <(sort matrix.config) <(grep -Fxf matrix.config .config | sort)
 make -j32
-export GCBV_REF_SO="$NEMU_HOME/build/riscv64-nemu-interpreter-so"
 ```
 
 ## 访存与同步

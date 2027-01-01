@@ -166,10 +166,10 @@ Set the reference explicitly; a normal GCPT carries its own restorer. The
 following workload is a raw image and therefore uses `--raw-cpt`.
 
 ```sh
-export GCBV_REF_SO=/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so
 build/RISCV/gem5.opt --outdir=/tmp/crob-hybrid \
     --debug-flags=ROB,CommitRate --debug-file=rob.log \
     configs/example/kmhv3.py --raw-cpt \
+    --difftest-ref-so=`realpath riscv64-nemu-interpreter-so` \
     --generic-rv-cpt=/nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin \
     --param="system.cpu[0].RobCompressPolicy='hybrid'" \
     --maxinsts=50000 --mem-type=SimpleMemory

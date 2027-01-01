@@ -26,15 +26,13 @@ scons build/RISCV/gem5.debug --gold-linker -j48
 ```
 
 ```shell
-# 设置 diff 的 nemu
-export GCBV_REF_SO="/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so"
 # 跑一个 bin (非 ckpt)
-./build/RISCV/gem5.opt configs/example/kmhv3.py --generic-rv-cpt /nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin --raw-cpt
+./build/RISCV/gem5.opt configs/example/kmhv3.py --difftest-ref-so=`realpath build/riscv64-nemu-interpreter-so` --generic-rv-cpt /nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin --raw-cpt
 # 跑一个 ckpt
-./build/RISCV/gem5.opt configs/example/kmhv3.py --generic-rv-cpt /nfs/home/share/jiaxiaoyu/simpoint_checkpoint_archive/spec06_rv64gcb_O3_20m_gcc12.2.0-intFpcOff-jeMalloc/zstd-checkpoint-0-0-0/lbm/12578/_12578_0.231430_.zstd
+./build/RISCV/gem5.opt configs/example/kmhv3.py --difftest-ref-so=`realpath riscv64-nemu-interpreter-so` --generic-rv-cpt /nfs/home/share/jiaxiaoyu/simpoint_checkpoint_archive/spec06_rv64gcb_O3_20m_gcc12.2.0-intFpcOff-jeMalloc/zstd-checkpoint-0-0-0/lbm/12578/_12578_0.231430_.zstd
 # log 和性能计数器在 m5out/ 下，可以指定./build/RISCV/gem5.opt --outdir=xxx configs/example/kmhv3.py 来更换
 # 理想化设置的模型：使用 idealkmhv3.py（而不是传 --ideal-kmhv3）
-./build/RISCV/gem5.opt configs/example/idealkmhv3.py --generic-rv-cpt /nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin --raw-cpt
+./build/RISCV/gem5.opt configs/example/idealkmhv3.py --difftest-ref-so=`realpath riscv64-nemu-interpreter-so` --generic-rv-cpt /nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin --raw-cpt
 ```
 
 ```shell
@@ -42,11 +40,11 @@ export GCBV_REF_SO="/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-
 export CHECKPOINT_ROOT="/nfs/home/share/jiaxiaoyu/simpoint_checkpoint_archive/spec06_rv64gcb_O3_20m_gcc12.2.0-intFpcOff-jeMalloc/zstd-checkpoint-0-0-0"
 # 或者使用大机房 ckpt 路径
 # export CHECKPOINT_ROOT="/nfs/home/share/jiaxiaoyu/simpoint_checkpoint_zstd_format/spec06_rv64gcb_O3_20m_gcc12.2.0-intFpcOff-jeMalloc"
-export GCBV_REF_SO="/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so"
 export GEM5_HOME=$(pwd)
 python3 -m util.xs_scripts.ci.run_batch configs/example/kmhv3.py \
       /nfs/home/share/gem5_ci/spec06_cpts/spec_0.8c_int.lst \
-      "$CHECKPOINT_ROOT" spec_all
+      "$CHECKPOINT_ROOT" spec_all \
+      --difftest-ref-so=`realpath riscv64-nemu-interpreter-so`
 ```
 
 ```shell
@@ -101,6 +99,7 @@ bash example-scripts/gem5-score-ci.sh \
           //   "--debug-file=debug.log",
           "${workspaceFolder}/configs/example/kmhv3.py",
           // 若需要理想化模型：将上一行脚本替换为 "${workspaceFolder}/configs/example/idealkmhv3.py"
+          "--difftest-ref-so=/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so",
           "--raw-cpt",
           //   "--generic-rv-cpt=/nfs/home/yanyue/tools/nexus-am-xs/tests/cputest/build/dummy-riscv64-xs.bin",
           "--generic-rv-cpt=/nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin",
@@ -109,10 +108,6 @@ bash example-scripts/gem5-score-ci.sh \
         "stopAtEntry": false,
         "cwd": "${workspaceFolder}",
         "environment": [
-            {
-                "name": "GCBV_REF_SO",
-                "value": "/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so"
-            },
             {
                 "name": "GEM5_HOME",
                 "value": "${workspaceFolder}"

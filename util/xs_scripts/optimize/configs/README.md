@@ -26,7 +26,7 @@ Defines paths and shared objects necessary to run gem5 simulations.
 | `bin_home`  | string | Path to directory containing simulation binaries |
 | `gem5_data_proc_home` | string | Path to repo [gem5_data_proc](https://github.com/shinezyy/gem5_data_proc) |
 | `restorer`  | object | Configuration for checkpoint restoration tool    |
-| `ref_so`    | object | Configuration for the reference shared object    |
+| `ref_so`    | string | Path to the Difftest reference shared object     |
 
 ### Example
 
@@ -38,12 +38,10 @@ environment:
   restorer:
     type: "GCB_RESTORER"
     path: ""  # if checkpoint has included restorer, leave it empty
-  ref_so: 
-    type: "GCBV_REF_SO"
-    path: "/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so"
+  ref_so: "/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so"
 ```
 
-See detailed type of `restorer` and `ref_so` info here:
+See detailed `restorer` type information here:
 👉 [https://github.com/OpenXiangShan/GEM5/blob/xs-dev/README.md#environment-variables](https://github.com/OpenXiangShan/GEM5/blob/xs-dev/README.md#environment-variables)
 
 ---

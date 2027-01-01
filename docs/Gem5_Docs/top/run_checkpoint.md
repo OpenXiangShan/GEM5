@@ -25,8 +25,7 @@ export NEMU_HOME=/nfs/home/yanyue/workspace/NEMU
 # riscv compiler path
 export PATH=/nfs/share/riscv/bin:$PATH
 
-export GCB_REF_SO=$NEMU_HOME/build/riscv64-nemu-interpreter-so
-export GCBV_REF_SO=$GCB_REF_SO
+# 运行 GEM5 时从 NEMU_HOME 解析 Difftest 参考库
 
 export GCB_RESTORER=$NEMU_HOME/resource/gcpt_restore/build/gcpt.bin
 export GCBV_RESTORER=$GCB_RESTORER

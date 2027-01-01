@@ -14,9 +14,9 @@ riscv64-linux-gnu-as -march=rv64gc --defsym TEST_S=1 \
   -o /tmp/cbo-zero.o tests/test-progs/riscv-cbo-zero/zero.S
 riscv64-linux-gnu-ld -Ttext=0x80000000 -o /tmp/cbo-zero.elf /tmp/cbo-zero.o
 riscv64-linux-gnu-objcopy -O binary /tmp/cbo-zero.elf /tmp/cbo-zero.bin
-GCBV_REF_SO=/nfs/home/share/gem5_ci/ref/releases/d30fff1ece9e-gem5-r3/normal/riscv64-nemu-interpreter-so \
-  build/RISCV/gem5.opt --outdir=/tmp/cbo-zero-out \
+build/RISCV/gem5.opt --outdir=/tmp/cbo-zero-out \
   configs/example/idealkmhv3.py --raw-cpt \
+  --difftest-ref-so=`realpath build/riscv64-nemu-interpreter-so` \
   --generic-rv-cpt=/tmp/cbo-zero.bin --maxinsts=10000 > /tmp/cbo-zero.log 2>&1
 grep -q 'because m5_exit instruction encountered' /tmp/cbo-zero.log
 ```

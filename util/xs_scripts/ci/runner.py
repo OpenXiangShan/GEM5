@@ -22,6 +22,8 @@ DEFAULT_DISTRIBUTED_SERVERS = (
     "node003-node008,node020-node029,node034,node036-node042"
 )
 MEMORY_RETRY_DELAY = 60
+# Legacy reference variables are cleared from managed jobs; reference paths
+# are passed explicitly via --difftest-ref-so.
 CHECKPOINT_ENV = (
     "GCBV_REF_SO",
     "GCBV_MULTI_CORE_REF_SO",

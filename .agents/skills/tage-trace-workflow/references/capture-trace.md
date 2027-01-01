@@ -27,12 +27,7 @@
 
 ## gem5 运行
 
-`kmhv3.py` 需要 diff 环境变量。保留调用者已有设置，否则使用 CI 常见默认值：
-
-```bash
-export GCBV_REF_SO="${GCBV_REF_SO:-/nfs/home/share/gem5_ci/ref/normal/riscv64-nemu-interpreter-so}"
-test -f "$GCBV_REF_SO"
-```
+`kmhv3.py` 需要 Difftest 参考库，使用 `--difftest-ref-so` 显式传入路径：
 
 示例：
 
@@ -40,6 +35,7 @@ test -f "$GCBV_REF_SO"
 ./build/RISCV/gem5.opt \
   --outdir /tmp/debug/coremark_200k_basic \
   ./configs/example/kmhv3.py \
+  --difftest-ref-so=`realpath build/riscv64-nemu-interpreter-so` \
   -I 200000 \
   --generic-rv-cpt /nfs/home/share/gem5_ci/checkpoints/coremark-riscv64-xs.bin \
   --raw-cpt \
