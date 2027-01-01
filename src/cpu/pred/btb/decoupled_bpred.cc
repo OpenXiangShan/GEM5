@@ -310,6 +310,11 @@ DecoupledBPUWithBTB::tick()
 {
     DPRINTF(Override, "DecoupledBPUWithBTB::tick()\n");
 
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        threads[tid].consumedOverrideBubbleThisTick = false;
+        threads[tid].blockedForUpdateThisTick = false;
+    }
+
     const auto scheduledTids = scheduleThreads();
     bool anyActiveThread = false;
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
@@ -339,6 +344,7 @@ DecoupledBPUWithBTB::tick()
         if (threads[tid].blockPredictionPending) {
             DPRINTF(Override, "Prediction blocked to prioritize resolve update\n");
             dbpBtbStats.predictionBlockedForUpdate++;
+            threads[tid].blockedForUpdateThisTick = true;
             threads[tid].blockPredictionPending = false;
         } else {
             requestNewPrediction(tid);
@@ -356,6 +362,7 @@ DecoupledBPUWithBTB::tick()
         if (numOverrideBubbles > 0) {
             numOverrideBubbles--;
             dbpBtbStats.overrideBubbleNum++;
+            threads[tid].consumedOverrideBubbleThisTick = true;
             DPRINTF(Override, "Consuming override bubble, %d remaining\n", numOverrideBubbles);
         }
     }
@@ -715,6 +722,7 @@ DecoupledBPUWithBTB::handleSquash(
 {
     // Set squashing state
     threads[tid].squashing = true;
+    threads[tid].consumedOverrideBubbleThisTick = false;
     threads[tid].redirectPending = false;
 
     // Find the target being squashed

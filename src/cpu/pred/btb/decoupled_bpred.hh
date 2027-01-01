@@ -159,6 +159,8 @@ class DecoupledBPUWithBTB : public BPredUnit
         bool nextPredictionAfterSquash{false};
         bool blockPredictionPending{false};
         bool redirectPending{false};
+        bool consumedOverrideBubbleThisTick{false};
+        bool blockedForUpdateThisTick{false};
     } threads[MaxThreads];
 
     std::vector<HistoryManager> historyManagers;
@@ -562,6 +564,15 @@ class DecoupledBPUWithBTB : public BPredUnit
     {
         return ftqHasNext(tid) || !ftqFull(tid);
     }
+    bool consumedOverrideBubble(ThreadID tid) const
+    {
+        return threads[tid].consumedOverrideBubbleThisTick;
+    }
+    bool blockedForUpdate(ThreadID tid) const
+    {
+        return threads[tid].blockedForUpdateThisTick;
+    }
+    bool isFtqFull(ThreadID tid) const { return ftqFull(tid); }
     int getTargetTidByFetchQueueSize(const std::array<bool, MaxThreads> &eligible,
                                      unsigned *ineligibleSkips,
                                      const std::array<unsigned, MaxThreads> &fetchQueueSizes)

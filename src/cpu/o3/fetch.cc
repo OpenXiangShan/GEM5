@@ -213,6 +213,7 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
         mlpFlushFromInitiated[i] = false;
         deferVsetvlDecode[i] = false;
         postSquashFetchBatchSize[i] = 0;
+        resetTopDownState(i);
     }
     smtLdstqHighWater = params.smtBorrowLdstqHighWater;
     if (smtLdstqHighWater == 0) {
@@ -789,6 +790,7 @@ Fetch::clearStates(ThreadID tid)
     squashIcachePrefetchHints(tid);
     deferVsetvlDecode[tid] = false;
     postSquashFetchBatchSize[tid] = 0;
+    resetTopDownState(tid);
     clearPredecodePipeline(tid);
 
     // Thread removal discards in-flight commit notifications. Clear the
@@ -844,6 +846,7 @@ Fetch::resetStage()
         priorityList.push_back(tid);
         deferVsetvlDecode[tid] = false;
         postSquashFetchBatchSize[tid] = 0;
+        resetTopDownState(tid);
         decoder[tid]->as<RiscvISA::Decoder>().setVtype(
             cpu->readMiscRegNoEffect(RiscvISA::MISCREG_VTYPE, tid));
 
@@ -884,7 +887,6 @@ Fetch::translateCacheRequests(ThreadID tid, size_t first)
 {
     auto &group = threads[tid].cacheReq;
     setThreadStatus(tid, WaitingCache);
-    setAllFetchStalls(tid, StallReason::ITlbStall);
 
     for (size_t i = first; i < group.lines.size(); ++i) {
         // A synchronous fault may shrink the group. Keep the Request alive
@@ -1247,10 +1249,10 @@ Fetch::handleSuccessfulTranslation(ThreadID tid,
     pkt->allocate();
     pkt->setSendRightAway();
     ++fetchStats.cacheLines;
-    setAllFetchStalls(tid, StallReason::IcacheStall);
 
     if (!cacheBlocked && sendDemandPacket(pkt)) {
         line.status = CacheWaitResponse;
+        line.sentTick = curTick();
         lastIcacheStall[tid] = curTick();
         ppFetchRequestSent->notify(req);
     } else {
@@ -1258,6 +1260,7 @@ Fetch::handleSuccessfulTranslation(ThreadID tid,
             pkt->setRetriedPkt();
         cacheBlocked = true;
         line.status = CacheWaitRetry;
+        line.sentTick = MaxTick;
         retryPkt.emplace_back(pkt);
     }
 }
@@ -1377,6 +1380,9 @@ Fetch::doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqN
 
     setThreadStatus(tid, Squashing);
     setAllFetchStalls(tid, StallReason::BpStall); // may caused by other stages like load and store
+    awaitingPostRedirectFetch[tid] = true;
+    awaitingPostOverrideFetch[tid] = false;
+    preservedPreRedirectInsts[tid] = 0;
 
     // Empty fetch queue
     fetchQueue[tid].clear();
@@ -1501,6 +1507,15 @@ Fetch::tick()
 
     // Perform fetch operations and instruction delivery
     fetchAndProcessInstructions(status_change);
+
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        if (dbpbtb->consumedOverrideBubble(tid) &&
+            fetchStatus[tid] != Squashing &&
+            !awaitingPostRedirectFetch[tid] &&
+            waitingOnFtq(tid) && fetchQueue[tid].empty()) {
+            awaitingPostOverrideFetch[tid] = true;
+        }
+    }
 }
 
 void
@@ -2066,6 +2081,9 @@ Fetch::sendInstructionsToDecode()
                 setAllFetchStalls(tid, stallSig->fetchBlockReason[tid]);
             } else if (!fetchQueue[tid].empty()) {
                 setAllFetchStalls(tid, StallReason::OtherFragStall);
+            } else if (std::find(activeThreads->begin(), activeThreads->end(),
+                                 tid) != activeThreads->end()) {
+                updateStallReasons(0, tid);
             }
         }
     }
@@ -2082,6 +2100,65 @@ Fetch::sendInstructionsToDecode()
 }
 
 void
+Fetch::resetTopDownState(ThreadID tid)
+{
+    preservedPreRedirectInsts[tid] = 0;
+    awaitingPostRedirectFetch[tid] = false;
+    awaitingPostOverrideFetch[tid] = false;
+    tracePenaltyStallTick[tid] = MaxTick;
+}
+
+bool
+Fetch::waitingOnFtq(ThreadID tid) const
+{
+    return ftqEmpty(tid) ||
+           (pendingHalfword[tid].has_value() && dbpbtb &&
+            !dbpbtb->ftqHasNext(tid) && dbpbtb->canFetchAcrossTargets(tid));
+}
+
+StallReason
+Fetch::classifyEmptyFetchStall(ThreadID tid) const
+{
+    const auto &cache_req = threads[tid].cacheReq;
+    const auto cache_status = cache_req.getOverallStatus();
+    auto post_redirect_or = [&](StallReason fallback) {
+        return awaitingPostOverrideFetch[tid] ? StallReason::OverrideBubble :
+               awaitingPostRedirectFetch[tid] ? StallReason::BpStall :
+                                                fallback;
+    };
+
+    if (fetchStatus[tid] == Squashing ||
+        tracePenaltyStallTick[tid] == curTick())
+        return StallReason::BpStall;
+    if (fetchStatus[tid] == TrapPending || cache_status == AccessFailed)
+        return StallReason::TrapStall;
+    if (checkInterrupt(tid) && !delayedCommit[tid])
+        return StallReason::IntStall;
+    if (cache_req.hasPendingStatus(TlbWait))
+        return StallReason::ITlbStall;
+    if (cache_req.hasElapsedCacheMiss(curTick()))
+        return StallReason::IcacheStall;
+    if (cache_req.hasPendingStatus(CacheWaitRetry))
+        return StallReason::ICacheStructuralConflict;
+    if (waitingOnFtq(tid)) {
+        if (dbpbtb && dbpbtb->isFtqFull(tid))
+            return StallReason::FtqFullStall;
+        if (dbpbtb && dbpbtb->consumedOverrideBubble(tid))
+            return StallReason::OverrideBubble;
+        if (dbpbtb && dbpbtb->blockedForUpdate(tid))
+            return StallReason::FtqUpdateBubble;
+        return post_redirect_or(StallReason::FTQBubble);
+    }
+    if (cache_req.hasPendingStatus(CacheWaitResponse))
+        return post_redirect_or(StallReason::FetchFragStall);
+    if (cacheBlocked && !threads[tid].valid && cache_status == CacheIdle &&
+        fetchStatus[tid] == Running &&
+        (!isTraceMode() || pendingTraceSupplyValid[tid]))
+        return StallReason::ICacheStructuralConflict;
+    return post_redirect_or(StallReason::OtherFetchStall);
+}
+
+void
 Fetch::updateStallReasons(unsigned insts_to_decode, ThreadID tid)
 {
     // Per-thread: publish toDecode->fetchStallReason[tid] for this thread
@@ -2091,15 +2168,15 @@ Fetch::updateStallReasons(unsigned insts_to_decode, ThreadID tid)
         setAllFetchStalls(tid, stallSig->fetchBlockReason[tid]);
         return;
     } else if (insts_to_decode == 0) {
-        // fetch stalled: keep the thread-specific reason set during fetch
-        // (e.g. IcacheStall/ITlbStall), or mark OtherFetchStall.
-        if (stallReason[tid].empty() ||
-            stallReason[tid][0] == StallReason::NoStall) {
-            setAllFetchStalls(tid, StallReason::OtherFetchStall);
-        } else {
-            setAllFetchStalls(tid, stallReason[tid][0]);
-        }
+        setAllFetchStalls(tid, classifyEmptyFetchStall(tid));
         return;
+    }
+    if (insts_to_decode > preservedPreRedirectInsts[tid]) {
+        preservedPreRedirectInsts[tid] = 0;
+        awaitingPostRedirectFetch[tid] = false;
+        awaitingPostOverrideFetch[tid] = false;
+    } else {
+        preservedPreRedirectInsts[tid] -= insts_to_decode;
     }
     // fetch partially stalled or no stall: per-lane NoStall/FetchFragStall.
     auto &scratch = stallReason[tid];
@@ -3165,6 +3242,8 @@ Fetch::handlePredecodeFault(ThreadID tid, const DynInstPtr &instruction,
     doSquash(target, instruction, instruction->seqNum, tid);
     cpu->removeInstsUntil(instruction->seqNum, tid);
     fetchQueue[tid] = std::move(preservedFetchEntries);
+    preservedPreRedirectInsts[tid] =
+        static_cast<unsigned>(fetchQueue[tid].size());
     delayedCommit[tid] = !fetchQueue[tid].empty() &&
         fetchQueue[tid].back()->isDelayedCommit();
     ++fetchStats.predecodeRedirects;
@@ -3177,7 +3256,6 @@ Fetch::checkDecoupledFrontend(ThreadID tid)
     if (!isTraceMode() && !dbpbtb->ftqHasFetching(tid)) {
         dbpbtb->addFtqNotValid();
         DPRINTF(Fetch, "Skip fetch when FSQ head is not available\n");
-        setAllFetchStalls(tid, StallReason::FTQBubble);
         return false;
     }
     return true;
@@ -3235,7 +3313,6 @@ Fetch::prepareFetchAddress(ThreadID tid, bool &status_change)
     if (threads[tid].cacheReq.getOverallStatus() == AccessComplete) {
         DPRINTF(Fetch, "[tid:%i] Icache miss is complete.\n", tid);
         setThreadStatus(tid, Running);
-        setAllFetchStalls(tid, StallReason::NoStall);
         status_change = true;
         return true;
     } else if (canFetchInstructions(tid)) {
@@ -3587,6 +3664,7 @@ Fetch::performInstructionFetch(ThreadID tid)
     if (isTraceMode()) {
         assert(traceFetch);
         if (traceFetch->maybeStallFetch(tid)) {
+            tracePenaltyStallTick[tid] = curTick();
             return;
         }
     }
@@ -3640,11 +3718,6 @@ Fetch::performInstructionFetch(ThreadID tid)
         }
     }
 
-    // Handle stall conditions and update statistics
-    if (stall != StallReason::NoStall) {
-        setAllFetchStalls(tid, stall);
-    }
-
     // Log why fetch stopped
     if (stopFetchThisCycle) {
         DPRINTF(Fetch,
@@ -3682,8 +3755,6 @@ Fetch::sendNextCacheRequest(ThreadID tid, const PCStateBase &pc_state) {
 
     if (cacheBlocked || (checkInterrupt(tid) &&
                          !delayedCommit[tid])) {
-        setAllFetchStalls(tid, cacheBlocked ? StallReason::IcacheStall :
-                                             StallReason::IntStall);
         return false;
     }
 
@@ -3810,6 +3881,7 @@ Fetch::retryPendingIcacheRequests()
         auto *line = threads[tid].cacheReq.find(pkt->req);
         assert(line && line->status == CacheWaitRetry);
         line->status = CacheWaitResponse;
+        line->sentTick = curTick();
         ppFetchRequestSent->notify(pkt->req);
         retryPkt.front().release();
         retryPkt.pop_front();
