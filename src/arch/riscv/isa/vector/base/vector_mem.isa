@@ -291,6 +291,9 @@ def VMemBase(name, Name, ea_code, memacc_code, mem_flags, inst_flags,
         init_template_base = 'Vload'
         comp_template_base = 'Vload'
     else:
+        # Expand with the instruction parameters so operand reads are inferred
+        # from the address and data snippets in the shared preparation.
+        microiop.store_access_prep = VstoreMicroAccessPrep.subst(microiop).strip()
         exe_template_base  = 'Vstore'
         init_template_base = 'Vstore'
         comp_template_base = 'Vstore'
