@@ -208,7 +208,7 @@ class PhysicalMemory : public Serializable
 
     void unserializeFromZstd(std::string filepath, unsigned store_id, long range_size);
 
-    void overrideGCptRestorer(unsigned store_id);
+    std::vector<uint8_t> loadGCptRestorer(unsigned store_id);
 
   public:
 
