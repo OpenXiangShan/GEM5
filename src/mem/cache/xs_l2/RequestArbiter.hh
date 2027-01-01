@@ -22,7 +22,7 @@ private:
     Cycles _cycle;
     bool _has_L1WQ_req = false;
     bool _has_L1MSHR_req = false;
-    bool _has_L2MSHR_grant = false;
+    bool _has_L2MSHR_task = false;
 
     void reset();
 };

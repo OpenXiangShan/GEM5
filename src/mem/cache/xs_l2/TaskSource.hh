@@ -14,6 +14,7 @@ enum TaskSource
     L3Snoop,
     L2MSHRGrant,
     L2MSHRRelease,
+    L2MSHRCopyBack,
 };
 
 } // namespace gem5

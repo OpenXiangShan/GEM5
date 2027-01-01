@@ -31,6 +31,7 @@ L2MainPipe::L2MainPipe(L2CacheSlice* _owner, unsigned depth)
                                                  PipelineResources::DataWrite |
                                                  PipelineResources::GrantBuf;
     taskResourceMap[TaskSource::L2MSHRRelease] = PipelineResources::DataWrite;
+    taskResourceMap[TaskSource::L2MSHRCopyBack] = PipelineResources::Free;
     taskResourceMap[TaskSource::L2PF]          = PipelineResources::DirRead;
 }
 
@@ -207,6 +208,21 @@ L2MainPipe::sendMSHRGrantPkt()
             break;
         }
     }
+}
+
+bool
+L2MainPipe::tryIssueEviction(Addr addr, TaskSource source)
+{
+    assert(source == TaskSource::L2MSHRRelease ||
+           source == TaskSource::L2MSHRCopyBack);
+    if (scoreboardTasks[0].source != TaskSource::NoWhere ||
+        hasMCP2Stall(source, addr)) {
+        return false;
+    }
+    scoreboardTasks[0] = PipelineTask(source, nullptr);
+    scoreboardTasks[0].addr = addr;
+    scoreboardResources[0] = taskResourceMap.at(source);
+    return true;
 }
 
 bool

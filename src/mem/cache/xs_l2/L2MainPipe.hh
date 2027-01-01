@@ -84,6 +84,11 @@ class L2MainPipe
      */
     bool hasWork() const;
 
+    Cycles depth() const { return Cycles(scoreboardTasks.size()); }
+
+    // Reserve S1 without retaining or forwarding the eviction packet.
+    bool tryIssueEviction(Addr addr, TaskSource source);
+
     /**
      * Get the stage of directory write.
      * @return The stage of directory write.

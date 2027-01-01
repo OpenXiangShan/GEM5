@@ -15,6 +15,7 @@ L2CacheSlice::L2CacheSlice(const L2CacheSliceParams &p)
       requestBuffer(p.buffer_size),
       reqArb(this),
       trySendEvent([this]{ trySendFromBuffer(); }, name()),
+      releaseEntries(p.release_entries),
       processResponsesEvent([this]{ processResponses(); }, name(), false,
                             processResponsesPri),
       tickMainPipeEvent([this]{ tickMainPipe(); }, name(), false,
@@ -28,6 +29,12 @@ L2CacheSlice::L2CacheSlice(const L2CacheSliceParams &p)
 
 L2CacheSlice::L2CacheSliceStats::L2CacheSliceStats(statistics::Group *parent)
     : statistics::Group(parent),
+      ADD_STAT(mshrReleases, statistics::units::Count::get(),
+               "Eviction releases issued to the main pipe"),
+      ADD_STAT(mshrCopyBacks, statistics::units::Count::get(),
+               "CopyBackWrData tasks issued to the main pipe"),
+      ADD_STAT(releaseQueueFull, statistics::units::Count::get(),
+               "Evictions retried due to a full release queue"),
       ADD_STAT(l1ReqArbFail, statistics::units::Count::get(),
              "Number of failed arbitrations in ReqArb for L1 MSHR requests"),
       ADD_STAT(l1ReqEnterPipeFail, statistics::units::Count::get(),
@@ -53,7 +60,25 @@ L2CacheSlice::scheduleTickMainPipe()
 bool
 L2CacheSlice::innerMemPortRecvTimingReq(PacketPtr pkt)
 {
-    return CacheWrapper::innerMemPortRecvTimingReq(pkt);
+    if (!releaseEntries || !pkt->isEviction()) {
+        return CacheWrapper::innerMemPortRecvTimingReq(pkt);
+    }
+    if (evictions.size() + copyBacks.size() >= releaseEntries) {
+        retryEviction = true;
+        ++stats.releaseQueueFull;
+        return false;
+    }
+
+    const Eviction victim{pkt->getAddr(), pkt->hasData()};
+    if (!CacheWrapper::innerMemPortRecvTimingReq(pkt)) {
+        // The downstream port owns this retry. Do not charge it twice.
+        return false;
+    }
+    evictions.push_back(victim);
+    if (!processResponsesEvent.scheduled()) {
+        schedule(processResponsesEvent, nextCycle());
+    }
+    return true;
 }
 
 void
@@ -107,12 +132,53 @@ L2CacheSlice::memSidePortRecvTimingResp(PacketPtr pkt)
 }
 
 void
+L2CacheSlice::issueEviction(bool copyReady)
+{
+    const auto source = copyReady ? TaskSource::L2MSHRCopyBack
+                                  : TaskSource::L2MSHRRelease;
+    const Addr addr = copyReady ? copyBacks.front().addr : evictions.front().addr;
+    if (!reqArb.arbitrate(source, curCycle()) ||
+        !mainPipe.tryIssueEviction(addr, source)) {
+        return;
+    }
+    scheduleTickMainPipe();
+    preferEviction = false;
+    if (copyReady) {
+        ++stats.mshrCopyBacks;
+        copyBacks.pop_front();
+    } else {
+        ++stats.mshrReleases;
+        const bool hasData = evictions.front().hasData;
+        evictions.pop_front();
+        if (hasData) {
+            // Approximate ReleaseAck by waiting for Release to leave the pipe.
+            copyBacks.push_back({addr, curCycle() + mainPipe.depth()});
+            return;
+        }
+    }
+
+    if (retryEviction) {
+        retryEviction = false;
+        inner_mem_port.sendRetryReq();
+    }
+}
+
+void
 L2CacheSlice::processResponses()
 {
     // advance pipeline
     mainPipe.advance(curCycle());
 
-    PacketPtr pkt = ready_responses.empty() ? nullptr : ready_responses.front();
+    // Alternate successful issues between grants and eviction work.
+    const bool copyReady = !copyBacks.empty() &&
+                           copyBacks.front().ready <= curCycle();
+    const bool issueVictim = (copyReady || !evictions.empty()) &&
+                             (ready_responses.empty() || preferEviction);
+    if (issueVictim) {
+        issueEviction(copyReady);
+    }
+    PacketPtr pkt = issueVictim || ready_responses.empty() ?
+                    nullptr : ready_responses.front();
 
     const auto resources = pkt ?
         mainPipe.getPipelineResources(pkt, TaskSource::L2MSHRGrant) :
@@ -126,10 +192,12 @@ L2CacheSlice::processResponses()
                            resources, pkt);
         scheduleTickMainPipe();
         ready_responses.pop_front();
+        preferEviction = true;
     }
 
     // Reschedule for the next cycle if there is more work to do
-    if (!ready_responses.empty() && !processResponsesEvent.scheduled()) {
+    if ((!ready_responses.empty() || !evictions.empty() || !copyBacks.empty()) &&
+        !processResponsesEvent.scheduled()) {
         schedule(processResponsesEvent, nextCycle());
     }
 }
