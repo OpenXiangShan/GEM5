@@ -19,6 +19,7 @@
 #include "mem/cache/prefetch/bop.hh"
 #include "mem/cache/prefetch/cmc.hh"
 #include "mem/cache/prefetch/ipcp.hh"
+#include "mem/cache/prefetch/icp_controller.hh"
 #include "mem/cache/prefetch/lldp.hh"
 #include "mem/cache/prefetch/opt.hh"
 #include "mem/cache/prefetch/queued.hh"
@@ -46,6 +47,10 @@ namespace prefetch
 
 class XSCompositePrefetcher : public Queued
 {
+    PARAMS(XSCompositePrefetcher);
+    friend class icp::Controller;
+    std::unique_ptr<icp::Controller> icpUnit;
+
   protected:
     const unsigned int regionSize;
     const unsigned int regionBlks;

@@ -225,7 +225,7 @@ void
 L2CompositeWithWorkerPrefetcher::notifyFill(const PacketPtr &pkt)
 {
     if (enableCDP) {
-        cdp->notifyFill(pkt, addressGenBuffer);
+        cdp->notifyFill(pkt, addressGenBuffer, icpObserver);
     }
 
     if (usePFBuffer) {

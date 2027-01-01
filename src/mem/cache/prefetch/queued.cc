@@ -73,12 +73,11 @@ buildPfControlSourceAdmitPct(const std::vector<int> &values)
         return table;
     }
 
-    // Accept legacy 16-entry tables (pre-FDIP) by leaving trailing FDIP at -1.
-    panic_if(values.size() != NUM_PF_SOURCES &&
-             values.size() != NUM_PF_SOURCES - 1,
+    // Preserve the pre-FDIP (16) and pre-ICP (17) positional layouts.
+    panic_if(values.size() != NUM_PF_SOURCES && values.size() != 16 &&
+             values.size() != 17,
              "pf_control_source_admit_pcts must be empty or have "
-             "%u (or legacy %u) entries, got %zu",
-             unsigned(NUM_PF_SOURCES), unsigned(NUM_PF_SOURCES - 1),
+             "%u (or legacy 16/17) entries, got %zu", unsigned(NUM_PF_SOURCES),
              values.size());
 
     for (size_t idx = 0; idx < values.size(); ++idx) {

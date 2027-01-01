@@ -44,6 +44,7 @@
  */
 
 #include "mem/cache/prefetch/base.hh"
+#include "mem/cache/prefetch/icp_controller.hh"
 
 #include <cassert>
 #include <cstring>
@@ -505,7 +506,10 @@ Base::probeNotify(const PacketPtr &pkt, bool miss)
         notifyDemandAccess(pkt->getAddr(), pkt->isSecure(), miss);
     }
 
-    if (hasBeenPrefetched(pkt->getAddr(), pkt->isSecure())) {
+    const bool prefetched = hasBeenPrefetched(pkt->getAddr(), pkt->isSecure());
+    if (icpObserver)
+        icpObserver->demand(cache->level(), pkt, miss, !miss && prefetched);
+    if (prefetched) {
         usefulPrefetches += 1;
         prefetchStats.pfUseful++;
         PrefetchSourceType pf_source = cache->getHitBlkXsMetadata(pkt).prefetchSource;
